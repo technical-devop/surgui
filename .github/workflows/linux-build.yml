@@ -80,7 +80,7 @@ jobs:
           cargo build --bin hash-state-helper
           export SURGUI_HASH_HELPER_EXE="$PWD/target/debug/hash-state-helper"
           test -x "$SURGUI_HASH_HELPER_EXE"
-          cargo test
+          cargo test -- --test-threads=1
 
       - name: Clippy
         working-directory: src-tauri
