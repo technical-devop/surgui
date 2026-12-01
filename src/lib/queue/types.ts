@@ -1,5 +1,7 @@
 export type DownloadStatus = "active" | "queued" | "pausing" | "paused" | "failed" | "completed" | "unknown";
 
+export type QueuePhase = "queued" | "retrying" | "downloading" | "verifying" | "finalizing" | "unknown";
+
 export interface QueueItem {
   id: string;
   name: string;
@@ -10,6 +12,14 @@ export interface QueueItem {
   speedBps: number;
   addedAt: number;
   error?: string;
+  /** Sanitized daemon phase; absent when an older daemon omits it. */
+  phase?: QueuePhase;
+  /** A post-download hook is running; never treat the row as Done while true. */
+  processing?: boolean;
+  /** A post-download hook has finished (successfully or not). */
+  processed?: boolean;
+  /** Only the failed bit is exposed; hook text/commands/secrets never cross IPC. */
+  hookFailed?: boolean;
 }
 
 export type StatusFilter = "all" | DownloadStatus;
@@ -51,5 +61,16 @@ export interface BulkUncertainty {
   /** Locally generated monotonic id; never a daemon/server identifier. */
   id: number;
   action: BulkAction;
+  message: string;
+}
+
+/**
+ * Persistent, redacted warning for an accepted queued download whose hash
+ * request could not be confirmed as saved. It survives reconnect, is dismissed
+ * individually, and never triggers a retry of the accepted download.
+ */
+export interface HashIntentWarning {
+  /** Locally generated monotonic id; never a daemon/server identifier. */
+  id: number;
   message: string;
 }

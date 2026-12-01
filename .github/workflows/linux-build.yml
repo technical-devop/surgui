@@ -77,7 +77,10 @@ jobs:
           SURGUI_TEST_DAEMON: ${{ github.workspace }}/src-tauri/resources/surge-x86_64-unknown-linux-gnu
         run: |
           test -x "$SURGUI_TEST_DAEMON"
-          cargo test
+          cargo build --bin hash-state-helper
+          export SURGUI_HASH_HELPER_EXE="$PWD/target/debug/hash-state-helper"
+          test -x "$SURGUI_HASH_HELPER_EXE"
+          cargo test -- --test-threads=1
 
       - name: Clippy
         working-directory: src-tauri
@@ -96,7 +99,7 @@ jobs:
       - name: Upload deb artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: surge-desktop-linux-x64-deb
+          name: surgui-linux-x64-deb
           path: src-tauri/target/release/bundle/deb/*.deb
           if-no-files-found: error
           retention-days: 7
@@ -104,7 +107,7 @@ jobs:
       - name: Upload AppImage artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: surge-desktop-linux-x64-appimage
+          name: surgui-linux-x64-appimage
           path: src-tauri/target/release/bundle/appimage/*.AppImage
           if-no-files-found: error
           retention-days: 7

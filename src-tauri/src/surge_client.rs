@@ -37,12 +37,12 @@ const MAX_BULK_RESULT_ITEMS: usize = 100_000;
 /// cross the Tauri/JS boundary without precision loss.
 pub const MAX_RATE_LIMIT_BPS: i64 = 9_007_199_254_740_991;
 
-/// Pinned `network.max_concurrent_downloads` contract from Surge v0.12.4.
+/// Pinned `network.max_concurrent_downloads` contract from Surge v0.13.0.
 pub const MAX_CONCURRENT_DOWNLOADS_MIN: i64 = 1;
 pub const MAX_CONCURRENT_DOWNLOADS_MAX: i64 = 10;
 pub const MAX_CONCURRENT_DOWNLOADS_DEFAULT: i64 = 3;
 
-/// Exact duplicate-rejection message emitted by released Surge v0.12.4 when
+/// Exact duplicate-rejection message emitted by released Surge v0.13.0 when
 /// headless mode refuses an already-queued download (`cmd/root_downloads.go`,
 /// unchanged from v0.12.2). The 409 status alone does not prove a duplicate,
 /// so the message is matched case-insensitively in addition to
@@ -68,7 +68,7 @@ pub const MANAGED_BASE_URL: &str = "https://127.0.0.1:1700";
 /// force a large allocation; the bytes themselves are never logged.
 const MAX_CA_PEM_BYTES: usize = 64 * 1024;
 
-/// One entry of the Surge `/list` payload (released Surge v0.12.4
+/// One entry of the Surge `/list` payload (released Surge v0.13.0
 /// `internal/types/models.go` `DownloadStatus`).
 ///
 /// `total_size`, `downloaded` and `eta` are Go `int64` (`eta == -1` means
@@ -76,12 +76,15 @@ const MAX_CA_PEM_BYTES: usize = 64 * 1024;
 /// `i64` for 32/64-bit portability), `added_at`/`time_taken` are Go `int64`,
 /// `avg_speed` is Go `float64`. `dest_path`/`error` are `omitempty` in Go and
 /// `rate_limit`/`rate_limit_set` are only present when a cap is set, so all
-/// four are `Option`. v0.12.4 adds optional forward-compatible fields
+/// four are `Option`. v0.13.0 adds optional forward-compatible fields
 /// (`phase`, `max_connections`, `artifact`, `error_code`, `moving`,
-/// `file_missing`, `category_override`, timestamps); unknown fields are
-/// ignored so a server-side schema addition stays forward compatible.
-/// `moving` and `file_missing` are Go `omitempty` booleans, so absent means
-/// false.
+/// `processing`, `processed`, `hook_error`, `file_missing`,
+/// `category_override`, timestamps); unknown fields are ignored so a
+/// server-side schema addition stays forward compatible. `moving`,
+/// `processing`, `processed` and `file_missing` are Go `omitempty` booleans,
+/// so absent means false. `hook_error` is retained only to detect failure; it
+/// is never logged or projected because it can contain a command or secrets.
+/// `/list` does not emit the progress stream's `completed_ranges`.
 #[derive(Clone, Deserialize)]
 pub struct Download {
     pub id: String,
@@ -97,6 +100,16 @@ pub struct Download {
     pub moving: bool,
     #[serde(default)]
     pub file_missing: bool,
+    #[serde(default)]
+    pub phase: Option<String>,
+    #[serde(default)]
+    pub category_override: Option<String>,
+    #[serde(default)]
+    pub processing: bool,
+    #[serde(default)]
+    pub processed: bool,
+    #[serde(default)]
+    pub hook_error: Option<String>,
     #[serde(default)]
     pub connections: i64,
     #[serde(default)]
@@ -129,6 +142,8 @@ impl fmt::Debug for Download {
             .field("eta", &self.eta)
             .field("moving", &self.moving)
             .field("file_missing", &self.file_missing)
+            .field("processing", &self.processing)
+            .field("processed", &self.processed)
             .field("connections", &self.connections)
             .field("added_at", &self.added_at)
             .field("time_taken", &self.time_taken)
@@ -222,12 +237,12 @@ impl fmt::Display for ConnectError {
 
 impl std::error::Error for ConnectError {}
 
-/// Released Surge v0.12.4 control actions (`cmd/http_api.go`).
+/// Released Surge v0.13.0 control actions (`cmd/http_api.go`).
 ///
 /// Each action maps to one authenticated `POST` route. `RemoveRecord` uses
 /// the distinct `/delete` route (drop the queue record only); the separate
 /// `/purge` route that also removes the payload from disk is intentionally
-/// never reachable through this type. v0.12.4 acknowledges pause/resume as
+/// never reachable through this type. v0.13.0 acknowledges pause/resume as
 /// `pause_requested`/`resume_requested` (v0.12.2 used `paused`/`resumed`);
 /// `/delete` still acknowledges `deleted`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -249,7 +264,7 @@ impl ControlAction {
 
     /// Canonical acknowledgment `status` the daemon echoes for this action.
     ///
-    /// Released Surge v0.12.4 `cmd/http_api.go`: `pause_requested`,
+    /// Released Surge v0.13.0 `cmd/http_api.go`: `pause_requested`,
     /// `resume_requested`, `deleted`. The v0.12.2 `paused`/`resumed` strings
     /// remain accepted via [`Self::is_acknowledged`] for backward
     /// compatibility; `/delete` never had a legacy alias.
@@ -261,7 +276,7 @@ impl ControlAction {
         }
     }
 
-    /// True for the canonical v0.12.4 acknowledgment plus the legacy v0.12.2
+    /// True for the canonical v0.13.0 acknowledgment plus the legacy v0.12.2
     /// `paused`/`resumed` strings (pause/resume only).
     fn is_acknowledged(self, status: &str) -> bool {
         if status == self.acknowledged_status() {
@@ -275,7 +290,7 @@ impl ControlAction {
     }
 }
 
-/// Released Surge v0.12.4 bulk queue actions (`cmd/http_api.go`).
+/// Released Surge v0.13.0 bulk queue actions (`cmd/http_api.go`).
 ///
 /// Only the two all-queue routes exist here. The enum is the allowlist: there
 /// is no arbitrary route string or user-supplied path, so `/purge` and every
@@ -374,6 +389,28 @@ pub enum AddOutcome {
     Duplicate,
 }
 
+/// Positive acknowledgment from `POST /download`, including the queued
+/// download id the daemon assigned.
+///
+/// Only a confirmed HTTP 200 `queued` response carries `id`. A 202
+/// `pending_approval` id is an approval-request id, not a download id, and a
+/// 409 duplicate has no new id, so both keep `id == None`. The id is never
+/// logged through `Debug`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AddReceipt {
+    pub outcome: AddOutcome,
+    pub id: Option<String>,
+}
+
+impl fmt::Debug for AddReceipt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AddReceipt")
+            .field("outcome", &self.outcome)
+            .field("has_id", &self.id.is_some())
+            .finish()
+    }
+}
+
 /// Released `POST /download` request body.
 ///
 /// Exactly two fields: the URL verbatim and the approval check. No destination
@@ -400,7 +437,7 @@ struct SettingsChangeBody<'a> {
     value: i64,
 }
 
-/// Released Surge v0.12.4 `POST /download` response body (unchanged from
+/// Released Surge v0.13.0 `POST /download` response body (unchanged from
 /// v0.12.2).
 ///
 /// Only the trusted routing fields are modeled: `status` (outcome
@@ -787,6 +824,118 @@ async fn get_settings_rate_limit(
     parse_rate_limit_json(value)
 }
 
+async fn get_post_download_hook_applies(
+    client: &Client,
+    base_url: &str,
+    token: &str,
+    filename: &str,
+    category_override: Option<&str>,
+) -> Result<bool, ConnectError> {
+    let response = client
+        .get(format!("{}/settings", base_url))
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(map_send_error)?;
+    let status = response.status();
+    if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+        return Err(ConnectError::Unauthorized);
+    }
+    if status != StatusCode::OK {
+        return Err(ConnectError::InvalidResponse);
+    }
+    let bytes = read_bounded_body(response).await?;
+    let settings: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|_| ConnectError::InvalidResponse)?;
+    post_download_hook_applies_from_settings(&settings, filename, category_override)
+}
+
+fn command_from_category(category: &serde_json::Value) -> Result<Option<&str>, ConnectError> {
+    let object = category.as_object().ok_or(ConnectError::InvalidResponse)?;
+    let Some(name) = object.get("name") else {
+        return Err(ConnectError::InvalidResponse);
+    };
+    if !name.is_string() {
+        return Err(ConnectError::InvalidResponse);
+    }
+    match object.get("post_download_command") {
+        None => Ok(Some("")),
+        Some(serde_json::Value::String(command)) => Ok(Some(command.as_str())),
+        Some(_) => Err(ConnectError::InvalidResponse),
+    }
+}
+
+fn post_download_hook_applies_from_settings(
+    settings: &serde_json::Value,
+    filename: &str,
+    category_override: Option<&str>,
+) -> Result<bool, ConnectError> {
+    // An absent or malformed category container is not proof that no hook
+    // exists. Fail closed instead of silently treating it as "no hook".
+    let categories = settings
+        .get("categories")
+        .ok_or(ConnectError::InvalidResponse)?;
+    let category_object = categories
+        .as_object()
+        .ok_or(ConnectError::InvalidResponse)?;
+    let categories = category_object
+        .get("categories")
+        .and_then(|categories| categories.as_array())
+        .ok_or(ConnectError::InvalidResponse)?;
+
+    if let Some(override_name) = category_override {
+        for category in categories {
+            let object = category.as_object().ok_or(ConnectError::InvalidResponse)?;
+            let name = object
+                .get("name")
+                .and_then(|name| name.as_str())
+                .ok_or(ConnectError::InvalidResponse)?;
+            if name != override_name {
+                continue;
+            }
+            let command = command_from_category(category)?.unwrap_or_default();
+            return Ok(!command.trim().is_empty());
+        }
+        // The daemon definitively selects no category for an unknown override.
+        return Ok(false);
+    }
+
+    let enabled = match category_object
+        .get("category_enabled")
+        .ok_or(ConnectError::InvalidResponse)?
+    {
+        serde_json::Value::Bool(value) => *value,
+        serde_json::Value::Number(value) => value.as_i64().is_some_and(|value| value != 0),
+        _ => return Err(ConnectError::InvalidResponse),
+    };
+    if !enabled || filename.is_empty() {
+        return Ok(false);
+    }
+    for category in categories {
+        let object = category.as_object().ok_or(ConnectError::InvalidResponse)?;
+        let name = object
+            .get("name")
+            .and_then(|name| name.as_str())
+            .ok_or(ConnectError::InvalidResponse)?;
+        let _ = name;
+        let pattern = match object.get("pattern") {
+            None => "",
+            Some(serde_json::Value::String(pattern)) => pattern.as_str(),
+            Some(_) => return Err(ConnectError::InvalidResponse),
+        }
+        .trim();
+        if pattern.is_empty() {
+            continue;
+        }
+        let regex = regex::Regex::new(pattern).map_err(|_| ConnectError::InvalidResponse)?;
+        if regex.is_match(filename) {
+            let command = command_from_category(category)?.unwrap_or_default();
+            return Ok(!command.trim().is_empty());
+        }
+    }
+    Ok(false)
+}
+
 /// Case-insensitive match against the exact released duplicate-rejection
 /// message.
 fn is_duplicate_message(message: &str) -> bool {
@@ -863,7 +1012,7 @@ async fn read_bounded_body(mut response: reqwest::Response) -> Result<Vec<u8>, C
 
 /// Strictly validate a released bulk control body.
 ///
-/// The released v0.12.4 shape is
+/// The released v0.13.0 shape is
 /// `{"status":"done","paused"|"resumed":N,"results":[{"id":...,"error"?:...}]}`.
 /// Anything unexpected is [`ConnectError::BulkUnconfirmed`] because the daemon
 /// may already have applied part of the action: unknown/malformed outcomes are
@@ -950,7 +1099,7 @@ async fn get_list(
     }
     let bytes = read_bounded_body(response).await?;
     // Fresh/empty daemon encodes an uninitialized Go slice as JSON `null`
-    // (upstream v0.12.4 `List()` leaves `var statuses` nil). Accept ONLY
+    // (upstream v0.13.0 `List()` leaves `var statuses` nil). Accept ONLY
     // `null` or an array; any other JSON shape stays `InvalidResponse`.
     let downloads: Option<Vec<Download>> =
         serde_json::from_slice(&bytes).map_err(|_| ConnectError::InvalidResponse)?;
@@ -1162,6 +1311,18 @@ impl SurgeClient {
     /// bounded before the outcome is verified. Request URL, token, response
     /// body, `id`, `filename` and reqwest errors never appear in an error.
     pub async fn add_download(&self, url: &str) -> Result<AddOutcome, ConnectError> {
+        self.add_download_receipt(url)
+            .await
+            .map(|receipt| receipt.outcome)
+    }
+
+    /// Enqueue a download and preserve the positively acknowledged id.
+    ///
+    /// The returned id is present only for a confirmed HTTP 200 `queued`
+    /// acknowledgment. Pending-approval and duplicate responses stay
+    /// unassociated so callers cannot bind a hash request to an id that is not
+    /// a download id. No request is retried on an ambiguous response.
+    pub async fn add_download_receipt(&self, url: &str) -> Result<AddReceipt, ConnectError> {
         validate_download_url(url)?;
         let body = serde_json::to_vec(&AddRequest {
             url,
@@ -1190,8 +1351,15 @@ impl SurgeClient {
             serde_json::from_slice(&bytes).map_err(|_| ConnectError::InvalidResponse)?;
         match status {
             StatusCode::OK => {
-                if parsed.status.as_deref() == Some("queued") && has_nonempty_id(&parsed.id) {
-                    Ok(AddOutcome::Queued)
+                if parsed.status.as_deref() == Some("queued") {
+                    let id = parsed
+                        .id
+                        .filter(|id| !id.trim().is_empty())
+                        .ok_or(ConnectError::InvalidResponse)?;
+                    Ok(AddReceipt {
+                        outcome: AddOutcome::Queued,
+                        id: Some(id),
+                    })
                 } else {
                     Err(ConnectError::InvalidResponse)
                 }
@@ -1200,7 +1368,10 @@ impl SurgeClient {
                 if parsed.status.as_deref() == Some("pending_approval")
                     && has_nonempty_id(&parsed.id)
                 {
-                    Ok(AddOutcome::PendingApproval)
+                    Ok(AddReceipt {
+                        outcome: AddOutcome::PendingApproval,
+                        id: None,
+                    })
                 } else {
                     Err(ConnectError::InvalidResponse)
                 }
@@ -1209,12 +1380,72 @@ impl SurgeClient {
                 if parsed.status.as_deref() == Some("error")
                     && parsed.message.as_deref().is_some_and(is_duplicate_message)
                 {
-                    Ok(AddOutcome::Duplicate)
+                    Ok(AddReceipt {
+                        outcome: AddOutcome::Duplicate,
+                        id: None,
+                    })
                 } else {
                     Err(ConnectError::InvalidResponse)
                 }
             }
         }
+    }
+
+    /// Read one authoritative queue record by its acknowledged id.
+    ///
+    /// This is the stable provenance source used when a hash intent is first
+    /// bound: the daemon response carries the immutable `added_at` value that
+    /// must still match when the worker later hashes the file. Only the
+    /// authenticated origin is contacted and the body is bounded.
+    pub async fn get_download(&self, id: &str) -> Result<Download, ConnectError> {
+        if id.is_empty() || id.len() > 4 * 1024 || id.chars().any(char::is_control) {
+            return Err(ConnectError::InvalidResponse);
+        }
+        let mut url = Url::parse(&self.base_url).map_err(|_| ConnectError::InvalidResponse)?;
+        url.set_path("/download");
+        url.query_pairs_mut().append_pair("id", id);
+        let response = self
+            .client
+            .get(url)
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .map_err(map_send_error)?;
+        let status = response.status();
+        if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+            return Err(ConnectError::Unauthorized);
+        }
+        if status != StatusCode::OK {
+            return Err(ConnectError::InvalidResponse);
+        }
+        let bytes = read_bounded_body(response).await?;
+        let download: Download =
+            serde_json::from_slice(&bytes).map_err(|_| ConnectError::InvalidResponse)?;
+        if download.id != id {
+            return Err(ConnectError::InvalidResponse);
+        }
+        Ok(download)
+    }
+
+    /// Whether a post-download hook is configured for this filename.
+    ///
+    /// This mirrors the released v0.13.0 category selection used before a hook
+    /// is started. Only a boolean leaves this method; category names, patterns,
+    /// commands and raw settings are never returned or logged. A malformed
+    /// settings document fails closed as an invalid response.
+    pub async fn post_download_hook_applies(
+        &self,
+        filename: &str,
+        category_override: Option<&str>,
+    ) -> Result<bool, ConnectError> {
+        get_post_download_hook_applies(
+            &self.client,
+            &self.base_url,
+            &self.token,
+            filename,
+            category_override,
+        )
+        .await
     }
 
     /// Read the live global download limit from the pinned `/settings` route.
@@ -1772,5 +2003,66 @@ mod tests {
             !request_reached,
             "no HTTP request may reach an untrusted listener"
         );
+    }
+    #[test]
+    fn hook_detection_matches_released_category_contract() {
+        let settings = serde_json::json!({
+            "categories": {
+                "category_enabled": true,
+                "categories": [
+                    {"name": "Videos", "pattern": r"(?i)\.mp4$", "path": "/v", "post_download_command": "run"},
+                    {"name": "Other", "pattern": r".*", "path": "/o", "post_download_command": ""}
+                ]
+            }
+        });
+        assert!(
+            post_download_hook_applies_from_settings(&settings, "movie.MP4", None)
+                .expect("valid settings")
+        );
+        assert!(
+            !post_download_hook_applies_from_settings(&settings, "document.pdf", None)
+                .expect("valid settings")
+        );
+        assert!(
+            !post_download_hook_applies_from_settings(&settings, "movie.mp4", Some("Missing"))
+                .expect("unknown override is a definitive no-hook")
+        );
+        assert!(
+            post_download_hook_applies_from_settings(&settings, "movie.mp4", Some("Videos"))
+                .expect("valid settings")
+        );
+
+        let disabled = serde_json::json!({
+            "categories": {
+                "category_enabled": false,
+                "categories": [{"name": "Videos", "pattern": r".*", "path": "/v", "post_download_command": "run"}]
+            }
+        });
+        assert!(
+            !post_download_hook_applies_from_settings(&disabled, "movie.mp4", None)
+                .expect("disabled categories are a definitive no-hook")
+        );
+        assert!(
+            post_download_hook_applies_from_settings(&disabled, "movie.mp4", Some("Videos"))
+                .expect("an explicit override still selects the category")
+        );
+
+        for malformed in [
+            serde_json::json!({"categories": "malformed"}),
+            serde_json::json!({}),
+            serde_json::json!({"categories": {}}),
+            serde_json::json!({"categories": {"category_enabled": true}}),
+            serde_json::json!({"categories": {"category_enabled": "true", "categories": []}}),
+            serde_json::json!({"categories": {"category_enabled": true, "categories": ["bad"]}}),
+            serde_json::json!({"categories": {"category_enabled": true, "categories": [{"pattern": ".*"}]}}),
+            serde_json::json!({"categories": {"category_enabled": true, "categories": [{"name": "Bad", "pattern": "("}]}}),
+            serde_json::json!({"categories": {"category_enabled": true, "categories": [{"name": "Bad", "pattern": ".*", "post_download_command": 7}]}}),
+        ] {
+            assert_eq!(
+                post_download_hook_applies_from_settings(&malformed, "movie.mp4", None),
+                Err(ConnectError::InvalidResponse),
+                "malformed hook settings must fail closed: {malformed}"
+            );
+        }
     }
 }
