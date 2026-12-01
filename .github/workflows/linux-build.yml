@@ -77,6 +77,9 @@ jobs:
           SURGUI_TEST_DAEMON: ${{ github.workspace }}/src-tauri/resources/surge-x86_64-unknown-linux-gnu
         run: |
           test -x "$SURGUI_TEST_DAEMON"
+          cargo build --bin hash-state-helper
+          export SURGUI_HASH_HELPER_EXE="$PWD/target/debug/hash-state-helper"
+          test -x "$SURGUI_HASH_HELPER_EXE"
           cargo test
 
       - name: Clippy
