@@ -21,6 +21,7 @@ pub fn run() {
         std::process::exit(code);
     }
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .manage(ConnectionManager::default())
         .invoke_handler(tauri::generate_handler![
             commands::start_managed_surge,
@@ -31,6 +32,8 @@ pub fn run() {
             commands::set_global_rate_limit,
             commands::get_max_concurrent_downloads,
             commands::set_max_concurrent_downloads,
+            commands::get_default_download_dir,
+            commands::set_default_download_dir,
             commands::disconnect_surge,
             commands::control_download,
             commands::bulk_control,

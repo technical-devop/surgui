@@ -20,7 +20,8 @@ use crate::open_location::{
 use crate::progress_stream::ProgressStream;
 use crate::surge_client::{
     AddOutcome, BulkControlAction, BulkControlOutcome, ConnectError, ControlAction, Download,
-    SurgeClient, MAX_CONCURRENT_DOWNLOADS_MAX, MAX_CONCURRENT_DOWNLOADS_MIN, MAX_RATE_LIMIT_BPS,
+    SurgeClient, MAX_CONCURRENT_DOWNLOADS_MAX, MAX_CONCURRENT_DOWNLOADS_MIN,
+    MAX_DOWNLOAD_DIR_LEN, MAX_RATE_LIMIT_BPS,
 };
 
 /// How often an async lifecycle operation checks the app-shutdown flag.
@@ -3681,6 +3682,141 @@ impl ConnectionManager {
         }
     }
 
+    fn validate_download_dir_arg(value: &str) -> Result<(), BridgeError> {
+        if value.len() > MAX_DOWNLOAD_DIR_LEN || value.contains('\0') {
+            return Err(BridgeError::InvalidResponse);
+        }
+        Ok(())
+    }
+
+    /// Read the daemon's saved `general.default_download_dir`. Reads are
+    /// allowed on manual and managed connections; the value is daemon-side
+    /// state and never implies the path exists on this machine for a remote.
+    pub async fn get_default_download_dir(&self) -> Result<String, BridgeError> {
+        let (client, epoch) = self.acquire_active()?;
+        let result = client.get_default_download_dir().await;
+
+        let state = self.state.lock().map_err(|_| BridgeError::State)?;
+        if state.epoch != epoch {
+            return Err(BridgeError::Superseded);
+        }
+        drop(state);
+        result.map_err(BridgeError::from)
+    }
+
+    /// Save `general.default_download_dir` on the owned bundled daemon only.
+    ///
+    /// `before` is the exact value the UI loaded; the daemon rejects a stale
+    /// edit with 409 instead of overwriting a concurrent change. Empty means
+    /// the daemon's current directory. The daemon validates existence on its
+    /// own filesystem and needs no restart; already-queued downloads keep the
+    /// destination resolved at add time and are never touched. An ambiguous
+    /// outcome returns [`BridgeError::SettingsUnconfirmed`] and poisons the
+    /// shared settings writer until the app restarts, so no later settings
+    /// write is sent and nothing is retried silently. This gate is shared
+    /// with the max-concurrent writer.
+    pub async fn set_default_download_dir(
+        &self,
+        before: String,
+        value: String,
+    ) -> Result<String, BridgeError> {
+        Self::validate_download_dir_arg(&before)?;
+        Self::validate_download_dir_arg(&value)?;
+        if self.settings_writer.poisoned.load(Ordering::SeqCst) {
+            return Err(BridgeError::SettingsUnconfirmed);
+        }
+
+        let snapshot = {
+            let state = self.state.lock().map_err(|_| BridgeError::State)?;
+            if state.shutting_down {
+                return Err(BridgeError::Superseded);
+            }
+            state.managed_settings_snapshot()?
+        };
+
+        let lifecycle = self
+            .lifecycle
+            .begin_operation()
+            .ok_or(BridgeError::Superseded)?;
+
+        let writer = Arc::clone(&self.settings_writer);
+        let gate = Arc::clone(&writer.gate).lock_owned().await;
+        if writer.poisoned.load(Ordering::SeqCst) {
+            return Err(BridgeError::SettingsUnconfirmed);
+        }
+
+        let state = Arc::clone(&self.state);
+        let client = Arc::clone(&snapshot.client);
+        let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+
+        tokio::spawn(async move {
+            let _gate = gate;
+            let operation_lifecycle = lifecycle;
+            let mut poison = SettingsWritePoison::new(Arc::clone(&writer));
+
+            let dispatch = if operation_lifecycle.is_shutting_down() {
+                Err(BridgeError::Superseded)
+            } else {
+                match state.lock() {
+                    Ok(state) if !state.shutting_down && state.rate_write_is_current(&snapshot) => {
+                        Ok(())
+                    }
+                    Ok(_) => Err(BridgeError::Superseded),
+                    Err(_) => Err(BridgeError::State),
+                }
+            };
+            if let Err(error) = dispatch {
+                poison.disarm();
+                let _ = result_tx.send(Err(error));
+                return;
+            }
+
+            let operation = client.set_default_download_dir(&before, &value).await;
+            if matches!(&operation, Err(ConnectError::SettingsUnconfirmed)) {
+                poison.poison_now();
+            } else {
+                poison.disarm();
+            }
+
+            let result = {
+                let state = match state.lock() {
+                    Ok(state) => state,
+                    Err(_) => {
+                        let result = if matches!(&operation, Err(ConnectError::SettingsUnconfirmed))
+                        {
+                            Err(BridgeError::SettingsUnconfirmed)
+                        } else {
+                            Err(BridgeError::State)
+                        };
+                        let _ = result_tx.send(result);
+                        return;
+                    }
+                };
+                if !state.rate_write_is_current(&snapshot) {
+                    if matches!(&operation, Err(ConnectError::SettingsUnconfirmed)) {
+                        Err(BridgeError::SettingsUnconfirmed)
+                    } else {
+                        Err(BridgeError::Superseded)
+                    }
+                } else {
+                    operation.map_err(BridgeError::from)
+                }
+            };
+            let _ = result_tx.send(result);
+        });
+
+        match result_rx.await {
+            Ok(result) => result,
+            Err(_) => {
+                if self.settings_writer.poisoned.load(Ordering::SeqCst) {
+                    Err(BridgeError::SettingsUnconfirmed)
+                } else {
+                    Err(BridgeError::State)
+                }
+            }
+        }
+    }
+
     #[cfg(test)]
     fn install_test_managed(&self, client: Arc<SurgeClient>, pid: u32) -> u64 {
         let _lifecycle = self.hashes.lock_lifecycle();
@@ -4213,6 +4349,30 @@ pub async fn set_max_concurrent_downloads(
     state: tauri::State<'_, ConnectionManager>,
 ) -> Result<i64, BridgeError> {
     state.set_max_concurrent_downloads(before, value).await
+}
+
+/// Read the daemon's saved default download folder. Empty means the daemon's
+/// current directory. The value is daemon-side state; for a remote daemon it
+/// is not a path on this machine.
+#[tauri::command]
+pub async fn get_default_download_dir(
+    state: tauri::State<'_, ConnectionManager>,
+) -> Result<String, BridgeError> {
+    state.get_default_download_dir().await
+}
+
+/// Save the daemon's default download folder on the owned bundled daemon
+/// only. `before` is the exact loaded value for the daemon's conflict check.
+/// Empty means the daemon's current directory. The daemon validates existence
+/// on its own filesystem, needs no restart, and leaves already-queued
+/// downloads untouched. An unconfirmed write is never retried automatically.
+#[tauri::command]
+pub async fn set_default_download_dir(
+    before: String,
+    value: String,
+    state: tauri::State<'_, ConnectionManager>,
+) -> Result<String, BridgeError> {
+    state.set_default_download_dir(before, value).await
 }
 
 #[tauri::command]
@@ -12235,5 +12395,199 @@ mod tests {
             "settings write must use PATCH, got {}",
             captured[1].request_line
         );
+    }
+
+    fn download_dir_settings(value: &str) -> String {
+        format!(r#"{{"general":{{"default_download_dir":{value}}}}}"#, value = serde_json::to_string(value).expect("json string"))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn download_dir_get_returns_saved_value() {
+        let (base, server) = rate_test_spawn_scripted(vec![
+            ("200 OK", RATE_TEST_LIST.to_string()),
+            ("200 OK", download_dir_settings("/data/incoming")),
+        ]);
+        let manager = ConnectionManager::default();
+        let (_client, _epoch) = install_rate_test_managed(&manager, &base, 5201).await;
+
+        assert_eq!(
+            manager.get_default_download_dir().await,
+            Ok("/data/incoming".to_string())
+        );
+        let captured = server.join().expect("server thread panicked");
+        assert_eq!(captured.len(), 2);
+        assert!(captured[1].request_line.starts_with("GET /settings "));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn download_dir_get_rejects_malformed_response() {
+        for (name, body) in [
+            ("missing key", r#"{"general":{}}"#.to_string()),
+            ("wrong type", r#"{"general":{"default_download_dir":7}}"#.to_string()),
+            ("not json", "not-json".to_string()),
+            ("nul byte", download_dir_settings("a\0b")),
+        ] {
+            let (base, server) = rate_test_spawn_scripted(vec![
+                ("200 OK", RATE_TEST_LIST.to_string()),
+                ("200 OK", body),
+            ]);
+            let manager = ConnectionManager::default();
+            let (_client, _epoch) = install_rate_test_managed(&manager, &base, 5202).await;
+            assert_eq!(
+                manager.get_default_download_dir().await,
+                Err(BridgeError::InvalidResponse),
+                "malformed download dir must fail closed: {name}"
+            );
+            server.join().expect("server thread panicked");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn download_dir_set_confirms_readback() {
+        let (base, server) = rate_test_spawn_scripted(vec![
+            ("200 OK", RATE_TEST_LIST.to_string()),
+            ("200 OK", download_dir_settings("/b")),
+        ]);
+        let manager = ConnectionManager::default();
+        let (_client, _epoch) = install_rate_test_managed(&manager, &base, 5203).await;
+
+        assert_eq!(
+            manager
+                .set_default_download_dir("/a".to_string(), "/b".to_string())
+                .await,
+            Ok("/b".to_string())
+        );
+        let captured = server.join().expect("server thread panicked");
+        assert_eq!(captured.len(), 2);
+        assert!(
+            captured[1].request_line.starts_with("PATCH /settings "),
+            "download dir write must use PATCH, got {}",
+            captured[1].request_line
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn download_dir_set_conflict_does_not_poison() {
+        let (base, server) = rate_test_spawn_scripted(vec![
+            ("200 OK", RATE_TEST_LIST.to_string()),
+            ("409 Conflict", "{}".to_string()),
+        ]);
+        let manager = ConnectionManager::default();
+        let (_client, _epoch) = install_rate_test_managed(&manager, &base, 5204).await;
+
+        assert_eq!(
+            manager
+                .set_default_download_dir("/a".to_string(), "/b".to_string())
+                .await,
+            Err(BridgeError::SettingsConflict),
+            "a 409 must surface as a reload-and-retry conflict"
+        );
+        assert!(
+            !manager.settings_writer.poisoned.load(Ordering::SeqCst),
+            "a definitive conflict must not poison the shared settings writer"
+        );
+        let captured = server.join().expect("server thread panicked");
+        assert_eq!(captured.len(), 2);
+        assert!(captured[1].request_line.starts_with("PATCH /settings "));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn download_dir_ambiguous_write_poisons_shared_settings_writer() {
+        let (base, server) = rate_test_spawn_scripted(vec![
+            ("200 OK", RATE_TEST_LIST.to_string()),
+            ("500 Internal Server Error", "{}".to_string()),
+        ]);
+        let manager = Arc::new(ConnectionManager::default());
+        let (_client, _epoch) = install_rate_test_managed(&manager, &base, 5205).await;
+
+        assert_eq!(
+            manager
+                .set_default_download_dir("/a".to_string(), "/b".to_string())
+                .await,
+            Err(BridgeError::SettingsUnconfirmed)
+        );
+        assert!(
+            manager.settings_writer.poisoned.load(Ordering::SeqCst),
+            "an ambiguous download-dir write must fence later settings writes"
+        );
+        // The shared gate also blocks max-concurrent saves until restart.
+        assert_eq!(
+            manager.set_max_concurrent_downloads(3, 5).await,
+            Err(BridgeError::SettingsUnconfirmed)
+        );
+        let captured = server.join().expect("server thread panicked");
+        assert_eq!(
+            captured.len(),
+            2,
+            "the poisoned writer must not send a second settings request"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn download_dir_rejects_manual_mutation_without_ipc() {
+        let manager = ConnectionManager::default();
+        {
+            let mut state = manager.state.lock().expect("state lock");
+            state.active = ActiveConnection::Manual;
+        }
+        assert_eq!(
+            manager
+                .set_default_download_dir("/a".to_string(), "/b".to_string())
+                .await,
+            Err(BridgeError::ManagedConnectionRequired),
+            "a manual (possibly remote) daemon must never be mutated by the picker"
+        );
+        assert!(
+            !manager.settings_writer.poisoned.load(Ordering::SeqCst),
+            "a rejected remote mutation must not poison the writer"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn download_dir_rejects_oversize_and_nul_without_ipc() {
+        let (base, server) = rate_test_spawn_scripted(vec![(
+            "200 OK",
+            RATE_TEST_LIST.to_string(),
+        )]);
+        let manager = ConnectionManager::default();
+        let (_client, _epoch) = install_rate_test_managed(&manager, &base, 5206).await;
+
+        let too_long = "x".repeat(crate::surge_client::MAX_DOWNLOAD_DIR_LEN + 1);
+        assert_eq!(
+            manager
+                .set_default_download_dir(String::new(), too_long)
+                .await,
+            Err(BridgeError::InvalidResponse)
+        );
+        assert_eq!(
+            manager
+                .set_default_download_dir("bad\0path".to_string(), "/b".to_string())
+                .await,
+            Err(BridgeError::InvalidResponse)
+        );
+        let captured = server.join().expect("server thread panicked");
+        assert_eq!(
+            captured.len(),
+            1,
+            "local validation must fail before any PATCH is sent"
+        );
+    }
+
+    #[test]
+    fn download_dir_bridge_errors_never_disclose_paths() {
+        let secret = "/secret/daemon/path-zz-9";
+        for error in [
+            BridgeError::SettingsConflict,
+            BridgeError::SettingsUnconfirmed,
+            BridgeError::ManagedConnectionRequired,
+            BridgeError::InvalidResponse,
+        ] {
+            let debug = format!("{error:?}");
+            let display = format!("{error}");
+            assert!(
+                !debug.contains(secret) && !display.contains(secret),
+                "bridge error must never echo the daemon path: {debug} / {display}"
+            );
+        }
     }
 }

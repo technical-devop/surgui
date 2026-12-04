@@ -39,6 +39,24 @@ affiliated with it. It targets the Surge v0.13.0 API. The app bundles a patched 
   a concurrent settings change is rejected instead of overwritten. An
   unconfirmed write disables this control until the app restarts to avoid unsafe
   retries.
+- **Default download folder**: reads and saves
+  `general.default_download_dir` (empty means the daemon's current directory).
+  Saving requires the bundled managed-daemon connection; manual connections are
+  read-only and the folder picker is disabled there because a remote daemon's
+  filesystem is not this machine's. Empty is allowed; a non-empty value must
+  be an existing directory on the daemon host (the daemon rejects it with 400
+  otherwise). No restart is needed: new downloads use the saved folder while
+  already-queued downloads keep the destination resolved at add time. The
+  write uses the same pinned `PATCH /settings` `before` contract, so a
+  concurrent change returns 409 instead of being overwritten. An unconfirmed
+  write disables settings writes until the app restarts; nothing is retried
+  automatically and the daemon is never restarted by the app. **Browse…**
+  opens the native folder picker (`@tauri-apps/plugin-dialog` /
+  `tauri-plugin-dialog`, `dialog:allow-open` capability; no shell is spawned)
+  on managed local connections only. Cancelling the dialog leaves the draft
+  untouched; a pick only fills the typed field and still requires **Save
+  folder**. Typing or pasting the daemon-side path remains available as a
+  fallback.
 
 ## Advanced: Running the daemon (Windows)
 
@@ -201,6 +219,22 @@ connection before starting a broadly-listening server.
   means the daemon value changed since it was loaded; reload and retry. An
   unconfirmed write disables this control until the app restarts, independent of
   the speed-limit control.
+- **Default download folder**: reads `general.default_download_dir` from
+  `/settings` (empty means the daemon's current directory) and saves it with
+  `PATCH /settings` using the change's `before` baseline. Only the bundled
+  managed daemon can be written; manual connections are read-only and the
+  folder picker is disabled there (a remote daemon's filesystem is not this
+  machine's). The daemon validates existence on its own filesystem, needs no
+  restart, and already-queued downloads keep their add-time destination. A 409
+  means the folder changed since it was loaded; reload and retry. An
+  unconfirmed write disables settings writes until the app restarts.
+  **Browse…** opens the native folder picker
+  (`@tauri-apps/plugin-dialog` / `tauri-plugin-dialog`,
+  `dialog:allow-open`; no shell) on managed local connections only.
+  Cancelling leaves the draft untouched; a pick only fills the typed field and
+  still requires **Save folder**. Typing or pasting the daemon-side path
+  remains as a fallback. Path validation is bounded length + NUL rejection
+  only; existence is judged by the daemon. Bridge errors never echo the path.
 
 ## Automatic MD5 + SHA-256 (managed daemon only)
 
@@ -359,9 +393,10 @@ same race window; neither platform claims cryptographic immutability.
 
 Downloads are written on the **daemon host**, not the machine running the GUI. With
 Surge's default settings that is usually the user's Downloads folder on the daemon
-host, or wherever `--output`, config, or category settings point. The app does not
-choose, change, or display the destination path; treat the daemon's own
-configuration as the source of truth.
+host, or wherever `--output`, config, or category settings point. The app can set
+a default folder for the managed local daemon in Settings; manual remote
+connections are read-only. Daemon/category settings may override defaults; treat
+the daemon's own configuration as the source of truth.
 
 ## Windows build (manual only)
 

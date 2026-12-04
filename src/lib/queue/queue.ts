@@ -456,3 +456,134 @@ export function isValidMaxConcurrentValue(value: unknown): value is number {
     value <= MAX_CONCURRENT_DOWNLOADS_MAX
   );
 }
+
+/* Default download-folder helpers. Pinned daemon contract
+ * (`internal/config/settings.go` `DefaultDownloadDir`):
+ * - storage section `general`, key `default_download_dir`, string type;
+ * - empty means the daemon's current directory;
+ * - non-empty must be an existing directory on the daemon host
+ *   (`os.Stat` + `IsDir`), rejected by the daemon with 400 otherwise;
+ * - no restart needed; only downloads added after the save use the new
+ *   default, queued records keep their add-time destination.
+ */
+
+/** Upper bound for a download-folder value in UTF-8 bytes (matches the
+ * Rust client's `String::len()`, which counts bytes, not JS code units). */
+export const MAX_DOWNLOAD_DIR_LENGTH = 4096;
+
+/** UTF-8 byte length, matching Rust `str::len()` semantics. */
+export function downloadDirByteLength(value: string): number {
+  return new TextEncoder().encode(value).length;
+}
+
+export type DownloadDirError = "too-long" | "nul" | "invalid-type";
+
+/** Local pre-request check. Existence is judged by the daemon only: a remote
+ * daemon's filesystem is not this machine's, so a non-empty value is never
+ * rejected locally for not existing. Length is measured in UTF-8 bytes to
+ * match the Rust daemon-side check. */
+export function validateDownloadDirValue(value: unknown):
+  | { ok: true; value: string }
+  | { ok: false; reason: DownloadDirError } {
+  if (typeof value !== "string") return { ok: false, reason: "invalid-type" };
+  if (value.includes("\0")) return { ok: false, reason: "nul" };
+  if (downloadDirByteLength(value) > MAX_DOWNLOAD_DIR_LENGTH) return { ok: false, reason: "too-long" };
+  return { ok: true, value };
+}
+
+/** True only for a daemon-acceptable download-folder string shape. */
+export function isValidDownloadDirValue(value: unknown): value is string {
+  return validateDownloadDirValue(value).ok;
+}
+
+/** Result of normalizing a native folder-picker return value.
+ * - `picked` carries the validated daemon-side path (still requires Save).
+ * - `cancelled` means the dialog was dismissed; the draft must stay untouched.
+ * - `invalid` carries only the validation reason; the raw path is never echoed. */
+export type PickedFolderResult =
+  | { kind: "picked"; value: string }
+  | { kind: "cancelled" }
+  | { kind: "invalid"; reason: DownloadDirError };
+
+/** Normalize `open({ directory: true })` output (`string | string[] | null`).
+ * Empty-string picks are rejected as `invalid-type` so cancellation
+ * (`null`) stays distinct from "daemon current directory". */
+export function normalizePickedFolder(raw: unknown): PickedFolderResult {
+  if (raw === null || raw === undefined) return { kind: "cancelled" };
+  let candidate: unknown = raw;
+  if (Array.isArray(raw)) {
+    if (raw.length === 0) return { kind: "cancelled" };
+    candidate = raw[0];
+  }
+  if (typeof candidate !== "string") return { kind: "invalid", reason: "invalid-type" };
+  if (candidate.length === 0) return { kind: "invalid", reason: "invalid-type" };
+  const checked = validateDownloadDirValue(candidate);
+  if (!checked.ok) return { kind: "invalid", reason: checked.reason };
+  return { kind: "picked", value: checked.value };
+}
+
+/** User-facing message for a local download-folder validation failure. The
+ * raw path is never echoed. */
+export function downloadDirErrorMessage(reason: DownloadDirError): string {
+  switch (reason) {
+    case "too-long":
+      return "Folder path is too long (max 4096 bytes).";
+    case "nul":
+      return "Folder path contains an unsupported character.";
+    case "invalid-type":
+    default:
+      return "Enter a folder path, or leave it empty for the daemon default.";
+  }
+}
+
+/** Snapshot of the editable draft taken before the native folder dialog
+ * opens. `revision` bumps on every user keystroke so a type-then-revert
+ * back to the same string still counts as newer text. */
+export interface FolderPickerCapture {
+  epoch: number;
+  draft: string;
+  revision: number;
+}
+
+/** Current UI state when the native dialog settles. */
+export interface FolderPickerCurrent extends FolderPickerCapture {
+  connected: boolean;
+  sameController: boolean;
+}
+
+export type FolderPickerSettlement =
+  | { kind: "apply"; value: string }
+  | { kind: "invalid"; reason: DownloadDirError }
+  | { kind: "ignore"; stale: boolean };
+
+/** True when the settled dialog belongs to a superseded connection or a
+ * draft the user has since edited. Stale settlements must never touch the
+ * draft, and stale failures/cancellations must never write an error. */
+export function isFolderPickerResultStale(
+  captured: FolderPickerCapture,
+  current: FolderPickerCurrent,
+): boolean {
+  if (!current.sameController) return true;
+  if (!current.connected) return true;
+  if (current.epoch !== captured.epoch) return true;
+  if (current.revision !== captured.revision) return true;
+  if (current.draft !== captured.draft) return true;
+  return false;
+}
+
+/** Route a settled native picker value to the draft. Fresh cancellations
+ * report `ignore` without staleness; stale results (newer typing, epoch /
+ * disconnect / reconnect, controller swap) report `ignore` with
+ * `stale: true` so callers suppress both draft writes and error writes.
+ * A fresh `picked` value only fills the draft — saving still requires an
+ * explicit Save, which this function never performs. */
+export function resolveFolderPickerResult(
+  captured: FolderPickerCapture,
+  current: FolderPickerCurrent,
+  normalized: PickedFolderResult,
+): FolderPickerSettlement {
+  if (isFolderPickerResultStale(captured, current)) return { kind: "ignore", stale: true };
+  if (normalized.kind === "cancelled") return { kind: "ignore", stale: false };
+  if (normalized.kind === "invalid") return { kind: "invalid", reason: normalized.reason };
+  return { kind: "apply", value: normalized.value };
+}

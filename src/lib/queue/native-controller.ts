@@ -9,9 +9,11 @@ import type {
 } from "./types.ts";
 import {
   batchStatusMessage,
+  isValidDownloadDirValue,
   isValidMaxConcurrentValue,
   planUrlLines,
   redactUrlForDisplay,
+  validateDownloadDirValue,
   type BatchLinkStatus,
   type BatchPlanEntry,
   type UrlLineError,
@@ -132,6 +134,13 @@ export interface NativeState {
   maxConcurrentUnconfirmed?: boolean;
   /** True only after this controller confirmed a save in this session. */
   maxConcurrentRestartPending?: boolean;
+  /** Saved `general.default_download_dir`; "" = daemon current dir; null = unknown. */
+  downloadDir?: string | null;
+  downloadDirLoading?: boolean;
+  downloadDirSaving?: boolean;
+  downloadDirError?: string | null;
+  /** True after SettingsUnconfirmed: settings writes disabled until app restart. */
+  downloadDirUnconfirmed?: boolean;
   locationOpeningId?: string | null;
   locationError?: string | null;
   locationErrorId?: string | null;
@@ -371,6 +380,10 @@ const MAX_CONCURRENT_FALLBACK = "Could not load the daemon concurrency setting. 
 const MAX_CONCURRENT_SAVE_FALLBACK = "Could not save the daemon concurrency setting. Try again.";
 const MAX_CONCURRENT_UNCONFIRMED_MESSAGE =
   "Max simultaneous downloads could not be confirmed. This control is disabled until the app restarts to avoid unsafe writes.";
+const DOWNLOAD_DIR_FALLBACK = "Could not load the default download folder. Try again.";
+const DOWNLOAD_DIR_SAVE_FALLBACK = "Could not save the default download folder. Try again.";
+const DOWNLOAD_DIR_UNCONFIRMED_MESSAGE =
+  "Default download folder could not be confirmed. Settings controls are disabled until the app restarts to avoid unsafe writes.";
 const LOCATION_FALLBACK = "Download location could not be opened.";
 const RATE_UNCONFIRMED_MESSAGE =
   "Speed limit state could not be confirmed. Speed control is disabled until the app restarts to avoid unsafe writes.";
@@ -566,6 +579,24 @@ function mapMaxConcurrentMessage(err: unknown, fallback: string): string {
   }
   if (text.includes("managedconnectionrequired")) {
     return "Max simultaneous downloads needs the bundled daemon connection.";
+  }
+  if (text.includes("notconnected")) return "Not connected to a daemon.";
+  if (text.includes("invalidresponse")) return "Daemon returned an unexpected response.";
+  if (text.includes("timeout")) return "Connection timed out. Try again.";
+  if (text.includes("network")) return "Cannot reach the daemon. Check the connection and try again.";
+  if (text.includes("superseded")) return "Connection was replaced. Reload the setting and try again.";
+  if (/\bstate\b/.test(text)) return "Connection state unavailable. Try again.";
+  return fallback;
+}
+
+function mapDownloadDirMessage(err: unknown, fallback: string): string {
+  const text = extractCodeText(err).toLowerCase();
+  if (text.includes("settingsunconfirmed")) return DOWNLOAD_DIR_UNCONFIRMED_MESSAGE;
+  if (text.includes("settingsconflict")) {
+    return "The download folder changed since it was loaded. Reload it and try again.";
+  }
+  if (text.includes("managedconnectionrequired")) {
+    return "Default download folder needs the bundled daemon connection.";
   }
   if (text.includes("notconnected")) return "Not connected to a daemon.";
   if (text.includes("invalidresponse")) return "Daemon returned an unexpected response.";
@@ -778,6 +809,11 @@ export class NativeQueueController {
     maxConcurrentError: null,
     maxConcurrentUnconfirmed: false,
     maxConcurrentRestartPending: false,
+    downloadDir: null,
+    downloadDirLoading: false,
+    downloadDirSaving: false,
+    downloadDirError: null,
+    downloadDirUnconfirmed: false,
     locationOpeningId: null,
     locationError: null,
     locationErrorId: null,
@@ -862,6 +898,12 @@ export class NativeQueueController {
   private maxConcurrentAutoLoadEpoch: number | null = null;
   private maxConcurrentLoadPromise: Promise<void> | null = null;
   private maxConcurrentLoadEpoch: number | null = null;
+  private downloadDirSeq = 0;
+  private downloadDirWriteEpoch: number | null = null;
+  private downloadDirPoisoned = false;
+  private downloadDirAutoLoadEpoch: number | null = null;
+  private downloadDirLoadPromise: Promise<void> | null = null;
+  private downloadDirLoadEpoch: number | null = null;
   private batchEpoch: number | null = null;
   private batchIdentity: number | null = null;
   private batchSeq = 0;
@@ -1083,6 +1125,11 @@ export class NativeQueueController {
       maxConcurrentError: this.state.maxConcurrentError ?? null,
       maxConcurrentUnconfirmed: this.state.maxConcurrentUnconfirmed ?? false,
       maxConcurrentRestartPending: this.state.maxConcurrentRestartPending ?? false,
+      downloadDir: this.state.downloadDir ?? null,
+      downloadDirLoading: this.state.downloadDirLoading ?? false,
+      downloadDirSaving: this.state.downloadDirSaving ?? false,
+      downloadDirError: this.state.downloadDirError ?? null,
+      downloadDirUnconfirmed: this.state.downloadDirUnconfirmed ?? false,
       locationOpeningId: this.state.locationOpeningId ?? null,
       locationError: this.state.locationError ?? null,
       locationErrorId: this.state.locationErrorId ?? null,
@@ -1237,6 +1284,16 @@ export class NativeQueueController {
     this.state.maxConcurrentError = this.maxConcurrentPoisoned
       ? MAX_CONCURRENT_UNCONFIRMED_MESSAGE
       : null;
+  }
+
+  private resetDownloadDirState(): void {
+    this.state.downloadDir = null;
+    this.state.downloadDirLoading = false;
+    this.state.downloadDirSaving = false;
+    this.state.downloadDirUnconfirmed =
+      this.downloadDirPoisoned || this.maxConcurrentPoisoned;
+    this.state.downloadDirError =
+      this.state.downloadDirUnconfirmed ? DOWNLOAD_DIR_UNCONFIRMED_MESSAGE : null;
   }
 
   private hashDefaultPoisoned(): boolean {
@@ -2564,6 +2621,9 @@ export class NativeQueueController {
     this.maxConcurrentWriteEpoch = null;
     this.maxConcurrentLoadPromise = null;
     this.maxConcurrentLoadEpoch = null;
+    this.downloadDirWriteEpoch = null;
+    this.downloadDirLoadPromise = null;
+    this.downloadDirLoadEpoch = null;
     this.batchEpoch = null;
     this.batchIdentity = null;
     this.state.batch = null;
@@ -2577,6 +2637,7 @@ export class NativeQueueController {
     this.state.addOutcome = null;
     this.state.batch = null;
     this.resetMaxConcurrentState();
+    this.resetDownloadDirState();
     this.resetHashState();
     this.state.managed = false;
     this.state.rateLimitBps = null;
@@ -2610,6 +2671,7 @@ export class NativeQueueController {
       this.state.addOutcome = null;
       this.state.batch = null;
       this.resetMaxConcurrentState();
+    this.resetDownloadDirState();
       this.state.managed = false;
       this.state.rateLimitBps = null;
       this.state.rateLoading = false;
@@ -2639,6 +2701,7 @@ export class NativeQueueController {
       this.state.addOutcome = null;
       this.state.batch = null;
       this.resetMaxConcurrentState();
+    this.resetDownloadDirState();
       this.state.managed = false;
       this.state.rateLimitBps = null;
       this.state.rateLoading = false;
@@ -2663,6 +2726,7 @@ export class NativeQueueController {
     this.state.addOutcome = null;
     this.state.batch = null;
     this.resetMaxConcurrentState();
+    this.resetDownloadDirState();
     this.resetHashState();
     this.state.managed = false;
     this.state.rateLimitBps = null;
@@ -2713,6 +2777,9 @@ export class NativeQueueController {
     this.maxConcurrentWriteEpoch = null;
     this.maxConcurrentLoadPromise = null;
     this.maxConcurrentLoadEpoch = null;
+    this.downloadDirWriteEpoch = null;
+    this.downloadDirLoadPromise = null;
+    this.downloadDirLoadEpoch = null;
     this.batchEpoch = null;
     this.batchIdentity = null;
     this.state.batch = null;
@@ -2726,6 +2793,7 @@ export class NativeQueueController {
     this.state.addOutcome = null;
     this.state.batch = null;
     this.resetMaxConcurrentState();
+    this.resetDownloadDirState();
     this.resetHashState();
     this.state.managed = false;
     this.state.rateLimitBps = null;
@@ -2760,6 +2828,7 @@ export class NativeQueueController {
         this.state.addOutcome = null;
         this.state.batch = null;
         this.resetMaxConcurrentState();
+    this.resetDownloadDirState();
         this.state.managed = false;
         this.state.rateLimitBps = null;
         this.state.rateLoading = false;
@@ -2792,6 +2861,7 @@ export class NativeQueueController {
         this.state.addOutcome = null;
         this.state.batch = null;
         this.resetMaxConcurrentState();
+    this.resetDownloadDirState();
         this.state.managed = false;
         this.state.rateLimitBps = null;
         this.state.rateLoading = false;
@@ -2818,6 +2888,7 @@ export class NativeQueueController {
       this.state.addOutcome = null;
       this.state.batch = null;
       this.resetMaxConcurrentState();
+    this.resetDownloadDirState();
       this.resetHashState();
       this.state.managed = true;
       // The initial snapshot can already contain completed rows; remember them
@@ -3904,6 +3975,206 @@ export class NativeQueueController {
   }
 
   /**
+   * One-shot gate for the download-folder auto-load. Reconnect (epoch bump)
+   * allows exactly one new attempt; a failed read never loops.
+   */
+  tryClaimDownloadDirAutoLoad(): boolean {
+    if (this.disposed) return false;
+    if (this.state.phase !== "connected") return false;
+    if (
+      this.downloadDirPoisoned ||
+      this.maxConcurrentPoisoned ||
+      this.state.downloadDirUnconfirmed ||
+      this.state.maxConcurrentUnconfirmed
+    )
+      return false;
+    if (this.downloadDirAutoLoadEpoch === this.epoch) return false;
+    this.downloadDirAutoLoadEpoch = this.epoch;
+    return true;
+  }
+
+  /**
+   * Load the daemon's saved `general.default_download_dir` value. This is the
+   * persisted settings value; empty means the daemon's current directory. It
+   * has no live effect on already-queued downloads.
+   */
+  async loadDownloadDir(): Promise<void> {
+    if (this.disposed) return;
+    if (this.state.phase !== "connected") return;
+    if (this.downloadDirLoadPromise !== null && this.downloadDirLoadEpoch === this.epoch) {
+      return this.downloadDirLoadPromise;
+    }
+    const epoch = this.epoch;
+    const seq = (this.downloadDirSeq += 1);
+    const task = this.executeLoadDownloadDir(epoch, seq);
+    this.downloadDirLoadPromise = task;
+    this.downloadDirLoadEpoch = epoch;
+    return task.then(
+      () => {
+        if (this.downloadDirLoadPromise === task) {
+          this.downloadDirLoadPromise = null;
+          this.downloadDirLoadEpoch = null;
+        }
+      },
+      () => {
+        if (this.downloadDirLoadPromise === task) {
+          this.downloadDirLoadPromise = null;
+          this.downloadDirLoadEpoch = null;
+        }
+      },
+    );
+  }
+
+  private async executeLoadDownloadDir(epoch: number, seq: number): Promise<void> {
+    if (this.disposed) return;
+    if (this.downloadDirPoisoned || this.maxConcurrentPoisoned) return;
+    this.state.downloadDirLoading = true;
+    if (!this.state.downloadDirUnconfirmed) this.state.downloadDirError = null;
+    this.emit();
+    let raw: unknown;
+    try {
+      raw = await this.invoke("get_default_download_dir");
+    } catch (err) {
+      if (epoch !== this.epoch || this.disposed) return;
+      if (seq !== this.downloadDirSeq) return;
+      if (isSuperseded(err)) return;
+      this.state.downloadDirError = mapDownloadDirMessage(err, DOWNLOAD_DIR_FALLBACK);
+      this.state.downloadDirLoading = false;
+      this.emit();
+      return;
+    }
+    if (epoch !== this.epoch || this.disposed) return;
+    if (seq !== this.downloadDirSeq) return;
+    if (!isValidDownloadDirValue(raw)) {
+      this.state.downloadDirError = "Daemon returned an unexpected download folder value.";
+      this.state.downloadDirLoading = false;
+      this.emit();
+      return;
+    }
+    this.state.downloadDir = raw;
+    if (!this.state.downloadDirUnconfirmed) this.state.downloadDirError = null;
+    this.state.downloadDirLoading = false;
+    this.emit();
+  }
+
+  /**
+   * Save `general.default_download_dir` on the owned bundled daemon. The
+   * daemon persists it immediately without a restart; only downloads added
+   * after the save use it, queued records are untouched. `before` is the
+   * exact value the UI loaded so the daemon can reject a stale edit instead
+   * of overwriting a concurrent change. An unconfirmed outcome poisons the
+   * shared settings writer until the app restarts; nothing is retried.
+   */
+  async setDownloadDir(before: string, value: string): Promise<boolean> {
+    if (this.disposed) return false;
+    if (this.state.phase !== "connected") return false;
+    if (!this.state.managed) {
+      this.state.downloadDirError = "Default download folder needs the bundled daemon connection.";
+      this.emit();
+      return false;
+    }
+    if (
+      this.downloadDirPoisoned ||
+      this.maxConcurrentPoisoned ||
+      this.state.downloadDirUnconfirmed ||
+      this.state.maxConcurrentUnconfirmed
+    ) {
+      this.state.downloadDirError = DOWNLOAD_DIR_UNCONFIRMED_MESSAGE;
+      this.emit();
+      return false;
+    }
+    const beforeCheck = validateDownloadDirValue(before);
+    const valueCheck = validateDownloadDirValue(value);
+    if (!beforeCheck.ok || !valueCheck.ok) {
+      this.state.downloadDirError = "Enter a folder path, or leave it empty for the daemon default.";
+      this.emit();
+      return false;
+    }
+    if (before === value) {
+      this.state.downloadDirError = null;
+      this.emit();
+      return true;
+    }
+    const epoch = this.epoch;
+    if (this.downloadDirWriteEpoch === epoch) return false;
+    this.downloadDirWriteEpoch = epoch;
+    this.state.downloadDirSaving = true;
+    this.state.downloadDirError = null;
+    this.emit();
+    const poisonBoth = () => {
+      this.downloadDirPoisoned = true;
+      this.maxConcurrentPoisoned = true;
+    };
+    try {
+      let confirmed: unknown;
+      try {
+        confirmed = await this.invoke("set_default_download_dir", { before, value });
+      } catch (err) {
+        if (isSettingsUnconfirmed(err)) {
+          poisonBoth();
+          if (!this.disposed) {
+            this.state.downloadDirUnconfirmed = true;
+            this.state.maxConcurrentUnconfirmed = true;
+            this.state.downloadDirError = DOWNLOAD_DIR_UNCONFIRMED_MESSAGE;
+            this.state.maxConcurrentError = MAX_CONCURRENT_UNCONFIRMED_MESSAGE;
+            if (this.downloadDirWriteEpoch === epoch && epoch === this.epoch) {
+              this.state.downloadDirSaving = false;
+            }
+            this.emit();
+          }
+          return false;
+        }
+        if (epoch !== this.epoch || this.disposed) return false;
+        if (this.downloadDirWriteEpoch !== epoch) return false;
+        if (isSuperseded(err)) return false;
+        this.state.downloadDirError = mapDownloadDirMessage(err, DOWNLOAD_DIR_SAVE_FALLBACK);
+        this.state.downloadDirSaving = false;
+        this.emit();
+        return false;
+      }
+      if (isSettingsUnconfirmed(confirmed)) {
+        poisonBoth();
+        if (!this.disposed) {
+          this.state.downloadDirUnconfirmed = true;
+          this.state.maxConcurrentUnconfirmed = true;
+          this.state.downloadDirError = DOWNLOAD_DIR_UNCONFIRMED_MESSAGE;
+          this.state.maxConcurrentError = MAX_CONCURRENT_UNCONFIRMED_MESSAGE;
+          if (this.downloadDirWriteEpoch === epoch && epoch === this.epoch) {
+            this.state.downloadDirSaving = false;
+          }
+          this.emit();
+        }
+        return false;
+      }
+      if (epoch !== this.epoch || this.disposed) return false;
+      if (this.downloadDirWriteEpoch !== epoch) return false;
+      if (!isValidDownloadDirValue(confirmed) || confirmed !== value) {
+        poisonBoth();
+        this.state.downloadDirUnconfirmed = true;
+        this.state.maxConcurrentUnconfirmed = true;
+        this.state.downloadDirError = DOWNLOAD_DIR_UNCONFIRMED_MESSAGE;
+        this.state.maxConcurrentError = MAX_CONCURRENT_UNCONFIRMED_MESSAGE;
+        this.state.downloadDirSaving = false;
+        this.emit();
+        return false;
+      }
+      this.state.downloadDir = value;
+      this.state.downloadDirError = null;
+      this.state.downloadDirSaving = false;
+      this.emit();
+      return true;
+    } finally {
+      if (this.downloadDirWriteEpoch === epoch && epoch === this.epoch && !this.disposed) {
+        this.downloadDirWriteEpoch = null;
+        if (this.state.downloadDirSaving) {
+          this.state.downloadDirSaving = false;
+          this.emit();
+        }
+      }
+    }
+  }
+
+  /**
    * Open the containing folder of a completed download on the owned managed
    * daemon. Sends only the server-owned id; no path crosses IPC. Managed
    * only: manual/offline callers get a sanitized message without any IPC.
@@ -4001,6 +4272,9 @@ export class NativeQueueController {
     this.maxConcurrentWriteEpoch = null;
     this.maxConcurrentLoadPromise = null;
     this.maxConcurrentLoadEpoch = null;
+    this.downloadDirWriteEpoch = null;
+    this.downloadDirLoadPromise = null;
+    this.downloadDirLoadEpoch = null;
     this.batchEpoch = null;
     this.batchIdentity = null;
     this.state.batch = null;
@@ -4014,6 +4288,7 @@ export class NativeQueueController {
     this.state.addOutcome = null;
     this.state.batch = null;
     this.resetMaxConcurrentState();
+    this.resetDownloadDirState();
     this.resetHashState();
     this.state.managed = false;
     this.state.rateLimitBps = null;
@@ -4064,10 +4339,14 @@ export class NativeQueueController {
     this.maxConcurrentWriteEpoch = null;
     this.maxConcurrentLoadPromise = null;
     this.maxConcurrentLoadEpoch = null;
+    this.downloadDirWriteEpoch = null;
+    this.downloadDirLoadPromise = null;
+    this.downloadDirLoadEpoch = null;
     this.batchEpoch = null;
     this.batchIdentity = null;
     this.state.batch = null;
     this.resetMaxConcurrentState();
+    this.resetDownloadDirState();
     this.resetHashState();
     this.locationEpoch = null;
     this.state.managed = false;

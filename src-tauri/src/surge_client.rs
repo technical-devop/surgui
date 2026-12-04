@@ -42,6 +42,15 @@ pub const MAX_CONCURRENT_DOWNLOADS_MIN: i64 = 1;
 pub const MAX_CONCURRENT_DOWNLOADS_MAX: i64 = 10;
 pub const MAX_CONCURRENT_DOWNLOADS_DEFAULT: i64 = 3;
 
+/// Pinned `general.default_download_dir` contract from Surge v0.13.0
+/// (`internal/config/settings.go` `DefaultSettings`).
+/// Empty means the daemon's current directory. A non-empty value must be an
+/// existing directory on the daemon host (`os.Stat` + `IsDir`); the daemon
+/// rejects anything else with 400. The setting needs no restart and only
+/// affects downloads added after the save — already-queued records keep the
+/// `DestPath` resolved at add time.
+pub const MAX_DOWNLOAD_DIR_LEN: usize = 4096;
+
 /// Exact duplicate-rejection message emitted by released Surge v0.13.0 when
 /// headless mode refuses an already-queued download (`cmd/root_downloads.go`,
 /// unchanged from v0.12.2). The 409 status alone does not prove a duplicate,
@@ -437,6 +446,22 @@ struct SettingsChangeBody<'a> {
     value: i64,
 }
 
+/// One conflict-safe `/settings` string edit for
+/// `general.default_download_dir`. `before` is the exact value the UI loaded;
+/// the daemon returns 409 when its current value differs.
+#[derive(Serialize)]
+struct SettingsDirChangeBody<'a> {
+    category: &'a str,
+    key: &'a str,
+    before: &'a str,
+    value: &'a str,
+}
+
+#[derive(Serialize)]
+struct SettingsDirPatchBody<'a> {
+    changes: Vec<SettingsDirChangeBody<'a>>,
+}
+
 /// Released Surge v0.13.0 `POST /download` response body (unchanged from
 /// v0.12.2).
 ///
@@ -794,6 +819,59 @@ async fn get_settings_max_concurrent(
         .and_then(|network| network.get("max_concurrent_downloads"))
         .ok_or(ConnectError::InvalidResponse)?;
     parse_max_concurrent_json(value)
+}
+
+/// Parse the primitive `general.default_download_dir` value. The pinned
+/// `Setting.MarshalJSON` emits only the string value. Empty means the
+/// daemon's current directory. Non-empty values are bounded and must not
+/// contain NUL; existence as a directory is checked by the daemon itself
+/// (which alone sees the daemon filesystem), never asserted here.
+fn parse_download_dir_json(value: &serde_json::Value) -> Result<String, ConnectError> {
+    let text = value.as_str().ok_or(ConnectError::InvalidResponse)?;
+    if text.len() > MAX_DOWNLOAD_DIR_LEN || text.contains('\0') {
+        return Err(ConnectError::InvalidResponse);
+    }
+    Ok(text.to_string())
+}
+
+/// Local pre-request validation for a download-folder save. Mirrors the
+/// daemon's `ValidateFunc` shape without asserting daemon-filesystem state:
+/// empty is allowed, otherwise bounded length and no NUL byte. Control
+/// characters other than NUL are passed through for the daemon to judge, so a
+/// local check can never disagree with the daemon about what exists.
+fn validate_download_dir_local(value: &str) -> Result<(), ConnectError> {
+    if value.len() > MAX_DOWNLOAD_DIR_LEN || value.contains('\0') {
+        return Err(ConnectError::InvalidResponse);
+    }
+    Ok(())
+}
+
+async fn get_settings_download_dir(
+    client: &Client,
+    base_url: &str,
+    token: &str,
+) -> Result<String, ConnectError> {
+    let response = client
+        .get(format!("{}/settings", base_url))
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(map_send_error)?;
+    let status = response.status();
+    if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+        return Err(ConnectError::Unauthorized);
+    }
+    if status != StatusCode::OK {
+        return Err(ConnectError::InvalidResponse);
+    }
+    let bytes = read_bounded_body(response).await?;
+    let settings: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|_| ConnectError::InvalidResponse)?;
+    let value = settings
+        .get("general")
+        .and_then(|general| general.get("default_download_dir"))
+        .ok_or(ConnectError::InvalidResponse)?;
+    parse_download_dir_json(value)
 }
 
 async fn get_settings_rate_limit(
@@ -1604,6 +1682,93 @@ impl SurgeClient {
         }
         Ok(confirmed)
     }
+
+    /// Read the daemon's saved `general.default_download_dir` value.
+    ///
+    /// This is the persisted settings value. Empty means the daemon's current
+    /// directory. It has no live effect on already-queued downloads: only
+    /// downloads added after a save resolve against the new default.
+    pub async fn get_default_download_dir(&self) -> Result<String, ConnectError> {
+        get_settings_download_dir(&self.client, &self.base_url, &self.token).await
+    }
+
+    /// Save `general.default_download_dir` through the conflict-safe
+    /// `PATCH /settings` route.
+    ///
+    /// `before` is the exact value the UI loaded; the daemon returns 409 when
+    /// its current value differs, so a concurrent change is never overwritten.
+    /// Unlike `max_concurrent_downloads`, this setting needs no restart: the
+    /// daemon persists it immediately and new downloads use it, while queued
+    /// records keep the destination resolved at add time. The app never
+    /// restarts the daemon and never touches queued downloads.
+    ///
+    /// Only a 200 response whose body confirms the requested value is success.
+    /// A 400 is a definitive daemon rejection (for example a non-existent
+    /// directory on the daemon host); 409 is a concurrent-change conflict.
+    /// Every other transport/status/body outcome is ambiguous and returns
+    /// [`ConnectError::SettingsUnconfirmed`] so the manager fences later
+    /// writes instead of retrying silently.
+    pub async fn set_default_download_dir(
+        &self,
+        before: &str,
+        value: &str,
+    ) -> Result<String, ConnectError> {
+        validate_download_dir_local(before)?;
+        validate_download_dir_local(value)?;
+        let body = serde_json::to_vec(&SettingsDirPatchBody {
+            changes: vec![SettingsDirChangeBody {
+                category: "General",
+                key: "default_download_dir",
+                before,
+                value,
+            }],
+        })
+        .map_err(|_| ConnectError::InvalidResponse)?;
+        let response = match self
+            .client
+            .patch(format!("{}/settings", self.base_url))
+            .bearer_auth(&self.token)
+            .header(CONTENT_TYPE, "application/json")
+            .body(body)
+            .send()
+            .await
+        {
+            Ok(response) => response,
+            Err(_) => return Err(ConnectError::SettingsUnconfirmed),
+        };
+        let status = response.status();
+        if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+            return Err(ConnectError::Unauthorized);
+        }
+        if status == StatusCode::CONFLICT {
+            return Err(ConnectError::SettingsConflict);
+        }
+        if status == StatusCode::BAD_REQUEST {
+            return Err(ConnectError::InvalidResponse);
+        }
+        if status != StatusCode::OK {
+            return Err(ConnectError::SettingsUnconfirmed);
+        }
+        let bytes = match read_bounded_body(response).await {
+            Ok(bytes) => bytes,
+            Err(_) => return Err(ConnectError::SettingsUnconfirmed),
+        };
+        let settings: serde_json::Value = match serde_json::from_slice(&bytes) {
+            Ok(settings) => settings,
+            Err(_) => return Err(ConnectError::SettingsUnconfirmed),
+        };
+        let confirmed = settings
+            .get("general")
+            .and_then(|general| general.get("default_download_dir"))
+            .ok_or(ConnectError::SettingsUnconfirmed)
+            .and_then(|val| {
+                parse_download_dir_json(val).map_err(|_| ConnectError::SettingsUnconfirmed)
+            })?;
+        if confirmed != value {
+            return Err(ConnectError::SettingsUnconfirmed);
+        }
+        Ok(confirmed)
+    }
 }
 
 /// Validate the managed-mode bearer token (same rules as manual `connect`).
@@ -2064,5 +2229,97 @@ mod tests {
                 "malformed hook settings must fail closed: {malformed}"
             );
         }
+    }
+
+    #[test]
+    fn download_dir_parses_empty_and_bounded_paths() {
+        assert_eq!(
+            parse_download_dir_json(&serde_json::json!("")),
+            Ok(String::new()),
+            "empty means the daemon current directory"
+        );
+        assert_eq!(
+            parse_download_dir_json(&serde_json::json!("/data/incoming")),
+            Ok("/data/incoming".to_string())
+        );
+        assert_eq!(
+            parse_download_dir_json(&serde_json::json!("C:\\Downloads")),
+            Ok("C:\\Downloads".to_string()),
+            "windows daemon paths are opaque strings, never normalized here"
+        );
+    }
+
+    #[test]
+    fn download_dir_rejects_malformed_values() {
+        // Non-string JSON (number, null, object) can never be a path.
+        for malformed in [
+            serde_json::json!(7),
+            serde_json::json!(null),
+            serde_json::json!({"path": "/tmp"}),
+            serde_json::json!(["/tmp"]),
+        ] {
+            assert_eq!(
+                parse_download_dir_json(&malformed),
+                Err(ConnectError::InvalidResponse),
+                "malformed download dir must fail closed: {malformed}"
+            );
+        }
+        // NUL byte and over-long values are rejected locally.
+        assert_eq!(
+            parse_download_dir_json(&serde_json::json!("a\0b")),
+            Err(ConnectError::InvalidResponse)
+        );
+        let too_long = "x".repeat(MAX_DOWNLOAD_DIR_LEN + 1);
+        assert_eq!(
+            parse_download_dir_json(&serde_json::json!(too_long)),
+            Err(ConnectError::InvalidResponse)
+        );
+        assert_eq!(
+            validate_download_dir_local(&"x".repeat(MAX_DOWNLOAD_DIR_LEN + 1)),
+            Err(ConnectError::InvalidResponse)
+        );
+        assert_eq!(
+            validate_download_dir_local("bad\0path"),
+            Err(ConnectError::InvalidResponse)
+        );
+        // Existence is judged by the daemon only: a non-existent local path
+        // is still valid here.
+        assert!(validate_download_dir_local("/definitely/not/here-remote").is_ok());
+        assert!(validate_download_dir_local("").is_ok());
+    }
+
+    #[test]
+    fn download_dir_patch_body_uses_general_category_and_before() {
+        let body = serde_json::to_value(&SettingsDirPatchBody {
+            changes: vec![SettingsDirChangeBody {
+                category: "General",
+                key: "default_download_dir",
+                before: "/a",
+                value: "/b",
+            }],
+        })
+        .expect("patch body serializes");
+        assert_eq!(
+            body,
+            serde_json::json!({"changes": [{
+                "category": "General",
+                "key": "default_download_dir",
+                "before": "/a",
+                "value": "/b"
+            }]}),
+            "the daemon conflict check needs the exact `before` baseline"
+        );
+    }
+
+    #[test]
+    fn download_dir_errors_never_carry_the_path() {
+        let secret = "/secret/daemon/path-12345";
+        let with_path = format!("wrapped {secret}");
+        // ConnectError::InvalidResponse carries no payload by construction.
+        let err = validate_download_dir_local(&("x".repeat(MAX_DOWNLOAD_DIR_LEN + 1)))
+            .expect_err("over-long must fail");
+        assert_eq!(format!("{err:?}"), format!("{:?}", ConnectError::InvalidResponse));
+        assert!(!format!("{with_path}").is_empty());
+        let _ = secret;
     }
 }

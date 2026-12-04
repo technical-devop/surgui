@@ -12,12 +12,17 @@
     MAX_CONCURRENT_DOWNLOADS_MAX,
     MAX_CONCURRENT_DOWNLOADS_MIN,
     consumeRecoveryDraft,
+    downloadDirErrorMessage,
     formatRateBpsToMb,
+    isFolderPickerResultStale,
     isValidMaxConcurrentValue,
     mergeRecoverableLines,
+    normalizePickedFolder,
     parseRateMbToBps,
     rateInputErrorMessage,
     resolveBatchDraft,
+    resolveFolderPickerResult,
+    validateDownloadDirValue,
   } from "./queue/queue";
   import { draftAfterConnectionLoss, resolveAppTab, type AppTab } from "./queue/view-tabs";
   import { onDestroy, onMount } from "svelte";
@@ -41,11 +46,11 @@
   let endpoint = $state("");
   let token = $state("");
   let addUrl = $state("");
-  // View tabs: Downloads is the default; Settings holds speed, concurrency
-  // and advanced connection. Drafts live outside the tab conditional so
+  // View tabs: Downloads is the default; Settings holds speed, concurrency,
+  // folder and advanced connection. Drafts live outside the tab conditional so
   // switching tabs never clears edits and never restarts the daemon.
   let activeTab = $state<AppTab>("downloads");
-  let snapshot = $state<NativeState>({ phase: "offline", items: [], error: null, refreshing: false, controllingId: null, adding: false, addOutcome: null, batch: null, managed: false, rateLimitBps: null, rateLoading: false, rateSaving: false, rateError: null, rateUnconfirmed: false, maxConcurrent: null, maxConcurrentLoading: false, maxConcurrentSaving: false, maxConcurrentError: null, maxConcurrentUnconfirmed: false, maxConcurrentRestartPending: false, locationOpeningId: null, locationError: null, locationErrorId: null, bulkAction: null, bulkSummary: null, bulkUncertainties: [], bulkUncertaintyOverflow: 0, hashIntentWarnings: [], hashIntentWarningOverflow: 0, hashDefaultEnabled: null, hashDefaultLoading: false, hashDefaultSaving: false, hashDefaultError: null, hashes: [], hashesLoading: false, hashError: null });
+  let snapshot = $state<NativeState>({ phase: "offline", items: [], error: null, refreshing: false, controllingId: null, adding: false, addOutcome: null, batch: null, managed: false, rateLimitBps: null, rateLoading: false, rateSaving: false, rateError: null, rateUnconfirmed: false, maxConcurrent: null, maxConcurrentLoading: false, maxConcurrentSaving: false, maxConcurrentError: null, maxConcurrentUnconfirmed: false, maxConcurrentRestartPending: false, downloadDir: null, downloadDirLoading: false, downloadDirSaving: false, downloadDirError: null, downloadDirUnconfirmed: false, locationOpeningId: null, locationError: null, locationErrorId: null, bulkAction: null, bulkSummary: null, bulkUncertainties: [], bulkUncertaintyOverflow: 0, hashIntentWarnings: [], hashIntentWarningOverflow: 0, hashDefaultEnabled: null, hashDefaultLoading: false, hashDefaultSaving: false, hashDefaultError: null, hashes: [], hashesLoading: false, hashError: null });
   // Per-batch hash choice. Initialized from the persisted default; the user
   // may override per batch without changing the default. Snapshotted once at
   // submission so an in-flight toggle cannot retarget the running batch.
@@ -60,9 +65,18 @@
   let maxConcurrentDraft = $state("");
   let maxConcurrentDirty = $state(false);
   let maxConcurrentTouched = $state(false);
+  let downloadDirDraft = $state("");
+  let downloadDirDirty = $state(false);
+  let downloadDirTouched = $state(false);
+  let downloadDirPicking = $state(false);
+  let downloadDirPickerError = $state<string | null>(null);
+  // Bumps on every user keystroke in the folder input so a pick that settles
+  // after newer typing is recognised as stale even if the text reverted.
+  let downloadDirRevision = $state(0);
   let addOperationSeq = 0;
   let rateSaveSeq = 0;
   let maxConcurrentSaveSeq = 0;
+  let downloadDirSaveSeq = 0;
   let recoveredBatches = $state<BatchRecoveryView[]>([]);
   let pendingRecoveryLines = $state<string[]>([]);
   const maxConcurrentOptions = Array.from(
@@ -296,6 +310,55 @@
     });
   });
 
+  // Load the saved default download folder once per connection epoch. The
+  // read runs even with a dirty draft surviving reconnect; the mirror below
+  // never overwrites an edit, so nothing reaches the daemon without save.
+  $effect(() => {
+    const phase = snapshot.phase;
+    const known = snapshot.downloadDir;
+    const loading = snapshot.downloadDirLoading === true;
+    const poisoned = snapshot.downloadDirUnconfirmed === true;
+    const concurrentPoisoned = snapshot.maxConcurrentUnconfirmed === true;
+    untrack(() => {
+      if (!isTauri || !controller) return;
+      if (phase !== "connected") return;
+      if (known !== null || loading || poisoned || concurrentPoisoned) return;
+      if (!controller.tryClaimDownloadDirAutoLoad()) return;
+      void controller.loadDownloadDir();
+    });
+  });
+
+  // Mirror the saved folder into the input only while the user has no unsaved
+  // edit, so background loads never clobber typing.
+  $effect(() => {
+    const known = snapshot.downloadDir;
+    untrack(() => {
+      if (downloadDirDirty) return;
+      if (known === null || known === undefined) return;
+      downloadDirDraft = known;
+      downloadDirTouched = false;
+    });
+  });
+
+  // A clean folder draft is cleared when the connection leaves connected so a
+  // stale path never looks like the new daemon's folder. A dirty draft
+  // survives reconnect and is only applied by an explicit save.
+  $effect(() => {
+    const phase = snapshot.phase;
+    untrack(() => {
+      if (phase !== "connected") {
+        const next = draftAfterConnectionLoss(
+          downloadDirDraft,
+          downloadDirDirty,
+          downloadDirTouched,
+        );
+        downloadDirDraft = next.draft;
+        downloadDirDirty = next.dirty;
+        downloadDirTouched = next.touched;
+      }
+    });
+  });
+
   // Detached batch lines wait outside the controller until no batch is running.
   // Merging appends after any newer draft, so recovery can never overwrite text
   // the user typed while reconnecting. It does not wait for a connection: the
@@ -438,6 +501,188 @@
       ? null
       : `Saved daemon value: ${maxConcurrent}. Surge applies it only after a daemon restart; the app does not restart it.`,
   );
+
+  const downloadDir = $derived(snapshot.downloadDir ?? null);
+  const downloadDirLoading = $derived(snapshot.downloadDirLoading === true);
+  const downloadDirSaving = $derived(snapshot.downloadDirSaving === true);
+  const downloadDirError = $derived(snapshot.downloadDirError ?? null);
+  const downloadDirUnconfirmed = $derived(snapshot.downloadDirUnconfirmed === true);
+  const downloadDirSettingsBlocked = $derived(
+    downloadDirUnconfirmed || maxConcurrentUnconfirmed,
+  );
+  const downloadDirValidation = $derived(validateDownloadDirValue(downloadDirDraft));
+  const downloadDirLocalError = $derived(
+    downloadDirTouched && !downloadDirValidation.ok
+      ? downloadDirErrorMessage(downloadDirValidation.reason)
+      : null,
+  );
+  const downloadDirInvalid = $derived(!!(downloadDirLocalError || downloadDirError));
+  const downloadDirErrorVisible = $derived(
+    !downloadDirLoading && !!(downloadDirLocalError || downloadDirError),
+  );
+  const downloadDirDescribedBy = $derived(
+    downloadDirErrorVisible
+      ? "download-dir-help download-dir-error"
+      : "download-dir-help",
+  );
+  const downloadDirCanSave = $derived(
+    isManaged &&
+      isConnected &&
+      !downloadDirLoading &&
+      !downloadDirSaving &&
+      !downloadDirSettingsBlocked &&
+      downloadDir !== null &&
+      downloadDirValidation.ok &&
+      downloadDirDraft !== downloadDir,
+  );
+  const downloadDirInputDisabled = $derived(
+    !isManaged ||
+      !isConnected ||
+      downloadDirLoading ||
+      downloadDirSaving ||
+      downloadDirSettingsBlocked ||
+      downloadDir === null,
+  );
+  const downloadDirSavedLabel = $derived(
+    downloadDir === null
+      ? null
+      : downloadDir === ""
+        ? "Saved: daemon current directory. New downloads use it; queued downloads are unchanged."
+        : `Saved: ${downloadDir}. New downloads use it; queued downloads are unchanged.`,
+  );
+  // Native folder picker: managed bundled-daemon connections only. A manual
+  // (possibly remote) daemon's filesystem is not this machine's, so the
+  // picker is disabled there and the typed daemon-side path remains the only
+  // route. Cancellation leaves the draft untouched; a pick only fills the
+  // draft and still requires an explicit Save (no auto-write, no shell).
+  const downloadDirPickerDisabled = $derived(
+    !isManaged ||
+      !isConnected ||
+      downloadDirLoading ||
+      downloadDirSaving ||
+      downloadDirSettingsBlocked ||
+      downloadDir === null ||
+      downloadDirPicking,
+  );
+  const downloadDirPickerVisibleError = $derived(
+    !downloadDirLoading && downloadDirPickerError !== null,
+  );
+
+  async function handleDownloadDirBrowse() {
+    if (!isTauri || !controller || downloadDirPickerDisabled) return;
+    const activeController = controller;
+    // Capture the connection epoch and the exact draft/revision before the
+    // native dialog opens. Anything typed, reconnected or swapped while the
+    // dialog is open makes the late result stale and it must be dropped.
+    const captured = {
+      epoch: activeController.connectionEpoch(),
+      draft: downloadDirDraft,
+      revision: downloadDirRevision,
+    };
+    downloadDirPicking = true;
+    downloadDirPickerError = null;
+    try {
+      const dialog = await import("@tauri-apps/plugin-dialog").catch(() => null);
+      if (!dialog || typeof dialog.open !== "function") {
+        if (
+          !isFolderPickerResultStale(captured, {
+            epoch: activeController.connectionEpoch(),
+            draft: downloadDirDraft,
+            revision: downloadDirRevision,
+            connected: snapshot.phase === "connected",
+            sameController: controller === activeController,
+          })
+        ) {
+          downloadDirPickerError =
+            "Folder picker is unavailable in this build. Type or paste the daemon-side path.";
+        }
+        return;
+      }
+      // Native dialog only; never spawns a shell. `directory: true` keeps the
+      // picker to folders; cancellation resolves to null and is swallowed.
+      const picked = await dialog.open({
+        directory: true,
+        multiple: false,
+        title: "Choose default download folder",
+      });
+      const settlement = resolveFolderPickerResult(
+        captured,
+        {
+          epoch: activeController.connectionEpoch(),
+          draft: downloadDirDraft,
+          revision: downloadDirRevision,
+          connected: snapshot.phase === "connected",
+          sameController: controller === activeController,
+        },
+        normalizePickedFolder(picked),
+      );
+      // Stale picks, stale cancellations and stale validation failures never
+      // touch the draft and never write an error. A fresh pick only fills
+      // the draft and still requires an explicit Save (no auto-write).
+      if (settlement.kind === "ignore") return;
+      if (settlement.kind === "invalid") {
+        downloadDirPickerError = downloadDirErrorMessage(settlement.reason);
+        return;
+      }
+      downloadDirDraft = settlement.value;
+      downloadDirDirty = true;
+      downloadDirTouched = true;
+      downloadDirRevision += 1;
+      downloadDirPickerError = null;
+    } catch {
+      if (
+        isFolderPickerResultStale(captured, {
+          epoch: activeController.connectionEpoch(),
+          draft: downloadDirDraft,
+          revision: downloadDirRevision,
+          connected: snapshot.phase === "connected",
+          sameController: controller === activeController,
+        })
+      ) {
+        return;
+      }
+      downloadDirPickerError = "Folder picker could not be opened. Try again.";
+    } finally {
+      downloadDirPicking = false;
+    }
+  }
+
+  async function handleDownloadDirSave(event: SubmitEvent) {
+    event.preventDefault();
+    if (!isTauri || !controller) return;
+    if (!isManaged || !isConnected || downloadDirSaving || downloadDirLoading || downloadDirSettingsBlocked) return;
+    downloadDirTouched = true;
+    const checked = validateDownloadDirValue(downloadDirDraft);
+    if (!checked.ok || downloadDir === null) return;
+    const activeController = controller;
+    const epoch = activeController.connectionEpoch();
+    const requestId = ++downloadDirSaveSeq;
+    const before = downloadDir;
+    const value = checked.value;
+    const submittedDraft = downloadDirDraft;
+    // Keep the draft dirty until the daemon confirms on the same epoch. If the
+    // connection drops, the submitted draft and its uncertain outcome stay
+    // visible; nothing is auto-retried on reconnect.
+    const ok = await activeController.setDownloadDir(before, value);
+    // Only the connection/request that started this save may touch the draft.
+    if (controller !== activeController) return;
+    if (requestId !== downloadDirSaveSeq) return;
+    if (epoch !== activeController.connectionEpoch()) return;
+    // A newer edit wins over a late confirmation; never clear or overwrite it.
+    if (downloadDirDraft !== submittedDraft) return;
+    if (ok) {
+      untrack(() => {
+        downloadDirDraft = value;
+        downloadDirDirty = false;
+        downloadDirTouched = false;
+        downloadDirRevision += 1;
+      });
+    } else {
+      untrack(() => {
+        downloadDirDirty = true;
+      });
+    }
+  }
 
   async function handleMaxConcurrentSave(event: SubmitEvent) {
     event.preventDefault();
@@ -613,6 +858,15 @@
     maxConcurrentDraft = maxNext.draft;
     maxConcurrentDirty = maxNext.dirty;
     maxConcurrentTouched = maxNext.touched;
+    const dirNext = draftAfterConnectionLoss(
+      downloadDirDraft,
+      downloadDirDirty,
+      downloadDirTouched,
+    );
+    downloadDirDraft = dirNext.draft;
+    downloadDirDirty = dirNext.dirty;
+    downloadDirTouched = dirNext.touched;
+    downloadDirPickerError = null;
     hashBatchDirty = false;
     void activeController?.disconnect();
     pullRecoveries(activeController);
@@ -644,6 +898,19 @@
     maxConcurrentDirty = false;
     maxConcurrentTouched = false;
     void controller.loadMaxConcurrent();
+  }
+
+  function handleDownloadDirRetry() {
+    if (!controller) return;
+    if (!isConnected || downloadDirLoading || downloadDirSaving || downloadDirSettingsBlocked) return;
+    // Reloading discards the unsaved draft so the fresh daemon value can be
+    // mirrored into the input (e.g. after a 409 conflict). Bumping the
+    // revision invalidates any picker still open from before the discard.
+    downloadDirDirty = false;
+    downloadDirTouched = false;
+    downloadDirRevision += 1;
+    downloadDirPickerError = null;
+    void controller.loadDownloadDir();
   }
 
   function handleHashRetry() {
@@ -1233,9 +1500,72 @@
           <p class="add-feedback" role="status">{maxConcurrentSavedLabel}</p>
         {/if}
       </section>
+      <section class="add-panel" aria-label="Default download folder">
+        <form class="add-form" onsubmit={handleDownloadDirSave}>
+          <div class="field add-field">
+            <label class="field-label" for="download-dir">Default download folder</label>
+            <input
+              id="download-dir"
+              class="field-input"
+              type="text"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="Empty means daemon current directory"
+              bind:value={downloadDirDraft}
+              oninput={() => { downloadDirDirty = true; downloadDirTouched = true; downloadDirRevision += 1; }}
+              onblur={() => { downloadDirTouched = true; }}
+              disabled={downloadDirInputDisabled}
+              aria-describedby={downloadDirDescribedBy}
+              aria-invalid={downloadDirInvalid ? "true" : "false"}
+            />
+            <p class="field-help" id="download-dir-help">Daemon folder for new downloads; empty means the daemon current directory. Saved immediately without a restart. Already queued downloads keep their add-time destination. Bundled daemon only: Browse opens the native folder picker on this machine, or type/paste the daemon-side path. The picker is disabled on manual connections because a remote daemon's filesystem is not this machine's.</p>
+          </div>
+          <div class="add-actions">
+            <button
+              type="button"
+              class="btn"
+              onclick={handleDownloadDirBrowse}
+              disabled={downloadDirPickerDisabled}
+              aria-busy={downloadDirPicking ? "true" : undefined}
+              aria-describedby="download-dir-help"
+              title={!isManaged ? "Folder picker needs the bundled daemon connection" : "Choose a folder with the native picker"}
+            >
+              {downloadDirPicking ? "Choosing…" : "Browse…"}
+            </button>
+            <button
+              type="submit"
+              class="btn"
+              disabled={!downloadDirCanSave}
+              aria-busy={downloadDirSaving ? "true" : undefined}
+            >
+              {downloadDirSaving ? "Saving…" : "Save folder"}
+            </button>
+          </div>
+        </form>
+        {#if downloadDirLoading}
+          <p class="add-feedback" role="status">Loading download folder…</p>
+        {:else if downloadDirUnconfirmed}
+          <p class="conn-error" id="download-dir-error" role="alert">Default download folder could not be confirmed. Settings controls are disabled until the app restarts to avoid unsafe writes; the daemon may have saved a value.</p>
+        {:else if downloadDirError}
+          <p class="conn-error" id="download-dir-error" role="alert">{downloadDirError}</p>
+          <div class="add-actions">
+            <button type="button" class="btn" onclick={handleDownloadDirRetry} disabled={downloadDirLoading}>
+              Retry loading folder
+            </button>
+          </div>
+        {:else if downloadDirPickerVisibleError}
+          <p class="conn-error" id="download-dir-error" role="alert">{downloadDirPickerError}</p>
+        {:else if downloadDirLocalError}
+          <p class="conn-error" id="download-dir-error" role="alert">{downloadDirLocalError}</p>
+        {:else if !isManaged}
+          <p class="add-feedback" role="note">Read-only on manual connections. Saving requires the bundled daemon; the folder picker is disabled because a remote daemon's filesystem is not this machine's.</p>
+        {:else if downloadDirSavedLabel}
+          <p class="add-feedback" role="status">{downloadDirSavedLabel}</p>
+        {/if}
+      </section>
       {#if !isConnected}
         <section class="add-panel" aria-label="Settings unavailable offline">
-          <p class="add-feedback" role="note">Settings stay visible but are disabled offline. Connect the daemon to load speed and concurrency values. Unsaved edits are preserved across reconnect and are only sent when you explicitly save them; the daemon is never restarted by switching tabs.</p>
+          <p class="add-feedback" role="note">Settings stay visible but are disabled offline. Connect the daemon to load speed, concurrency and folder values. Unsaved edits are preserved across reconnect and are only sent when you explicitly save them; the daemon is never restarted by switching tabs.</p>
         </section>
       {/if}
     </div>
