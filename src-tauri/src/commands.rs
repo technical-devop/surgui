@@ -20,8 +20,8 @@ use crate::open_location::{
 use crate::progress_stream::ProgressStream;
 use crate::surge_client::{
     AddOutcome, BulkControlAction, BulkControlOutcome, ConnectError, ControlAction, Download,
-    SurgeClient, MAX_CONCURRENT_DOWNLOADS_MAX, MAX_CONCURRENT_DOWNLOADS_MIN,
-    MAX_DOWNLOAD_DIR_LEN, MAX_RATE_LIMIT_BPS,
+    SurgeClient, MAX_CONCURRENT_DOWNLOADS_MAX, MAX_CONCURRENT_DOWNLOADS_MIN, MAX_DOWNLOAD_DIR_LEN,
+    MAX_RATE_LIMIT_BPS,
 };
 
 /// How often an async lifecycle operation checks the app-shutdown flag.
@@ -12398,7 +12398,10 @@ mod tests {
     }
 
     fn download_dir_settings(value: &str) -> String {
-        format!(r#"{{"general":{{"default_download_dir":{value}}}}}"#, value = serde_json::to_string(value).expect("json string"))
+        format!(
+            r#"{{"general":{{"default_download_dir":{value}}}}}"#,
+            value = serde_json::to_string(value).expect("json string")
+        )
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -12423,7 +12426,10 @@ mod tests {
     async fn download_dir_get_rejects_malformed_response() {
         for (name, body) in [
             ("missing key", r#"{"general":{}}"#.to_string()),
-            ("wrong type", r#"{"general":{"default_download_dir":7}}"#.to_string()),
+            (
+                "wrong type",
+                r#"{"general":{"default_download_dir":7}}"#.to_string(),
+            ),
             ("not json", "not-json".to_string()),
             ("nul byte", download_dir_settings("a\0b")),
         ] {
@@ -12545,10 +12551,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn download_dir_rejects_oversize_and_nul_without_ipc() {
-        let (base, server) = rate_test_spawn_scripted(vec![(
-            "200 OK",
-            RATE_TEST_LIST.to_string(),
-        )]);
+        let (base, server) = rate_test_spawn_scripted(vec![("200 OK", RATE_TEST_LIST.to_string())]);
         let manager = ConnectionManager::default();
         let (_client, _epoch) = install_rate_test_managed(&manager, &base, 5206).await;
 

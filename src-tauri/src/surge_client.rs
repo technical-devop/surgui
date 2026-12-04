@@ -2318,7 +2318,10 @@ mod tests {
         // ConnectError::InvalidResponse carries no payload by construction.
         let err = validate_download_dir_local(&("x".repeat(MAX_DOWNLOAD_DIR_LEN + 1)))
             .expect_err("over-long must fail");
-        assert_eq!(format!("{err:?}"), format!("{:?}", ConnectError::InvalidResponse));
+        assert_eq!(
+            format!("{err:?}"),
+            format!("{:?}", ConnectError::InvalidResponse)
+        );
         assert!(!format!("{with_path}").is_empty());
         let _ = secret;
     }
