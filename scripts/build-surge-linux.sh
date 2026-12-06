@@ -39,6 +39,7 @@ CODELOAD_URL="https://codeload.github.com/SurgeDM/Surge/tar.gz/refs/tags/${VERSI
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 STAGE="$REPO_ROOT/.surge-stage"
 PATCH="$REPO_ROOT/third-party/surge/surge-bind-loopback.patch"
+PATCH_COLLISION="$REPO_ROOT/third-party/surge/surge-collision-naming.patch"
 OUT="$REPO_ROOT/src-tauri/resources/surge-x86_64-unknown-linux-gnu"
 UPSTREAM_LICENSE_NAME="LICENSE"
 COLLISION_TEST="$REPO_ROOT/third-party/surge/collision-naming_test.go"
@@ -120,18 +121,33 @@ if ! cmp -s "$SRC_DIR/$UPSTREAM_LICENSE_NAME" "$REPO_ROOT/src-tauri/resources/Su
   exit 1
 fi
 
-echo "Verifying patch has no diff --git headers (silently skipped under staging)..."
-if grep -q '^diff --git' "$PATCH"; then
-  echo "ERROR: patch contains 'diff --git' headers, which git apply silently skips" >&2
-  echo "when run from the gitignored staging subdir. Use traditional headers only." >&2
-  exit 1
-fi
+echo "Verifying patches have no diff --git headers (silently skipped under staging)..."
+for patch_file in "$PATCH" "$PATCH_COLLISION"; do
+  if grep -q '^diff --git' "$patch_file"; then
+    echo "ERROR: $patch_file contains 'diff --git' headers, which git apply silently skips" >&2
+    echo "when run from the gitignored staging subdir. Use traditional headers only." >&2
+    exit 1
+  fi
+done
 
 echo "Applying loopback patch strictly (fail closed on mismatch)..."
 (
   cd "$SRC_DIR"
   git apply --check --verbose "$PATCH"
   git apply --verbose "$PATCH"
+)
+
+echo "Applying collision naming patch strictly after loopback (fail closed on mismatch)..."
+(
+  cd "$SRC_DIR"
+  if ! git apply --check --verbose "$PATCH_COLLISION"; then
+    echo "ERROR: collision naming patch check failed" >&2
+    exit 1
+  fi
+  if ! git apply --verbose "$PATCH_COLLISION"; then
+    echo "ERROR: collision naming patch apply failed" >&2
+    exit 1
+  fi
 )
 
 echo "Verifying patched bind host defaults to loopback..."

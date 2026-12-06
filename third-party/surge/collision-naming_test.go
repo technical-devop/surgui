@@ -16,9 +16,10 @@ func TestCollisionNamingBrowserSuffixPreservesExistingFile(t *testing.T) {
 	)
 
 	cases := []struct {
-		name string
-		seed []string
-		want string
+		name  string
+		input string
+		seed  []string
+		want  string
 	}{
 		{
 			name: "control no collision keeps original name",
@@ -44,6 +45,24 @@ func TestCollisionNamingBrowserSuffixPreservesExistingFile(t *testing.T) {
 			seed: []string{baseName + types.IncompleteSuffix, "report (1).pdf" + types.IncompleteSuffix},
 			want: "report (2).pdf",
 		},
+		{
+			name:  "already suffixed input avoids a doubled space",
+			input: "report (1).pdf",
+			seed:  []string{"report (1).pdf"},
+			want:  "report (2).pdf",
+		},
+		{
+			name:  "already suffixed input keeps unrelated internal spaces",
+			input: "quarterly  report (1).pdf",
+			seed:  []string{"quarterly  report (1).pdf"},
+			want:  "quarterly  report (2).pdf",
+		},
+		{
+			name:  "unsuffixed input keeps unrelated internal spaces",
+			input: "quarterly report.pdf",
+			seed:  []string{"quarterly report.pdf"},
+			want:  "quarterly report (1).pdf",
+		},
 	}
 
 	for _, tc := range cases {
@@ -60,7 +79,11 @@ func TestCollisionNamingBrowserSuffixPreservesExistingFile(t *testing.T) {
 				}
 			}
 
-			got := GetUniqueFilename(dir, baseName, nil)
+			input := tc.input
+			if input == "" {
+				input = baseName
+			}
+			got := GetUniqueFilename(dir, input, nil)
 
 			for _, name := range tc.seed {
 				contents, err := os.ReadFile(filepath.Join(dir, name))
@@ -77,7 +100,7 @@ func TestCollisionNamingBrowserSuffixPreservesExistingFile(t *testing.T) {
 			}
 
 			if got != tc.want {
-				t.Fatalf("GetUniqueFilename(%q) = %q, want %q; existing files must stay in place and collisions need a browser style \" (n)\" suffix", baseName, got, tc.want)
+				t.Fatalf("GetUniqueFilename(%q) = %q, want %q; existing files must stay in place and collisions need a browser style \" (n)\" suffix", input, got, tc.want)
 			}
 		})
 	}

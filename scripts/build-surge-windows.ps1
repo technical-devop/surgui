@@ -67,6 +67,7 @@ $CodeloadUrl = "https://codeload.github.com/SurgeDM/Surge/tar.gz/refs/tags/$Vers
 $RepoRoot = (Resolve-Path "$PSScriptRoot\..").Path
 $Stage = Join-Path $RepoRoot '.surge-stage'
 $Patch = Join-Path $RepoRoot 'third-party\surge\surge-bind-loopback.patch'
+$CollisionPatch = Join-Path $RepoRoot 'third-party\surge\surge-collision-naming.patch'
 $DiagnosticTest = Join-Path $RepoRoot 'third-party\surge\windows-startup-diagnostic_test.go'
 $CollisionTest = Join-Path $RepoRoot 'third-party\surge\collision-naming_test.go'
 $CollisionTestName = 'TestCollisionNamingBrowserSuffixPreservesExistingFile'
@@ -212,9 +213,11 @@ for ($i = 0; $i -lt $UpstreamBytes.Length; $i++) {
   }
 }
 
-Write-Host 'Verifying patch has no diff --git headers (silently skipped under staging)...'
-if (Select-String -Path $Patch -Pattern '^diff --git' -Quiet) {
-  throw "Patch contains 'diff --git' headers, which git apply silently skips when run from the gitignored staging subdir. Use traditional headers only."
+Write-Host 'Verifying patches have no diff --git headers (silently skipped under staging)...'
+foreach ($PatchFile in @($Patch, $CollisionPatch)) {
+  if (Select-String -Path $PatchFile -Pattern '^diff --git' -Quiet) {
+    throw "Patch $PatchFile contains 'diff --git' headers, which git apply silently skips when run from the gitignored staging subdir. Use traditional headers only."
+  }
 }
 
 Write-Host 'Applying loopback patch strictly (fail closed on mismatch)...'
@@ -224,6 +227,17 @@ try {
   if ($LASTEXITCODE -ne 0) { throw "git apply --check failed with exit code $LASTEXITCODE" }
   & git -c core.autocrlf=false apply --verbose $Patch
   if ($LASTEXITCODE -ne 0) { throw "git apply failed with exit code $LASTEXITCODE" }
+} finally {
+  Pop-Location
+}
+
+Write-Host 'Applying collision naming patch strictly after loopback (fail closed on mismatch)...'
+Push-Location $SrcDir
+try {
+  & git -c core.autocrlf=false apply --check --verbose $CollisionPatch
+  if ($LASTEXITCODE -ne 0) { throw "collision naming git apply --check failed with exit code $LASTEXITCODE" }
+  & git -c core.autocrlf=false apply --verbose $CollisionPatch
+  if ($LASTEXITCODE -ne 0) { throw "collision naming git apply failed with exit code $LASTEXITCODE" }
 } finally {
   Pop-Location
 }
