@@ -25,8 +25,10 @@ import (
 )
 
 const (
-	surguiCollisionAskServerFilename  = "surgui-collision-actual.bin"
-	surguiCollisionLateServerFilename = "surgui-collision-late.bin"
+	surguiCollisionAskServerFilename      = "surgui-collision-actual.bin"
+	surguiCollisionLateServerFilename     = "surgui-collision-late.bin"
+	surguiCollisionCategoryServerFilename = "surgui-collision-category.bin"
+	surguiCollisionHistoryServerFilename  = "surgui-collision-history.bin"
 )
 
 func restoreCollisionTestSystemRoot(t *testing.T) {
@@ -47,7 +49,7 @@ type surguiCollisionAPISetup struct {
 	service *service.LocalDownloadService
 }
 
-func setupSurguiCollisionAPI(t *testing.T, defaultDownloadDir string) *surguiCollisionAPISetup {
+func setupSurguiCollisionAPI(t *testing.T, defaultDownloadDir string, configure ...func(*config.Settings)) *surguiCollisionAPISetup {
 	t.Helper()
 	setupIsolatedCmdState(t)
 	restoreCollisionTestSystemRoot(t)
@@ -79,6 +81,9 @@ func setupSurguiCollisionAPI(t *testing.T, defaultDownloadDir string) *surguiCol
 	settings.General.DefaultDownloadDir.Value = defaultDownloadDir
 	settings.General.WarnOnDuplicate.Value = false
 	settings.Extension.ExtensionPrompt.Value = false
+	for _, apply := range configure {
+		apply(settings)
+	}
 	globalSettings = settings
 
 	eventBus := orchestrator.NewEventBus()
@@ -154,6 +159,30 @@ func postSurguiCollisionAskDownload(t *testing.T, mux *http.ServeMux, rawURL, de
 	recorder := httptest.NewRecorder()
 	mux.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/download", bytes.NewReader(body)))
 	return recorder.Code, recorder.Body.Bytes()
+}
+
+func postSurguiCollisionAskToDaemon(t *testing.T, daemonURL, rawURL, destination string, skipDuplicateWarning bool) (int, []byte) {
+	t.Helper()
+	body, err := json.Marshal(map[string]interface{}{
+		"url":                    rawURL,
+		"path":                   destination,
+		"collision_policy":       "ask",
+		"skip_duplicate_warning": skipDuplicateWarning,
+		"skip_approval":          false,
+	})
+	if err != nil {
+		t.Fatalf("marshal daemon collision request: %v", err)
+	}
+	response, err := http.Post(daemonURL+"/download", "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("POST daemon collision request: %v", err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	raw, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatalf("read daemon collision response: %v", err)
+	}
+	return response.StatusCode, raw
 }
 
 func TestSurguiCollisionAskRealDestination(t *testing.T) {
@@ -388,5 +417,177 @@ func TestSurguiCollisionAskDoesNotOverwriteLateDestination(t *testing.T) {
 	}
 	if !bytes.Equal(workingBytes, payload) {
 		t.Fatalf("retained working file = %q, want origin payload %q", workingBytes, payload)
+	}
+}
+
+func TestSurguiCollisionAskResolvesCategoryDestination(t *testing.T) {
+	defaultDir := t.TempDir()
+	categoryDir := filepath.Join(t.TempDir(), "bin-artifacts")
+	if err := os.MkdirAll(categoryDir, 0o755); err != nil {
+		t.Fatalf("create category folder: %v", err)
+	}
+	setup := setupSurguiCollisionAPI(t, defaultDir, func(settings *config.Settings) {
+		settings.Categories.CategoryEnabled.Value = true
+		settings.Categories.Categories = []config.Category{{
+			Name:    "Binary",
+			Pattern: `(?i)\.bin$`,
+			Path:    categoryDir,
+		}}
+	})
+
+	payload := []byte("category-routed collision payload")
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Disposition", `attachment; filename="`+surguiCollisionCategoryServerFilename+`"`)
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload)
+	}))
+	t.Cleanup(origin.Close)
+
+	originalBytes := []byte("existing category destination bytes must remain unchanged")
+	categoryPath := filepath.Join(categoryDir, surguiCollisionCategoryServerFilename)
+	if err := os.WriteFile(categoryPath, originalBytes, 0o600); err != nil {
+		t.Fatalf("seed category collision file: %v", err)
+	}
+	defaultPath := filepath.Join(defaultDir, surguiCollisionCategoryServerFilename)
+	if _, err := os.Stat(defaultPath); !os.IsNotExist(err) {
+		t.Fatalf("fixture: default destination should be absent before submission: %v", err)
+	}
+
+	daemon := httptest.NewServer(setup.mux)
+	t.Cleanup(daemon.Close)
+
+	collisionURL := origin.URL + "/category-collision"
+	code, raw := postSurguiCollisionAskToDaemon(t, daemon.URL, collisionURL, "", true)
+	if code != http.StatusConflict {
+		t.Fatalf("POST /download with category collision_policy=\"ask\" returned %d, want 409: %s", code, raw)
+	}
+	var collision struct {
+		Status     string `json:"status"`
+		DecisionID string `json:"decision_id"`
+		Filename   string `json:"filename"`
+	}
+	if err := json.Unmarshal(raw, &collision); err != nil {
+		t.Fatalf("decode category collision response %q: %v", raw, err)
+	}
+	if collision.Status != "collision" {
+		t.Fatalf("category collision response status = %q, want %q: %s", collision.Status, "collision", raw)
+	}
+	if strings.TrimSpace(collision.DecisionID) == "" {
+		t.Fatalf("category collision response decision_id is empty: %s", raw)
+	}
+	if collision.Filename != surguiCollisionCategoryServerFilename {
+		t.Fatalf("category collision response filename = %q, want server-provided %q: %s", collision.Filename, surguiCollisionCategoryServerFilename, raw)
+	}
+
+	decision, ok := collisionDecisions.take(collision.DecisionID)
+	if !ok {
+		t.Fatalf("pending collision decision %q was not available for inspection", collision.DecisionID)
+	}
+	if got, want := filepath.Clean(decision.destinationPath), filepath.Clean(categoryDir); got != want {
+		t.Fatalf("pending collision destination = %q, want resolved category folder %q (default folder was %q)", got, want, filepath.Clean(defaultDir))
+	}
+	if decision.filename != surguiCollisionCategoryServerFilename {
+		t.Fatalf("pending collision filename = %q, want server-provided %q", decision.filename, surguiCollisionCategoryServerFilename)
+	}
+
+	afterBytes, err := os.ReadFile(categoryPath)
+	if err != nil {
+		t.Fatalf("read category collision file after submission: %v", err)
+	}
+	if !bytes.Equal(afterBytes, originalBytes) {
+		t.Fatalf("category collision file changed: got %q, want %q", afterBytes, originalBytes)
+	}
+	if _, err := os.Stat(defaultPath); !os.IsNotExist(err) {
+		t.Fatalf("default destination was touched by category collision request: %v", err)
+	}
+}
+
+func TestSurguiCollisionAskCompletedHistoryStillQueues(t *testing.T) {
+	defaultDir := t.TempDir()
+	setup := setupSurguiCollisionAPI(t, defaultDir, func(settings *config.Settings) {
+		settings.General.WarnOnDuplicate.Value = true
+	})
+
+	previousProgram := serverProgram
+	serverProgram = nil
+	t.Cleanup(func() { serverProgram = previousProgram })
+
+	payload := []byte("historical duplicate payload")
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Disposition", `attachment; filename="`+surguiCollisionHistoryServerFilename+`"`)
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload)
+	}))
+	t.Cleanup(origin.Close)
+
+	completedURL := origin.URL + "/historical-completed"
+	historyDir := t.TempDir()
+	const historyID = "surgui-history-completed"
+	if err := store.AddToMasterList(types.DownloadRecord{
+		ID:          historyID,
+		URL:         completedURL,
+		URLHash:     store.URLHash(completedURL),
+		Filename:    "surgui-history-completed.bin",
+		OutputPath:  historyDir,
+		DestPath:    filepath.Join(historyDir, "surgui-history-completed.bin"),
+		Status:      "completed",
+		Downloaded:  int64(len(payload)),
+		TotalSize:   int64(len(payload)),
+		CompletedAt: time.Now().Unix(),
+	}); err != nil {
+		t.Fatalf("seed completed history record: %v", err)
+	}
+	exists, err := store.CheckDownloadExists(completedURL)
+	if err != nil {
+		t.Fatalf("verify seeded completed history: %v", err)
+	}
+	if !exists {
+		t.Fatalf("fixture: completed history for %q was not persisted", completedURL)
+	}
+
+	daemon := httptest.NewServer(setup.mux)
+	t.Cleanup(daemon.Close)
+
+	code, raw := postSurguiCollisionAskToDaemon(t, daemon.URL, completedURL, "", false)
+	if code != http.StatusOK {
+		t.Fatalf("POST /download with completed URL history and collision_policy=\"ask\" returned %d, want 200: %s", code, raw)
+	}
+	var queued struct {
+		Status   string `json:"status"`
+		ID       string `json:"id"`
+		Filename string `json:"filename"`
+	}
+	if err := json.Unmarshal(raw, &queued); err != nil {
+		t.Fatalf("decode completed-history response %q: %v", raw, err)
+	}
+	if queued.Status != "queued" {
+		t.Fatalf("completed-history response status = %q, want %q: %s", queued.Status, "queued", raw)
+	}
+	if strings.TrimSpace(queued.ID) == "" {
+		t.Fatalf("completed-history response id is empty: %s", raw)
+	}
+	if queued.ID == historyID {
+		t.Fatalf("completed-history response reused the historical record id %q", historyID)
+	}
+	if queued.Filename != surguiCollisionHistoryServerFilename {
+		t.Fatalf("completed-history response filename = %q, want server-provided %q: %s", queued.Filename, surguiCollisionHistoryServerFilename, raw)
+	}
+
+	master, err := store.LoadMasterList()
+	if err != nil {
+		t.Fatalf("load master list after completed-history submission: %v", err)
+	}
+	queuedRecords := 0
+	for _, record := range master.Downloads {
+		if record.URL == completedURL && record.ID != historyID {
+			queuedRecords++
+		}
+	}
+	if queuedRecords != 1 {
+		t.Fatalf("completed-history ask queued %d new records, want exactly 1: %#v", queuedRecords, master.Downloads)
 	}
 }

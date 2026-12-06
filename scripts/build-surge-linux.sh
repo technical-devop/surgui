@@ -49,6 +49,8 @@ COLLISION_API_TEST="$REPO_ROOT/third-party/surge/collision-api_test.go"
 COLLISION_API_TEST_NAMES=(
   "TestSurguiCollisionAskRealDestination"
   "TestSurguiCollisionAskDoesNotOverwriteLateDestination"
+  "TestSurguiCollisionAskResolvesCategoryDestination"
+  "TestSurguiCollisionAskCompletedHistoryStillQueues"
 )
 COLLISION_TEST_NAME="TestCollisionNamingBrowserSuffixPreservesExistingFile"
 REPLACEMENT_TEST_NAME="TestCollisionNamingReplacePolicyPreservesOriginalAsBackup"

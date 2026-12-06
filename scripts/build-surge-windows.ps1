@@ -75,7 +75,9 @@ $CollisionTest = Join-Path $RepoRoot 'third-party\surge\collision-naming_test.go
 $CollisionAPITest = Join-Path $RepoRoot 'third-party\surge\collision-api_test.go'
 $CollisionAPITestNames = @(
   'TestSurguiCollisionAskRealDestination',
-  'TestSurguiCollisionAskDoesNotOverwriteLateDestination'
+  'TestSurguiCollisionAskDoesNotOverwriteLateDestination',
+  'TestSurguiCollisionAskResolvesCategoryDestination',
+  'TestSurguiCollisionAskCompletedHistoryStillQueues'
 )
 $CollisionTestName = 'TestCollisionNamingBrowserSuffixPreservesExistingFile'
 $ReplacementTestName = 'TestCollisionNamingReplacePolicyPreservesOriginalAsBackup'
