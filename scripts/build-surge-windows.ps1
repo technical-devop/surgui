@@ -69,10 +69,14 @@ $Stage = Join-Path $RepoRoot '.surge-stage'
 $Patch = Join-Path $RepoRoot 'third-party\surge\surge-bind-loopback.patch'
 $CollisionPatch = Join-Path $RepoRoot 'third-party\surge\surge-collision-naming.patch'
 $ReplacePatch = Join-Path $RepoRoot 'third-party\surge\surge-collision-replace.patch'
+$PromptPatch = Join-Path $RepoRoot 'third-party\surge\surge-collision-prompt.patch'
 $DiagnosticTest = Join-Path $RepoRoot 'third-party\surge\windows-startup-diagnostic_test.go'
 $CollisionTest = Join-Path $RepoRoot 'third-party\surge\collision-naming_test.go'
 $CollisionAPITest = Join-Path $RepoRoot 'third-party\surge\collision-api_test.go'
-$CollisionAPITestName = 'TestSurguiCollisionAskRealDestination'
+$CollisionAPITestNames = @(
+  'TestSurguiCollisionAskRealDestination',
+  'TestSurguiCollisionAskDoesNotOverwriteLateDestination'
+)
 $CollisionTestName = 'TestCollisionNamingBrowserSuffixPreservesExistingFile'
 $ReplacementTestName = 'TestCollisionNamingReplacePolicyPreservesOriginalAsBackup'
 $CollisionTestNames = @(
@@ -232,7 +236,7 @@ for ($i = 0; $i -lt $UpstreamBytes.Length; $i++) {
 }
 
 Write-Host 'Verifying patches have no diff --git headers (silently skipped under staging)...'
-foreach ($PatchFile in @($Patch, $CollisionPatch, $ReplacePatch)) {
+foreach ($PatchFile in @($Patch, $CollisionPatch, $ReplacePatch, $PromptPatch)) {
   if (Select-String -Path $PatchFile -Pattern '^diff --git' -Quiet) {
     throw "Patch $PatchFile contains 'diff --git' headers, which git apply silently skips when run from the gitignored staging subdir. Use traditional headers only."
   }
@@ -267,6 +271,17 @@ try {
   if ($LASTEXITCODE -ne 0) { throw "collision replace git apply --check failed with exit code $LASTEXITCODE" }
   & git -c core.autocrlf=false apply --verbose $ReplacePatch
   if ($LASTEXITCODE -ne 0) { throw "collision replace git apply failed with exit code $LASTEXITCODE" }
+} finally {
+  Pop-Location
+}
+
+Write-Host 'Applying opt-in collision prompt patch strictly after replace (fail closed on mismatch)...'
+Push-Location $SrcDir
+try {
+  & git -c core.autocrlf=false apply --check --verbose $PromptPatch
+  if ($LASTEXITCODE -ne 0) { throw "collision prompt git apply --check failed with exit code $LASTEXITCODE" }
+  & git -c core.autocrlf=false apply --verbose $PromptPatch
+  if ($LASTEXITCODE -ne 0) { throw "collision prompt git apply failed with exit code $LASTEXITCODE" }
 } finally {
   Pop-Location
 }
@@ -516,34 +531,53 @@ $CollisionAPIDestHash = (Get-FileHash -LiteralPath $CollisionAPITestDest -Algori
 if ($CollisionAPISourceHash -ne $CollisionAPIDestHash) {
   throw "Staged collision API test differs from source: $CollisionAPITestDest. Refusing to build."
 }
-if (-not (Select-String -LiteralPath $CollisionAPITestDest -Pattern ('func ' + $CollisionAPITestName + '\(t \*testing\.T\)') -Quiet)) {
-  throw "Staged collision API test lacks expected test: $CollisionAPITestName. Refusing to build."
+$CollisionAPIRunPattern = ''
+foreach ($name in $CollisionAPITestNames) {
+  if (-not (Select-String -LiteralPath $CollisionAPITestDest -Pattern ('func ' + $name + '\(t \*testing\.T\)') -Quiet)) {
+    throw "Staged collision API test lacks expected test: $name. Refusing to build."
+  }
+  if ($CollisionAPIRunPattern -eq '') {
+    $CollisionAPIRunPattern = $name
+  } else {
+    $CollisionAPIRunPattern = $CollisionAPIRunPattern + '|' + $name
+  }
 }
 
-Write-Host 'Running collision API regression test (fail closed)...'
-Push-Location $SrcDir
+Write-Host 'Running collision API regression tests (fail closed)...'
+$CollisionAPITestHadPriorRoot = Test-Path env:SURGUI_COLLISION_TEST_SYSTEM_ROOT
+$CollisionAPITestPriorRoot = $env:SURGUI_COLLISION_TEST_SYSTEM_ROOT
 try {
-  $env:CGO_ENABLED = '0'
-  $env:GOTOOLCHAIN = 'local'
-  $env:GOMAXPROCS = '2'
-  $env:GOMEMLIMIT = '2GiB'
-  $env:GOFLAGS = '-trimpath'
-  $env:TMPDIR = $SandboxTmp
-  $env:TMP = $SandboxTmp
-  $env:TEMP = $SandboxTmp
-  $env:GOTMPDIR = $GoTmp
-  $env:GOCACHE = $GoCache
-  $env:GOMODCACHE = $GoModCache
-  $env:GOPATH = $GoPathDir
-  & go test -p 1 ./cmd -run "^$CollisionAPITestName$" -count=1 -v | Tee-Object -FilePath $CollisionAPITestLog
-  $CollisionAPITestExit = $LASTEXITCODE
-  $CollisionAPITestOutput = Get-Content -LiteralPath $CollisionAPITestLog
-  if (-not ($CollisionAPITestOutput | Select-String -SimpleMatch ('=== RUN   ' + $CollisionAPITestName) -Quiet)) {
-    throw "collision API go test did not run expected test: $CollisionAPITestName (zero-match guard). Refusing to build."
+  $CollisionAPITestSystemRootValue = $env:SystemRoot
+  if ([string]::IsNullOrEmpty($CollisionAPITestSystemRootValue)) { throw 'collision API test requires parent SystemRoot. Refusing to build.' }
+  $env:SURGUI_COLLISION_TEST_SYSTEM_ROOT = $CollisionAPITestSystemRootValue
+  Push-Location $SrcDir
+  try {
+    $env:CGO_ENABLED = '0'
+    $env:GOTOOLCHAIN = 'local'
+    $env:GOMAXPROCS = '2'
+    $env:GOMEMLIMIT = '2GiB'
+    $env:GOFLAGS = '-trimpath'
+    $env:TMPDIR = $SandboxTmp
+    $env:TMP = $SandboxTmp
+    $env:TEMP = $SandboxTmp
+    $env:GOTMPDIR = $GoTmp
+    $env:GOCACHE = $GoCache
+    $env:GOMODCACHE = $GoModCache
+    $env:GOPATH = $GoPathDir
+    & go test -p 1 ./cmd -run "^($CollisionAPIRunPattern)$" -count=1 -v | Tee-Object -FilePath $CollisionAPITestLog
+    $CollisionAPITestExit = $LASTEXITCODE
+    $CollisionAPITestOutput = Get-Content -LiteralPath $CollisionAPITestLog
+    foreach ($name in $CollisionAPITestNames) {
+      if (-not ($CollisionAPITestOutput | Select-String -SimpleMatch ('=== RUN   ' + $name) -Quiet)) {
+        throw "collision API go test did not run expected test: $name (zero-match guard). Refusing to build."
+      }
+    }
+    if ($CollisionAPITestExit -ne 0) { throw "collision API go test failed with exit code $CollisionAPITestExit" }
+  } finally {
+    Pop-Location
   }
-  if ($CollisionAPITestExit -ne 0) { throw "collision API go test failed with exit code $CollisionAPITestExit" }
 } finally {
-  Pop-Location
+  if ($CollisionAPITestHadPriorRoot) { $env:SURGUI_COLLISION_TEST_SYSTEM_ROOT = $CollisionAPITestPriorRoot } else { Remove-Item env:SURGUI_COLLISION_TEST_SYSTEM_ROOT -ErrorAction SilentlyContinue }
 }
 
 # ---------------------------------------------------------------------------

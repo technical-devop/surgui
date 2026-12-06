@@ -1,0 +1,382 @@
+--- a/cmd/root_downloads.go
++++ b/cmd/root_downloads.go
+@@ -30,6 +30,7 @@
+ 	Mirrors              []string             `json:"mirrors,omitempty"`
+ 	SkipApproval         bool                 `json:"skip_approval,omitempty"`          // Extension validated request, skip TUI prompt
+ 	SkipDuplicateWarning bool                 `json:"skip_duplicate_warning,omitempty"` // Client opted out of duplicate warnings
++	CollisionPolicy      string               `json:"collision_policy,omitempty"`       // Opt-in destination collision response, only "ask" is recognized
+ 	Headers              map[string]string    `json:"headers,omitempty"`                // Custom HTTP headers from browser (cookies, auth, etc.)
+ 	IsExplicitCategory   bool                 `json:"is_explicit_category,omitempty"`
+ 	Workers              int                  `json:"workers,omitempty"`        // Per-task worker count override (bypasses √size heuristic when >0)
+@@ -37,9 +38,10 @@
+ }
+ 
+ type BatchDownloadRequest struct {
+-	Downloads    boundedDownloads `json:"downloads"`
+-	Path         string           `json:"path,omitempty"`
+-	SkipApproval bool             `json:"skip_approval,omitempty"`
++	Downloads       boundedDownloads `json:"downloads"`
++	Path            string           `json:"path,omitempty"`
++	SkipApproval    bool             `json:"skip_approval,omitempty"`
++	CollisionPolicy string           `json:"collision_policy,omitempty"`
+ }
+ 
+ const maxBatchDownloads = 1000
+@@ -109,12 +111,35 @@
+ 		return
+ 	}
+ 
++	if collisionPolicyNeedsManualApproval(resolved) {
++		http.Error(w, "collision_policy is not supported with interactive approval", http.StatusNotImplemented)
++		return
++	}
++
+ 	if maybeRequireDownloadApproval(w, service, resolved) {
+ 		return
+ 	}
+ 
+ 	newID, filename, err := enqueueDownloadRequest(r, service, resolved)
+ 	if err != nil {
++		var collision *orchestrator.DestinationCollisionError
++		if errors.As(err, &collision) {
++			decisionID, decisionErr := createPendingCollisionDecision(resolved, collision.Filename)
++			if decisionErr != nil {
++				http.Error(w, "Unable to create collision decision", http.StatusInternalServerError)
++				return
++			}
++			writeJSONResponse(w, http.StatusConflict, map[string]interface{}{
++				"status":      "collision",
++				"decision_id": decisionID,
++				"filename":    collision.Filename,
++			})
++			return
++		}
++		if errors.Is(err, errCollisionPolicyUnsupported) {
++			http.Error(w, "collision_policy is not supported for this request", http.StatusNotImplemented)
++			return
++		}
+ 		recordPreflightDownloadError(resolved.urlForAdd, resolved.outPath, err)
+ 		publishSystemLog(fmt.Sprintf("Error adding download from %s: %v", utils.URLHostForLog(resolved.urlForAdd), err))
+ 		status := http.StatusInternalServerError
+@@ -186,6 +211,10 @@
+ }
+ 
+ func validateDownloadRequest(req DownloadRequest) (DownloadRequest, error) {
++	collisionPolicy := strings.TrimSpace(req.CollisionPolicy)
++	if collisionPolicy != "" && collisionPolicy != collisionPolicyAsk {
++		return DownloadRequest{}, fmt.Errorf("collision_policy must be ask")
++	}
+ 	if err := req.Artifact.Validate(); err != nil {
+ 		return DownloadRequest{}, err
+ 	}
+@@ -224,6 +253,7 @@
+ 		Mirrors:              req.Mirrors,
+ 		SkipApproval:         req.SkipApproval,
+ 		SkipDuplicateWarning: req.SkipDuplicateWarning,
++		CollisionPolicy:      collisionPolicy,
+ 		Headers:              req.Headers,
+ 		IsExplicitCategory:   req.IsExplicitCategory,
+ 		Workers:              req.Workers,
+@@ -260,6 +290,10 @@
+ 		http.Error(w, fmt.Sprintf("batch exceeds %d downloads", maxBatchDownloads), http.StatusRequestEntityTooLarge)
+ 		return
+ 	}
++	if strings.TrimSpace(req.CollisionPolicy) != "" {
++		http.Error(w, "collision_policy is not supported for batch downloads", http.StatusBadRequest)
++		return
++	}
+ 
+ 	settings := getSettings()
+ 	sharedPath := utils.EnsureAbsPath(resolveOutputDir(req.Path, false, defaultOutputDir, settings))
+@@ -275,6 +309,10 @@
+ 			http.Error(w, err.Error(), http.StatusBadRequest)
+ 			return
+ 		}
++		if validated.CollisionPolicy != "" {
++			http.Error(w, "collision_policy is not supported for batch downloads", http.StatusBadRequest)
++			return
++		}
+ 		if !req.SkipApproval && validated.Artifact != (types.ArtifactPolicy{}) {
+ 			http.Error(w, "Interactive approval does not support artifact policies", http.StatusConflict)
+ 			return
+@@ -504,13 +542,26 @@
+ 		(config.Resolve[bool](resolved.settings.General.WarnOnDuplicate) && resolved.isDuplicate && !resolved.request.SkipDuplicateWarning)
+ }
+ 
++func collisionPolicyNeedsManualApproval(resolved *resolvedDownloadRequest) bool {
++	return resolved.request.CollisionPolicy != "" &&
++		!resolved.request.SkipApproval &&
++		serverProgram != nil &&
++		shouldRequireDownloadApproval(resolved)
++}
++
+ func enqueueDownloadRequest(r *http.Request, service service.DownloadService, resolved *resolvedDownloadRequest) (string, string, error) {
++	req := resolved.request
+ 	lifecycle, err := lifecycleForLocalService(service)
+ 	if err != nil {
++		if req.CollisionPolicy != "" {
++			return "", "", errCollisionPolicyUnsupported
++		}
+ 		return "", "", fmt.Errorf("failed to initialize lifecycle manager: %w", err)
+ 	}
++	if req.CollisionPolicy != "" && lifecycle == nil {
++		return "", "", errCollisionPolicyUnsupported
++	}
+ 
+-	req := resolved.request
+ 	reqID := r.URL.Query().Get("id")
+ 
+ 	if lifecycle != nil {
+@@ -522,6 +573,7 @@
+ 			Headers:            req.Headers,
+ 			IsExplicitCategory: req.IsExplicitCategory,
+ 			SkipApproval:       req.SkipApproval,
++			CollisionPolicy:    req.CollisionPolicy,
+ 			Workers:            req.Workers,
+ 			MinChunkSize:       req.MinChunkSize,
+ 		}
+--- /dev/null
++++ b/cmd/collision_prompt.go
+@@ -0,0 +1,144 @@
++package cmd
++
++import (
++	"crypto/rand"
++	"encoding/base64"
++	"fmt"
++	"sync"
++	"time"
++
++	"github.com/SurgeDM/Surge/internal/types"
++)
++
++const (
++	collisionPolicyAsk           = "ask"
++	collisionDecisionIDBytes     = 32
++	collisionDecisionTTL         = 5 * time.Minute
++	maxPendingCollisionDecisions = 128
++)
++
++var errCollisionPolicyUnsupported = fmt.Errorf("collision_policy is not supported for this request")
++
++type pendingCollisionDecision struct {
++	createdAt          time.Time
++	url                string
++	destinationPath    string
++	filename           string
++	mirrors            []string
++	headers            map[string]string
++	artifact           types.ArtifactPolicy
++	isExplicitCategory bool
++	workers            int
++	minChunkSize       int64
++}
++
++type collisionDecisionStore struct {
++	mu        sync.Mutex
++	decisions map[string]*pendingCollisionDecision
++}
++
++var collisionDecisions = &collisionDecisionStore{decisions: make(map[string]*pendingCollisionDecision)}
++
++func createPendingCollisionDecision(resolved *resolvedDownloadRequest, filename string) (string, error) {
++	headers := make(map[string]string, len(resolved.request.Headers))
++	for name, value := range resolved.request.Headers {
++		headers[name] = value
++	}
++	decision := &pendingCollisionDecision{
++		url:                resolved.urlForAdd,
++		destinationPath:    resolved.outPath,
++		filename:           filename,
++		mirrors:            append([]string(nil), resolved.mirrorsForAdd...),
++		headers:            headers,
++		artifact:           resolved.request.Artifact,
++		isExplicitCategory: resolved.request.IsExplicitCategory,
++		workers:            resolved.request.Workers,
++		minChunkSize:       resolved.request.MinChunkSize,
++	}
++	return collisionDecisions.put(decision)
++}
++
++func (store *collisionDecisionStore) put(decision *pendingCollisionDecision) (string, error) {
++	store.mu.Lock()
++	defer store.mu.Unlock()
++
++	now := time.Now()
++	store.purgeExpiredLocked(now)
++	for len(store.decisions) >= maxPendingCollisionDecisions {
++		if !store.evictOldestLocked() {
++			break
++		}
++	}
++	if len(store.decisions) >= maxPendingCollisionDecisions {
++		return "", fmt.Errorf("collision decision capacity reached")
++	}
++
++	for attempt := 0; attempt < 4; attempt++ {
++		token, err := newCollisionDecisionID()
++		if err != nil {
++			return "", err
++		}
++		if _, exists := store.decisions[token]; exists {
++			continue
++		}
++		decision.createdAt = now
++		store.decisions[token] = decision
++		return token, nil
++	}
++	return "", fmt.Errorf("could not allocate a unique collision decision id")
++}
++
++// take removes and returns a pending decision for a future decision endpoint.
++// No endpoint is registered yet, so nothing can consume one today.
++func (store *collisionDecisionStore) take(id string) (*pendingCollisionDecision, bool) {
++	if id == "" {
++		return nil, false
++	}
++	store.mu.Lock()
++	defer store.mu.Unlock()
++
++	now := time.Now()
++	store.purgeExpiredLocked(now)
++	decision, ok := store.decisions[id]
++	if !ok {
++		return nil, false
++	}
++	delete(store.decisions, id)
++	return decision, true
++}
++
++func (store *collisionDecisionStore) purgeExpiredLocked(now time.Time) {
++	for id, decision := range store.decisions {
++		if decision == nil || now.Sub(decision.createdAt) >= collisionDecisionTTL {
++			delete(store.decisions, id)
++		}
++	}
++}
++
++func (store *collisionDecisionStore) evictOldestLocked() bool {
++	var oldestID string
++	var oldest time.Time
++	for id, decision := range store.decisions {
++		if decision == nil {
++			delete(store.decisions, id)
++			continue
++		}
++		if oldestID == "" || decision.createdAt.Before(oldest) {
++			oldestID = id
++			oldest = decision.createdAt
++		}
++	}
++	if oldestID == "" {
++		return false
++	}
++	delete(store.decisions, oldestID)
++	return true
++}
++
++func newCollisionDecisionID() (string, error) {
++	random := make([]byte, collisionDecisionIDBytes)
++	if _, err := rand.Read(random); err != nil {
++		return "", fmt.Errorf("generate collision decision id: %w", err)
++	}
++	return base64.RawURLEncoding.EncodeToString(random), nil
++}
+--- a/internal/orchestrator/manager.go
++++ b/internal/orchestrator/manager.go
+@@ -220,10 +220,23 @@
+ 	Headers            map[string]string
+ 	IsExplicitCategory bool
+ 	SkipApproval       bool
++	CollisionPolicy    string
+ 	Workers            int
+ 	MinChunkSize       int64
+ }
+ 
++// DestinationCollisionError reports an existing destination for an opt-in
++// collision request. It carries only the validated basename that was actually
++// resolved from the request and server metadata, never the URL, headers, or a
++// full filesystem path.
++type DestinationCollisionError struct {
++	Filename string
++}
++
++func (e *DestinationCollisionError) Error() string {
++	return "destination already exists"
++}
++
+ // Enqueue probes and reserves a stable destination before dispatching to the queue layer.
+ func (mgr *LifecycleManager) Enqueue(ctx context.Context, req *DownloadRequest) (string, string, error) {
+ 	if mgr.pool == nil {
+@@ -251,6 +264,9 @@
+ 		return "", "", err
+ 	}
+ 	req.Artifact = req.Artifact.Normalized()
++	if req.CollisionPolicy != "" && req.CollisionPolicy != "ask" {
++		return "", "", fmt.Errorf("unsupported collision policy")
++	}
+ 	if req.URL == "" {
+ 		return "", "", types.ErrURLRequired
+ 	}
+@@ -302,6 +318,7 @@
+ 	writeString(req.URL)
+ 	writeString(req.Filename)
+ 	writeString(req.Path)
++	writeString(req.CollisionPolicy)
+ 	writeString(req.Artifact.OnExists)
+ 	writeString(req.Artifact.ExpectedSHA256)
+ 	fmt.Fprintf(&key, "%d:", len(req.Mirrors))
+@@ -372,6 +389,11 @@
+ 	}
+ 
+ 	isNameActive := mgr.buildIsNameActive()
++	collisionPolicy := strings.TrimSpace(req.CollisionPolicy)
++	resolveOnExists := req.Artifact.OnExists
++	if collisionPolicy == "ask" {
++		resolveOnExists = "fail"
++	}
+ 
+ 	for attempt := 0; attempt < maxWorkingFileReservationAttempts; attempt++ {
+ 		if ctx.Err() != nil {
+@@ -386,9 +408,12 @@
+ 			settings,
+ 			probeResult,
+ 			isNameActive,
+-			req.Artifact.OnExists,
++			resolveOnExists,
+ 		)
+ 		if err != nil {
++			if collisionPolicy == "ask" && errors.Is(err, types.ErrDestinationExists) && finalFilename != "" {
++				return "", "", &DestinationCollisionError{Filename: finalFilename}
++			}
+ 			return "", "", fmt.Errorf("failed to resolve destination: %w", err)
+ 		}
+ 
+@@ -411,6 +436,9 @@
+ 		// pick a different name instead of truncating this in-flight download.
+ 		if err := reserveWorkingFile(finalPath, finalFilename); err != nil {
+ 			if errors.Is(err, os.ErrExist) {
++				if collisionPolicy == "ask" {
++					return "", "", &DestinationCollisionError{Filename: finalFilename}
++				}
+ 				if req.Artifact.OnExists == "fail" {
+ 					return "", "", types.ErrDestinationExists
+ 				}
+--- a/internal/orchestrator/file_utils.go
++++ b/internal/orchestrator/file_utils.go
+@@ -202,13 +202,13 @@
+ 		}
+ 		for _, path := range []string{filepath.Join(destPath, filename), filepath.Join(destPath, filename) + types.IncompleteSuffix} {
+ 			if _, err := os.Lstat(path); err == nil {
+-				return "", "", types.ErrDestinationExists
++				return destPath, filename, types.ErrDestinationExists
+ 			} else if !os.IsNotExist(err) {
+ 				return "", "", err
+ 			}
+ 		}
+ 		if isNameActive != nil && isNameActive(destPath, filename) {
+-			return "", "", types.ErrDestinationExists
++			return destPath, filename, types.ErrDestinationExists
+ 		}
+ 		return destPath, filename, nil
+ 	}

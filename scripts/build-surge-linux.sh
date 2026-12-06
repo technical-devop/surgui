@@ -41,11 +41,15 @@ STAGE="$REPO_ROOT/.surge-stage"
 PATCH="$REPO_ROOT/third-party/surge/surge-bind-loopback.patch"
 PATCH_COLLISION="$REPO_ROOT/third-party/surge/surge-collision-naming.patch"
 PATCH_REPLACE="$REPO_ROOT/third-party/surge/surge-collision-replace.patch"
+PATCH_PROMPT="$REPO_ROOT/third-party/surge/surge-collision-prompt.patch"
 OUT="$REPO_ROOT/src-tauri/resources/surge-x86_64-unknown-linux-gnu"
 UPSTREAM_LICENSE_NAME="LICENSE"
 COLLISION_TEST="$REPO_ROOT/third-party/surge/collision-naming_test.go"
 COLLISION_API_TEST="$REPO_ROOT/third-party/surge/collision-api_test.go"
-COLLISION_API_TEST_NAME="TestSurguiCollisionAskRealDestination"
+COLLISION_API_TEST_NAMES=(
+  "TestSurguiCollisionAskRealDestination"
+  "TestSurguiCollisionAskDoesNotOverwriteLateDestination"
+)
 COLLISION_TEST_NAME="TestCollisionNamingBrowserSuffixPreservesExistingFile"
 REPLACEMENT_TEST_NAME="TestCollisionNamingReplacePolicyPreservesOriginalAsBackup"
 COLLISION_TEST_NAMES=(
@@ -140,7 +144,7 @@ if ! cmp -s "$SRC_DIR/$UPSTREAM_LICENSE_NAME" "$REPO_ROOT/src-tauri/resources/Su
 fi
 
 echo "Verifying patches have no diff --git headers (silently skipped under staging)..."
-for patch_file in "$PATCH" "$PATCH_COLLISION" "$PATCH_REPLACE"; do
+for patch_file in "$PATCH" "$PATCH_COLLISION" "$PATCH_REPLACE" "$PATCH_PROMPT"; do
   if grep -q '^diff --git' "$patch_file"; then
     echo "ERROR: $patch_file contains 'diff --git' headers, which git apply silently skips" >&2
     echo "when run from the gitignored staging subdir. Use traditional headers only." >&2
@@ -177,6 +181,19 @@ echo "Applying collision replace isolation patch (production replace disabled) s
   fi
   if ! git apply --verbose "$PATCH_REPLACE"; then
     echo "ERROR: collision replace patch apply failed" >&2
+    exit 1
+  fi
+)
+
+echo "Applying opt-in collision prompt patch strictly after replace (fail closed on mismatch)..."
+(
+  cd "$SRC_DIR"
+  if ! git apply --check --verbose "$PATCH_PROMPT"; then
+    echo "ERROR: collision prompt patch check failed" >&2
+    exit 1
+  fi
+  if ! git apply --verbose "$PATCH_PROMPT"; then
+    echo "ERROR: collision prompt patch apply failed" >&2
     exit 1
   fi
 )
@@ -397,25 +414,35 @@ if ! cmp -s "$COLLISION_API_TEST" "$COLLISION_API_TEST_DEST"; then
   echo "ERROR: staged collision API test differs from source: $COLLISION_API_TEST_DEST" >&2
   exit 1
 fi
-if ! grep -Fq "func ${COLLISION_API_TEST_NAME}(t *testing.T)" "$COLLISION_API_TEST_DEST"; then
-  echo "ERROR: staged collision API test lacks expected test: $COLLISION_API_TEST_NAME" >&2
-  exit 1
-fi
+COLLISION_API_RUN_PATTERN=""
+for name in "${COLLISION_API_TEST_NAMES[@]}"; do
+  if ! grep -Fq "func ${name}(t *testing.T)" "$COLLISION_API_TEST_DEST"; then
+    echo "ERROR: staged collision API test lacks expected test: $name" >&2
+    exit 1
+  fi
+  if [ -z "$COLLISION_API_RUN_PATTERN" ]; then
+    COLLISION_API_RUN_PATTERN="$name"
+  else
+    COLLISION_API_RUN_PATTERN="${COLLISION_API_RUN_PATTERN}|${name}"
+  fi
+done
 
-echo "Running collision API regression test (fail closed)..."
+echo "Running collision API regression tests (fail closed)..."
 COLLISION_API_TEST_STATUS=0
 (
   cd "$SRC_DIR"
   CGO_ENABLED=0 GOTOOLCHAIN=local GOMAXPROCS=2 GOMEMLIMIT=2GiB GOFLAGS=-trimpath \
     TMPDIR="$RUN_TMP" TMP="$RUN_TMP" TEMP="$RUN_TMP" GOTMPDIR="$RUN_GOTMP" \
     GOCACHE="$RUN_GOCACHE" GOMODCACHE="$RUN_GOMODCACHE" GOPATH="$RUN_GOPATH" \
-    go test -p 1 ./cmd -run "^${COLLISION_API_TEST_NAME}$" -count=1 -v
+    go test -p 1 ./cmd -run "^(${COLLISION_API_RUN_PATTERN})$" -count=1 -v
 ) >"$COLLISION_API_TEST_LOG" 2>&1 || COLLISION_API_TEST_STATUS=$?
 cat -- "$COLLISION_API_TEST_LOG"
-if ! grep -Fq "=== RUN   ${COLLISION_API_TEST_NAME}" "$COLLISION_API_TEST_LOG"; then
-  echo "ERROR: go test did not run expected collision API test: $COLLISION_API_TEST_NAME (zero-match guard)." >&2
-  exit 1
-fi
+for name in "${COLLISION_API_TEST_NAMES[@]}"; do
+  if ! grep -Fq "=== RUN   ${name}" "$COLLISION_API_TEST_LOG"; then
+    echo "ERROR: go test did not run expected collision API test: $name (zero-match guard)." >&2
+    exit 1
+  fi
+done
 if [ "$COLLISION_API_TEST_STATUS" -ne 0 ]; then
   echo "ERROR: collision API go test failed with exit code ${COLLISION_API_TEST_STATUS}." >&2
   exit 1
