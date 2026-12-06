@@ -40,12 +40,23 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 STAGE="$REPO_ROOT/.surge-stage"
 PATCH="$REPO_ROOT/third-party/surge/surge-bind-loopback.patch"
 PATCH_COLLISION="$REPO_ROOT/third-party/surge/surge-collision-naming.patch"
+PATCH_REPLACE="$REPO_ROOT/third-party/surge/surge-collision-replace.patch"
 OUT="$REPO_ROOT/src-tauri/resources/surge-x86_64-unknown-linux-gnu"
 UPSTREAM_LICENSE_NAME="LICENSE"
 COLLISION_TEST="$REPO_ROOT/third-party/surge/collision-naming_test.go"
 COLLISION_TEST_NAME="TestCollisionNamingBrowserSuffixPreservesExistingFile"
 REPLACEMENT_TEST_NAME="TestCollisionNamingReplacePolicyPreservesOriginalAsBackup"
-COLLISION_TEST_NAMES=("$COLLISION_TEST_NAME" "$REPLACEMENT_TEST_NAME")
+COLLISION_TEST_NAMES=(
+  "$COLLISION_TEST_NAME"
+  "$REPLACEMENT_TEST_NAME"
+  "TestCollisionReplaceSkipsPreexistingBackupNames"
+  "TestCollisionReplaceRejectsNonRegularFiles"
+  "TestCollisionReplaceRetainsBackupAndWorkingOnPublishFailure"
+  "TestCollisionReplaceDoesNotClobberRacingDestination"
+  "TestCollisionReplaceFailsClosedWhenNoReplaceUnsupported"
+  "TestCollisionReplaceFailsClosedWhenDestinationChangedBeforeBackupMove"
+  "TestCollisionReplacePolicyRejectedWithoutMutation"
+)
 
 echo "Surge pinned build: version=${VERSION}"
 echo "Surge pinned build: codeload=${CODELOAD_URL}"
@@ -125,7 +136,7 @@ if ! cmp -s "$SRC_DIR/$UPSTREAM_LICENSE_NAME" "$REPO_ROOT/src-tauri/resources/Su
 fi
 
 echo "Verifying patches have no diff --git headers (silently skipped under staging)..."
-for patch_file in "$PATCH" "$PATCH_COLLISION"; do
+for patch_file in "$PATCH" "$PATCH_COLLISION" "$PATCH_REPLACE"; do
   if grep -q '^diff --git' "$patch_file"; then
     echo "ERROR: $patch_file contains 'diff --git' headers, which git apply silently skips" >&2
     echo "when run from the gitignored staging subdir. Use traditional headers only." >&2
@@ -149,6 +160,19 @@ echo "Applying collision naming patch strictly after loopback (fail closed on mi
   fi
   if ! git apply --verbose "$PATCH_COLLISION"; then
     echo "ERROR: collision naming patch apply failed" >&2
+    exit 1
+  fi
+)
+
+echo "Applying collision replace isolation patch (production replace disabled) strictly after naming (fail closed on mismatch)..."
+(
+  cd "$SRC_DIR"
+  if ! git apply --check --verbose "$PATCH_REPLACE"; then
+    echo "ERROR: collision replace patch check failed" >&2
+    exit 1
+  fi
+  if ! git apply --verbose "$PATCH_REPLACE"; then
+    echo "ERROR: collision replace patch apply failed" >&2
     exit 1
   fi
 )

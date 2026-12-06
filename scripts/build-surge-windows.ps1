@@ -68,11 +68,22 @@ $RepoRoot = (Resolve-Path "$PSScriptRoot\..").Path
 $Stage = Join-Path $RepoRoot '.surge-stage'
 $Patch = Join-Path $RepoRoot 'third-party\surge\surge-bind-loopback.patch'
 $CollisionPatch = Join-Path $RepoRoot 'third-party\surge\surge-collision-naming.patch'
+$ReplacePatch = Join-Path $RepoRoot 'third-party\surge\surge-collision-replace.patch'
 $DiagnosticTest = Join-Path $RepoRoot 'third-party\surge\windows-startup-diagnostic_test.go'
 $CollisionTest = Join-Path $RepoRoot 'third-party\surge\collision-naming_test.go'
 $CollisionTestName = 'TestCollisionNamingBrowserSuffixPreservesExistingFile'
 $ReplacementTestName = 'TestCollisionNamingReplacePolicyPreservesOriginalAsBackup'
-$CollisionTestNames = @($CollisionTestName, $ReplacementTestName)
+$CollisionTestNames = @(
+  $CollisionTestName,
+  $ReplacementTestName,
+  'TestCollisionReplaceSkipsPreexistingBackupNames',
+  'TestCollisionReplaceRejectsNonRegularFiles',
+  'TestCollisionReplaceRetainsBackupAndWorkingOnPublishFailure',
+  'TestCollisionReplaceDoesNotClobberRacingDestination',
+  'TestCollisionReplaceFailsClosedWhenNoReplaceUnsupported',
+  'TestCollisionReplaceFailsClosedWhenDestinationChangedBeforeBackupMove',
+  'TestCollisionReplacePolicyRejectedWithoutMutation'
+)
 $Out = Join-Path $RepoRoot 'src-tauri\resources\surge-x86_64-pc-windows-msvc.exe'
 $CommittedLicense = Join-Path $RepoRoot 'src-tauri\resources\Surge-LICENSE'
 
@@ -217,7 +228,7 @@ for ($i = 0; $i -lt $UpstreamBytes.Length; $i++) {
 }
 
 Write-Host 'Verifying patches have no diff --git headers (silently skipped under staging)...'
-foreach ($PatchFile in @($Patch, $CollisionPatch)) {
+foreach ($PatchFile in @($Patch, $CollisionPatch, $ReplacePatch)) {
   if (Select-String -Path $PatchFile -Pattern '^diff --git' -Quiet) {
     throw "Patch $PatchFile contains 'diff --git' headers, which git apply silently skips when run from the gitignored staging subdir. Use traditional headers only."
   }
@@ -241,6 +252,17 @@ try {
   if ($LASTEXITCODE -ne 0) { throw "collision naming git apply --check failed with exit code $LASTEXITCODE" }
   & git -c core.autocrlf=false apply --verbose $CollisionPatch
   if ($LASTEXITCODE -ne 0) { throw "collision naming git apply failed with exit code $LASTEXITCODE" }
+} finally {
+  Pop-Location
+}
+
+Write-Host 'Applying collision replace isolation patch (production replace disabled) strictly after naming (fail closed on mismatch)...'
+Push-Location $SrcDir
+try {
+  & git -c core.autocrlf=false apply --check --verbose $ReplacePatch
+  if ($LASTEXITCODE -ne 0) { throw "collision replace git apply --check failed with exit code $LASTEXITCODE" }
+  & git -c core.autocrlf=false apply --verbose $ReplacePatch
+  if ($LASTEXITCODE -ne 0) { throw "collision replace git apply failed with exit code $LASTEXITCODE" }
 } finally {
   Pop-Location
 }

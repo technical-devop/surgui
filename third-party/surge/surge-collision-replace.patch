@@ -1,0 +1,102 @@
+--- a/internal/orchestrator/events.go
++++ b/internal/orchestrator/events.go
+@@ -674,7 +674,99 @@
+ 	return ""
+ }
+ 
++const (
++	artifactBackupSuffix   = ".surge-backup-"
++	artifactBackupAttempts = 1000
++)
++
++func artifactBackupPath(path string, attempt int) string {
++	return fmt.Sprintf("%s%s%d", path, artifactBackupSuffix, attempt)
++}
++
++func statRegularFile(path string) (os.FileInfo, error) {
++	info, err := os.Lstat(path)
++	if err != nil {
++		return nil, err
++	}
++	if info.Mode()&os.ModeSymlink != 0 {
++		return nil, fmt.Errorf("%s must not be a symlink", path)
++	}
++	if !info.Mode().IsRegular() {
++		return nil, fmt.Errorf("%s must be a regular file", path)
++	}
++	return info, nil
++}
++
++// finalizeArtifactReplace is a compiled internal helper exercised directly by
++// package tests. Production replacement is not enabled: finalizeArtifact
++// rejects ArtifactPolicy.OnExists == "replace" before any filesystem mutation,
++// so this helper is not reachable from persisted records, API admission, event
++// payloads, or any other production policy path. Enabling replacement still
++// requires explicit authorization plus a durable-recovery design and a
++// concurrency/race review; none of those are implemented here.
++//
++// The existing destination is moved to a numbered sibling backup with
++// no-replace semantics, then the completed working file is published with
++// no-replace. Unsupported or ambiguous steps return an error and leave both the
++// backup and the working file in place; nothing is restored, deleted, or
++// overwritten. This is not a durable recovery mechanism: backups are ordinary
++// sibling files, and an external process holding an open handle can still write
++// to the moved inode. The pre-move identity recheck narrows that window but does
++// not eliminate the race. The returned errors wrap raw os errors and can contain
++// filesystem paths; the production guard keeps them out of events and logging
++// while replacement remains disabled, but a future recovery design must address
++// that exposure.
++func finalizeArtifactReplace(path string) error {
++	workingPath := path + types.IncompleteSuffix
++	if _, err := statRegularFile(workingPath); err != nil {
++		return fmt.Errorf("replace artifact: completed working file: %w", err)
++	}
++	originalInfo, err := statRegularFile(path)
++	if err != nil {
++		return fmt.Errorf("replace artifact: existing destination: %w", err)
++	}
++	backupPath, err := moveArtifactToUniqueBackup(path, originalInfo)
++	if err != nil {
++		return err
++	}
++	if err := renameArtifactNoReplace(workingPath, path); err != nil {
++		if errors.Is(err, errors.ErrUnsupported) {
++			return fmt.Errorf("replace artifact: no-replace publish unsupported; backup %s and working file %s retained: %w", backupPath, workingPath, err)
++		}
++		return fmt.Errorf("replace artifact: no-replace publish failed; backup %s and working file %s retained: %w", backupPath, workingPath, err)
++	}
++	return nil
++}
++
++func moveArtifactToUniqueBackup(path string, expected os.FileInfo) (string, error) {
++	for attempt := 1; attempt <= artifactBackupAttempts; attempt++ {
++		current, err := statRegularFile(path)
++		if err != nil {
++			return "", fmt.Errorf("replace artifact: recheck destination before backup: %w", err)
++		}
++		if !os.SameFile(expected, current) || expected.Size() != current.Size() || !expected.ModTime().Equal(current.ModTime()) {
++			return "", fmt.Errorf("replace artifact: destination changed before backup: %w", types.ErrDestinationExists)
++		}
++		candidate := artifactBackupPath(path, attempt)
++		err = renameArtifactNoReplace(path, candidate)
++		if err == nil {
++			return candidate, nil
++		}
++		if errors.Is(err, errors.ErrUnsupported) {
++			return "", fmt.Errorf("replace artifact: no-replace backup unsupported: %w", err)
++		}
++		if os.IsExist(err) {
++			continue
++		}
++		return "", fmt.Errorf("replace artifact: no-replace backup failed: %w", err)
++	}
++	return "", fmt.Errorf("replace artifact: no unused backup name after %d attempts: %w", artifactBackupAttempts, types.ErrDestinationExists)
++}
++
+ func finalizeArtifact(path string, policy types.ArtifactPolicy) error {
++	if policy.OnExists == "replace" {
++		return errors.New("artifact replacement is disabled pending authorization")
++	}
+ 	if policy.ExpectedSHA256 != "" && (policy.Verification != "verified" || policy.SHA256 != policy.ExpectedSHA256) {
+ 		return types.ErrIntegrityMismatch
+ 	}

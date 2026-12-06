@@ -1,3 +1,4 @@
 src-tauri/resources/Surge-LICENSE text eol=lf
 third-party/surge/surge-bind-loopback.patch text eol=lf
 third-party/surge/surge-collision-naming.patch text eol=lf
+third-party/surge/surge-collision-replace.patch text eol=lf
