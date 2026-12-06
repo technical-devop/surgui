@@ -46,6 +46,18 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      - name: Generate Cargo.lock
+        working-directory: src-tauri
+        run: cargo metadata --format-version 1 > /dev/null
+
+      - name: Upload Cargo.lock artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: surgui-cargo-lock
+          path: src-tauri/Cargo.lock
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Setup Go 1.26.0
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
