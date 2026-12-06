@@ -68,6 +68,8 @@ $RepoRoot = (Resolve-Path "$PSScriptRoot\..").Path
 $Stage = Join-Path $RepoRoot '.surge-stage'
 $Patch = Join-Path $RepoRoot 'third-party\surge\surge-bind-loopback.patch'
 $DiagnosticTest = Join-Path $RepoRoot 'third-party\surge\windows-startup-diagnostic_test.go'
+$CollisionTest = Join-Path $RepoRoot 'third-party\surge\collision-naming_test.go'
+$CollisionTestName = 'TestCollisionNamingBrowserSuffixPreservesExistingFile'
 $Out = Join-Path $RepoRoot 'src-tauri\resources\surge-x86_64-pc-windows-msvc.exe'
 $CommittedLicense = Join-Path $RepoRoot 'src-tauri\resources\Surge-LICENSE'
 
@@ -116,6 +118,7 @@ if (-not $RunDir.StartsWith($StagePrefix, [System.StringComparison]::OrdinalIgno
 $Archive = Join-Path $RunDir "surge-$Version.tar.gz"
 $SrcParent = Join-Path $RunDir 'src'
 $SrcDir = Join-Path $SrcParent ('Surge-' + $Version.TrimStart('v'))
+$CollisionTestDest = Join-Path $SrcDir 'internal\orchestrator\collision-naming_test.go'
 $SandboxTmp = Join-Path $RunDir 'sandbox-tmp'
 $GoTmp = Join-Path $RunDir 'gotmp'
 $GoCache = Join-Path $RunDir 'gocache'
@@ -145,7 +148,7 @@ $RunPrefix = $RunDir + [System.IO.Path]::DirectorySeparatorChar
 
 # Never overwrite preexisting data: every per-run path must be absent
 # (a fresh GUID dir guarantees this; presence means a bug or collision).
-foreach ($p in @($Archive, $SrcParent, $SrcDir, $SandboxTmp, $GoTmp, $GoCache, $GoModCache, $GoPathDir, $DiagnosticTestDest, $DiagnosticState, $DiagAppData, $DiagLocalAppData, $DiagUserProfile, $DiagHome, $DiagTemp, $DiagXdgConfig, $DiagXdgState, $DiagXdgData, $DiagXdgCache, $DiagXdgRuntime, $DiagXdgConfigDirs, $DiagXdgDataDirs, $DiagnosticMarkerFile, $DiagnosticPreflightFile, $DiagnosticPreflightErrnoFile)) {
+foreach ($p in @($Archive, $SrcParent, $SrcDir, $CollisionTestDest, $SandboxTmp, $GoTmp, $GoCache, $GoModCache, $GoPathDir, $DiagnosticTestDest, $DiagnosticState, $DiagAppData, $DiagLocalAppData, $DiagUserProfile, $DiagHome, $DiagTemp, $DiagXdgConfig, $DiagXdgState, $DiagXdgData, $DiagXdgCache, $DiagXdgRuntime, $DiagXdgConfigDirs, $DiagXdgDataDirs, $DiagnosticMarkerFile, $DiagnosticPreflightFile, $DiagnosticPreflightErrnoFile)) {
   if (-not $p.StartsWith($RunPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
     throw "Per-run path escaped confinement: $p. Refusing to build."
   }
@@ -394,6 +397,47 @@ try {
   $env:GOPATH = $GoPathDir
   & go test -p 1 ./cmd/ -run 'TestSurguiManaged|TestFindAvailablePort|TestStartHTTPServer|TestBindServerListener' -count=1 -v
   if ($LASTEXITCODE -ne 0) { throw "go test failed with exit code $LASTEXITCODE" }
+} finally {
+  Pop-Location
+}
+
+Write-Host 'Copying collision naming regression test into staged orchestrator (no overwrite)...'
+if (-not (Test-Path -LiteralPath $CollisionTest -PathType Leaf)) {
+  throw "Collision naming test source missing: $CollisionTest. Refusing to build."
+}
+if (-not $CollisionTestDest.StartsWith($RunPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+  throw 'Collision naming test destination escaped per-run confinement. Refusing to build.'
+}
+if (Test-Path -LiteralPath $CollisionTestDest) {
+  throw "Refusing to overwrite staged collision naming test: $CollisionTestDest. Refusing to build."
+}
+Copy-Item -LiteralPath $CollisionTest -Destination $CollisionTestDest -ErrorAction Stop
+$CollisionSourceHash = (Get-FileHash -LiteralPath $CollisionTest -Algorithm SHA256).Hash
+$CollisionDestHash = (Get-FileHash -LiteralPath $CollisionTestDest -Algorithm SHA256).Hash
+if ($CollisionSourceHash -ne $CollisionDestHash) {
+  throw "Staged collision naming test differs from source: $CollisionTestDest. Refusing to build."
+}
+if (-not (Select-String -LiteralPath $CollisionTestDest -Pattern ('func ' + $CollisionTestName + '\(t \*testing\.T\)') -Quiet)) {
+  throw "Staged collision naming test lacks expected test: $CollisionTestName. Refusing to build."
+}
+
+Write-Host 'Running collision naming regression test (fail closed)...'
+Push-Location $SrcDir
+try {
+  $env:CGO_ENABLED = '0'
+  $env:GOTOOLCHAIN = 'local'
+  $env:GOMAXPROCS = '2'
+  $env:GOMEMLIMIT = '2GiB'
+  $env:GOFLAGS = '-trimpath'
+  $env:TMPDIR = $SandboxTmp
+  $env:TMP = $SandboxTmp
+  $env:TEMP = $SandboxTmp
+  $env:GOTMPDIR = $GoTmp
+  $env:GOCACHE = $GoCache
+  $env:GOMODCACHE = $GoModCache
+  $env:GOPATH = $GoPathDir
+  & go test -p 1 ./internal/orchestrator -run "^$CollisionTestName`$" -count=1 -v
+  if ($LASTEXITCODE -ne 0) { throw "collision naming go test failed with exit code $LASTEXITCODE" }
 } finally {
   Pop-Location
 }
