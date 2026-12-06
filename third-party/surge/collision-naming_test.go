@@ -105,3 +105,71 @@ func TestCollisionNamingBrowserSuffixPreservesExistingFile(t *testing.T) {
 		})
 	}
 }
+
+func TestCollisionNamingReplacePolicyPreservesOriginalAsBackup(t *testing.T) {
+	const (
+		oldContents      = "OLD target bytes must be preserved verbatim by replacement"
+		newContents      = "NEW artifact bytes must become the finalized target"
+		sentinelContents = "SENTINEL bytes from an unrelated preexisting file must not change"
+	)
+
+	dir := t.TempDir()
+	target := filepath.Join(dir, "artifact.bin")
+	incomplete := target + types.IncompleteSuffix
+	sentinel := filepath.Join(dir, "unrelated-sentinel.bin")
+
+	if err := os.WriteFile(target, []byte(oldContents), 0o600); err != nil {
+		t.Fatalf("seed existing target: %v", err)
+	}
+	if err := os.WriteFile(incomplete, []byte(newContents), 0o600); err != nil {
+		t.Fatalf("seed completed working artifact: %v", err)
+	}
+	if err := os.WriteFile(sentinel, []byte(sentinelContents), 0o600); err != nil {
+		t.Fatalf("seed unrelated sentinel: %v", err)
+	}
+
+	if err := finalizeArtifact(target, types.ArtifactPolicy{OnExists: "replace"}); err != nil {
+		t.Fatalf("finalizeArtifact with OnExists=replace must publish the completed artifact over an existing destination: %v", err)
+	}
+
+	finalized, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("read finalized target: %v", err)
+	}
+	if string(finalized) != newContents {
+		t.Fatalf("finalized target bytes = %q, want %q", finalized, newContents)
+	}
+
+	preservedSentinel, err := os.ReadFile(sentinel)
+	if err != nil {
+		t.Fatalf("read unrelated sentinel: %v", err)
+	}
+	if string(preservedSentinel) != sentinelContents {
+		t.Fatalf("unrelated sentinel overwritten: got %q, want %q", preservedSentinel, sentinelContents)
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("enumerate temp directory: %v", err)
+	}
+	backups := make([]string, 0, 1)
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		candidate := filepath.Join(dir, entry.Name())
+		if candidate == target || candidate == sentinel {
+			continue
+		}
+		contents, err := os.ReadFile(candidate)
+		if err != nil {
+			t.Fatalf("read candidate %s: %v", entry.Name(), err)
+		}
+		if string(contents) == oldContents {
+			backups = append(backups, entry.Name())
+		}
+	}
+	if len(backups) != 1 {
+		t.Fatalf("want exactly one distinct backup file containing the original target bytes in %s, found %d: %v", dir, len(backups), backups)
+	}
+}

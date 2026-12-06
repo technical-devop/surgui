@@ -71,6 +71,8 @@ $CollisionPatch = Join-Path $RepoRoot 'third-party\surge\surge-collision-naming.
 $DiagnosticTest = Join-Path $RepoRoot 'third-party\surge\windows-startup-diagnostic_test.go'
 $CollisionTest = Join-Path $RepoRoot 'third-party\surge\collision-naming_test.go'
 $CollisionTestName = 'TestCollisionNamingBrowserSuffixPreservesExistingFile'
+$ReplacementTestName = 'TestCollisionNamingReplacePolicyPreservesOriginalAsBackup'
+$CollisionTestNames = @($CollisionTestName, $ReplacementTestName)
 $Out = Join-Path $RepoRoot 'src-tauri\resources\surge-x86_64-pc-windows-msvc.exe'
 $CommittedLicense = Join-Path $RepoRoot 'src-tauri\resources\Surge-LICENSE'
 
@@ -125,6 +127,7 @@ $GoTmp = Join-Path $RunDir 'gotmp'
 $GoCache = Join-Path $RunDir 'gocache'
 $GoModCache = Join-Path $RunDir 'gomodcache'
 $GoPathDir = Join-Path $RunDir 'gopath'
+$CollisionTestLog = Join-Path $RunDir 'collision-naming-test.log'
 $DiagnosticTestDest = Join-Path $SrcDir 'cmd\windows-startup-diagnostic_test.go'
 $DiagnosticState = Join-Path $RunDir 'diagnostic-state'
 $DiagAppData = Join-Path $DiagnosticState 'appdata'
@@ -149,7 +152,7 @@ $RunPrefix = $RunDir + [System.IO.Path]::DirectorySeparatorChar
 
 # Never overwrite preexisting data: every per-run path must be absent
 # (a fresh GUID dir guarantees this; presence means a bug or collision).
-foreach ($p in @($Archive, $SrcParent, $SrcDir, $CollisionTestDest, $SandboxTmp, $GoTmp, $GoCache, $GoModCache, $GoPathDir, $DiagnosticTestDest, $DiagnosticState, $DiagAppData, $DiagLocalAppData, $DiagUserProfile, $DiagHome, $DiagTemp, $DiagXdgConfig, $DiagXdgState, $DiagXdgData, $DiagXdgCache, $DiagXdgRuntime, $DiagXdgConfigDirs, $DiagXdgDataDirs, $DiagnosticMarkerFile, $DiagnosticPreflightFile, $DiagnosticPreflightErrnoFile)) {
+foreach ($p in @($Archive, $SrcParent, $SrcDir, $CollisionTestDest, $SandboxTmp, $GoTmp, $GoCache, $GoModCache, $GoPathDir, $CollisionTestLog, $DiagnosticTestDest, $DiagnosticState, $DiagAppData, $DiagLocalAppData, $DiagUserProfile, $DiagHome, $DiagTemp, $DiagXdgConfig, $DiagXdgState, $DiagXdgData, $DiagXdgCache, $DiagXdgRuntime, $DiagXdgConfigDirs, $DiagXdgDataDirs, $DiagnosticMarkerFile, $DiagnosticPreflightFile, $DiagnosticPreflightErrnoFile)) {
   if (-not $p.StartsWith($RunPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
     throw "Per-run path escaped confinement: $p. Refusing to build."
   }
@@ -431,11 +434,19 @@ $CollisionDestHash = (Get-FileHash -LiteralPath $CollisionTestDest -Algorithm SH
 if ($CollisionSourceHash -ne $CollisionDestHash) {
   throw "Staged collision naming test differs from source: $CollisionTestDest. Refusing to build."
 }
-if (-not (Select-String -LiteralPath $CollisionTestDest -Pattern ('func ' + $CollisionTestName + '\(t \*testing\.T\)') -Quiet)) {
-  throw "Staged collision naming test lacks expected test: $CollisionTestName. Refusing to build."
+$CollisionRunPattern = ''
+foreach ($name in $CollisionTestNames) {
+  if (-not (Select-String -LiteralPath $CollisionTestDest -Pattern ('func ' + $name + '\(t \*testing\.T\)') -Quiet)) {
+    throw "Staged collision naming test lacks expected test: $name. Refusing to build."
+  }
+  if ($CollisionRunPattern -eq '') {
+    $CollisionRunPattern = $name
+  } else {
+    $CollisionRunPattern = $CollisionRunPattern + '|' + $name
+  }
 }
 
-Write-Host 'Running collision naming regression test (fail closed)...'
+Write-Host 'Running collision naming regression tests (fail closed)...'
 Push-Location $SrcDir
 try {
   $env:CGO_ENABLED = '0'
@@ -450,8 +461,15 @@ try {
   $env:GOCACHE = $GoCache
   $env:GOMODCACHE = $GoModCache
   $env:GOPATH = $GoPathDir
-  & go test -p 1 ./internal/orchestrator -run "^$CollisionTestName`$" -count=1 -v
-  if ($LASTEXITCODE -ne 0) { throw "collision naming go test failed with exit code $LASTEXITCODE" }
+  & go test -p 1 ./internal/orchestrator -run "^($CollisionRunPattern)$" -count=1 -v | Tee-Object -FilePath $CollisionTestLog
+  $CollisionTestExit = $LASTEXITCODE
+  $CollisionTestOutput = Get-Content -LiteralPath $CollisionTestLog
+  foreach ($name in $CollisionTestNames) {
+    if (-not ($CollisionTestOutput | Select-String -SimpleMatch ('=== RUN   ' + $name) -Quiet)) {
+      throw "collision naming go test did not run expected test: $name (zero-match guard). Refusing to build."
+    }
+  }
+  if ($CollisionTestExit -ne 0) { throw "collision naming go test failed with exit code $CollisionTestExit" }
 } finally {
   Pop-Location
 }

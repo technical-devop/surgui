@@ -44,6 +44,8 @@ OUT="$REPO_ROOT/src-tauri/resources/surge-x86_64-unknown-linux-gnu"
 UPSTREAM_LICENSE_NAME="LICENSE"
 COLLISION_TEST="$REPO_ROOT/third-party/surge/collision-naming_test.go"
 COLLISION_TEST_NAME="TestCollisionNamingBrowserSuffixPreservesExistingFile"
+REPLACEMENT_TEST_NAME="TestCollisionNamingReplacePolicyPreservesOriginalAsBackup"
+COLLISION_TEST_NAMES=("$COLLISION_TEST_NAME" "$REPLACEMENT_TEST_NAME")
 
 echo "Surge pinned build: version=${VERSION}"
 echo "Surge pinned build: codeload=${CODELOAD_URL}"
@@ -80,10 +82,11 @@ RUN_GOTMP="$RUN_DIR/gotmp"
 RUN_GOCACHE="$RUN_DIR/gocache"
 RUN_GOMODCACHE="$RUN_DIR/gomodcache"
 RUN_GOPATH="$RUN_DIR/gopath"
+COLLISION_TEST_LOG="$RUN_DIR/collision-naming-test.log"
 
 # Never overwrite preexisting data: every per-run path must be absent
 # (mktemp guarantees a fresh $RUN_DIR, so presence means a bug or collision).
-for p in "$ARCHIVE" "$SRC_PARENT" "$SRC_DIR" "$COLLISION_TEST_DEST" "$RUN_TMP" "$RUN_GOTMP" "$RUN_GOCACHE" "$RUN_GOMODCACHE" "$RUN_GOPATH"; do
+for p in "$ARCHIVE" "$SRC_PARENT" "$SRC_DIR" "$COLLISION_TEST_DEST" "$RUN_TMP" "$RUN_GOTMP" "$RUN_GOCACHE" "$RUN_GOMODCACHE" "$RUN_GOPATH" "$COLLISION_TEST_LOG"; do
   case "$p" in
     "$RUN_DIR"/*) ;;
     *) echo "ERROR: per-run path escaped confinement: $p" >&2; exit 1 ;;
@@ -318,19 +321,39 @@ if ! cmp -s "$COLLISION_TEST" "$COLLISION_TEST_DEST"; then
   echo "ERROR: staged collision naming test differs from source: $COLLISION_TEST_DEST" >&2
   exit 1
 fi
-if ! grep -Fq "func ${COLLISION_TEST_NAME}(t *testing.T)" "$COLLISION_TEST_DEST"; then
-  echo "ERROR: staged collision naming test lacks expected test: $COLLISION_TEST_NAME" >&2
-  exit 1
-fi
+COLLISION_RUN_PATTERN=""
+for name in "${COLLISION_TEST_NAMES[@]}"; do
+  if ! grep -Fq "func ${name}(t *testing.T)" "$COLLISION_TEST_DEST"; then
+    echo "ERROR: staged collision naming test lacks expected test: $name" >&2
+    exit 1
+  fi
+  if [ -z "$COLLISION_RUN_PATTERN" ]; then
+    COLLISION_RUN_PATTERN="$name"
+  else
+    COLLISION_RUN_PATTERN="${COLLISION_RUN_PATTERN}|${name}"
+  fi
+done
 
-echo "Running collision naming regression test (fail closed)..."
+echo "Running collision naming regression tests (fail closed)..."
+COLLISION_TEST_STATUS=0
 (
   cd "$SRC_DIR"
   CGO_ENABLED=0 GOTOOLCHAIN=local GOMAXPROCS=2 GOMEMLIMIT=2GiB GOFLAGS=-trimpath \
     TMPDIR="$RUN_TMP" TMP="$RUN_TMP" TEMP="$RUN_TMP" GOTMPDIR="$RUN_GOTMP" \
     GOCACHE="$RUN_GOCACHE" GOMODCACHE="$RUN_GOMODCACHE" GOPATH="$RUN_GOPATH" \
-    go test -p 1 ./internal/orchestrator -run "^${COLLISION_TEST_NAME}$" -count=1 -v
-)
+    go test -p 1 ./internal/orchestrator -run "^(${COLLISION_RUN_PATTERN})$" -count=1 -v
+) >"$COLLISION_TEST_LOG" 2>&1 || COLLISION_TEST_STATUS=$?
+cat -- "$COLLISION_TEST_LOG"
+for name in "${COLLISION_TEST_NAMES[@]}"; do
+  if ! grep -Fq "=== RUN   ${name}" "$COLLISION_TEST_LOG"; then
+    echo "ERROR: go test did not run expected collision naming test: $name (zero-match guard)." >&2
+    exit 1
+  fi
+done
+if [ "$COLLISION_TEST_STATUS" -ne 0 ]; then
+  echo "ERROR: collision naming go test failed with exit code ${COLLISION_TEST_STATUS}." >&2
+  exit 1
+fi
 
 echo "Compiling Surge for linux/amd64 (reproducible flags)..."
 (
