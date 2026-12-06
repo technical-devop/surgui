@@ -99,17 +99,26 @@
  		if !req.SkipApproval && validated.Artifact != (types.ArtifactPolicy{}) {
  			http.Error(w, "Interactive approval does not support artifact policies", http.StatusConflict)
  			return
-@@ -504,13 +542,26 @@
- 		(config.Resolve[bool](resolved.settings.General.WarnOnDuplicate) && resolved.isDuplicate && !resolved.request.SkipDuplicateWarning)
- }
- 
+@@ -502,4 +540,16 @@
+ func shouldRequireDownloadApproval(resolved *resolvedDownloadRequest) bool {
+-	return config.Resolve[bool](resolved.settings.Extension.ExtensionPrompt) ||
+-		(config.Resolve[bool](resolved.settings.General.WarnOnDuplicate) && resolved.isDuplicate && !resolved.request.SkipDuplicateWarning)
++	if config.Resolve[bool](resolved.settings.Extension.ExtensionPrompt) {
++		return true
++	}
++	if resolved.request.CollisionPolicy == collisionPolicyAsk && !resolved.isActive {
++		return false
++	}
++	return config.Resolve[bool](resolved.settings.General.WarnOnDuplicate) && resolved.isDuplicate && !resolved.request.SkipDuplicateWarning
++}
++
 +func collisionPolicyNeedsManualApproval(resolved *resolvedDownloadRequest) bool {
 +	return resolved.request.CollisionPolicy != "" &&
 +		!resolved.request.SkipApproval &&
 +		serverProgram != nil &&
 +		shouldRequireDownloadApproval(resolved)
-+}
-+
+ }
+@@ -507,10 +557,16 @@
  func enqueueDownloadRequest(r *http.Request, service service.DownloadService, resolved *resolvedDownloadRequest) (string, string, error) {
 +	req := resolved.request
  	lifecycle, err := lifecycleForLocalService(service)
@@ -127,7 +136,7 @@
  	reqID := r.URL.Query().Get("id")
  
  	if lifecycle != nil {
-@@ -522,6 +573,7 @@
+@@ -522,6 +578,7 @@
  			Headers:            req.Headers,
  			IsExplicitCategory: req.IsExplicitCategory,
  			SkipApproval:       req.SkipApproval,

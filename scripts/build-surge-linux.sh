@@ -51,6 +51,8 @@ COLLISION_API_TEST_NAMES=(
   "TestSurguiCollisionAskDoesNotOverwriteLateDestination"
   "TestSurguiCollisionAskResolvesCategoryDestination"
   "TestSurguiCollisionAskCompletedHistoryStillQueues"
+  "TestSurguiCollisionLegacyDuplicateWarningStillRejects"
+  "TestSurguiCollisionAskExtensionApprovalStillRejects"
 )
 COLLISION_TEST_NAME="TestCollisionNamingBrowserSuffixPreservesExistingFile"
 REPLACEMENT_TEST_NAME="TestCollisionNamingReplacePolicyPreservesOriginalAsBackup"

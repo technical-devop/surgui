@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -401,19 +402,22 @@ func TestSurguiCollisionAskDoesNotOverwriteLateDestination(t *testing.T) {
 
 	finalBytes, err := os.ReadFile(finalPath)
 	if err != nil {
-		t.Fatalf("read late destination after terminal state: %v", err)
+		t.Fatalf("read late destination after terminal state: %v (terminal event type %s, error type %T, error text %v)", err, types.EventTypeToString(terminal.Type), terminal.Err, terminal.Err)
 	}
 	if !bytes.Equal(finalBytes, sentinel) {
-		t.Fatalf("late destination sentinel was overwritten: got %q, want %q (terminal event type %d)", finalBytes, sentinel, terminal.Type)
+		t.Fatalf("late destination sentinel was overwritten: got %q, want %q (terminal event type %d, error type %T, error text %v)", finalBytes, sentinel, terminal.Type, terminal.Err, terminal.Err)
 	}
 
 	if terminal.Type != types.EventError {
-		t.Fatalf("late destination collision completed instead of failing: terminal event type = %d, want %d (%s)", terminal.Type, types.EventError, types.EventTypeToString(terminal.Type))
+		t.Fatalf("late destination collision completed instead of failing: terminal event type = %d, want %d (%s); error type %T, error text %v", terminal.Type, types.EventError, types.EventTypeToString(terminal.Type), terminal.Err, terminal.Err)
+	}
+	if !errors.Is(terminal.Err, os.ErrExist) && !errors.Is(terminal.Err, types.ErrDestinationExists) {
+		t.Fatalf("late destination collision terminal event error is not collision-specific: error type %T, error text %v; want errors.Is(err, os.ErrExist) or errors.Is(err, types.ErrDestinationExists)", terminal.Err, terminal.Err)
 	}
 
 	workingBytes, err := os.ReadFile(workingPath)
 	if err != nil {
-		t.Fatalf("expected failed collision to retain working file %s: %v", workingPath, err)
+		t.Fatalf("expected failed collision to retain working file %s: %v (terminal event type %s, error type %T, error text %v)", workingPath, err, types.EventTypeToString(terminal.Type), terminal.Err, terminal.Err)
 	}
 	if !bytes.Equal(workingBytes, payload) {
 		t.Fatalf("retained working file = %q, want origin payload %q", workingBytes, payload)
@@ -589,5 +593,116 @@ func TestSurguiCollisionAskCompletedHistoryStillQueues(t *testing.T) {
 	}
 	if queuedRecords != 1 {
 		t.Fatalf("completed-history ask queued %d new records, want exactly 1: %#v", queuedRecords, master.Downloads)
+	}
+}
+
+func TestSurguiCollisionLegacyDuplicateWarningStillRejects(t *testing.T) {
+	defaultDir := t.TempDir()
+	setup := setupSurguiCollisionAPI(t, defaultDir, func(settings *config.Settings) {
+		settings.General.WarnOnDuplicate.Value = true
+		settings.Extension.ExtensionPrompt.Value = false
+	})
+
+	previousProgram := serverProgram
+	serverProgram = nil
+	t.Cleanup(func() { serverProgram = previousProgram })
+
+	payload := []byte("legacy duplicate warning payload")
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Disposition", `attachment; filename="`+surguiCollisionHistoryServerFilename+`"`)
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload)
+	}))
+	t.Cleanup(origin.Close)
+
+	completedURL := origin.URL + "/legacy-completed"
+	historyDir := t.TempDir()
+	if err := store.AddToMasterList(types.DownloadRecord{
+		ID:          "surgui-legacy-history-completed",
+		URL:         completedURL,
+		URLHash:     store.URLHash(completedURL),
+		Filename:    surguiCollisionHistoryServerFilename,
+		OutputPath:  historyDir,
+		DestPath:    filepath.Join(historyDir, surguiCollisionHistoryServerFilename),
+		Status:      "completed",
+		Downloaded:  int64(len(payload)),
+		TotalSize:   int64(len(payload)),
+		CompletedAt: time.Now().Unix(),
+	}); err != nil {
+		t.Fatalf("seed legacy completed history record: %v", err)
+	}
+
+	daemon := httptest.NewServer(setup.mux)
+	t.Cleanup(daemon.Close)
+
+	body, err := json.Marshal(map[string]interface{}{
+		"url":                    completedURL,
+		"path":                   "",
+		"skip_duplicate_warning": false,
+		"skip_approval":          false,
+	})
+	if err != nil {
+		t.Fatalf("marshal legacy duplicate request: %v", err)
+	}
+	response, err := http.Post(daemon.URL+"/download", "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("POST legacy duplicate request: %v", err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	raw, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatalf("read legacy duplicate response: %v", err)
+	}
+	if response.StatusCode != http.StatusConflict {
+		t.Fatalf("POST /download without collision_policy and completed URL history returned %d, want 409: %s", response.StatusCode, raw)
+	}
+}
+
+func TestSurguiCollisionAskExtensionApprovalStillRejects(t *testing.T) {
+	defaultDir := t.TempDir()
+	setup := setupSurguiCollisionAPI(t, defaultDir, func(settings *config.Settings) {
+		settings.General.WarnOnDuplicate.Value = false
+		settings.Extension.ExtensionPrompt.Value = true
+	})
+
+	previousProgram := serverProgram
+	serverProgram = nil
+	t.Cleanup(func() { serverProgram = previousProgram })
+
+	payload := []byte("extension approval duplicate payload")
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Disposition", `attachment; filename="`+surguiCollisionHistoryServerFilename+`"`)
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload)
+	}))
+	t.Cleanup(origin.Close)
+
+	completedURL := origin.URL + "/extension-approval-completed"
+	historyDir := t.TempDir()
+	if err := store.AddToMasterList(types.DownloadRecord{
+		ID:          "surgui-extension-approval-history-completed",
+		URL:         completedURL,
+		URLHash:     store.URLHash(completedURL),
+		Filename:    surguiCollisionHistoryServerFilename,
+		OutputPath:  historyDir,
+		DestPath:    filepath.Join(historyDir, surguiCollisionHistoryServerFilename),
+		Status:      "completed",
+		Downloaded:  int64(len(payload)),
+		TotalSize:   int64(len(payload)),
+		CompletedAt: time.Now().Unix(),
+	}); err != nil {
+		t.Fatalf("seed extension approval history record: %v", err)
+	}
+
+	daemon := httptest.NewServer(setup.mux)
+	t.Cleanup(daemon.Close)
+
+	code, raw := postSurguiCollisionAskToDaemon(t, daemon.URL, completedURL, "", false)
+	if code != http.StatusConflict {
+		t.Fatalf("POST /download with collision_policy=\"ask\" and extension approval enabled returned %d, want 409: %s", code, raw)
 	}
 }
