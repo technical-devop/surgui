@@ -71,6 +71,8 @@ $CollisionPatch = Join-Path $RepoRoot 'third-party\surge\surge-collision-naming.
 $ReplacePatch = Join-Path $RepoRoot 'third-party\surge\surge-collision-replace.patch'
 $DiagnosticTest = Join-Path $RepoRoot 'third-party\surge\windows-startup-diagnostic_test.go'
 $CollisionTest = Join-Path $RepoRoot 'third-party\surge\collision-naming_test.go'
+$CollisionAPITest = Join-Path $RepoRoot 'third-party\surge\collision-api_test.go'
+$CollisionAPITestName = 'TestSurguiCollisionAskRealDestination'
 $CollisionTestName = 'TestCollisionNamingBrowserSuffixPreservesExistingFile'
 $ReplacementTestName = 'TestCollisionNamingReplacePolicyPreservesOriginalAsBackup'
 $CollisionTestNames = @(
@@ -133,12 +135,14 @@ $Archive = Join-Path $RunDir "surge-$Version.tar.gz"
 $SrcParent = Join-Path $RunDir 'src'
 $SrcDir = Join-Path $SrcParent ('Surge-' + $Version.TrimStart('v'))
 $CollisionTestDest = Join-Path $SrcDir 'internal\orchestrator\collision-naming_test.go'
+$CollisionAPITestDest = Join-Path $SrcDir 'cmd\collision-api_test.go'
 $SandboxTmp = Join-Path $RunDir 'sandbox-tmp'
 $GoTmp = Join-Path $RunDir 'gotmp'
 $GoCache = Join-Path $RunDir 'gocache'
 $GoModCache = Join-Path $RunDir 'gomodcache'
 $GoPathDir = Join-Path $RunDir 'gopath'
 $CollisionTestLog = Join-Path $RunDir 'collision-naming-test.log'
+$CollisionAPITestLog = Join-Path $RunDir 'collision-api-test.log'
 $DiagnosticTestDest = Join-Path $SrcDir 'cmd\windows-startup-diagnostic_test.go'
 $DiagnosticState = Join-Path $RunDir 'diagnostic-state'
 $DiagAppData = Join-Path $DiagnosticState 'appdata'
@@ -163,7 +167,7 @@ $RunPrefix = $RunDir + [System.IO.Path]::DirectorySeparatorChar
 
 # Never overwrite preexisting data: every per-run path must be absent
 # (a fresh GUID dir guarantees this; presence means a bug or collision).
-foreach ($p in @($Archive, $SrcParent, $SrcDir, $CollisionTestDest, $SandboxTmp, $GoTmp, $GoCache, $GoModCache, $GoPathDir, $CollisionTestLog, $DiagnosticTestDest, $DiagnosticState, $DiagAppData, $DiagLocalAppData, $DiagUserProfile, $DiagHome, $DiagTemp, $DiagXdgConfig, $DiagXdgState, $DiagXdgData, $DiagXdgCache, $DiagXdgRuntime, $DiagXdgConfigDirs, $DiagXdgDataDirs, $DiagnosticMarkerFile, $DiagnosticPreflightFile, $DiagnosticPreflightErrnoFile)) {
+foreach ($p in @($Archive, $SrcParent, $SrcDir, $CollisionTestDest, $CollisionAPITestDest, $SandboxTmp, $GoTmp, $GoCache, $GoModCache, $GoPathDir, $CollisionTestLog, $CollisionAPITestLog, $DiagnosticTestDest, $DiagnosticState, $DiagAppData, $DiagLocalAppData, $DiagUserProfile, $DiagHome, $DiagTemp, $DiagXdgConfig, $DiagXdgState, $DiagXdgData, $DiagXdgCache, $DiagXdgRuntime, $DiagXdgConfigDirs, $DiagXdgDataDirs, $DiagnosticMarkerFile, $DiagnosticPreflightFile, $DiagnosticPreflightErrnoFile)) {
   if (-not $p.StartsWith($RunPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
     throw "Per-run path escaped confinement: $p. Refusing to build."
   }
@@ -492,6 +496,52 @@ try {
     }
   }
   if ($CollisionTestExit -ne 0) { throw "collision naming go test failed with exit code $CollisionTestExit" }
+} finally {
+  Pop-Location
+}
+
+Write-Host 'Copying collision API regression test into staged cmd (no overwrite)...'
+if (-not (Test-Path -LiteralPath $CollisionAPITest -PathType Leaf)) {
+  throw "Collision API test source missing: $CollisionAPITest. Refusing to build."
+}
+if (-not $CollisionAPITestDest.StartsWith($RunPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+  throw 'Collision API test destination escaped per-run confinement. Refusing to build.'
+}
+if (Test-Path -LiteralPath $CollisionAPITestDest) {
+  throw "Refusing to overwrite staged collision API test: $CollisionAPITestDest. Refusing to build."
+}
+Copy-Item -LiteralPath $CollisionAPITest -Destination $CollisionAPITestDest -ErrorAction Stop
+$CollisionAPISourceHash = (Get-FileHash -LiteralPath $CollisionAPITest -Algorithm SHA256).Hash
+$CollisionAPIDestHash = (Get-FileHash -LiteralPath $CollisionAPITestDest -Algorithm SHA256).Hash
+if ($CollisionAPISourceHash -ne $CollisionAPIDestHash) {
+  throw "Staged collision API test differs from source: $CollisionAPITestDest. Refusing to build."
+}
+if (-not (Select-String -LiteralPath $CollisionAPITestDest -Pattern ('func ' + $CollisionAPITestName + '\(t \*testing\.T\)') -Quiet)) {
+  throw "Staged collision API test lacks expected test: $CollisionAPITestName. Refusing to build."
+}
+
+Write-Host 'Running collision API regression test (fail closed)...'
+Push-Location $SrcDir
+try {
+  $env:CGO_ENABLED = '0'
+  $env:GOTOOLCHAIN = 'local'
+  $env:GOMAXPROCS = '2'
+  $env:GOMEMLIMIT = '2GiB'
+  $env:GOFLAGS = '-trimpath'
+  $env:TMPDIR = $SandboxTmp
+  $env:TMP = $SandboxTmp
+  $env:TEMP = $SandboxTmp
+  $env:GOTMPDIR = $GoTmp
+  $env:GOCACHE = $GoCache
+  $env:GOMODCACHE = $GoModCache
+  $env:GOPATH = $GoPathDir
+  & go test -p 1 ./cmd -run "^$CollisionAPITestName$" -count=1 -v | Tee-Object -FilePath $CollisionAPITestLog
+  $CollisionAPITestExit = $LASTEXITCODE
+  $CollisionAPITestOutput = Get-Content -LiteralPath $CollisionAPITestLog
+  if (-not ($CollisionAPITestOutput | Select-String -SimpleMatch ('=== RUN   ' + $CollisionAPITestName) -Quiet)) {
+    throw "collision API go test did not run expected test: $CollisionAPITestName (zero-match guard). Refusing to build."
+  }
+  if ($CollisionAPITestExit -ne 0) { throw "collision API go test failed with exit code $CollisionAPITestExit" }
 } finally {
   Pop-Location
 }
