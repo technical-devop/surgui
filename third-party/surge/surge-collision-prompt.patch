@@ -39,7 +39,7 @@
  	if err != nil {
 +		var collision *orchestrator.DestinationCollisionError
 +		if errors.As(err, &collision) {
-+			decisionID, decisionErr := createPendingCollisionDecision(resolved, collision.Filename)
++			decisionID, decisionErr := createPendingCollisionDecision(resolved, collision.Directory, collision.Filename)
 +			if decisionErr != nil {
 +				http.Error(w, "Unable to create collision decision", http.StatusInternalServerError)
 +				return
@@ -179,14 +179,14 @@
 +
 +var collisionDecisions = &collisionDecisionStore{decisions: make(map[string]*pendingCollisionDecision)}
 +
-+func createPendingCollisionDecision(resolved *resolvedDownloadRequest, filename string) (string, error) {
++func createPendingCollisionDecision(resolved *resolvedDownloadRequest, directory, filename string) (string, error) {
 +	headers := make(map[string]string, len(resolved.request.Headers))
 +	for name, value := range resolved.request.Headers {
 +		headers[name] = value
 +	}
 +	decision := &pendingCollisionDecision{
 +		url:                resolved.urlForAdd,
-+		destinationPath:    resolved.outPath,
++		destinationPath:    directory,
 +		filename:           filename,
 +		mirrors:            append([]string(nil), resolved.mirrorsForAdd...),
 +		headers:            headers,
@@ -284,7 +284,7 @@
 +}
 --- a/internal/orchestrator/manager.go
 +++ b/internal/orchestrator/manager.go
-@@ -220,10 +220,23 @@
+@@ -220,10 +220,25 @@
  	Headers            map[string]string
  	IsExplicitCategory bool
  	SkipApproval       bool
@@ -294,11 +294,13 @@
  }
  
 +// DestinationCollisionError reports an existing destination for an opt-in
-+// collision request. It carries only the validated basename that was actually
-+// resolved from the request and server metadata, never the URL, headers, or a
-+// full filesystem path.
++// collision request. It carries the resolved destination directory and the
++// validated basename for internal pending-decision storage only; Error never
++// includes either, and callers must not expose the full path in HTTP responses
++// or logs.
 +type DestinationCollisionError struct {
-+	Filename string
++	Directory string
++	Filename  string
 +}
 +
 +func (e *DestinationCollisionError) Error() string {
@@ -308,7 +310,7 @@
  // Enqueue probes and reserves a stable destination before dispatching to the queue layer.
  func (mgr *LifecycleManager) Enqueue(ctx context.Context, req *DownloadRequest) (string, string, error) {
  	if mgr.pool == nil {
-@@ -251,6 +264,9 @@
+@@ -251,6 +266,9 @@
  		return "", "", err
  	}
  	req.Artifact = req.Artifact.Normalized()
@@ -318,7 +320,7 @@
  	if req.URL == "" {
  		return "", "", types.ErrURLRequired
  	}
-@@ -302,6 +318,7 @@
+@@ -302,6 +320,7 @@
  	writeString(req.URL)
  	writeString(req.Filename)
  	writeString(req.Path)
@@ -326,7 +328,7 @@
  	writeString(req.Artifact.OnExists)
  	writeString(req.Artifact.ExpectedSHA256)
  	fmt.Fprintf(&key, "%d:", len(req.Mirrors))
-@@ -372,6 +389,11 @@
+@@ -372,6 +391,11 @@
  	}
  
  	isNameActive := mgr.buildIsNameActive()
@@ -338,7 +340,7 @@
  
  	for attempt := 0; attempt < maxWorkingFileReservationAttempts; attempt++ {
  		if ctx.Err() != nil {
-@@ -386,9 +408,12 @@
+@@ -386,9 +410,12 @@
  			settings,
  			probeResult,
  			isNameActive,
@@ -347,17 +349,17 @@
  		)
  		if err != nil {
 +			if collisionPolicy == "ask" && errors.Is(err, types.ErrDestinationExists) && finalFilename != "" {
-+				return "", "", &DestinationCollisionError{Filename: finalFilename}
++				return "", "", &DestinationCollisionError{Directory: finalPath, Filename: finalFilename}
 +			}
  			return "", "", fmt.Errorf("failed to resolve destination: %w", err)
  		}
  
-@@ -411,6 +436,9 @@
+@@ -411,6 +438,9 @@
  		// pick a different name instead of truncating this in-flight download.
  		if err := reserveWorkingFile(finalPath, finalFilename); err != nil {
  			if errors.Is(err, os.ErrExist) {
 +				if collisionPolicy == "ask" {
-+					return "", "", &DestinationCollisionError{Filename: finalFilename}
++					return "", "", &DestinationCollisionError{Directory: finalPath, Filename: finalFilename}
 +				}
  				if req.Artifact.OnExists == "fail" {
  					return "", "", types.ErrDestinationExists
