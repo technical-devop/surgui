@@ -331,10 +331,10 @@
  
  	isNameActive := mgr.buildIsNameActive()
 +	collisionPolicy := strings.TrimSpace(req.CollisionPolicy)
-+	resolveOnExists := req.Artifact.OnExists
 +	if collisionPolicy == "ask" {
-+		resolveOnExists = "fail"
++		req.Artifact.OnExists = "fail"
 +	}
++	resolveOnExists := req.Artifact.OnExists
  
  	for attempt := 0; attempt < maxWorkingFileReservationAttempts; attempt++ {
  		if ctx.Err() != nil {
