@@ -2101,3 +2101,399 @@ func TestSurguiCollisionDecisionReplaceKeepsOriginalBackup(t *testing.T) {
 	}
 	assertCollisionDecisionNoEcho(t, "replayed replacement decision", replayRaw, decisionID, collisionURL, secretHeaderName, secretHeaderValue, originAuthValue)
 }
+
+func TestSurguiCollisionReplaceRejectsTargetChangedAfterPrompt(t *testing.T) {
+	const (
+		authToken         = "surgui-test-token-replace-target-changed-0123456789abcdef"
+		secretHeaderName  = "X-Surgui-Synthetic-Replace-Target-Secret"
+		secretHeaderValue = "surgui-synthetic-replace-target-header-not-a-real-credential"
+		originAuthValue   = "Bearer surgui-synthetic-replace-target-origin-not-a-real-credential"
+		decisionAction    = "replace"
+		backupInfix       = ".surge-backup-"
+	)
+
+	setup := setupSurguiCollisionAPI(t, t.TempDir())
+	daemon := httptest.NewServer(corsMiddleware(authMiddleware(authToken, limitAPIRequestBody(setup.mux))))
+	t.Cleanup(daemon.Close)
+	client := daemon.Client()
+
+	payload := []byte("origin payload for the replace target-changed regression")
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Disposition", `attachment; filename="`+surguiCollisionReplaceFilename+`"`)
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload)
+	}))
+	t.Cleanup(origin.Close)
+
+	collisionDir := t.TempDir()
+	originalBytes := []byte("original sentinel bytes must survive a rejected replacement")
+	originalPath := filepath.Join(collisionDir, surguiCollisionReplaceFilename)
+	if err := os.WriteFile(originalPath, originalBytes, 0o600); err != nil {
+		t.Fatalf("seed existing replacement destination: %v", err)
+	}
+
+	collisionURL := origin.URL + "/replace-target-changed"
+	downloadBody, err := json.Marshal(map[string]interface{}{
+		"url":                    collisionURL,
+		"path":                   collisionDir,
+		"collision_policy":       "ask",
+		"skip_duplicate_warning": true,
+		"skip_approval":          false,
+		"headers": map[string]string{
+			"Authorization":  originAuthValue,
+			secretHeaderName: secretHeaderValue,
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal replace target-changed download request: %v", err)
+	}
+	downloadRequest, err := http.NewRequest(http.MethodPost, daemon.URL+"/download", bytes.NewReader(downloadBody))
+	if err != nil {
+		t.Fatalf("build replace target-changed download request: %v", err)
+	}
+	downloadRequest.Header.Set("Content-Type", "application/json")
+	downloadRequest.Header.Set("Authorization", "Bearer "+authToken)
+	downloadResponse, err := client.Do(downloadRequest)
+	if err != nil {
+		t.Fatalf("POST /download replace target-changed request: %v", err)
+	}
+	downloadRaw, err := io.ReadAll(downloadResponse.Body)
+	_ = downloadResponse.Body.Close()
+	if err != nil {
+		t.Fatalf("read replace target-changed download response: %v", err)
+	}
+	if downloadResponse.StatusCode != http.StatusConflict {
+		t.Fatalf("POST /download replace target-changed request returned %d, want 409: %s", downloadResponse.StatusCode, downloadRaw)
+	}
+	var collision struct {
+		Status     string `json:"status"`
+		DecisionID string `json:"decision_id"`
+		Filename   string `json:"filename"`
+	}
+	if err := json.Unmarshal(downloadRaw, &collision); err != nil {
+		t.Fatalf("decode replace target-changed collision response %q: %v", downloadRaw, err)
+	}
+	if collision.Status != "collision" {
+		t.Fatalf("replace target-changed collision response status = %q, want %q: %s", collision.Status, "collision", downloadRaw)
+	}
+	if strings.TrimSpace(collision.DecisionID) == "" {
+		t.Fatalf("replace target-changed collision response decision_id is empty: %s", downloadRaw)
+	}
+	if collision.Filename != surguiCollisionReplaceFilename {
+		t.Fatalf("replace target-changed collision response filename = %q, want server-provided %q: %s", collision.Filename, surguiCollisionReplaceFilename, downloadRaw)
+	}
+	decisionID := collision.DecisionID
+	t.Cleanup(func() {
+		collisionDecisions.mu.Lock()
+		delete(collisionDecisions.decisions, decisionID)
+		collisionDecisions.mu.Unlock()
+	})
+
+	afterCollisionBytes, err := os.ReadFile(originalPath)
+	if err != nil {
+		t.Fatalf("read existing destination after replacement collision: %v", err)
+	}
+	if !bytes.Equal(afterCollisionBytes, originalBytes) {
+		t.Fatalf("existing destination changed after replacement collision: got %q, want %q", afterCollisionBytes, originalBytes)
+	}
+
+	retainedDir := t.TempDir()
+	retainedPath := filepath.Join(retainedDir, surguiCollisionReplaceFilename)
+	if err := os.Rename(originalPath, retainedPath); err != nil {
+		t.Fatalf("atomically retain original destination outside the collision directory: %v", err)
+	}
+	changedBytes := []byte("different destination object that must not be treated as the prompted target")
+	if err := os.WriteFile(originalPath, changedBytes, 0o600); err != nil {
+		t.Fatalf("write changed replacement destination: %v", err)
+	}
+
+	decisionBody, err := json.Marshal(map[string]string{
+		"decision_id": decisionID,
+		"action":      decisionAction,
+	})
+	if err != nil {
+		t.Fatalf("marshal replace target-changed decision request: %v", err)
+	}
+	decisionCode, decisionRaw := postCollisionDecisionForTest(t, daemon, authToken, http.MethodPost, decisionBody)
+	if decisionCode != http.StatusConflict {
+		t.Fatalf("POST /collision-decision with action %q after the target changed returned %d, want explicit 409 with sanitized status/error %q (not generic 400): %s", decisionAction, decisionCode, "target_changed", decisionRaw)
+	}
+	var rejected map[string]interface{}
+	if err := json.Unmarshal(decisionRaw, &rejected); err != nil {
+		t.Fatalf("decode target-changed replacement response %q: %v", decisionRaw, err)
+	}
+	statusValue, _ := rejected["status"].(string)
+	errorValue, _ := rejected["error"].(string)
+	if statusValue != "target_changed" && errorValue != "target_changed" {
+		t.Fatalf("target-changed replacement response lacks sanitized status/error %q: %s", "target_changed", decisionRaw)
+	}
+	assertCollisionDecisionNoEcho(t, "target-changed replacement decision", decisionRaw, decisionID, collisionURL, originalPath, retainedPath, collisionDir, secretHeaderName, secretHeaderValue, originAuthValue)
+
+	retainedAfter, err := os.ReadFile(retainedPath)
+	if err != nil {
+		t.Fatalf("read retained original after target-changed replacement rejection: %v", err)
+	}
+	if !bytes.Equal(retainedAfter, originalBytes) {
+		t.Fatalf("retained original bytes = %q, want unchanged sentinel %q", retainedAfter, originalBytes)
+	}
+	changedAfter, err := os.ReadFile(originalPath)
+	if err != nil {
+		t.Fatalf("read changed destination after target-changed replacement rejection: %v", err)
+	}
+	if !bytes.Equal(changedAfter, changedBytes) {
+		t.Fatalf("changed destination bytes = %q, want untouched changed object %q", changedAfter, changedBytes)
+	}
+
+	for _, record := range setup.pool.GetAll() {
+		if record.URL == collisionURL || record.DestPath == originalPath || record.DestPath == retainedPath {
+			t.Fatalf("target-changed replacement queued a transfer: %#v", record)
+		}
+	}
+	master, err := store.LoadMasterList()
+	if err != nil {
+		t.Fatalf("load master list after target-changed replacement rejection: %v", err)
+	}
+	for _, record := range master.Downloads {
+		if record.URL == collisionURL || record.DestPath == originalPath || record.DestPath == retainedPath {
+			t.Fatalf("target-changed replacement persisted a transfer: %#v", record)
+		}
+	}
+	entries, err := os.ReadDir(collisionDir)
+	if err != nil {
+		t.Fatalf("enumerate collision destination after target-changed rejection: %v", err)
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.Contains(name, backupInfix) {
+			t.Fatalf("target-changed replacement created a backup: %s", name)
+		}
+		if strings.HasSuffix(name, types.IncompleteSuffix) {
+			t.Fatalf("target-changed replacement left a working reservation: %s", name)
+		}
+	}
+}
+
+func TestSurguiCollisionReplaceStopsIfTargetChangesDuringTransfer(t *testing.T) {
+	const (
+		authToken         = "surgui-test-token-replace-transfer-changed-0123456789abcdef"
+		secretHeaderName  = "X-Surgui-Synthetic-Replace-Transfer-Secret"
+		secretHeaderValue = "surgui-synthetic-replace-transfer-header-not-a-real-credential"
+		originAuthValue   = "Bearer surgui-synthetic-replace-transfer-origin-not-a-real-credential"
+		decisionAction    = "replace"
+		backupInfix       = ".surge-backup-"
+	)
+
+	setup := setupSurguiCollisionAPI(t, t.TempDir())
+	daemon := httptest.NewServer(corsMiddleware(authMiddleware(authToken, limitAPIRequestBody(setup.mux))))
+	t.Cleanup(daemon.Close)
+	client := daemon.Client()
+
+	payload := []byte("origin payload that must remain only in the retained working download")
+	downloadStarted := make(chan struct{})
+	releaseDownload := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseDownload) }) }
+	var startedOnce sync.Once
+
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") != "" {
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("Content-Disposition", `attachment; filename="`+surguiCollisionReplaceFilename+`"`)
+			w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(payload)
+			return
+		}
+
+		startedOnce.Do(func() { close(downloadStarted) })
+		select {
+		case <-releaseDownload:
+		case <-r.Context().Done():
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Disposition", `attachment; filename="`+surguiCollisionReplaceFilename+`"`)
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload)
+	}))
+	t.Cleanup(origin.Close)
+	t.Cleanup(release)
+
+	collisionDir := t.TempDir()
+	originalBytes := []byte("original sentinel bytes retained at the test-controlled path")
+	originalPath := filepath.Join(collisionDir, surguiCollisionReplaceFilename)
+	if err := os.WriteFile(originalPath, originalBytes, 0o600); err != nil {
+		t.Fatalf("seed existing replacement destination: %v", err)
+	}
+
+	collisionURL := origin.URL + "/replace-transfer-target-changed"
+	downloadBody, err := json.Marshal(map[string]interface{}{
+		"url":                    collisionURL,
+		"path":                   collisionDir,
+		"collision_policy":       "ask",
+		"skip_duplicate_warning": true,
+		"skip_approval":          false,
+		"headers": map[string]string{
+			"Authorization":  originAuthValue,
+			secretHeaderName: secretHeaderValue,
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal replace transfer target-changed download request: %v", err)
+	}
+	downloadRequest, err := http.NewRequest(http.MethodPost, daemon.URL+"/download", bytes.NewReader(downloadBody))
+	if err != nil {
+		t.Fatalf("build replace transfer target-changed download request: %v", err)
+	}
+	downloadRequest.Header.Set("Content-Type", "application/json")
+	downloadRequest.Header.Set("Authorization", "Bearer "+authToken)
+	downloadResponse, err := client.Do(downloadRequest)
+	if err != nil {
+		t.Fatalf("POST /download replace transfer target-changed request: %v", err)
+	}
+	downloadRaw, err := io.ReadAll(downloadResponse.Body)
+	_ = downloadResponse.Body.Close()
+	if err != nil {
+		t.Fatalf("read replace transfer target-changed download response: %v", err)
+	}
+	if downloadResponse.StatusCode != http.StatusConflict {
+		t.Fatalf("POST /download replace transfer target-changed request returned %d, want 409: %s", downloadResponse.StatusCode, downloadRaw)
+	}
+	var collision struct {
+		Status     string `json:"status"`
+		DecisionID string `json:"decision_id"`
+		Filename   string `json:"filename"`
+	}
+	if err := json.Unmarshal(downloadRaw, &collision); err != nil {
+		t.Fatalf("decode replace transfer target-changed collision response %q: %v", downloadRaw, err)
+	}
+	if collision.Status != "collision" {
+		t.Fatalf("replace transfer target-changed collision response status = %q, want %q: %s", collision.Status, "collision", downloadRaw)
+	}
+	if strings.TrimSpace(collision.DecisionID) == "" {
+		t.Fatalf("replace transfer target-changed collision response decision_id is empty: %s", downloadRaw)
+	}
+	if collision.Filename != surguiCollisionReplaceFilename {
+		t.Fatalf("replace transfer target-changed collision response filename = %q, want server-provided %q: %s", collision.Filename, surguiCollisionReplaceFilename, downloadRaw)
+	}
+	decisionID := collision.DecisionID
+	t.Cleanup(func() {
+		collisionDecisions.mu.Lock()
+		delete(collisionDecisions.decisions, decisionID)
+		collisionDecisions.mu.Unlock()
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	terminalStream, terminalCleanup, err := setup.service.StreamEvents(ctx)
+	if err != nil {
+		t.Fatalf("subscribe to replace transfer target-changed terminal events: %v", err)
+	}
+	t.Cleanup(terminalCleanup)
+
+	decisionBody, err := json.Marshal(map[string]string{
+		"decision_id": decisionID,
+		"action":      decisionAction,
+	})
+	if err != nil {
+		t.Fatalf("marshal replace transfer target-changed decision request: %v", err)
+	}
+	decisionCode, decisionRaw := postCollisionDecisionForTest(t, daemon, authToken, http.MethodPost, decisionBody)
+	if decisionCode != http.StatusOK {
+		t.Fatalf("POST /collision-decision with action %q returned %d, want 200 with status %q: %s", decisionAction, decisionCode, "queued", decisionRaw)
+	}
+	var queued struct {
+		Status   string `json:"status"`
+		ID       string `json:"id"`
+		Filename string `json:"filename"`
+	}
+	if err := json.Unmarshal(decisionRaw, &queued); err != nil {
+		t.Fatalf("decode replace transfer target-changed decision response %q: %v", decisionRaw, err)
+	}
+	if queued.Status != "queued" {
+		t.Fatalf("replace transfer target-changed decision response status = %q, want %q: %s", queued.Status, "queued", decisionRaw)
+	}
+	if strings.TrimSpace(queued.ID) == "" {
+		t.Fatalf("replace transfer target-changed decision response id is empty: %s", decisionRaw)
+	}
+	if queued.Filename != surguiCollisionReplaceFilename {
+		t.Fatalf("replace transfer target-changed decision response filename = %q, want original %q: %s", queued.Filename, surguiCollisionReplaceFilename, decisionRaw)
+	}
+	assertCollisionDecisionNoEcho(t, "replace transfer target-changed decision", decisionRaw, decisionID, collisionURL, secretHeaderName, secretHeaderValue, originAuthValue)
+	if collisionDecisionPending(decisionID) {
+		t.Fatalf("replace transfer target-changed decision %q remained pending after a successful decision", decisionID)
+	}
+
+	workingPath := originalPath + types.IncompleteSuffix
+	if _, err := os.Stat(workingPath); err != nil {
+		t.Fatalf("fixture: expected working reservation %s after queueing: %v", workingPath, err)
+	}
+
+	select {
+	case <-downloadStarted:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for the controlled replacement transfer to reach the origin server")
+	}
+
+	retainedDir := t.TempDir()
+	retainedPath := filepath.Join(retainedDir, surguiCollisionReplaceFilename)
+	if err := os.Rename(originalPath, retainedPath); err != nil {
+		t.Fatalf("atomically retain original destination during the blocked transfer: %v", err)
+	}
+	changedBytes := []byte("different regular file written after the replacement was queued")
+	if err := os.WriteFile(originalPath, changedBytes, 0o600); err != nil {
+		t.Fatalf("write changed destination during the blocked transfer: %v", err)
+	}
+
+	release()
+
+	terminal := waitSurguiTerminalEvent(t, terminalStream, queued.ID, 15*time.Second)
+	if terminal.Type != types.EventError {
+		t.Fatalf("target-changed replacement completed instead of failing: terminal event type = %d, want %d (%s); error type %T, error text %v", terminal.Type, types.EventError, types.EventTypeToString(terminal.Type), terminal.Err, terminal.Err)
+	}
+
+	changedAfter, err := os.ReadFile(originalPath)
+	if err != nil {
+		t.Fatalf("read changed destination after target-changed replacement failed: %v (terminal event type %s, error type %T, error text %v)", err, types.EventTypeToString(terminal.Type), terminal.Err, terminal.Err)
+	}
+	if !bytes.Equal(changedAfter, changedBytes) {
+		t.Fatalf("changed destination bytes = %q, want untouched changed object %q", changedAfter, changedBytes)
+	}
+
+	retainedAfter, err := os.ReadFile(retainedPath)
+	if err != nil {
+		t.Fatalf("read retained original after target-changed replacement failed: %v", err)
+	}
+	if !bytes.Equal(retainedAfter, originalBytes) {
+		t.Fatalf("retained original bytes = %q, want unchanged sentinel %q", retainedAfter, originalBytes)
+	}
+
+	entries, err := os.ReadDir(collisionDir)
+	if err != nil {
+		t.Fatalf("enumerate collision destination after target-changed replacement failed: %v", err)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.Contains(entry.Name(), backupInfix) {
+			continue
+		}
+		contents, readErr := os.ReadFile(filepath.Join(collisionDir, entry.Name()))
+		if readErr != nil {
+			t.Fatalf("read replacement backup %s: %v", entry.Name(), readErr)
+		}
+		if bytes.Equal(contents, changedBytes) {
+			t.Fatalf("target-changed replacement created a backup of the wrong object: %s", entry.Name())
+		}
+	}
+
+	workingBytes, err := os.ReadFile(workingPath)
+	if err != nil {
+		t.Fatalf("expected failed target-changed replacement to retain working file %s: %v (terminal event type %s, error type %T, error text %v)", workingPath, err, types.EventTypeToString(terminal.Type), terminal.Err, terminal.Err)
+	}
+	if !bytes.Equal(workingBytes, payload) {
+		t.Fatalf("retained working download = %q, want origin payload %q", workingBytes, payload)
+	}
+}
