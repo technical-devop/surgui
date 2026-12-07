@@ -83,7 +83,11 @@ $CollisionAPITestNames = @(
   'TestSurguiCollisionExpiredPendingDecisionActivelyRemoved',
   'TestSurguiCollisionDecisionStoreRejectsPutAfterShutdown',
   'TestSurguiCollisionDecisionStoreConcurrentShutdownAndPut',
-  'TestSurguiCollisionDecisionCancelIsSingleUse'
+  'TestSurguiCollisionDecisionCancelIsSingleUse',
+  'TestSurguiCollisionDecisionRejectsMalformedRequestWithoutConsumingToken',
+  'TestSurguiCollisionDecisionRejectsUnknownActionWithoutConsumingToken',
+  'TestSurguiCollisionDecisionRejectsWrongMethodWithoutConsumingToken',
+  'TestSurguiCollisionDecisionRejectsOversizeBodyWithoutConsumingToken'
 )
 $CollisionTestName = 'TestCollisionNamingBrowserSuffixPreservesExistingFile'
 $ReplacementTestName = 'TestCollisionNamingReplacePolicyPreservesOriginalAsBackup'

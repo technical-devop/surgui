@@ -109,13 +109,17 @@
  			Workers:            req.Workers,
 --- /dev/null
 +++ b/cmd/collision_prompt.go
-@@ -0,0 +1,233 @@
+@@ -0,0 +1,297 @@
 +package cmd
 +
 +import (
 +	"crypto/rand"
 +	"encoding/base64"
++	"encoding/json"
++	"errors"
 +	"fmt"
++	"io"
++	"net/http"
 +	"sync"
 +	"time"
 +
@@ -130,6 +134,11 @@
 +)
 +
 +const collisionDecisionCleanupInterval = time.Second
++
++const (
++	collisionDecisionActionCancel    = "cancel"
++	collisionDecisionRequestMaxBytes = 1 << 10
++)
 +
 +var errCollisionPolicyUnsupported = fmt.Errorf("collision_policy is not supported for this request")
 +var errCollisionDecisionStoreClosed = fmt.Errorf("collision decision store is closed")
@@ -272,8 +281,9 @@
 +	return "", fmt.Errorf("could not allocate a unique collision decision id")
 +}
 +
-+// take removes and returns a pending decision for a future decision endpoint.
-+// No endpoint is registered yet, so nothing can consume one today.
++// take removes and returns a pending decision. It is used by the collision
++// decision endpoint; cancellation discards the returned decision without
++// starting or replacing a download.
 +func (store *collisionDecisionStore) take(id string) (*pendingCollisionDecision, bool) {
 +	if id == "" {
 +		return nil, false
@@ -339,10 +349,71 @@
 +	return base64.RawURLEncoding.EncodeToString(random), nil
 +}
 +
++type collisionDecisionRequest struct {
++	DecisionID string `json:"decision_id"`
++	Action     string `json:"action"`
++}
++
++func validCollisionDecisionID(id string) bool {
++	if len(id) != base64.RawURLEncoding.EncodedLen(collisionDecisionIDBytes) {
++		return false
++	}
++	decoded, err := base64.RawURLEncoding.DecodeString(id)
++	if err != nil {
++		return false
++	}
++	return len(decoded) == collisionDecisionIDBytes
++}
++
++func collisionDecisionDecodeErrorStatus(err error) int {
++	var maxBytesErr *http.MaxBytesError
++	if errors.As(err, &maxBytesErr) {
++		return http.StatusRequestEntityTooLarge
++	}
++	return http.StatusBadRequest
++}
++
++func handleCollisionDecision(w http.ResponseWriter, r *http.Request) {
++	r.Body = http.MaxBytesReader(w, r.Body, collisionDecisionRequestMaxBytes)
++	decoder := json.NewDecoder(r.Body)
++	decoder.DisallowUnknownFields()
++
++	var request collisionDecisionRequest
++	if err := decoder.Decode(&request); err != nil {
++		http.Error(w, "Invalid collision decision request", collisionDecisionDecodeErrorStatus(err))
++		return
++	}
++	if err := decoder.Decode(&struct{}{}); err != io.EOF {
++		http.Error(w, "Invalid collision decision request", collisionDecisionDecodeErrorStatus(err))
++		return
++	}
++	if !validCollisionDecisionID(request.DecisionID) || request.Action != collisionDecisionActionCancel {
++		http.Error(w, "Invalid collision decision request", http.StatusBadRequest)
++		return
++	}
++
++	_, ok := collisionDecisions.take(request.DecisionID)
++	if !ok {
++		http.Error(w, "Collision decision not found", http.StatusNotFound)
++		return
++	}
++	// Cancel is the only supported action. Take is atomic; discard the pending
++	// decision and the request data it carries without starting, replacing, or
++	// resuming any download.
++	writeJSONResponse(w, http.StatusOK, map[string]string{"status": "cancelled"})
++}
++
 +func shutdownCollisionDecisions(err error) error {
 +	collisionDecisions.shutdown()
 +	return err
 +}
+--- a/cmd/http_api.go
++++ b/cmd/http_api.go
+@@ -176,2 +176,3 @@
+-	})
++	})
++	mux.HandleFunc("/collision-decision", requireMethod(http.MethodPost, handleCollisionDecision))
+
 --- a/cmd/shutdown.go
 +++ b/cmd/shutdown.go
 @@ -55,2 +55,2 @@

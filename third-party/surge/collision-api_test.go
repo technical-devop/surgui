@@ -1100,3 +1100,182 @@ func TestSurguiCollisionDecisionCancelIsSingleUse(t *testing.T) {
 	assertOriginalUnchanged("collision decision cancel and replay")
 	assertNoQueuedDownload("collision decision cancel and replay")
 }
+
+func seedPendingCollisionDecisionForTest(t *testing.T) string {
+	t.Helper()
+	token, err := collisionDecisions.put(&pendingCollisionDecision{
+		url:             "https://surgui.invalid/collision-decision-fixture.bin",
+		destinationPath: t.TempDir(),
+		filename:        "surgui-collision-decision-fixture.bin",
+		headers: map[string]string{
+			"Authorization": "Bearer surgui-synthetic-fixture-secret-not-a-real-credential",
+		},
+	})
+	if err != nil {
+		t.Fatalf("put collision decision fixture: %v", err)
+	}
+	t.Cleanup(func() {
+		collisionDecisions.mu.Lock()
+		delete(collisionDecisions.decisions, token)
+		collisionDecisions.mu.Unlock()
+	})
+	return token
+}
+
+func collisionDecisionPending(token string) bool {
+	collisionDecisions.mu.Lock()
+	defer collisionDecisions.mu.Unlock()
+	_, ok := collisionDecisions.decisions[token]
+	return ok
+}
+
+func postCollisionDecisionForTest(t *testing.T, daemon *httptest.Server, authToken, method string, body []byte) (int, []byte) {
+	t.Helper()
+	request, err := http.NewRequest(method, daemon.URL+"/collision-decision", bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("build collision decision request: %v", err)
+	}
+	if method == http.MethodPost {
+		request.Header.Set("Content-Type", "application/json")
+	}
+	if authToken != "" {
+		request.Header.Set("Authorization", "Bearer "+authToken)
+	}
+	response, err := daemon.Client().Do(request)
+	if err != nil {
+		t.Fatalf("%s /collision-decision: %v", method, err)
+	}
+	raw, err := io.ReadAll(response.Body)
+	_ = response.Body.Close()
+	if err != nil {
+		t.Fatalf("read collision decision response: %v", err)
+	}
+	return response.StatusCode, raw
+}
+
+func assertCollisionDecisionNoEcho(t *testing.T, stage string, raw []byte, needles ...string) {
+	t.Helper()
+	for _, needle := range needles {
+		if needle == "" {
+			continue
+		}
+		if strings.Contains(string(raw), needle) {
+			t.Fatalf("%s response echoed %q: %s", stage, needle, raw)
+		}
+	}
+}
+
+func TestSurguiCollisionDecisionRejectsMalformedRequestWithoutConsumingToken(t *testing.T) {
+	const (
+		authToken = "surgui-test-token-malformed-0123456789abcdef"
+		secret    = "surgui-synthetic-malformed-secret-not-a-real-credential"
+	)
+	setup := setupSurguiCollisionAPI(t, t.TempDir())
+	daemon := httptest.NewServer(corsMiddleware(authMiddleware(authToken, limitAPIRequestBody(setup.mux))))
+	t.Cleanup(daemon.Close)
+
+	decisionID := seedPendingCollisionDecisionForTest(t)
+	cases := []struct {
+		name string
+		body string
+	}{
+		{name: "empty", body: ""},
+		{name: "not-json", body: secret},
+		{name: "array", body: `[]`},
+		{name: "null", body: `null`},
+		{name: "truncated", body: `{"decision_id":"` + decisionID + `","action":`},
+		{name: "wrong-type", body: `{"decision_id":123,"action":"cancel"}`},
+		{name: "unknown-field", body: `{"decision_id":"` + decisionID + `","action":"cancel","extra":"` + secret + `"}`},
+		{name: "trailing-data", body: `{"decision_id":"` + decisionID + `","action":"cancel"} ` + secret},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			code, raw := postCollisionDecisionForTest(t, daemon, authToken, http.MethodPost, []byte(tc.body))
+			if code != http.StatusBadRequest && code != http.StatusRequestEntityTooLarge {
+				t.Fatalf("%s POST /collision-decision returned %d, want 400: %s", tc.name, code, raw)
+			}
+			if !collisionDecisionPending(decisionID) {
+				t.Fatalf("%s POST /collision-decision consumed the pending decision token", tc.name)
+			}
+			assertCollisionDecisionNoEcho(t, tc.name, raw, decisionID, secret)
+		})
+	}
+}
+
+func TestSurguiCollisionDecisionRejectsUnknownActionWithoutConsumingToken(t *testing.T) {
+	const authToken = "surgui-test-token-unknown-action-0123456789abcdef"
+	setup := setupSurguiCollisionAPI(t, t.TempDir())
+	daemon := httptest.NewServer(corsMiddleware(authMiddleware(authToken, limitAPIRequestBody(setup.mux))))
+	t.Cleanup(daemon.Close)
+
+	decisionID := seedPendingCollisionDecisionForTest(t)
+	for _, action := range []string{"replace", "download", "CANCEL", ""} {
+		t.Run(action, func(t *testing.T) {
+			body, err := json.Marshal(map[string]string{
+				"decision_id": decisionID,
+				"action":      action,
+			})
+			if err != nil {
+				t.Fatalf("marshal collision decision request: %v", err)
+			}
+			code, raw := postCollisionDecisionForTest(t, daemon, authToken, http.MethodPost, body)
+			if code != http.StatusBadRequest {
+				t.Fatalf("POST /collision-decision with action %q returned %d, want 400: %s", action, code, raw)
+			}
+			if !collisionDecisionPending(decisionID) {
+				t.Fatalf("POST /collision-decision with action %q consumed the pending decision token", action)
+			}
+			assertCollisionDecisionNoEcho(t, "unknown action "+action, raw, decisionID)
+		})
+	}
+}
+
+func TestSurguiCollisionDecisionRejectsWrongMethodWithoutConsumingToken(t *testing.T) {
+	const authToken = "surgui-test-token-wrong-method-0123456789abcdef"
+	setup := setupSurguiCollisionAPI(t, t.TempDir())
+	daemon := httptest.NewServer(corsMiddleware(authMiddleware(authToken, limitAPIRequestBody(setup.mux))))
+	t.Cleanup(daemon.Close)
+
+	decisionID := seedPendingCollisionDecisionForTest(t)
+	body, err := json.Marshal(map[string]string{
+		"decision_id": decisionID,
+		"action":      "cancel",
+	})
+	if err != nil {
+		t.Fatalf("marshal collision decision request: %v", err)
+	}
+	for _, method := range []string{http.MethodGet, http.MethodPut, http.MethodDelete, http.MethodPatch} {
+		t.Run(method, func(t *testing.T) {
+			code, raw := postCollisionDecisionForTest(t, daemon, authToken, method, body)
+			if code != http.StatusMethodNotAllowed {
+				t.Fatalf("%s /collision-decision returned %d, want 405: %s", method, code, raw)
+			}
+			if !collisionDecisionPending(decisionID) {
+				t.Fatalf("%s /collision-decision consumed the pending decision token", method)
+			}
+			assertCollisionDecisionNoEcho(t, method, raw, decisionID)
+		})
+	}
+}
+
+func TestSurguiCollisionDecisionRejectsOversizeBodyWithoutConsumingToken(t *testing.T) {
+	const (
+		authToken = "surgui-test-token-oversize-0123456789abcdef"
+		secret    = "surgui-synthetic-oversize-secret-not-a-real-credential"
+	)
+	setup := setupSurguiCollisionAPI(t, t.TempDir())
+	daemon := httptest.NewServer(corsMiddleware(authMiddleware(authToken, limitAPIRequestBody(setup.mux))))
+	t.Cleanup(daemon.Close)
+
+	decisionID := seedPendingCollisionDecisionForTest(t)
+	body := `{"decision_id":"` + decisionID + `","action":"cancel","extra":"` +
+		strings.Repeat("x", collisionDecisionRequestMaxBytes+1) + secret + `"}`
+	code, raw := postCollisionDecisionForTest(t, daemon, authToken, http.MethodPost, []byte(body))
+	if code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversize POST /collision-decision returned %d, want 413: %s", code, raw)
+	}
+	if !collisionDecisionPending(decisionID) {
+		t.Fatal("oversize POST /collision-decision consumed the pending decision token")
+	}
+	assertCollisionDecisionNoEcho(t, "oversize", raw, decisionID, secret)
+}
