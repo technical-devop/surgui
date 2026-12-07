@@ -31,6 +31,8 @@ const (
 	surguiCollisionCategoryServerFilename = "surgui-collision-category.bin"
 	surguiCollisionHistoryServerFilename  = "surgui-collision-history.bin"
 	surguiCollisionDecisionServerFilename = "surgui-collision-decision.bin"
+	surguiCollisionDownloadAnywayFilename = "surgui-collision-download-anyway.bin"
+	surguiCollisionDownloadAnywayNumbered = "surgui-collision-download-anyway (1).bin"
 )
 
 func restoreCollisionTestSystemRoot(t *testing.T) {
@@ -1278,4 +1280,175 @@ func TestSurguiCollisionDecisionRejectsOversizeBodyWithoutConsumingToken(t *test
 		t.Fatal("oversize POST /collision-decision consumed the pending decision token")
 	}
 	assertCollisionDecisionNoEcho(t, "oversize", raw, decisionID, secret)
+}
+
+func TestSurguiCollisionDecisionDownloadAnywayCreatesNumberedFile(t *testing.T) {
+	const (
+		authToken         = "surgui-test-token-download-anyway-0123456789abcdef"
+		secretHeaderName  = "X-Surgui-Synthetic-Secret"
+		secretHeaderValue = "surgui-synthetic-download-anyway-header-not-a-real-credential"
+		originAuthValue   = "Bearer surgui-synthetic-download-anyway-origin-not-a-real-credential"
+		decisionAction    = "download_anyway"
+	)
+
+	setup := setupSurguiCollisionAPI(t, t.TempDir())
+	daemon := httptest.NewServer(corsMiddleware(authMiddleware(authToken, limitAPIRequestBody(setup.mux))))
+	t.Cleanup(daemon.Close)
+	client := daemon.Client()
+
+	payload := []byte("origin payload for the download_anyway numbered destination")
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Disposition", `attachment; filename="`+surguiCollisionDownloadAnywayFilename+`"`)
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload)
+	}))
+	t.Cleanup(origin.Close)
+
+	collisionDir := t.TempDir()
+	originalBytes := []byte("existing destination bytes must remain unchanged for download_anyway")
+	originalPath := filepath.Join(collisionDir, surguiCollisionDownloadAnywayFilename)
+	if err := os.WriteFile(originalPath, originalBytes, 0o600); err != nil {
+		t.Fatalf("seed existing destination: %v", err)
+	}
+	numberedPath := filepath.Join(collisionDir, surguiCollisionDownloadAnywayNumbered)
+	if _, err := os.Stat(numberedPath); !os.IsNotExist(err) {
+		t.Fatalf("fixture: numbered destination should be absent before submission: %v", err)
+	}
+
+	collisionURL := origin.URL + "/download-anyway-collision"
+	downloadBody, err := json.Marshal(map[string]interface{}{
+		"url":                    collisionURL,
+		"path":                   collisionDir,
+		"collision_policy":       "ask",
+		"skip_duplicate_warning": true,
+		"skip_approval":          false,
+		"headers": map[string]string{
+			"Authorization":  originAuthValue,
+			secretHeaderName: secretHeaderValue,
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal download_anyway collision download request: %v", err)
+	}
+	downloadRequest, err := http.NewRequest(http.MethodPost, daemon.URL+"/download", bytes.NewReader(downloadBody))
+	if err != nil {
+		t.Fatalf("build download_anyway collision download request: %v", err)
+	}
+	downloadRequest.Header.Set("Content-Type", "application/json")
+	downloadRequest.Header.Set("Authorization", "Bearer "+authToken)
+	downloadResponse, err := client.Do(downloadRequest)
+	if err != nil {
+		t.Fatalf("POST /download download_anyway collision request: %v", err)
+	}
+	downloadRaw, err := io.ReadAll(downloadResponse.Body)
+	_ = downloadResponse.Body.Close()
+	if err != nil {
+		t.Fatalf("read download_anyway collision download response: %v", err)
+	}
+	if downloadResponse.StatusCode != http.StatusConflict {
+		t.Fatalf("POST /download download_anyway collision returned %d, want 409: %s", downloadResponse.StatusCode, downloadRaw)
+	}
+	var collision struct {
+		Status     string `json:"status"`
+		DecisionID string `json:"decision_id"`
+		Filename   string `json:"filename"`
+	}
+	if err := json.Unmarshal(downloadRaw, &collision); err != nil {
+		t.Fatalf("decode download_anyway collision response %q: %v", downloadRaw, err)
+	}
+	if collision.Status != "collision" {
+		t.Fatalf("download_anyway collision response status = %q, want %q: %s", collision.Status, "collision", downloadRaw)
+	}
+	if strings.TrimSpace(collision.DecisionID) == "" {
+		t.Fatalf("download_anyway collision response decision_id is empty: %s", downloadRaw)
+	}
+	if collision.Filename != surguiCollisionDownloadAnywayFilename {
+		t.Fatalf("download_anyway collision response filename = %q, want server-provided %q: %s", collision.Filename, surguiCollisionDownloadAnywayFilename, downloadRaw)
+	}
+	decisionID := collision.DecisionID
+	t.Cleanup(func() {
+		collisionDecisions.mu.Lock()
+		delete(collisionDecisions.decisions, decisionID)
+		collisionDecisions.mu.Unlock()
+	})
+
+	afterCollisionBytes, err := os.ReadFile(originalPath)
+	if err != nil {
+		t.Fatalf("read existing destination after download_anyway collision: %v", err)
+	}
+	if !bytes.Equal(afterCollisionBytes, originalBytes) {
+		t.Fatalf("existing destination changed after download_anyway collision: got %q, want %q", afterCollisionBytes, originalBytes)
+	}
+
+	// Subscribe before the decision POST can enqueue the download so a fast
+	// completion cannot race ahead of the test's event listener.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	terminalStream, terminalCleanup, err := setup.service.StreamEvents(ctx)
+	if err != nil {
+		t.Fatalf("subscribe to download_anyway terminal events: %v", err)
+	}
+	t.Cleanup(terminalCleanup)
+
+	decisionBody, err := json.Marshal(map[string]string{
+		"decision_id": decisionID,
+		"action":      decisionAction,
+	})
+	if err != nil {
+		t.Fatalf("marshal download_anyway collision decision request: %v", err)
+	}
+	decisionCode, decisionRaw := postCollisionDecisionForTest(t, daemon, authToken, http.MethodPost, decisionBody)
+	if decisionCode != http.StatusOK {
+		t.Fatalf("POST /collision-decision with action %q returned %d, want 200 with status %q: %s", decisionAction, decisionCode, "queued", decisionRaw)
+	}
+	var queued struct {
+		Status   string `json:"status"`
+		ID       string `json:"id"`
+		Filename string `json:"filename"`
+	}
+	if err := json.Unmarshal(decisionRaw, &queued); err != nil {
+		t.Fatalf("decode download_anyway collision decision response %q: %v", decisionRaw, err)
+	}
+	if queued.Status != "queued" {
+		t.Fatalf("download_anyway collision decision response status = %q, want %q: %s", queued.Status, "queued", decisionRaw)
+	}
+	if strings.TrimSpace(queued.ID) == "" {
+		t.Fatalf("download_anyway collision decision response id is empty: %s", decisionRaw)
+	}
+	if queued.Filename != surguiCollisionDownloadAnywayNumbered {
+		t.Fatalf("download_anyway collision decision response filename = %q, want numbered %q: %s", queued.Filename, surguiCollisionDownloadAnywayNumbered, decisionRaw)
+	}
+	assertCollisionDecisionNoEcho(t, "download_anyway decision", decisionRaw, decisionID, collisionURL, secretHeaderName, secretHeaderValue, originAuthValue)
+	if collisionDecisionPending(decisionID) {
+		t.Fatalf("download_anyway collision decision %q remained pending after a successful decision", decisionID)
+	}
+
+	terminal := waitSurguiTerminalEvent(t, terminalStream, queued.ID, 15*time.Second)
+	if terminal.Type != types.EventComplete {
+		t.Fatalf("download_anyway lifecycle terminal event type = %d, want %d (%s); error type %T, error text %v", terminal.Type, types.EventComplete, types.EventTypeToString(terminal.Type), terminal.Err, terminal.Err)
+	}
+
+	afterCompletionBytes, err := os.ReadFile(originalPath)
+	if err != nil {
+		t.Fatalf("read existing destination after download_anyway completion: %v", err)
+	}
+	if !bytes.Equal(afterCompletionBytes, originalBytes) {
+		t.Fatalf("existing destination changed after download_anyway completion: got %q, want %q", afterCompletionBytes, originalBytes)
+	}
+
+	numberedBytes, err := os.ReadFile(numberedPath)
+	if err != nil {
+		t.Fatalf("read numbered download_anyway destination %s: %v", numberedPath, err)
+	}
+	if !bytes.Equal(numberedBytes, payload) {
+		t.Fatalf("numbered download_anyway destination bytes = %q, want exact origin payload %q", numberedBytes, payload)
+	}
+
+	replayCode, replayRaw := postCollisionDecisionForTest(t, daemon, authToken, http.MethodPost, decisionBody)
+	if replayCode != http.StatusNotFound && replayCode != http.StatusGone {
+		t.Fatalf("replayed POST /collision-decision with action %q returned %d, want 404 or 410: %s", decisionAction, replayCode, replayRaw)
+	}
+	assertCollisionDecisionNoEcho(t, "replayed download_anyway decision", replayRaw, decisionID, collisionURL, secretHeaderName, secretHeaderValue, originAuthValue)
 }

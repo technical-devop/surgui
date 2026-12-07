@@ -84,6 +84,7 @@ $CollisionAPITestNames = @(
   'TestSurguiCollisionDecisionStoreRejectsPutAfterShutdown',
   'TestSurguiCollisionDecisionStoreConcurrentShutdownAndPut',
   'TestSurguiCollisionDecisionCancelIsSingleUse',
+  'TestSurguiCollisionDecisionDownloadAnywayCreatesNumberedFile',
   'TestSurguiCollisionDecisionRejectsMalformedRequestWithoutConsumingToken',
   'TestSurguiCollisionDecisionRejectsUnknownActionWithoutConsumingToken',
   'TestSurguiCollisionDecisionRejectsWrongMethodWithoutConsumingToken',

@@ -57,6 +57,7 @@ COLLISION_API_TEST_NAMES=(
   "TestSurguiCollisionDecisionStoreRejectsPutAfterShutdown"
   "TestSurguiCollisionDecisionStoreConcurrentShutdownAndPut"
   "TestSurguiCollisionDecisionCancelIsSingleUse"
+  "TestSurguiCollisionDecisionDownloadAnywayCreatesNumberedFile"
   "TestSurguiCollisionDecisionRejectsMalformedRequestWithoutConsumingToken"
   "TestSurguiCollisionDecisionRejectsUnknownActionWithoutConsumingToken"
   "TestSurguiCollisionDecisionRejectsWrongMethodWithoutConsumingToken"
