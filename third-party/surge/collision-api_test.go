@@ -722,10 +722,10 @@ func TestSurguiCollisionDecisionStoreRejectsPutAfterShutdown(t *testing.T) {
 		t.Fatalf("put harmless collision decision fixture: %v", err)
 	}
 
-	store.cleanupMu.Lock()
+	store.mu.Lock()
 	workerDone := store.cleanupDone
 	workerStarted := store.cleanupStop != nil && workerDone != nil
-	store.cleanupMu.Unlock()
+	store.mu.Unlock()
 	if !workerStarted {
 		t.Fatalf("fixture: put did not start the cleanup worker")
 	}
@@ -758,11 +758,89 @@ func TestSurguiCollisionDecisionStoreRejectsPutAfterShutdown(t *testing.T) {
 		t.Fatalf("put after shutdown retained %d pending collision decision(s), want 0", retained)
 	}
 
-	store.cleanupMu.Lock()
+	store.mu.Lock()
 	restarted := store.cleanupStop != nil || store.cleanupDone != nil
-	store.cleanupMu.Unlock()
+	closed := store.closed
+	store.mu.Unlock()
 	if restarted {
 		t.Fatalf("put after shutdown restarted the cleanup worker, want no worker after shutdown")
+	}
+	if !closed {
+		t.Fatalf("put after shutdown left the store open, want it permanently closed")
+	}
+}
+
+func TestSurguiCollisionDecisionStoreConcurrentShutdownAndPut(t *testing.T) {
+	store := &collisionDecisionStore{decisions: make(map[string]*pendingCollisionDecision)}
+	t.Cleanup(store.shutdown)
+
+	tempDir := t.TempDir()
+	if _, err := store.put(&pendingCollisionDecision{
+		url:             "https://surgui.invalid/concurrent-shutdown-start.bin",
+		destinationPath: tempDir,
+		filename:        "surgui-concurrent-shutdown-start.bin",
+	}); err != nil {
+		t.Fatalf("put cleanup worker fixture: %v", err)
+	}
+
+	store.mu.Lock()
+	workerDone := store.cleanupDone
+	workerStarted := store.cleanupStop != nil && workerDone != nil
+	store.mu.Unlock()
+	if !workerStarted {
+		t.Fatalf("fixture: put did not start the cleanup worker")
+	}
+
+	const shutdownCalls = 8
+	const putCalls = 8
+	start := make(chan struct{})
+
+	var shutdowns sync.WaitGroup
+	shutdowns.Add(shutdownCalls)
+	for i := 0; i < shutdownCalls; i++ {
+		go func() {
+			defer shutdowns.Done()
+			<-start
+			store.shutdown()
+			select {
+			case <-workerDone:
+			default:
+				t.Errorf("concurrent shutdown returned before the cleanup worker stopped")
+			}
+		}()
+	}
+
+	var puts sync.WaitGroup
+	puts.Add(putCalls)
+	for i := 0; i < putCalls; i++ {
+		go func(index int) {
+			defer puts.Done()
+			<-start
+			_, _ = store.put(&pendingCollisionDecision{
+				url:             "https://surgui.invalid/concurrent-put-" + strconv.Itoa(index) + ".bin",
+				destinationPath: tempDir,
+				filename:        "surgui-concurrent-put-" + strconv.Itoa(index) + ".bin",
+			})
+		}(i)
+	}
+
+	close(start)
+	puts.Wait()
+	shutdowns.Wait()
+
+	store.mu.Lock()
+	retained := len(store.decisions)
+	restarted := store.cleanupStop != nil || store.cleanupDone != nil
+	closed := store.closed
+	store.mu.Unlock()
+	if !closed {
+		t.Fatalf("concurrent shutdown left the store open, want it permanently closed")
+	}
+	if retained != 0 {
+		t.Fatalf("concurrent shutdown and put retained %d pending collision decision(s), want 0", retained)
+	}
+	if restarted {
+		t.Fatalf("concurrent shutdown and put restarted the cleanup worker, want no worker after shutdown")
 	}
 }
 
