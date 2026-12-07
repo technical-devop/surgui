@@ -35,6 +35,7 @@ const (
 	surguiCollisionDecisionServerFilename = "surgui-collision-decision.bin"
 	surguiCollisionDownloadAnywayFilename = "surgui-collision-download-anyway.bin"
 	surguiCollisionDownloadAnywayNumbered = "surgui-collision-download-anyway (1).bin"
+	surguiCollisionReplaceFilename        = "surgui-collision-replace.bin"
 )
 
 func restoreCollisionTestSystemRoot(t *testing.T) {
@@ -1262,7 +1263,7 @@ func TestSurguiCollisionDecisionRejectsUnknownActionWithoutConsumingToken(t *tes
 	t.Cleanup(daemon.Close)
 
 	decisionID := seedPendingCollisionDecisionForTest(t)
-	for _, action := range []string{"replace", "download", "CANCEL", ""} {
+	for _, action := range []string{"obliterate", "download", "CANCEL", ""} {
 		t.Run(action, func(t *testing.T) {
 			body, err := json.Marshal(map[string]string{
 				"decision_id": decisionID,
@@ -1854,4 +1855,249 @@ func TestSurguiCollisionDecisionDownloadAnywayDoesNotOverwriteLateNumberedDestin
 	if !bytes.Equal(workingBytes, payload) {
 		t.Fatalf("retained late working file = %q, want origin payload %q", workingBytes, payload)
 	}
+}
+
+func TestSurguiCollisionDecisionReplaceKeepsOriginalBackup(t *testing.T) {
+	const (
+		authToken         = "surgui-test-token-replace-0123456789abcdef"
+		secretHeaderName  = "X-Surgui-Synthetic-Replace-Secret"
+		secretHeaderValue = "surgui-synthetic-replace-header-not-a-real-credential"
+		originAuthValue   = "Bearer surgui-synthetic-replace-origin-not-a-real-credential"
+		decisionAction    = "replace"
+		backupInfix       = ".surge-backup-"
+	)
+
+	setup := setupSurguiCollisionAPI(t, t.TempDir())
+	daemon := httptest.NewServer(corsMiddleware(authMiddleware(authToken, limitAPIRequestBody(setup.mux))))
+	t.Cleanup(daemon.Close)
+	client := daemon.Client()
+
+	payload := []byte("origin payload that must become the exact replacement destination")
+	downloadStarted := make(chan struct{})
+	releaseDownload := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseDownload) }) }
+	var startedOnce sync.Once
+
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") != "" {
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("Content-Disposition", `attachment; filename="`+surguiCollisionReplaceFilename+`"`)
+			w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(payload)
+			return
+		}
+
+		startedOnce.Do(func() { close(downloadStarted) })
+		select {
+		case <-releaseDownload:
+		case <-r.Context().Done():
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Disposition", `attachment; filename="`+surguiCollisionReplaceFilename+`"`)
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload)
+	}))
+	t.Cleanup(origin.Close)
+	t.Cleanup(release)
+
+	collisionDir := t.TempDir()
+	originalBytes := []byte("existing destination bytes must survive replacement as a sibling backup")
+	originalPath := filepath.Join(collisionDir, surguiCollisionReplaceFilename)
+	if err := os.WriteFile(originalPath, originalBytes, 0o600); err != nil {
+		t.Fatalf("seed existing replacement destination: %v", err)
+	}
+	backupPrefix := surguiCollisionReplaceFilename + backupInfix
+	expectedBackupPath := filepath.Join(collisionDir, backupPrefix+"1")
+	if _, err := os.Stat(expectedBackupPath); !os.IsNotExist(err) {
+		t.Fatalf("fixture: replacement backup should be absent before submission: %v", err)
+	}
+
+	collisionURL := origin.URL + "/replace-collision"
+	downloadBody, err := json.Marshal(map[string]interface{}{
+		"url":                    collisionURL,
+		"path":                   collisionDir,
+		"collision_policy":       "ask",
+		"skip_duplicate_warning": true,
+		"skip_approval":          false,
+		"headers": map[string]string{
+			"Authorization":  originAuthValue,
+			secretHeaderName: secretHeaderValue,
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal replace collision download request: %v", err)
+	}
+	downloadRequest, err := http.NewRequest(http.MethodPost, daemon.URL+"/download", bytes.NewReader(downloadBody))
+	if err != nil {
+		t.Fatalf("build replace collision download request: %v", err)
+	}
+	downloadRequest.Header.Set("Content-Type", "application/json")
+	downloadRequest.Header.Set("Authorization", "Bearer "+authToken)
+	downloadResponse, err := client.Do(downloadRequest)
+	if err != nil {
+		t.Fatalf("POST /download replace collision request: %v", err)
+	}
+	downloadRaw, err := io.ReadAll(downloadResponse.Body)
+	_ = downloadResponse.Body.Close()
+	if err != nil {
+		t.Fatalf("read replace collision download response: %v", err)
+	}
+	if downloadResponse.StatusCode != http.StatusConflict {
+		t.Fatalf("POST /download replace collision returned %d, want 409: %s", downloadResponse.StatusCode, downloadRaw)
+	}
+	var collision struct {
+		Status     string `json:"status"`
+		DecisionID string `json:"decision_id"`
+		Filename   string `json:"filename"`
+	}
+	if err := json.Unmarshal(downloadRaw, &collision); err != nil {
+		t.Fatalf("decode replace collision response %q: %v", downloadRaw, err)
+	}
+	if collision.Status != "collision" {
+		t.Fatalf("replace collision response status = %q, want %q: %s", collision.Status, "collision", downloadRaw)
+	}
+	if strings.TrimSpace(collision.DecisionID) == "" {
+		t.Fatalf("replace collision response decision_id is empty: %s", downloadRaw)
+	}
+	if collision.Filename != surguiCollisionReplaceFilename {
+		t.Fatalf("replace collision response filename = %q, want server-provided %q: %s", collision.Filename, surguiCollisionReplaceFilename, downloadRaw)
+	}
+	decisionID := collision.DecisionID
+	t.Cleanup(func() {
+		collisionDecisions.mu.Lock()
+		delete(collisionDecisions.decisions, decisionID)
+		collisionDecisions.mu.Unlock()
+	})
+
+	afterCollisionBytes, err := os.ReadFile(originalPath)
+	if err != nil {
+		t.Fatalf("read existing destination after replacement collision: %v", err)
+	}
+	if !bytes.Equal(afterCollisionBytes, originalBytes) {
+		t.Fatalf("existing destination changed after replacement collision: got %q, want %q", afterCollisionBytes, originalBytes)
+	}
+	if _, err := os.Stat(expectedBackupPath); !os.IsNotExist(err) {
+		t.Fatalf("replacement backup appeared before any decision: %v", err)
+	}
+
+	// Subscribe before the decision POST can enqueue the download so a fast
+	// completion cannot race ahead of the test's event listener.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	terminalStream, terminalCleanup, err := setup.service.StreamEvents(ctx)
+	if err != nil {
+		t.Fatalf("subscribe to replacement terminal events: %v", err)
+	}
+	t.Cleanup(terminalCleanup)
+
+	decisionBody, err := json.Marshal(map[string]string{
+		"decision_id": decisionID,
+		"action":      decisionAction,
+	})
+	if err != nil {
+		t.Fatalf("marshal replacement collision decision request: %v", err)
+	}
+	decisionCode, decisionRaw := postCollisionDecisionForTest(t, daemon, authToken, http.MethodPost, decisionBody)
+	if decisionCode != http.StatusOK {
+		t.Fatalf("POST /collision-decision with action %q returned %d, want 200 with status %q: %s", decisionAction, decisionCode, "queued", decisionRaw)
+	}
+	var queued struct {
+		Status   string `json:"status"`
+		ID       string `json:"id"`
+		Filename string `json:"filename"`
+	}
+	if err := json.Unmarshal(decisionRaw, &queued); err != nil {
+		t.Fatalf("decode replacement collision decision response %q: %v", decisionRaw, err)
+	}
+	if queued.Status != "queued" {
+		t.Fatalf("replacement collision decision response status = %q, want %q: %s", queued.Status, "queued", decisionRaw)
+	}
+	if strings.TrimSpace(queued.ID) == "" {
+		t.Fatalf("replacement collision decision response id is empty: %s", decisionRaw)
+	}
+	if queued.Filename != surguiCollisionReplaceFilename {
+		t.Fatalf("replacement collision decision response filename = %q, want original %q: %s", queued.Filename, surguiCollisionReplaceFilename, decisionRaw)
+	}
+	assertCollisionDecisionNoEcho(t, "replacement decision", decisionRaw, decisionID, collisionURL, secretHeaderName, secretHeaderValue, originAuthValue)
+	if collisionDecisionPending(decisionID) {
+		t.Fatalf("replacement collision decision %q remained pending after a successful decision", decisionID)
+	}
+
+	select {
+	case <-downloadStarted:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for the controlled replacement transfer to reach the origin server")
+	}
+
+	inFlightBytes, err := os.ReadFile(originalPath)
+	if err != nil {
+		t.Fatalf("read original destination while replacement transfer is in flight: %v", err)
+	}
+	if !bytes.Equal(inFlightBytes, originalBytes) {
+		t.Fatalf("original destination changed while replacement transfer is in flight: got %q, want %q", inFlightBytes, originalBytes)
+	}
+
+	release()
+
+	terminal := waitSurguiTerminalEvent(t, terminalStream, queued.ID, 15*time.Second)
+	if terminal.Type != types.EventComplete {
+		t.Fatalf("replacement lifecycle terminal event type = %d, want %d (%s); error type %T, error text %v", terminal.Type, types.EventComplete, types.EventTypeToString(terminal.Type), terminal.Err, terminal.Err)
+	}
+
+	finalBytes, err := os.ReadFile(originalPath)
+	if err != nil {
+		t.Fatalf("read replacement destination after completion: %v", err)
+	}
+	if !bytes.Equal(finalBytes, payload) {
+		t.Fatalf("replacement destination bytes = %q, want exact origin payload %q", finalBytes, payload)
+	}
+
+	entries, err := os.ReadDir(collisionDir)
+	if err != nil {
+		t.Fatalf("enumerate replacement destination directory: %v", err)
+	}
+	backups := make([]string, 0, 1)
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if !strings.HasPrefix(name, backupPrefix) {
+			continue
+		}
+		attempt, convErr := strconv.Atoi(strings.TrimPrefix(name, backupPrefix))
+		if convErr != nil || attempt < 1 {
+			continue
+		}
+		contents, readErr := os.ReadFile(filepath.Join(collisionDir, name))
+		if readErr != nil {
+			t.Fatalf("read replacement backup %s: %v", name, readErr)
+		}
+		if !bytes.Equal(contents, originalBytes) {
+			t.Fatalf("replacement backup %s bytes = %q, want original bytes %q", name, contents, originalBytes)
+		}
+		backups = append(backups, name)
+	}
+	if len(backups) != 1 {
+		t.Fatalf("want exactly one numbered .surge-backup sibling containing the original bytes, found %d: %v", len(backups), backups)
+	}
+	if backups[0] != backupPrefix+"1" {
+		t.Fatalf("replacement backup name = %q, want fresh no-overwrite name %q", backups[0], backupPrefix+"1")
+	}
+
+	workingPath := originalPath + types.IncompleteSuffix
+	if _, err := os.Stat(workingPath); !os.IsNotExist(err) {
+		t.Fatalf("completed replacement left a working reservation %s: %v", workingPath, err)
+	}
+
+	replayCode, replayRaw := postCollisionDecisionForTest(t, daemon, authToken, http.MethodPost, decisionBody)
+	if replayCode != http.StatusNotFound && replayCode != http.StatusGone {
+		t.Fatalf("replayed POST /collision-decision with action %q returned %d, want 404 or 410: %s", decisionAction, replayCode, replayRaw)
+	}
+	assertCollisionDecisionNoEcho(t, "replayed replacement decision", replayRaw, decisionID, collisionURL, secretHeaderName, secretHeaderValue, originAuthValue)
 }

@@ -60,6 +60,7 @@ COLLISION_API_TEST_NAMES=(
   "TestSurguiCollisionDecisionDownloadAnywayCreatesNumberedFile"
   "TestSurguiCollisionDecisionDownloadAnywayStillNumbersIfOriginalDisappears"
   "TestSurguiCollisionDecisionDownloadAnywayDoesNotOverwriteLateNumberedDestination"
+  "TestSurguiCollisionDecisionReplaceKeepsOriginalBackup"
   "TestSurguiCollisionDecisionRejectsMalformedRequestWithoutConsumingToken"
   "TestSurguiCollisionDecisionRejectsUnknownActionWithoutConsumingToken"
   "TestSurguiCollisionDecisionRejectsWrongMethodWithoutConsumingToken"
