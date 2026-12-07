@@ -709,6 +709,63 @@ func TestSurguiCollisionExpiredPendingDecisionActivelyRemoved(t *testing.T) {
 	}
 }
 
+func TestSurguiCollisionDecisionStoreRejectsPutAfterShutdown(t *testing.T) {
+	store := &collisionDecisionStore{decisions: make(map[string]*pendingCollisionDecision)}
+	t.Cleanup(store.shutdown)
+
+	harmless := &pendingCollisionDecision{
+		url:             "https://surgui.invalid/cleanup-worker-start.bin",
+		destinationPath: t.TempDir(),
+		filename:        "surgui-cleanup-worker-start.bin",
+	}
+	if _, err := store.put(harmless); err != nil {
+		t.Fatalf("put harmless collision decision fixture: %v", err)
+	}
+
+	store.cleanupMu.Lock()
+	workerDone := store.cleanupDone
+	workerStarted := store.cleanupStop != nil && workerDone != nil
+	store.cleanupMu.Unlock()
+	if !workerStarted {
+		t.Fatalf("fixture: put did not start the cleanup worker")
+	}
+
+	store.shutdown()
+
+	select {
+	case <-workerDone:
+	default:
+		t.Fatalf("shutdown returned before the cleanup worker stopped")
+	}
+
+	secretShaped := &pendingCollisionDecision{
+		url:             "https://surgui.invalid/rejected-after-shutdown.bin",
+		destinationPath: t.TempDir(),
+		filename:        "surgui-rejected-after-shutdown.bin",
+		headers: map[string]string{
+			"Authorization": "Bearer surgui-synthetic-secret-not-a-real-credential",
+			"X-Api-Key":     "surgui-synthetic-api-key-not-a-real-credential",
+		},
+	}
+	if token, err := store.put(secretShaped); err == nil {
+		t.Fatalf("put after shutdown returned token %q and nil error, want an error and no retained decision", token)
+	}
+
+	store.mu.Lock()
+	retained := len(store.decisions)
+	store.mu.Unlock()
+	if retained != 0 {
+		t.Fatalf("put after shutdown retained %d pending collision decision(s), want 0", retained)
+	}
+
+	store.cleanupMu.Lock()
+	restarted := store.cleanupStop != nil || store.cleanupDone != nil
+	store.cleanupMu.Unlock()
+	if restarted {
+		t.Fatalf("put after shutdown restarted the cleanup worker, want no worker after shutdown")
+	}
+}
+
 func TestSurguiCollisionAskExtensionApprovalStillRejects(t *testing.T) {
 	defaultDir := t.TempDir()
 	setup := setupSurguiCollisionAPI(t, defaultDir, func(settings *config.Settings) {

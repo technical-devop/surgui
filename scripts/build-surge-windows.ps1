@@ -80,7 +80,8 @@ $CollisionAPITestNames = @(
   'TestSurguiCollisionAskCompletedHistoryStillQueues',
   'TestSurguiCollisionLegacyDuplicateWarningStillRejects',
   'TestSurguiCollisionAskExtensionApprovalStillRejects',
-  'TestSurguiCollisionExpiredPendingDecisionActivelyRemoved'
+  'TestSurguiCollisionExpiredPendingDecisionActivelyRemoved',
+  'TestSurguiCollisionDecisionStoreRejectsPutAfterShutdown'
 )
 $CollisionTestName = 'TestCollisionNamingBrowserSuffixPreservesExistingFile'
 $ReplacementTestName = 'TestCollisionNamingReplacePolicyPreservesOriginalAsBackup'

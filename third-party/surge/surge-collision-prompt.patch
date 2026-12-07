@@ -146,7 +146,7 @@
  		}
 --- /dev/null
 +++ b/cmd/collision_prompt.go
-@@ -0,0 +1,144 @@
+@@ -0,0 +1,211 @@
 +package cmd
 +
 +import (
@@ -166,6 +166,8 @@
 +	maxPendingCollisionDecisions = 128
 +)
 +
++const collisionDecisionCleanupInterval = time.Second
++
 +var errCollisionPolicyUnsupported = fmt.Errorf("collision_policy is not supported for this request")
 +
 +type pendingCollisionDecision struct {
@@ -184,9 +186,61 @@
 +type collisionDecisionStore struct {
 +	mu        sync.Mutex
 +	decisions map[string]*pendingCollisionDecision
++
++	cleanupMu   sync.Mutex
++	cleanupStop chan struct{}
++	cleanupDone chan struct{}
 +}
 +
 +var collisionDecisions = &collisionDecisionStore{decisions: make(map[string]*pendingCollisionDecision)}
++
++func (store *collisionDecisionStore) ensureCleanupWorker() {
++	store.cleanupMu.Lock()
++	defer store.cleanupMu.Unlock()
++	if store.cleanupStop != nil {
++		return
++	}
++	stop := make(chan struct{})
++	done := make(chan struct{})
++	store.cleanupStop = stop
++	store.cleanupDone = done
++	go store.cleanupLoop(stop, done)
++}
++
++func (store *collisionDecisionStore) cleanupLoop(stop <-chan struct{}, done chan<- struct{}) {
++	defer close(done)
++	ticker := time.NewTicker(collisionDecisionCleanupInterval)
++	defer ticker.Stop()
++
++	for {
++		select {
++		case <-stop:
++			return
++		case now := <-ticker.C:
++			store.purgeExpired(now)
++		}
++	}
++}
++
++func (store *collisionDecisionStore) shutdown() {
++	store.cleanupMu.Lock()
++	stop := store.cleanupStop
++	done := store.cleanupDone
++	store.cleanupStop = nil
++	store.cleanupDone = nil
++	if stop != nil {
++		close(stop)
++	}
++	store.cleanupMu.Unlock()
++
++	if done != nil {
++		<-done
++	}
++
++	store.mu.Lock()
++	store.decisions = make(map[string]*pendingCollisionDecision)
++	store.mu.Unlock()
++}
 +
 +func createPendingCollisionDecision(resolved *resolvedDownloadRequest, directory, filename string) (string, error) {
 +	headers := make(map[string]string, len(resolved.request.Headers))
@@ -208,6 +262,8 @@
 +}
 +
 +func (store *collisionDecisionStore) put(decision *pendingCollisionDecision) (string, error) {
++	store.ensureCleanupWorker()
++
 +	store.mu.Lock()
 +	defer store.mu.Unlock()
 +
@@ -256,6 +312,12 @@
 +	return decision, true
 +}
 +
++func (store *collisionDecisionStore) purgeExpired(now time.Time) {
++	store.mu.Lock()
++	defer store.mu.Unlock()
++	store.purgeExpiredLocked(now)
++}
++
 +func (store *collisionDecisionStore) purgeExpiredLocked(now time.Time) {
 +	for id, decision := range store.decisions {
 +		if decision == nil || now.Sub(decision.createdAt) >= collisionDecisionTTL {
@@ -291,6 +353,17 @@
 +	}
 +	return base64.RawURLEncoding.EncodeToString(random), nil
 +}
++
++func shutdownCollisionDecisions(err error) error {
++	collisionDecisions.shutdown()
++	return err
++}
+--- a/cmd/shutdown.go
++++ b/cmd/shutdown.go
+@@ -55,2 +55,2 @@
+-	return err
++	return shutdownCollisionDecisions(err)
+ }
 --- a/internal/orchestrator/manager.go
 +++ b/internal/orchestrator/manager.go
 @@ -220,10 +220,25 @@

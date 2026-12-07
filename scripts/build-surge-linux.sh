@@ -54,6 +54,7 @@ COLLISION_API_TEST_NAMES=(
   "TestSurguiCollisionLegacyDuplicateWarningStillRejects"
   "TestSurguiCollisionAskExtensionApprovalStillRejects"
   "TestSurguiCollisionExpiredPendingDecisionActivelyRemoved"
+  "TestSurguiCollisionDecisionStoreRejectsPutAfterShutdown"
 )
 COLLISION_TEST_NAME="TestCollisionNamingBrowserSuffixPreservesExistingFile"
 REPLACEMENT_TEST_NAME="TestCollisionNamingReplacePolicyPreservesOriginalAsBackup"
