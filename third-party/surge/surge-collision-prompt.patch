@@ -109,7 +109,7 @@
  			Workers:            req.Workers,
 --- /dev/null
 +++ b/cmd/collision_prompt.go
-@@ -0,0 +1,297 @@
+@@ -0,0 +1,361 @@
 +package cmd
 +
 +import (
@@ -123,6 +123,8 @@
 +	"sync"
 +	"time"
 +
++	"github.com/SurgeDM/Surge/internal/orchestrator"
++	downloadservice "github.com/SurgeDM/Surge/internal/service"
 +	"github.com/SurgeDM/Surge/internal/types"
 +)
 +
@@ -136,8 +138,9 @@
 +const collisionDecisionCleanupInterval = time.Second
 +
 +const (
-+	collisionDecisionActionCancel    = "cancel"
-+	collisionDecisionRequestMaxBytes = 1 << 10
++	collisionDecisionActionCancel         = "cancel"
++	collisionDecisionActionDownloadAnyway = "download_anyway"
++	collisionDecisionRequestMaxBytes      = 1 << 10
 +)
 +
 +var errCollisionPolicyUnsupported = fmt.Errorf("collision_policy is not supported for this request")
@@ -283,7 +286,8 @@
 +
 +// take removes and returns a pending decision. It is used by the collision
 +// decision endpoint; cancellation discards the returned decision without
-+// starting or replacing a download.
++// starting or replacing a download, while download_anyway replays it through
++// the local lifecycle under no-replace semantics.
 +func (store *collisionDecisionStore) take(id string) (*pendingCollisionDecision, bool) {
 +	if id == "" {
 +		return nil, false
@@ -373,7 +377,11 @@
 +	return http.StatusBadRequest
 +}
 +
-+func handleCollisionDecision(w http.ResponseWriter, r *http.Request) {
++func validCollisionDecisionAction(action string) bool {
++	return action == collisionDecisionActionCancel || action == collisionDecisionActionDownloadAnyway
++}
++
++func handleCollisionDecision(w http.ResponseWriter, r *http.Request, service downloadservice.DownloadService) {
 +	r.Body = http.MaxBytesReader(w, r.Body, collisionDecisionRequestMaxBytes)
 +	decoder := json.NewDecoder(r.Body)
 +	decoder.DisallowUnknownFields()
@@ -387,20 +395,76 @@
 +		http.Error(w, "Invalid collision decision request", collisionDecisionDecodeErrorStatus(err))
 +		return
 +	}
-+	if !validCollisionDecisionID(request.DecisionID) || request.Action != collisionDecisionActionCancel {
++	if !validCollisionDecisionID(request.DecisionID) || !validCollisionDecisionAction(request.Action) {
 +		http.Error(w, "Invalid collision decision request", http.StatusBadRequest)
 +		return
 +	}
 +
-+	_, ok := collisionDecisions.take(request.DecisionID)
++	decision, ok := collisionDecisions.take(request.DecisionID)
 +	if !ok {
 +		http.Error(w, "Collision decision not found", http.StatusNotFound)
 +		return
 +	}
-+	// Cancel is the only supported action. Take is atomic; discard the pending
-+	// decision and the request data it carries without starting, replacing, or
-+	// resuming any download.
-+	writeJSONResponse(w, http.StatusOK, map[string]string{"status": "cancelled"})
++
++	if request.Action == collisionDecisionActionCancel {
++		// Cancel discards the pending decision and the request data it carries
++		// without starting, replacing, or resuming any download.
++		writeJSONResponse(w, http.StatusOK, map[string]string{"status": "cancelled"})
++		return
++	}
++
++	id, filename, err := enqueueCollisionDownload(service, decision)
++	if err != nil {
++		status := http.StatusInternalServerError
++		if errors.Is(err, errCollisionPolicyUnsupported) {
++			status = http.StatusNotImplemented
++		}
++		// Never echo the retained URL, headers, token, path, or raw error.
++		http.Error(w, "Unable to enqueue collision download", status)
++		return
++	}
++	writeJSONResponse(w, http.StatusOK, map[string]interface{}{
++		"status":   "queued",
++		"id":       id,
++		"filename": filename,
++	})
++}
++
++// enqueueCollisionDownload replays the retained, already-approved request
++// through the real local lifecycle. The resolved directory and filename are
++// authoritative: the filename is non-empty so the probe cannot substitute a
++// server-provided name, and IsExplicitCategory prevents category rerouting.
++// OnExists=rename makes the lifecycle choose the existing numbered suffix and
++// keeps the completed artifact publish no-replace, even if a destination
++// appears after the working reservation.
++func enqueueCollisionDownload(service downloadservice.DownloadService, decision *pendingCollisionDecision) (string, string, error) {
++	if decision == nil || decision.url == "" || decision.destinationPath == "" || decision.filename == "" {
++		return "", "", errCollisionPolicyUnsupported
++	}
++	if service == nil || GlobalService == nil || service != GlobalService {
++		return "", "", errCollisionPolicyUnsupported
++	}
++	lifecycle, err := lifecycleForLocalService(service)
++	if err != nil || lifecycle == nil {
++		return "", "", errCollisionPolicyUnsupported
++	}
++
++	artifact := decision.artifact
++	artifact.OnExists = "rename"
++
++	request := &orchestrator.DownloadRequest{
++		Artifact:           artifact,
++		URL:                decision.url,
++		Filename:           decision.filename,
++		Path:               decision.destinationPath,
++		Mirrors:            append([]string(nil), decision.mirrors...),
++		Headers:            decision.headers,
++		IsExplicitCategory: true,
++		SkipApproval:       true,
++		Workers:            decision.workers,
++		MinChunkSize:       decision.minChunkSize,
++	}
++	return lifecycle.Enqueue(currentEnqueueContext(), request)
 +}
 +
 +func shutdownCollisionDecisions(err error) error {
@@ -409,10 +473,12 @@
 +}
 --- a/cmd/http_api.go
 +++ b/cmd/http_api.go
-@@ -176,2 +176,3 @@
+@@ -176,2 +176,5 @@
 -	})
 +	})
-+	mux.HandleFunc("/collision-decision", requireMethod(http.MethodPost, handleCollisionDecision))
++	mux.HandleFunc("/collision-decision", requireMethod(http.MethodPost, func(w http.ResponseWriter, r *http.Request) {
++		handleCollisionDecision(w, r, service)
++	}))
 
 --- a/cmd/shutdown.go
 +++ b/cmd/shutdown.go

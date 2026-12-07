@@ -1452,3 +1452,355 @@ func TestSurguiCollisionDecisionDownloadAnywayCreatesNumberedFile(t *testing.T) 
 	}
 	assertCollisionDecisionNoEcho(t, "replayed download_anyway decision", replayRaw, decisionID, collisionURL, secretHeaderName, secretHeaderValue, originAuthValue)
 }
+
+func TestSurguiCollisionDecisionDownloadAnywayStillNumbersIfOriginalDisappears(t *testing.T) {
+	const (
+		authToken      = "surgui-test-token-download-anyway-original-disappears-0123456789abcdef"
+		decisionAction = "download_anyway"
+	)
+
+	setup := setupSurguiCollisionAPI(t, t.TempDir())
+	daemon := httptest.NewServer(corsMiddleware(authMiddleware(authToken, limitAPIRequestBody(setup.mux))))
+	t.Cleanup(daemon.Close)
+	client := daemon.Client()
+
+	payload := []byte("origin payload for download_anyway after the original disappears")
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Disposition", `attachment; filename="`+surguiCollisionDownloadAnywayFilename+`"`)
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload)
+	}))
+	t.Cleanup(origin.Close)
+
+	collisionDir := t.TempDir()
+	originalBytes := []byte("test-owned seeded destination that disappears before the decision")
+	originalPath := filepath.Join(collisionDir, surguiCollisionDownloadAnywayFilename)
+	if err := os.WriteFile(originalPath, originalBytes, 0o600); err != nil {
+		t.Fatalf("seed existing destination: %v", err)
+	}
+	numberedPath := filepath.Join(collisionDir, surguiCollisionDownloadAnywayNumbered)
+	if _, err := os.Stat(numberedPath); !os.IsNotExist(err) {
+		t.Fatalf("fixture: numbered destination should be absent before submission: %v", err)
+	}
+
+	collisionURL := origin.URL + "/download-anyway-original-disappears"
+	downloadBody, err := json.Marshal(map[string]interface{}{
+		"url":                    collisionURL,
+		"path":                   collisionDir,
+		"collision_policy":       "ask",
+		"skip_duplicate_warning": true,
+		"skip_approval":          false,
+	})
+	if err != nil {
+		t.Fatalf("marshal download_anyway collision download request: %v", err)
+	}
+	downloadRequest, err := http.NewRequest(http.MethodPost, daemon.URL+"/download", bytes.NewReader(downloadBody))
+	if err != nil {
+		t.Fatalf("build download_anyway collision download request: %v", err)
+	}
+	downloadRequest.Header.Set("Content-Type", "application/json")
+	downloadRequest.Header.Set("Authorization", "Bearer "+authToken)
+	downloadResponse, err := client.Do(downloadRequest)
+	if err != nil {
+		t.Fatalf("POST /download download_anyway collision request: %v", err)
+	}
+	downloadRaw, err := io.ReadAll(downloadResponse.Body)
+	_ = downloadResponse.Body.Close()
+	if err != nil {
+		t.Fatalf("read download_anyway collision download response: %v", err)
+	}
+	if downloadResponse.StatusCode != http.StatusConflict {
+		t.Fatalf("POST /download download_anyway collision returned %d, want 409: %s", downloadResponse.StatusCode, downloadRaw)
+	}
+	var collision struct {
+		Status     string `json:"status"`
+		DecisionID string `json:"decision_id"`
+		Filename   string `json:"filename"`
+	}
+	if err := json.Unmarshal(downloadRaw, &collision); err != nil {
+		t.Fatalf("decode download_anyway collision response %q: %v", downloadRaw, err)
+	}
+	if collision.Status != "collision" {
+		t.Fatalf("download_anyway collision response status = %q, want %q: %s", collision.Status, "collision", downloadRaw)
+	}
+	if strings.TrimSpace(collision.DecisionID) == "" {
+		t.Fatalf("download_anyway collision response decision_id is empty: %s", downloadRaw)
+	}
+	if collision.Filename != surguiCollisionDownloadAnywayFilename {
+		t.Fatalf("download_anyway collision response filename = %q, want seeded filename %q: %s", collision.Filename, surguiCollisionDownloadAnywayFilename, downloadRaw)
+	}
+	decisionID := collision.DecisionID
+	t.Cleanup(func() {
+		collisionDecisions.mu.Lock()
+		delete(collisionDecisions.decisions, decisionID)
+		collisionDecisions.mu.Unlock()
+	})
+
+	// Subscribe before the decision POST can enqueue the download so a fast
+	// completion cannot race ahead of the test's event listener.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	terminalStream, terminalCleanup, err := setup.service.StreamEvents(ctx)
+	if err != nil {
+		t.Fatalf("subscribe to download_anyway terminal events: %v", err)
+	}
+	t.Cleanup(terminalCleanup)
+
+	// Remove only the test-owned seeded original after the collision was
+	// recorded but before the decision is made.
+	if err := os.Remove(originalPath); err != nil {
+		t.Fatalf("remove test-owned seeded original destination before decision: %v", err)
+	}
+	if _, err := os.Stat(originalPath); !os.IsNotExist(err) {
+		t.Fatalf("fixture: seeded original destination still present after removal: %v", err)
+	}
+
+	decisionBody, err := json.Marshal(map[string]string{
+		"decision_id": decisionID,
+		"action":      decisionAction,
+	})
+	if err != nil {
+		t.Fatalf("marshal download_anyway collision decision request: %v", err)
+	}
+	decisionCode, decisionRaw := postCollisionDecisionForTest(t, daemon, authToken, http.MethodPost, decisionBody)
+	if decisionCode != http.StatusOK {
+		t.Fatalf("POST /collision-decision with action %q returned %d, want 200 with status %q: %s", decisionAction, decisionCode, "queued", decisionRaw)
+	}
+	var queued struct {
+		Status   string `json:"status"`
+		ID       string `json:"id"`
+		Filename string `json:"filename"`
+	}
+	if err := json.Unmarshal(decisionRaw, &queued); err != nil {
+		t.Fatalf("decode download_anyway collision decision response %q: %v", decisionRaw, err)
+	}
+	if queued.Status != "queued" {
+		t.Fatalf("download_anyway collision decision response status = %q, want %q: %s", queued.Status, "queued", decisionRaw)
+	}
+	if strings.TrimSpace(queued.ID) == "" {
+		t.Fatalf("download_anyway collision decision response id is empty: %s", decisionRaw)
+	}
+	if queued.Filename != surguiCollisionDownloadAnywayNumbered {
+		t.Fatalf("download_anyway collision decision response filename = %q, want numbered %q because the original collision was already recorded: %s", queued.Filename, surguiCollisionDownloadAnywayNumbered, decisionRaw)
+	}
+	if collisionDecisionPending(decisionID) {
+		t.Fatalf("download_anyway collision decision %q remained pending after a successful decision", decisionID)
+	}
+	if _, err := os.Stat(originalPath); !os.IsNotExist(err) {
+		t.Fatalf("unnumbered destination %s reappeared after queueing the numbered download: %v", originalPath, err)
+	}
+
+	terminal := waitSurguiTerminalEvent(t, terminalStream, queued.ID, 15*time.Second)
+	if terminal.Type != types.EventComplete {
+		t.Fatalf("download_anyway lifecycle terminal event type = %d, want %d (%s); error type %T, error text %v", terminal.Type, types.EventComplete, types.EventTypeToString(terminal.Type), terminal.Err, terminal.Err)
+	}
+
+	numberedBytes, err := os.ReadFile(numberedPath)
+	if err != nil {
+		t.Fatalf("read numbered download_anyway destination %s: %v", numberedPath, err)
+	}
+	if !bytes.Equal(numberedBytes, payload) {
+		t.Fatalf("numbered download_anyway destination bytes = %q, want exact origin payload %q", numberedBytes, payload)
+	}
+	if _, err := os.Stat(originalPath); !os.IsNotExist(err) {
+		t.Fatalf("unnumbered destination %s exists after the numbered download completed, want absent: %v", originalPath, err)
+	}
+}
+
+func TestSurguiCollisionDecisionDownloadAnywayDoesNotOverwriteLateNumberedDestination(t *testing.T) {
+	const (
+		authToken      = "surgui-test-token-download-anyway-late-0123456789abcdef"
+		decisionAction = "download_anyway"
+	)
+
+	setup := setupSurguiCollisionAPI(t, t.TempDir())
+	daemon := httptest.NewServer(corsMiddleware(authMiddleware(authToken, limitAPIRequestBody(setup.mux))))
+	t.Cleanup(daemon.Close)
+	client := daemon.Client()
+
+	payload := []byte("origin payload for the late numbered download_anyway destination")
+	sentinel := []byte("late sentinel written after the numbered working reservation")
+
+	downloadStarted := make(chan struct{})
+	releaseDownload := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseDownload) }) }
+	var startedOnce sync.Once
+
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") != "" {
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("Content-Disposition", `attachment; filename="`+surguiCollisionDownloadAnywayFilename+`"`)
+			w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(payload)
+			return
+		}
+
+		startedOnce.Do(func() { close(downloadStarted) })
+		select {
+		case <-releaseDownload:
+		case <-r.Context().Done():
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Disposition", `attachment; filename="`+surguiCollisionDownloadAnywayFilename+`"`)
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload)
+	}))
+	t.Cleanup(origin.Close)
+	t.Cleanup(release)
+
+	collisionDir := t.TempDir()
+	originalBytes := []byte("existing destination bytes must remain unchanged for late download_anyway")
+	originalPath := filepath.Join(collisionDir, surguiCollisionDownloadAnywayFilename)
+	if err := os.WriteFile(originalPath, originalBytes, 0o600); err != nil {
+		t.Fatalf("seed existing destination: %v", err)
+	}
+	numberedPath := filepath.Join(collisionDir, surguiCollisionDownloadAnywayNumbered)
+	if _, err := os.Stat(numberedPath); !os.IsNotExist(err) {
+		t.Fatalf("fixture: numbered destination should be absent before submission: %v", err)
+	}
+
+	collisionURL := origin.URL + "/late-download-anyway-collision"
+	downloadBody, err := json.Marshal(map[string]interface{}{
+		"url":                    collisionURL,
+		"path":                   collisionDir,
+		"collision_policy":       "ask",
+		"skip_duplicate_warning": true,
+		"skip_approval":          false,
+	})
+	if err != nil {
+		t.Fatalf("marshal late download_anyway collision download request: %v", err)
+	}
+	downloadRequest, err := http.NewRequest(http.MethodPost, daemon.URL+"/download", bytes.NewReader(downloadBody))
+	if err != nil {
+		t.Fatalf("build late download_anyway collision download request: %v", err)
+	}
+	downloadRequest.Header.Set("Content-Type", "application/json")
+	downloadRequest.Header.Set("Authorization", "Bearer "+authToken)
+	downloadResponse, err := client.Do(downloadRequest)
+	if err != nil {
+		t.Fatalf("POST /download late download_anyway collision request: %v", err)
+	}
+	downloadRaw, err := io.ReadAll(downloadResponse.Body)
+	_ = downloadResponse.Body.Close()
+	if err != nil {
+		t.Fatalf("read late download_anyway collision download response: %v", err)
+	}
+	if downloadResponse.StatusCode != http.StatusConflict {
+		t.Fatalf("POST /download late download_anyway collision returned %d, want 409: %s", downloadResponse.StatusCode, downloadRaw)
+	}
+	var collision struct {
+		Status     string `json:"status"`
+		DecisionID string `json:"decision_id"`
+		Filename   string `json:"filename"`
+	}
+	if err := json.Unmarshal(downloadRaw, &collision); err != nil {
+		t.Fatalf("decode late download_anyway collision response %q: %v", downloadRaw, err)
+	}
+	if strings.TrimSpace(collision.DecisionID) == "" {
+		t.Fatalf("late download_anyway collision response decision_id is empty: %s", downloadRaw)
+	}
+	decisionID := collision.DecisionID
+	t.Cleanup(func() {
+		collisionDecisions.mu.Lock()
+		delete(collisionDecisions.decisions, decisionID)
+		collisionDecisions.mu.Unlock()
+	})
+
+	// Subscribe before the decision POST can enqueue the download so a fast
+	// completion cannot race ahead of the test's event listener.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	terminalStream, terminalCleanup, err := setup.service.StreamEvents(ctx)
+	if err != nil {
+		t.Fatalf("subscribe to late download_anyway terminal events: %v", err)
+	}
+	t.Cleanup(terminalCleanup)
+
+	decisionBody, err := json.Marshal(map[string]string{
+		"decision_id": decisionID,
+		"action":      decisionAction,
+	})
+	if err != nil {
+		t.Fatalf("marshal late download_anyway collision decision request: %v", err)
+	}
+	decisionCode, decisionRaw := postCollisionDecisionForTest(t, daemon, authToken, http.MethodPost, decisionBody)
+	if decisionCode != http.StatusOK {
+		t.Fatalf("POST /collision-decision with action %q returned %d, want 200 with status %q: %s", decisionAction, decisionCode, "queued", decisionRaw)
+	}
+	var queued struct {
+		Status   string `json:"status"`
+		ID       string `json:"id"`
+		Filename string `json:"filename"`
+	}
+	if err := json.Unmarshal(decisionRaw, &queued); err != nil {
+		t.Fatalf("decode late download_anyway collision decision response %q: %v", decisionRaw, err)
+	}
+	if queued.Status != "queued" {
+		t.Fatalf("late download_anyway collision decision response status = %q, want %q: %s", queued.Status, "queued", decisionRaw)
+	}
+	if strings.TrimSpace(queued.ID) == "" {
+		t.Fatalf("late download_anyway collision decision response id is empty: %s", decisionRaw)
+	}
+	if queued.Filename != surguiCollisionDownloadAnywayNumbered {
+		t.Fatalf("late download_anyway collision decision response filename = %q, want numbered %q: %s", queued.Filename, surguiCollisionDownloadAnywayNumbered, decisionRaw)
+	}
+	if collisionDecisionPending(decisionID) {
+		t.Fatalf("late download_anyway collision decision %q remained pending after a successful decision", decisionID)
+	}
+
+	workingPath := numberedPath + types.IncompleteSuffix
+	if _, err := os.Stat(workingPath); err != nil {
+		t.Fatalf("fixture: expected numbered working reservation %s after queueing: %v", workingPath, err)
+	}
+
+	select {
+	case <-downloadStarted:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for the controlled late transfer to reach the origin server")
+	}
+
+	if err := os.WriteFile(numberedPath, sentinel, 0o600); err != nil {
+		t.Fatalf("write late numbered destination sentinel: %v", err)
+	}
+
+	release()
+
+	terminal := waitSurguiTerminalEvent(t, terminalStream, queued.ID, 15*time.Second)
+	if terminal.Type != types.EventError {
+		t.Fatalf("late numbered destination completed instead of failing: terminal event type = %d, want %d (%s); error type %T, error text %v", terminal.Type, types.EventError, types.EventTypeToString(terminal.Type), terminal.Err, terminal.Err)
+	}
+	if !errors.Is(terminal.Err, os.ErrExist) && !errors.Is(terminal.Err, types.ErrDestinationExists) {
+		t.Fatalf("late numbered destination terminal event error is not collision-specific: error type %T, error text %v; want errors.Is(err, os.ErrExist) or errors.Is(err, types.ErrDestinationExists)", terminal.Err, terminal.Err)
+	}
+
+	afterBytes, err := os.ReadFile(numberedPath)
+	if err != nil {
+		t.Fatalf("read late numbered destination after terminal state: %v (terminal event type %s, error type %T, error text %v)", err, types.EventTypeToString(terminal.Type), terminal.Err, terminal.Err)
+	}
+	if !bytes.Equal(afterBytes, sentinel) {
+		t.Fatalf("late numbered destination sentinel was overwritten: got %q, want %q (terminal event type %d, error type %T, error text %v)", afterBytes, sentinel, terminal.Type, terminal.Err, terminal.Err)
+	}
+
+	originalAfter, err := os.ReadFile(originalPath)
+	if err != nil {
+		t.Fatalf("read original destination after late numbered collision: %v", err)
+	}
+	if !bytes.Equal(originalAfter, originalBytes) {
+		t.Fatalf("original destination changed after late numbered collision: got %q, want %q", originalAfter, originalBytes)
+	}
+
+	workingBytes, err := os.ReadFile(workingPath)
+	if err != nil {
+		t.Fatalf("expected failed late collision to retain working file %s: %v (terminal event type %s, error type %T, error text %v)", workingPath, err, types.EventTypeToString(terminal.Type), terminal.Err, terminal.Err)
+	}
+	if !bytes.Equal(workingBytes, payload) {
+		t.Fatalf("retained late working file = %q, want origin payload %q", workingBytes, payload)
+	}
+}
