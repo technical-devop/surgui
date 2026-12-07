@@ -660,6 +660,55 @@ func TestSurguiCollisionLegacyDuplicateWarningStillRejects(t *testing.T) {
 	}
 }
 
+func TestSurguiCollisionExpiredPendingDecisionActivelyRemoved(t *testing.T) {
+	secretHeaders := map[string]string{
+		"Authorization": "Bearer surgui-synthetic-secret-not-a-real-credential",
+		"X-Api-Key":     "surgui-synthetic-api-key-not-a-real-credential",
+	}
+	decision := &pendingCollisionDecision{
+		url:             "https://surgui.invalid/expired-pending-decision.bin",
+		destinationPath: t.TempDir(),
+		filename:        "surgui-expired-pending-decision.bin",
+		headers:         secretHeaders,
+	}
+	token, err := collisionDecisions.put(decision)
+	if err != nil {
+		t.Fatalf("put expired collision decision fixture: %v", err)
+	}
+	t.Cleanup(func() {
+		collisionDecisions.mu.Lock()
+		delete(collisionDecisions.decisions, token)
+		collisionDecisions.mu.Unlock()
+	})
+
+	collisionDecisions.mu.Lock()
+	stored, ok := collisionDecisions.decisions[token]
+	if !ok || stored != decision {
+		collisionDecisions.mu.Unlock()
+		t.Fatalf("fixture: collision decision %q was not stored", token)
+	}
+	if stored.headers["Authorization"] != secretHeaders["Authorization"] {
+		collisionDecisions.mu.Unlock()
+		t.Fatalf("fixture: collision decision %q did not retain secret-shaped headers", token)
+	}
+	stored.createdAt = time.Now().Add(-(collisionDecisionTTL + time.Minute))
+	collisionDecisions.mu.Unlock()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		collisionDecisions.mu.Lock()
+		_, retained := collisionDecisions.decisions[token]
+		collisionDecisions.mu.Unlock()
+		if !retained {
+			return
+		}
+		if !time.Now().Before(deadline) {
+			t.Fatalf("expired pending collision decision %q with secret-shaped headers and URL is still retained after 3s without put/take activity; it must be actively removed", token)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+}
+
 func TestSurguiCollisionAskExtensionApprovalStillRejects(t *testing.T) {
 	defaultDir := t.TempDir()
 	setup := setupSurguiCollisionAPI(t, defaultDir, func(settings *config.Settings) {
