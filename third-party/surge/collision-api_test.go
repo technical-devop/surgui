@@ -30,6 +30,7 @@ const (
 	surguiCollisionLateServerFilename     = "surgui-collision-late.bin"
 	surguiCollisionCategoryServerFilename = "surgui-collision-category.bin"
 	surguiCollisionHistoryServerFilename  = "surgui-collision-history.bin"
+	surguiCollisionDecisionServerFilename = "surgui-collision-decision.bin"
 )
 
 func restoreCollisionTestSystemRoot(t *testing.T) {
@@ -889,4 +890,213 @@ func TestSurguiCollisionAskExtensionApprovalStillRejects(t *testing.T) {
 	if code != http.StatusConflict {
 		t.Fatalf("POST /download with collision_policy=\"ask\" and extension approval enabled returned %d, want 409: %s", code, raw)
 	}
+}
+
+func TestSurguiCollisionDecisionCancelIsSingleUse(t *testing.T) {
+	const (
+		authToken         = "surgui-test-token-0123456789abcdef"
+		secretHeaderName  = "X-Surgui-Synthetic-Secret"
+		secretHeaderValue = "surgui-synthetic-header-value-not-a-real-credential"
+		originAuthValue   = "Bearer surgui-synthetic-origin-secret-not-a-real-credential"
+		decisionAction    = "cancel"
+	)
+
+	setup := setupSurguiCollisionAPI(t, t.TempDir())
+	handler := corsMiddleware(authMiddleware(authToken, limitAPIRequestBody(setup.mux)))
+	daemon := httptest.NewServer(handler)
+	t.Cleanup(daemon.Close)
+	client := daemon.Client()
+
+	payload := []byte("origin payload for the single-use collision decision")
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Disposition", `attachment; filename="`+surguiCollisionDecisionServerFilename+`"`)
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload)
+	}))
+	t.Cleanup(origin.Close)
+
+	collisionDir := t.TempDir()
+	originalBytes := []byte("existing destination bytes for the single-use collision decision")
+	originalPath := filepath.Join(collisionDir, surguiCollisionDecisionServerFilename)
+	if err := os.WriteFile(originalPath, originalBytes, 0o600); err != nil {
+		t.Fatalf("seed existing decision destination: %v", err)
+	}
+
+	collisionURL := origin.URL + "/single-use-cancel"
+	downloadBody, err := json.Marshal(map[string]interface{}{
+		"url":                    collisionURL,
+		"path":                   collisionDir,
+		"collision_policy":       "ask",
+		"skip_duplicate_warning": true,
+		"skip_approval":          false,
+		"headers": map[string]string{
+			"Authorization":  originAuthValue,
+			secretHeaderName: secretHeaderValue,
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal single-use collision download request: %v", err)
+	}
+	downloadRequest, err := http.NewRequest(http.MethodPost, daemon.URL+"/download", bytes.NewReader(downloadBody))
+	if err != nil {
+		t.Fatalf("build single-use collision download request: %v", err)
+	}
+	downloadRequest.Header.Set("Content-Type", "application/json")
+	downloadRequest.Header.Set("Authorization", "Bearer "+authToken)
+	downloadResponse, err := client.Do(downloadRequest)
+	if err != nil {
+		t.Fatalf("POST /download single-use collision request: %v", err)
+	}
+	downloadRaw, err := io.ReadAll(downloadResponse.Body)
+	_ = downloadResponse.Body.Close()
+	if err != nil {
+		t.Fatalf("read single-use collision download response: %v", err)
+	}
+	if downloadResponse.StatusCode != http.StatusConflict {
+		t.Fatalf("POST /download single-use collision returned %d, want 409: %s", downloadResponse.StatusCode, downloadRaw)
+	}
+	var collision struct {
+		Status     string `json:"status"`
+		DecisionID string `json:"decision_id"`
+		Filename   string `json:"filename"`
+	}
+	if err := json.Unmarshal(downloadRaw, &collision); err != nil {
+		t.Fatalf("decode single-use collision response %q: %v", downloadRaw, err)
+	}
+	if collision.Status != "collision" {
+		t.Fatalf("single-use collision response status = %q, want %q: %s", collision.Status, "collision", downloadRaw)
+	}
+	if strings.TrimSpace(collision.DecisionID) == "" {
+		t.Fatalf("single-use collision response decision_id is empty: %s", downloadRaw)
+	}
+	if collision.Filename != surguiCollisionDecisionServerFilename {
+		t.Fatalf("single-use collision response filename = %q, want %q: %s", collision.Filename, surguiCollisionDecisionServerFilename, downloadRaw)
+	}
+	decisionID := collision.DecisionID
+	t.Cleanup(func() {
+		collisionDecisions.mu.Lock()
+		delete(collisionDecisions.decisions, decisionID)
+		collisionDecisions.mu.Unlock()
+	})
+
+	pendingDecision := func() bool {
+		collisionDecisions.mu.Lock()
+		defer collisionDecisions.mu.Unlock()
+		_, ok := collisionDecisions.decisions[decisionID]
+		return ok
+	}
+	assertOriginalUnchanged := func(stage string) {
+		t.Helper()
+		afterBytes, err := os.ReadFile(originalPath)
+		if err != nil {
+			t.Fatalf("read existing destination after %s: %v", stage, err)
+		}
+		if !bytes.Equal(afterBytes, originalBytes) {
+			t.Fatalf("existing destination changed after %s: got %q, want %q", stage, afterBytes, originalBytes)
+		}
+	}
+	assertNoEcho := func(stage string, raw []byte) {
+		t.Helper()
+		for _, needle := range []string{decisionID, collisionURL, secretHeaderName, secretHeaderValue, originAuthValue} {
+			if strings.Contains(string(raw), needle) {
+				t.Fatalf("%s response echoed %q: %s", stage, needle, raw)
+			}
+		}
+	}
+	assertNoQueuedDownload := func(stage string) {
+		t.Helper()
+		for _, record := range setup.pool.GetAll() {
+			if record.URL == collisionURL || record.DestPath == originalPath {
+				t.Fatalf("%s queued a download: %#v", stage, record)
+			}
+		}
+		master, err := store.LoadMasterList()
+		if err != nil {
+			t.Fatalf("load master list after %s: %v", stage, err)
+		}
+		for _, record := range master.Downloads {
+			if record.URL == collisionURL || record.DestPath == originalPath {
+				t.Fatalf("%s persisted a download: %#v", stage, record)
+			}
+		}
+		entries, err := os.ReadDir(collisionDir)
+		if err != nil {
+			t.Fatalf("enumerate collision destination after %s: %v", stage, err)
+		}
+		for _, entry := range entries {
+			if strings.HasSuffix(entry.Name(), types.IncompleteSuffix) {
+				t.Fatalf("%s left a %s reservation: %s", stage, types.IncompleteSuffix, entry.Name())
+			}
+		}
+	}
+
+	postDecision := func(authenticated bool) (int, []byte) {
+		t.Helper()
+		body, err := json.Marshal(map[string]string{
+			"decision_id": decisionID,
+			"action":      decisionAction,
+		})
+		if err != nil {
+			t.Fatalf("marshal collision decision request: %v", err)
+		}
+		request, err := http.NewRequest(http.MethodPost, daemon.URL+"/collision-decision", bytes.NewReader(body))
+		if err != nil {
+			t.Fatalf("build collision decision request: %v", err)
+		}
+		request.Header.Set("Content-Type", "application/json")
+		if authenticated {
+			request.Header.Set("Authorization", "Bearer "+authToken)
+		}
+		response, err := client.Do(request)
+		if err != nil {
+			t.Fatalf("POST /collision-decision: %v", err)
+		}
+		raw, err := io.ReadAll(response.Body)
+		_ = response.Body.Close()
+		if err != nil {
+			t.Fatalf("read collision decision response: %v", err)
+		}
+		return response.StatusCode, raw
+	}
+
+	assertOriginalUnchanged("collision prompt")
+	assertNoQueuedDownload("collision prompt")
+
+	unauthCode, unauthRaw := postDecision(false)
+	if unauthCode != http.StatusUnauthorized && unauthCode != http.StatusForbidden {
+		t.Fatalf("unauthenticated POST /collision-decision returned %d, want 401 or 403: %s", unauthCode, unauthRaw)
+	}
+	if !pendingDecision() {
+		t.Fatal("unauthenticated POST /collision-decision consumed the pending decision token")
+	}
+
+	cancelCode, cancelRaw := postDecision(true)
+	if cancelCode != http.StatusOK {
+		t.Fatalf("POST /collision-decision with action %q returned %d, want 200 with status %q: %s", decisionAction, cancelCode, "cancelled", cancelRaw)
+	}
+	var cancelled map[string]interface{}
+	if err := json.Unmarshal(cancelRaw, &cancelled); err != nil {
+		t.Fatalf("decode collision decision response %q: %v", cancelRaw, err)
+	}
+	if len(cancelled) != 1 {
+		t.Fatalf("collision decision response has %d fields, want exactly status: %s", len(cancelled), cancelRaw)
+	}
+	if cancelled["status"] != "cancelled" {
+		t.Fatalf("collision decision response status = %v, want %q: %s", cancelled["status"], "cancelled", cancelRaw)
+	}
+	assertNoEcho("first collision decision", cancelRaw)
+
+	replayCode, replayRaw := postDecision(true)
+	if replayCode != http.StatusNotFound && replayCode != http.StatusGone {
+		t.Fatalf("replayed POST /collision-decision returned %d, want 404 or 410: %s", replayCode, replayRaw)
+	}
+	assertNoEcho("replayed collision decision", replayRaw)
+	if pendingDecision() {
+		t.Fatalf("collision decision %q remained pending after cancel and replay", decisionID)
+	}
+
+	assertOriginalUnchanged("collision decision cancel and replay")
+	assertNoQueuedDownload("collision decision cancel and replay")
 }
