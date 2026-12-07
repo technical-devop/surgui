@@ -10,10 +10,12 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -53,6 +55,16 @@ type surguiCollisionAPISetup struct {
 	service *service.LocalDownloadService
 }
 
+type surguiCollisionLifecycleStreamCounter struct {
+	*service.LocalDownloadService
+	calls atomic.Int32
+}
+
+func (s *surguiCollisionLifecycleStreamCounter) StreamLifecycleEvents(ctx context.Context) (<-chan types.DownloadEvent, func(), error) {
+	s.calls.Add(1)
+	return s.LocalDownloadService.StreamLifecycleEvents(ctx)
+}
+
 func setupSurguiCollisionAPI(t *testing.T, defaultDownloadDir string, configure ...func(*config.Settings)) *surguiCollisionAPISetup {
 	t.Helper()
 	setupIsolatedCmdState(t)
@@ -65,9 +77,8 @@ func setupSurguiCollisionAPI(t *testing.T, defaultDownloadDir string, configure 
 	previousProgressCh := GlobalProgressCh
 	previousCleanup := GlobalLifecycleCleanup
 	t.Cleanup(func() {
-		if GlobalLifecycleCleanup != nil {
-			GlobalLifecycleCleanup()
-			GlobalLifecycleCleanup = nil
+		if cleanup := takeLifecycleCleanup(); cleanup != nil {
+			cleanup()
 		}
 		if GlobalService != nil {
 			_ = GlobalService.Shutdown()
@@ -104,26 +115,66 @@ func setupSurguiCollisionAPI(t *testing.T, defaultDownloadDir string, configure 
 	t.Cleanup(func() { lifecycle.Shutdown() })
 	GlobalLifecycle = lifecycle
 	localService := service.NewLocalDownloadService(lifecycle)
-	GlobalService = localService
+	streamCounter := &surguiCollisionLifecycleStreamCounter{LocalDownloadService: localService}
+	GlobalService = streamCounter
 
-	stream, streamCleanup, err := localService.StreamLifecycleEvents(context.Background())
+	workerCleanup, err := startLifecycleEventWorker(streamCounter, lifecycle)
 	if err != nil {
-		t.Fatalf("open lifecycle event stream: %v", err)
+		t.Fatalf("start lifecycle event worker: %v", err)
 	}
-	workerDone := make(chan struct{})
-	go func() {
-		defer close(workerDone)
-		lifecycle.StartEventWorker(stream)
-	}()
+	if workerCleanup == nil {
+		t.Fatal("start lifecycle event worker returned nil cleanup")
+	}
+	var workerCleanupOnce sync.Once
+	cleanupWorker := func() { workerCleanupOnce.Do(workerCleanup) }
+	setLifecycleCleanupForTest(cleanupWorker)
 	t.Cleanup(func() {
-		streamCleanup()
-		<-workerDone
+		if cleanup := takeLifecycleCleanup(); cleanup != nil {
+			cleanup()
+		}
 	})
 
+	assertSurguiCollisionLifecycleWorkerStartsOnce(t, streamCounter, lifecycle)
+
 	mux := http.NewServeMux()
-	registerHTTPRoutes(mux, 0, "", localService)
+	registerHTTPRoutes(mux, 0, "", streamCounter)
 
 	return &surguiCollisionAPISetup{mux: mux, pool: pool, service: localService}
+}
+
+func assertSurguiCollisionLifecycleWorkerStartsOnce(t *testing.T, streamCounter *surguiCollisionLifecycleStreamCounter, lifecycle *orchestrator.LifecycleManager) {
+	t.Helper()
+	if got := streamCounter.calls.Load(); got != 1 {
+		t.Fatalf("fixture invariant: lifecycle stream opened %d times before HTTP traffic, want exactly 1", got)
+	}
+	globalLifecycleMu.Lock()
+	beforeCleanup := GlobalLifecycleCleanup
+	globalLifecycleMu.Unlock()
+	if beforeCleanup == nil {
+		t.Fatal("fixture invariant: GlobalLifecycleCleanup is nil, so /download would start a second lifecycle worker")
+	}
+	if got := currentLifecycle(); got != lifecycle {
+		t.Fatalf("fixture invariant: current lifecycle = %p, want %p", got, lifecycle)
+	}
+	gotLifecycle, err := lifecycleForLocalService(streamCounter)
+	if err != nil {
+		t.Fatalf("fixture invariant: lifecycleForLocalService returned error: %v", err)
+	}
+	if gotLifecycle != lifecycle {
+		t.Fatalf("fixture invariant: lifecycleForLocalService returned lifecycle %p, want %p", gotLifecycle, lifecycle)
+	}
+	if got := streamCounter.calls.Load(); got != 1 {
+		t.Fatalf("fixture invariant: lifecycle stream opened %d times after lifecycleForLocalService, want exactly 1; a second worker would split lifecycle persistence events", got)
+	}
+	globalLifecycleMu.Lock()
+	afterCleanup := GlobalLifecycleCleanup
+	globalLifecycleMu.Unlock()
+	if afterCleanup == nil {
+		t.Fatal("fixture invariant: lifecycleForLocalService cleared GlobalLifecycleCleanup")
+	}
+	if reflect.ValueOf(beforeCleanup).Pointer() != reflect.ValueOf(afterCleanup).Pointer() {
+		t.Fatal("fixture invariant: lifecycleForLocalService replaced GlobalLifecycleCleanup instead of reusing it")
+	}
 }
 
 func waitSurguiTerminalEvent(t *testing.T, stream <-chan types.DownloadEvent, id string, timeout time.Duration) types.DownloadEvent {
