@@ -1,3 +1,15 @@
+--- a/cmd/http_api.go
++++ b/cmd/http_api.go
+@@ -174,6 +174,9 @@
+ 	mux.HandleFunc("/download/batch", func(w http.ResponseWriter, r *http.Request) {
+ 		handleBatchDownload(w, r, defaultOutputDir, service)
+ 	})
++	mux.HandleFunc("/collision-decision", requireMethod(http.MethodPost, func(w http.ResponseWriter, r *http.Request) {
++		handleCollisionDecision(w, r, service)
++	}))
+ 
+ 	mux.HandleFunc("/pause", requireMethod(http.MethodPost, withRequiredID(func(w http.ResponseWriter, _ *http.Request, id string) {
+ 		if err := service.Pause(id); err != nil {
 --- a/cmd/root_downloads.go
 +++ b/cmd/root_downloads.go
 @@ -30,6 +30,7 @@
@@ -146,18 +158,6 @@
  			Workers:            req.Workers,
  			MinChunkSize:       req.MinChunkSize,
  		}
---- a/cmd/http_api.go
-+++ b/cmd/http_api.go
-@@ -174,6 +174,9 @@
- 	mux.HandleFunc("/download/batch", func(w http.ResponseWriter, r *http.Request) {
- 		handleBatchDownload(w, r, defaultOutputDir, service)
- 	})
-+	mux.HandleFunc("/collision-decision", requireMethod(http.MethodPost, func(w http.ResponseWriter, r *http.Request) {
-+		handleCollisionDecision(w, r, service)
-+	}))
- 
- 	mux.HandleFunc("/pause", requireMethod(http.MethodPost, withRequiredID(func(w http.ResponseWriter, _ *http.Request, id string) {
- 		if err := service.Pause(id); err != nil {
 --- a/cmd/shutdown.go
 +++ b/cmd/shutdown.go
 @@ -52,7 +52,7 @@
@@ -171,7 +171,7 @@
  func executeGlobalShutdown(reason string) error {
 --- a/internal/orchestrator/manager.go
 +++ b/internal/orchestrator/manager.go
-@@ -220,10 +220,26 @@
+@@ -220,8 +220,26 @@
  	Headers            map[string]string
  	IsExplicitCategory bool
  	SkipApproval       bool
@@ -179,8 +179,10 @@
 +	ForceSuffix        bool
  	Workers            int
  	MinChunkSize       int64
- }
- 
++
++	replacementAuth *ReplacementAuthorization
++}
++
 +// DestinationCollisionError reports an existing destination for an opt-in
 +// collision request. It carries the resolved destination directory and the
 +// validated basename for internal pending-decision storage only; Error never
@@ -193,13 +195,91 @@
 +
 +func (e *DestinationCollisionError) Error() string {
 +	return "destination already exists"
+ }
+ 
+ // Enqueue probes and reserves a stable destination before dispatching to the queue layer.
+@@ -244,13 +262,87 @@
+ 	return mgr.enqueueResolved(ctx, req, requestID)
+ }
+ 
++// EnqueueReplacement is the only internal trusted entry point that may enqueue
++// a replacement. Public requests cannot set OnExists=replace or a replacement
++// marker because ArtifactPolicy.Validate still rejects them. The authorization
++// is bound to the generated job ID below, before pool.AddWithPreparation makes
++// the job runnable.
++func (mgr *LifecycleManager) EnqueueReplacement(ctx context.Context, req *DownloadRequest, auth *ReplacementAuthorization) (string, string, error) {
++	if auth == nil || mgr.pool == nil {
++		auth.abandon()
++		return "", "", errReplacementNotAuthorized
++	}
++	if err := auth.beginEnqueue(); err != nil {
++		return "", "", err
++	}
++	copyRequest := *req
++	copyRequest.replacementAuth = auth
++	copyRequest.Artifact.OnExists = "replace"
++	copyRequest.Artifact.ReplacementID = auth.markerID()
++	if err := validateReplacementRequest(&copyRequest, auth); err != nil {
++		auth.abandon()
++		return "", "", err
++	}
++	id, filename, err := mgr.enqueueNew(ctx, &copyRequest, "")
++	if err != nil {
++		auth.abandon()
++		return "", "", err
++	}
++	return id, filename, nil
 +}
 +
- // Enqueue probes and reserves a stable destination before dispatching to the queue layer.
- func (mgr *LifecycleManager) Enqueue(ctx context.Context, req *DownloadRequest) (string, string, error) {
- 	if mgr.pool == nil {
-@@ -251,6 +267,9 @@
- 		return "", "", err
++func validateReplacementRequest(req *DownloadRequest, auth *ReplacementAuthorization) error {
++	if auth == nil || req == nil || auth.markerID() == "" {
++		return errReplacementNotAuthorized
++	}
++	if req.URL == "" || req.Path == "" || req.Filename == "" {
++		return errReplacementNotAuthorized
++	}
++	if !filepath.IsLocal(req.Filename) || strings.ContainsAny(req.Filename, "/\\:\x00") || req.Filename == "." {
++		return errReplacementNotAuthorized
++	}
++	if !sameLifecyclePath(filepath.Join(req.Path, req.Filename), auth.destinationPath()) {
++		return errReplacementNotAuthorized
++	}
++	// Validate every caller-controlled artifact field except the internal
++	// replacement policy fields this trusted path is adding.
++	policy := req.Artifact
++	policy.OnExists = "fail"
++	policy.ReplacementID = ""
++	if err := policy.Validate(); err != nil {
++		return err
++	}
++	return nil
++}
++
++// replacementEnqueueFailure sanitizes a replacement enqueue failure and turns a
++// retained working file into an explicit cleanup-required result. It never
++// includes the path or the underlying filesystem error.
++func replacementEnqueueFailure(surgePath string, err error) error {
++	if cleanupErr := os.Remove(surgePath); cleanupErr != nil && !os.IsNotExist(cleanupErr) {
++		utils.Debug("Lifecycle: Replacement enqueue failed; cleanup required for retained working file")
++		return errReplacementCleanupRequired
++	}
++	if errors.Is(err, errReplacementCleanupRequired) {
++		return errReplacementCleanupRequired
++	}
++	return errReplacementFailed
++}
++
+ func (mgr *LifecycleManager) enqueueResolved(ctx context.Context, req *DownloadRequest, requestID string) (string, string, error) {
+ 	copyRequest := *req
+ 	req = &copyRequest
+-	if err := req.Artifact.Validate(); err != nil {
+-		return "", "", err
++	if req.replacementAuth == nil {
++		if err := req.Artifact.Validate(); err != nil {
++			return "", "", err
++		}
++	} else if req.Artifact.ReplacementID != req.replacementAuth.markerID() || req.Artifact.OnExists != "replace" {
++		return "", "", errReplacementNotAuthorized
  	}
  	req.Artifact = req.Artifact.Normalized()
 +	if req.CollisionPolicy != "" && req.CollisionPolicy != "ask" {
@@ -208,7 +288,7 @@
  	if req.URL == "" {
  		return "", "", types.ErrURLRequired
  	}
-@@ -302,6 +321,7 @@
+@@ -302,6 +394,7 @@
  	writeString(req.URL)
  	writeString(req.Filename)
  	writeString(req.Path)
@@ -216,7 +296,7 @@
  	writeString(req.Artifact.OnExists)
  	writeString(req.Artifact.ExpectedSHA256)
  	fmt.Fprintf(&key, "%d:", len(req.Mirrors))
-@@ -320,7 +340,7 @@
+@@ -320,13 +413,18 @@
  		writeString(req.Headers[name])
  	}
  
@@ -225,7 +305,20 @@
  	return key.String()
  }
  
-@@ -372,13 +392,18 @@
+ func (mgr *LifecycleManager) enqueueNew(ctx context.Context, req *DownloadRequest, requestID string) (string, string, error) {
+-	if err := req.Artifact.Validate(); err != nil {
+-		return "", "", err
++	if req.replacementAuth == nil {
++		if err := req.Artifact.Validate(); err != nil {
++			return "", "", err
++		}
++	} else if req.Artifact.OnExists != "replace" ||
++		req.Artifact.ReplacementID != req.replacementAuth.markerID() {
++		return "", "", errReplacementNotAuthorized
+ 	}
+ 	req.Artifact = req.Artifact.Normalized()
+ 	settings := mgr.GetSettings()
+@@ -372,13 +470,18 @@
  	}
  
  	isNameActive := mgr.buildIsNameActive()
@@ -245,7 +338,7 @@
  			req.URL,
  			req.Filename,
  			req.Path,
-@@ -386,9 +411,13 @@
+@@ -386,9 +489,13 @@
  			settings,
  			probeResult,
  			isNameActive,
@@ -260,19 +353,77 @@
  			return "", "", fmt.Errorf("failed to resolve destination: %w", err)
  		}
  
-@@ -411,6 +440,9 @@
+@@ -411,7 +518,10 @@
  		// pick a different name instead of truncating this in-flight download.
  		if err := reserveWorkingFile(finalPath, finalFilename); err != nil {
  			if errors.Is(err, os.ErrExist) {
+-				if req.Artifact.OnExists == "fail" {
 +				if collisionPolicy == "ask" {
 +					return "", "", &DestinationCollisionError{Directory: finalPath, Filename: finalFilename}
 +				}
- 				if req.Artifact.OnExists == "fail" {
++				if req.Artifact.OnExists == "fail" || req.Artifact.OnExists == "replace" {
  					return "", "", types.ErrDestinationExists
  				}
+ 				continue
+@@ -439,6 +549,15 @@
+ 			Workers:      req.Workers,
+ 			MinChunkSize: req.MinChunkSize,
+ 		}
++		replacement := req.replacementAuth != nil
++		// Bind the exact destination and generated job ID before persistence and
++		// before pool.AddWithPreparation makes the job runnable.
++		if replacement {
++			if err := req.replacementAuth.bind(cfg.ID); err != nil {
++				_ = os.Remove(surgePath)
++				return "", "", err
++			}
++		}
+ 		// A removal of this download must follow its queued publication. This
+ 		// lock is per ID: event backpressure never holds the scheduler lock or
+ 		// prevents operations on other downloads. All paths below return.
+@@ -463,6 +582,9 @@
+ 				Workers:      queuedEvent.Workers,
+ 				MinChunkSize: queuedEvent.MinChunkSize,
+ 			}); err != nil {
++				if replacement {
++					return errReplacementFailed
++				}
+ 				utils.Debug("Lifecycle: Failed to persist queued download synchronously: %v", err)
+ 			}
+ 			if len(cfg.Headers) > 0 {
+@@ -481,7 +603,18 @@
+ 					Headers:      maps.Clone(cfg.Headers),
+ 				}
+ 				if err := store.SaveStateWithOptions(cfg.URL, queuedEvent.DestPath, snapshot, store.SaveStateOptions{SkipFileHash: true}); err != nil {
+-					if rollbackErr := store.DeleteState(cfg.ID); rollbackErr != nil {
++					rollbackErr := store.DeleteState(cfg.ID)
++					if replacement {
++						// Never log the raw header-persistence or rollback error:
++						// both can contain paths. Surface a stable cleanup signal
++						// only when the rollback did not complete.
++						if rollbackErr != nil {
++							utils.Debug("Lifecycle: Failed to roll back replacement queue state; cleanup required")
++							return errReplacementCleanupRequired
++						}
++						return errReplacementFailed
++					}
++					if rollbackErr != nil {
+ 						utils.Debug("Lifecycle: Failed to roll back queued download after header persistence failure: %v", rollbackErr)
+ 					}
+ 					return fmt.Errorf("persist queued download headers: %w", err)
+@@ -490,6 +623,9 @@
+ 			return nil
+ 		})
+ 		if err != nil {
++			if replacement {
++				return "", "", replacementEnqueueFailure(surgePath, err)
++			}
+ 			_ = os.Remove(surgePath)
+ 			return "", "", err
+ 		}
 --- /dev/null
 +++ b/cmd/collision_prompt.go
-@@ -0,0 +1,411 @@
+@@ -0,0 +1,462 @@
 +package cmd
 +
 +import (
@@ -619,7 +770,21 @@
 +			})
 +			return
 +		}
-+		http.Error(w, "REPLACEMENT DISABLED", http.StatusNotImplemented)
++		id, filename, err := enqueueCollisionReplacement(service, decision)
++		if err != nil {
++			status := http.StatusInternalServerError
++			if errors.Is(err, errCollisionPolicyUnsupported) {
++				status = http.StatusNotImplemented
++			}
++			// Never echo the retained URL, headers, token, path, or raw error.
++			http.Error(w, "Unable to enqueue collision replacement", status)
++			return
++		}
++		writeJSONResponse(w, http.StatusOK, map[string]interface{}{
++			"status":   "queued",
++			"id":       id,
++			"filename": filename,
++		})
 +		return
 +	}
 +
@@ -678,6 +843,43 @@
 +		MinChunkSize:       decision.minChunkSize,
 +	}
 +	return lifecycle.Enqueue(currentEnqueueContext(), request)
++}
++
++// enqueueCollisionReplacement is the dedicated internal trusted path for the
++// explicit replace decision. It binds the prompt-time target FileInfo and the
++// exact resolved destination into an authorization; the lifecycle owns the
++// generated job ID and persists the marker before admission.
++func enqueueCollisionReplacement(service downloadservice.DownloadService, decision *pendingCollisionDecision) (string, string, error) {
++	if decision == nil || decision.url == "" || decision.destinationPath == "" || decision.filename == "" || decision.replacementTarget == nil {
++		return "", "", errCollisionPolicyUnsupported
++	}
++	if service == nil || GlobalService == nil || service != GlobalService {
++		return "", "", errCollisionPolicyUnsupported
++	}
++	lifecycle, err := lifecycleForLocalService(service)
++	if err != nil || lifecycle == nil {
++		return "", "", errCollisionPolicyUnsupported
++	}
++
++	destination := filepath.Join(decision.destinationPath, decision.filename)
++	auth, err := orchestrator.NewReplacementAuthorization(destination, decision.replacementTarget)
++	if err != nil {
++		return "", "", errCollisionPolicyUnsupported
++	}
++
++	request := &orchestrator.DownloadRequest{
++		Artifact:           decision.artifact,
++		URL:                decision.url,
++		Filename:           decision.filename,
++		Path:               decision.destinationPath,
++		Mirrors:            append([]string(nil), decision.mirrors...),
++		Headers:            decision.headers,
++		IsExplicitCategory: true,
++		SkipApproval:       true,
++		Workers:            decision.workers,
++		MinChunkSize:       decision.minChunkSize,
++	}
++	return lifecycle.EnqueueReplacement(currentEnqueueContext(), request, auth)
 +}
 +
 +func shutdownCollisionDecisions(err error) error {

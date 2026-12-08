@@ -6,8 +6,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
+	"github.com/SurgeDM/Surge/internal/config"
+	"github.com/SurgeDM/Surge/internal/scheduler"
+	"github.com/SurgeDM/Surge/internal/store"
 	"github.com/SurgeDM/Surge/internal/types"
 )
 
@@ -527,5 +532,588 @@ func TestCollisionReplaceFailsClosedWhenDestinationChangedBeforeBackupMove(t *te
 	}
 	if _, err := os.Lstat(artifactBackupPath(target, 1)); !os.IsNotExist(err) {
 		t.Fatalf("changed destination must not be moved to a backup: %v", err)
+	}
+}
+
+func resetReplacementAuthorizationsForTest() {
+	replacementAuthorizations.Lock()
+	replacementAuthorizations.byID = make(map[string]*ReplacementAuthorization)
+	replacementAuthorizations.byMarker = make(map[string]*ReplacementAuthorization)
+	replacementAuthorizations.Unlock()
+}
+
+func TestCollisionReplaceReplayWithoutAuthorizationFailsClosed(t *testing.T) {
+	resetReplacementAuthorizationsForTest()
+	t.Cleanup(resetReplacementAuthorizationsForTest)
+
+	dir := t.TempDir()
+	target := filepath.Join(dir, "artifact.bin")
+	working := target + types.IncompleteSuffix
+	oldContents := []byte("persisted old target must survive a restart replay")
+	newContents := []byte("completed working bytes must survive a restart replay")
+	if err := os.WriteFile(target, oldContents, 0o600); err != nil {
+		t.Fatalf("seed existing target: %v", err)
+	}
+	if err := os.WriteFile(working, newContents, 0o600); err != nil {
+		t.Fatalf("seed working artifact: %v", err)
+	}
+
+	policy := types.ArtifactPolicy{OnExists: "replace", ReplacementID: "persisted-restart-marker"}
+	record := &types.DownloadRecord{ID: "restart-job", DestPath: target, Artifact: policy}
+	if err := finalizeReplacementArtifact("restart-job", target, policy, record, nil); err == nil {
+		t.Fatal("replay of a persisted replacement marker without live authorization must fail closed")
+	}
+
+	if data, err := os.ReadFile(target); err != nil || string(data) != string(oldContents) {
+		t.Fatalf("target changed after unauthorized replay: %q %v", data, err)
+	}
+	if data, err := os.ReadFile(working); err != nil || string(data) != string(newContents) {
+		t.Fatalf("working file changed after unauthorized replay: %q %v", data, err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("enumerate directory: %v", err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("unauthorized replay created extra files: %v", entries)
+	}
+}
+
+func TestCollisionReplaceIntegrityFailureBeforeBackup(t *testing.T) {
+	resetReplacementAuthorizationsForTest()
+	t.Cleanup(resetReplacementAuthorizationsForTest)
+
+	dir := t.TempDir()
+	target := filepath.Join(dir, "artifact.bin")
+	working := target + types.IncompleteSuffix
+	oldContents := []byte("old target bytes")
+	newContents := []byte("new working bytes")
+	if err := os.WriteFile(target, oldContents, 0o600); err != nil {
+		t.Fatalf("seed existing target: %v", err)
+	}
+	if err := os.WriteFile(working, newContents, 0o600); err != nil {
+		t.Fatalf("seed working artifact: %v", err)
+	}
+	info, err := statRegularFile(target)
+	if err != nil {
+		t.Fatalf("snapshot target: %v", err)
+	}
+	auth, err := NewReplacementAuthorization(target, info)
+	if err != nil {
+		t.Fatalf("create authorization: %v", err)
+	}
+	if err := auth.beginEnqueue(); err != nil {
+		t.Fatalf("begin authorization enqueue: %v", err)
+	}
+	if err := auth.bind("integrity-job"); err != nil {
+		t.Fatalf("bind authorization: %v", err)
+	}
+
+	policy := types.ArtifactPolicy{
+		OnExists:       "replace",
+		ReplacementID:  auth.markerID(),
+		ExpectedSHA256: strings.Repeat("a", 64),
+		SHA256:         strings.Repeat("b", 64),
+		Verification:   "verified",
+	}
+	record := &types.DownloadRecord{ID: "integrity-job", DestPath: target, Artifact: policy}
+	err = finalizeReplacementArtifact("integrity-job", target, policy, record, nil)
+	if !errors.Is(err, types.ErrIntegrityMismatch) {
+		t.Fatalf("integrity failure = %v, want errors.Is(err, types.ErrIntegrityMismatch)", err)
+	}
+	if data, readErr := os.ReadFile(target); readErr != nil || string(data) != string(oldContents) {
+		t.Fatalf("target changed before digest rejection: %q %v", data, readErr)
+	}
+	if data, readErr := os.ReadFile(working); readErr != nil || string(data) != string(newContents) {
+		t.Fatalf("working file changed before digest rejection: %q %v", data, readErr)
+	}
+	if _, err := os.Lstat(artifactBackupPath(target, 1)); !os.IsNotExist(err) {
+		t.Fatalf("digest failure must not create a backup: %v", err)
+	}
+}
+
+func TestCollisionReplaceAuthorizedRejectsSymlinkTarget(t *testing.T) {
+	resetReplacementAuthorizationsForTest()
+	t.Cleanup(resetReplacementAuthorizationsForTest)
+
+	dir := t.TempDir()
+	target := filepath.Join(dir, "artifact.bin")
+	working := target + types.IncompleteSuffix
+	realTarget := filepath.Join(dir, "real-target.bin")
+	oldContents := []byte("real linked target bytes")
+	newContents := []byte("new working bytes")
+	if err := os.WriteFile(target, oldContents, 0o600); err != nil {
+		t.Fatalf("seed existing target: %v", err)
+	}
+	if err := os.WriteFile(working, newContents, 0o600); err != nil {
+		t.Fatalf("seed working artifact: %v", err)
+	}
+	info, err := statRegularFile(target)
+	if err != nil {
+		t.Fatalf("snapshot target: %v", err)
+	}
+	auth, err := NewReplacementAuthorization(target, info)
+	if err != nil {
+		t.Fatalf("create authorization: %v", err)
+	}
+	if err := auth.beginEnqueue(); err != nil {
+		t.Fatalf("begin authorization enqueue: %v", err)
+	}
+	if err := auth.bind("symlink-job"); err != nil {
+		t.Fatalf("bind authorization: %v", err)
+	}
+
+	if err := os.Remove(target); err != nil {
+		t.Fatalf("remove target before symlink swap: %v", err)
+	}
+	if err := os.WriteFile(realTarget, oldContents, 0o600); err != nil {
+		t.Fatalf("seed symlink target: %v", err)
+	}
+	if err := os.Symlink(realTarget, target); err != nil {
+		t.Skipf("symlink unavailable on this host: %v", err)
+	}
+
+	policy := types.ArtifactPolicy{OnExists: "replace", ReplacementID: auth.markerID()}
+	record := &types.DownloadRecord{ID: "symlink-job", DestPath: target, Artifact: policy}
+	if err := finalizeReplacementArtifact("symlink-job", target, policy, record, nil); err == nil {
+		t.Fatal("authorized replacement must reject a target that became a symlink")
+	}
+	if info, err := os.Lstat(target); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("symlink target changed: %v %v", info, err)
+	}
+	if data, err := os.ReadFile(realTarget); err != nil || string(data) != string(oldContents) {
+		t.Fatalf("real target changed: %q %v", data, err)
+	}
+	if data, err := os.ReadFile(working); err != nil || string(data) != string(newContents) {
+		t.Fatalf("working file changed: %q %v", data, err)
+	}
+	if _, err := os.Lstat(artifactBackupPath(target, 1)); !os.IsNotExist(err) {
+		t.Fatalf("symlink rejection must not create a backup: %v", err)
+	}
+}
+
+func TestCollisionReplaceDuplicateCompletionClaimsAuthorizationOnce(t *testing.T) {
+	resetReplacementAuthorizationsForTest()
+	t.Cleanup(resetReplacementAuthorizationsForTest)
+
+	dir := t.TempDir()
+	target := filepath.Join(dir, "artifact.bin")
+	working := target + types.IncompleteSuffix
+	oldContents := []byte("old target bytes")
+	newContents := []byte("new working bytes")
+	if err := os.WriteFile(target, oldContents, 0o600); err != nil {
+		t.Fatalf("seed existing target: %v", err)
+	}
+	if err := os.WriteFile(working, newContents, 0o600); err != nil {
+		t.Fatalf("seed working artifact: %v", err)
+	}
+	info, err := statRegularFile(target)
+	if err != nil {
+		t.Fatalf("snapshot target: %v", err)
+	}
+	auth, err := NewReplacementAuthorization(target, info)
+	if err != nil {
+		t.Fatalf("create authorization: %v", err)
+	}
+	if err := auth.beginEnqueue(); err != nil {
+		t.Fatalf("begin authorization enqueue: %v", err)
+	}
+	if err := auth.bind("duplicate-job"); err != nil {
+		t.Fatalf("bind authorization: %v", err)
+	}
+	policy := types.ArtifactPolicy{OnExists: "replace", ReplacementID: auth.markerID()}
+	record := &types.DownloadRecord{ID: "duplicate-job", DestPath: target, Artifact: policy}
+
+	if err := finalizeReplacementArtifact("duplicate-job", target, policy, record, nil); err != nil {
+		t.Fatalf("first authorized completion failed: %v", err)
+	}
+	if err := finalizeReplacementArtifact("duplicate-job", target, policy, record, nil); err == nil {
+		t.Fatal("duplicate completion must not claim the one-use authorization twice")
+	}
+	if data, err := os.ReadFile(target); err != nil || string(data) != string(newContents) {
+		t.Fatalf("target bytes = %q (%v), want %q", data, err, newContents)
+	}
+	backup := artifactBackupPath(target, 1)
+	if data, err := os.ReadFile(backup); err != nil || string(data) != string(oldContents) {
+		t.Fatalf("backup bytes = %q (%v), want %q", data, err, oldContents)
+	}
+	if _, err := os.Lstat(artifactBackupPath(target, 2)); !os.IsNotExist(err) {
+		t.Fatalf("duplicate completion created a second backup: %v", err)
+	}
+}
+
+func TestCollisionReplaceResumeRequiresLiveAuthorization(t *testing.T) {
+	resetReplacementAuthorizationsForTest()
+	t.Cleanup(resetReplacementAuthorizationsForTest)
+
+	dir := t.TempDir()
+	target := filepath.Join(dir, "artifact.bin")
+	if err := os.WriteFile(target, []byte("target bytes"), 0o600); err != nil {
+		t.Fatalf("seed target: %v", err)
+	}
+	info, err := statRegularFile(target)
+	if err != nil {
+		t.Fatalf("snapshot target: %v", err)
+	}
+	auth, err := NewReplacementAuthorization(target, info)
+	if err != nil {
+		t.Fatalf("create authorization: %v", err)
+	}
+	policy := types.ArtifactPolicy{OnExists: "replace", ReplacementID: auth.markerID()}
+
+	if replacementResumeAllowed("resume-job", policy) {
+		t.Fatal("resume without a bound authorization must fail closed")
+	}
+	if err := auth.beginEnqueue(); err != nil {
+		t.Fatalf("begin authorization enqueue: %v", err)
+	}
+	if err := auth.bind("resume-job"); err != nil {
+		t.Fatalf("bind authorization: %v", err)
+	}
+	if !replacementResumeAllowed("resume-job", policy) {
+		t.Fatal("same-process resume with an intact authorization should be allowed")
+	}
+	if _, ok := claimReplacementAuthorization("resume-job", policy, target); !ok {
+		t.Fatal("authorization should be claimable for the exact job and destination")
+	}
+	if replacementResumeAllowed("resume-job", policy) {
+		t.Fatal("resume after the authorization was claimed must fail closed")
+	}
+}
+
+func TestCollisionReplaceConcurrentBindClaimsOnce(t *testing.T) {
+	resetReplacementAuthorizationsForTest()
+	t.Cleanup(resetReplacementAuthorizationsForTest)
+
+	dir := t.TempDir()
+	target := filepath.Join(dir, "artifact.bin")
+	if err := os.WriteFile(target, []byte("target bytes"), 0o600); err != nil {
+		t.Fatalf("seed target: %v", err)
+	}
+	info, err := statRegularFile(target)
+	if err != nil {
+		t.Fatalf("snapshot target: %v", err)
+	}
+	auth, err := NewReplacementAuthorization(target, info)
+	if err != nil {
+		t.Fatalf("create authorization: %v", err)
+	}
+	if err := auth.beginEnqueue(); err != nil {
+		t.Fatalf("begin authorization enqueue: %v", err)
+	}
+
+	const attempts = 16
+	var successes atomic.Int32
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	wg.Add(attempts)
+	for i := 0; i < attempts; i++ {
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			if err := auth.bind(fmt.Sprintf("concurrent-bind-%d", i)); err == nil {
+				successes.Add(1)
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	if got := successes.Load(); got != 1 {
+		t.Fatalf("concurrent bind successes = %d, want exactly 1", got)
+	}
+}
+
+func TestCollisionReplaceCancelRevokesAuthorizationOnce(t *testing.T) {
+	resetReplacementAuthorizationsForTest()
+	t.Cleanup(resetReplacementAuthorizationsForTest)
+	_ = setupEventStateDB(t)
+
+	dir := t.TempDir()
+	target := filepath.Join(dir, "artifact.bin")
+	if err := os.WriteFile(target, []byte("target bytes"), 0o600); err != nil {
+		t.Fatalf("seed target: %v", err)
+	}
+	info, err := statRegularFile(target)
+	if err != nil {
+		t.Fatalf("snapshot target: %v", err)
+	}
+	auth, err := NewReplacementAuthorization(target, info)
+	if err != nil {
+		t.Fatalf("create authorization: %v", err)
+	}
+	if err := auth.beginEnqueue(); err != nil {
+		t.Fatalf("begin authorization enqueue: %v", err)
+	}
+	if err := auth.bind("cancel-job"); err != nil {
+		t.Fatalf("bind authorization: %v", err)
+	}
+	policy := types.ArtifactPolicy{OnExists: "replace", ReplacementID: auth.markerID()}
+	url := "http://example.com/cancel.bin"
+	if err := store.AddToMasterList(types.DownloadRecord{
+		ID:       "cancel-job",
+		URL:      url,
+		URLHash:  store.URLHash(url),
+		DestPath: target,
+		Filename: "artifact.bin",
+		Status:   "downloading",
+	}); err != nil {
+		t.Fatalf("seed master list: %v", err)
+	}
+
+	mgr := NewLifecycleManager(nil, nil, config.DefaultSettings())
+	t.Cleanup(mgr.Shutdown)
+	if err := mgr.Cancel("cancel-job"); err != nil {
+		t.Fatalf("cancel: %v", err)
+	}
+	if replacementResumeAllowed("cancel-job", policy) {
+		t.Fatal("successful cancellation must revoke the live authorization")
+	}
+	if _, ok := claimReplacementAuthorization("cancel-job", policy, target); ok {
+		t.Fatal("cancelled authorization must not be claimable")
+	}
+	if err := mgr.Cancel("cancel-job"); err != nil {
+		t.Fatalf("repeated cancel must stay idempotent: %v", err)
+	}
+}
+
+func TestCollisionReplaceRemovalEventRevokesAuthorizationOnce(t *testing.T) {
+	resetReplacementAuthorizationsForTest()
+	t.Cleanup(resetReplacementAuthorizationsForTest)
+	_ = setupEventStateDB(t)
+
+	dir := t.TempDir()
+	target := filepath.Join(dir, "artifact.bin")
+	if err := os.WriteFile(target, []byte("target bytes"), 0o600); err != nil {
+		t.Fatalf("seed target: %v", err)
+	}
+	info, err := statRegularFile(target)
+	if err != nil {
+		t.Fatalf("snapshot target: %v", err)
+	}
+	auth, err := NewReplacementAuthorization(target, info)
+	if err != nil {
+		t.Fatalf("create authorization: %v", err)
+	}
+	if err := auth.beginEnqueue(); err != nil {
+		t.Fatalf("begin authorization enqueue: %v", err)
+	}
+	if err := auth.bind("removed-job"); err != nil {
+		t.Fatalf("bind authorization: %v", err)
+	}
+	policy := types.ArtifactPolicy{OnExists: "replace", ReplacementID: auth.markerID()}
+
+	dispatchLifecycleEvent(t, types.DownloadEvent{Type: types.EventRemoved, DownloadID: "removed-job"})
+	if replacementResumeAllowed("removed-job", policy) {
+		t.Fatal("removal event must revoke the live authorization")
+	}
+	if _, ok := claimReplacementAuthorization("removed-job", policy, target); ok {
+		t.Fatal("removed authorization must not be claimable")
+	}
+	dispatchLifecycleEvent(t, types.DownloadEvent{Type: types.EventRemoved, DownloadID: "removed-job"})
+}
+
+func TestCollisionReplaceIntegrityFailureRevokesAuthorizationOnce(t *testing.T) {
+	resetReplacementAuthorizationsForTest()
+	t.Cleanup(resetReplacementAuthorizationsForTest)
+
+	dir := t.TempDir()
+	target := filepath.Join(dir, "artifact.bin")
+	working := target + types.IncompleteSuffix
+	oldContents := []byte("old target bytes")
+	newContents := []byte("new working bytes")
+	if err := os.WriteFile(target, oldContents, 0o600); err != nil {
+		t.Fatalf("seed target: %v", err)
+	}
+	if err := os.WriteFile(working, newContents, 0o600); err != nil {
+		t.Fatalf("seed working artifact: %v", err)
+	}
+	info, err := statRegularFile(target)
+	if err != nil {
+		t.Fatalf("snapshot target: %v", err)
+	}
+	auth, err := NewReplacementAuthorization(target, info)
+	if err != nil {
+		t.Fatalf("create authorization: %v", err)
+	}
+	if err := auth.beginEnqueue(); err != nil {
+		t.Fatalf("begin authorization enqueue: %v", err)
+	}
+	if err := auth.bind("integrity-revoke-job"); err != nil {
+		t.Fatalf("bind authorization: %v", err)
+	}
+	policy := types.ArtifactPolicy{
+		OnExists:       "replace",
+		ReplacementID:  auth.markerID(),
+		ExpectedSHA256: strings.Repeat("a", 64),
+		SHA256:         strings.Repeat("b", 64),
+		Verification:   "verified",
+	}
+	record := &types.DownloadRecord{ID: "integrity-revoke-job", DestPath: target, Artifact: policy}
+
+	if err := finalizeReplacementArtifact("integrity-revoke-job", target, policy, record, nil); !errors.Is(err, types.ErrIntegrityMismatch) {
+		t.Fatalf("integrity failure = %v, want errors.Is(err, types.ErrIntegrityMismatch)", err)
+	}
+	if replacementResumeAllowed("integrity-revoke-job", policy) {
+		t.Fatal("integrity failure must revoke the live authorization")
+	}
+	if _, ok := claimReplacementAuthorization("integrity-revoke-job", policy, target); ok {
+		t.Fatal("integrity-failed authorization must not be claimable")
+	}
+	if err := finalizeReplacementArtifact("integrity-revoke-job", target, policy, record, nil); !errors.Is(err, types.ErrIntegrityMismatch) {
+		t.Fatalf("repeated integrity failure = %v, want errors.Is(err, types.ErrIntegrityMismatch)", err)
+	}
+	if data, readErr := os.ReadFile(target); readErr != nil || string(data) != string(oldContents) {
+		t.Fatalf("target changed after integrity revocation: %q %v", data, readErr)
+	}
+	if data, readErr := os.ReadFile(working); readErr != nil || string(data) != string(newContents) {
+		t.Fatalf("working file changed after integrity revocation: %q %v", data, readErr)
+	}
+	if _, err := os.Lstat(artifactBackupPath(target, 1)); !os.IsNotExist(err) {
+		t.Fatalf("integrity failure must not create a backup: %v", err)
+	}
+}
+
+func TestCollisionReplacePauseDoesNotRevokeAuthorization(t *testing.T) {
+	resetReplacementAuthorizationsForTest()
+	t.Cleanup(resetReplacementAuthorizationsForTest)
+	_ = setupEventStateDB(t)
+
+	dir := t.TempDir()
+	target := filepath.Join(dir, "artifact.bin")
+	if err := os.WriteFile(target, []byte("target bytes"), 0o600); err != nil {
+		t.Fatalf("seed target: %v", err)
+	}
+	info, err := statRegularFile(target)
+	if err != nil {
+		t.Fatalf("snapshot target: %v", err)
+	}
+	auth, err := NewReplacementAuthorization(target, info)
+	if err != nil {
+		t.Fatalf("create authorization: %v", err)
+	}
+	if err := auth.beginEnqueue(); err != nil {
+		t.Fatalf("begin authorization enqueue: %v", err)
+	}
+	if err := auth.bind("pause-job"); err != nil {
+		t.Fatalf("bind authorization: %v", err)
+	}
+	policy := types.ArtifactPolicy{OnExists: "replace", ReplacementID: auth.markerID()}
+	url := "http://example.com/pause.bin"
+	if err := store.AddToMasterList(types.DownloadRecord{
+		ID:       "pause-job",
+		URL:      url,
+		URLHash:  store.URLHash(url),
+		DestPath: target,
+		Filename: "artifact.bin",
+		Status:   "paused",
+	}); err != nil {
+		t.Fatalf("seed master list: %v", err)
+	}
+
+	pool := scheduler.New(make(chan types.DownloadEvent, 1), 1)
+	mgr := NewLifecycleManager(pool, nil, config.DefaultSettings())
+	t.Cleanup(mgr.Shutdown)
+	if err := mgr.Pause("pause-job"); err != nil {
+		t.Fatalf("pause persisted job: %v", err)
+	}
+	if !replacementResumeAllowed("pause-job", policy) {
+		t.Fatal("pausing a job must not revoke its authorization")
+	}
+	if _, ok := claimReplacementAuthorization("pause-job", policy, target); !ok {
+		t.Fatal("paused authorization should remain claimable")
+	}
+}
+
+func TestCollisionReplaceEnqueueCleanupFailureIsStable(t *testing.T) {
+	dir := t.TempDir()
+	working := filepath.Join(dir, "artifact.bin"+types.IncompleteSuffix)
+	if err := os.WriteFile(working, []byte("working bytes"), 0o600); err != nil {
+		t.Fatalf("seed working file: %v", err)
+	}
+	if err := replacementEnqueueFailure(working, errReplacementFailed); !errors.Is(err, errReplacementFailed) {
+		t.Fatalf("successful cleanup = %v, want errors.Is(err, errReplacementFailed)", err)
+	}
+	if _, err := os.Lstat(working); !os.IsNotExist(err) {
+		t.Fatalf("working file should be removed on successful cleanup: %v", err)
+	}
+
+	if err := os.Mkdir(working, 0o700); err != nil {
+		t.Fatalf("create blocking directory: %v", err)
+	}
+	keep := filepath.Join(working, "keep")
+	if err := os.WriteFile(keep, []byte("recoverable"), 0o600); err != nil {
+		t.Fatalf("seed retained file: %v", err)
+	}
+	err := replacementEnqueueFailure(working, errReplacementFailed)
+	if !errors.Is(err, errReplacementCleanupRequired) {
+		t.Fatalf("forced cleanup failure = %v, want errors.Is(err, errReplacementCleanupRequired)", err)
+	}
+	if strings.Contains(err.Error(), dir) {
+		t.Fatalf("cleanup failure leaked a path: %q", err)
+	}
+	if data, readErr := os.ReadFile(keep); readErr != nil || string(data) != "recoverable" {
+		t.Fatalf("recoverable file was not preserved: %q %v", data, readErr)
+	}
+
+	if err := os.RemoveAll(working); err != nil {
+		t.Fatalf("clear blocking directory: %v", err)
+	}
+	if err := os.WriteFile(working, []byte("working bytes"), 0o600); err != nil {
+		t.Fatalf("reseed working file: %v", err)
+	}
+	if err := replacementEnqueueFailure(working, errReplacementCleanupRequired); !errors.Is(err, errReplacementCleanupRequired) {
+		t.Fatalf("rollback cleanup failure = %v, want errors.Is(err, errReplacementCleanupRequired)", err)
+	}
+}
+
+func TestCollisionReplaceErrorEventStaysGeneric(t *testing.T) {
+	resetReplacementAuthorizationsForTest()
+	t.Cleanup(resetReplacementAuthorizationsForTest)
+	_ = setupEventStateDB(t)
+
+	settings := config.DefaultSettings()
+	settings.General.DownloadCompleteNotification.Value = true
+
+	var gotMessage string
+	origNotify := notify
+	notify = func(_, message string) { gotMessage = message }
+	t.Cleanup(func() { notify = origNotify })
+
+	mgr := NewLifecycleManager(nil, nil, settings)
+	t.Cleanup(mgr.Shutdown)
+
+	ch := make(chan types.DownloadEvent, 1)
+	done := make(chan struct{})
+	go func() {
+		mgr.StartEventWorker(ch)
+		close(done)
+	}()
+	rawPath := "/tmp/secret-replacement-path/artifact.bin"
+	ch <- types.DownloadEvent{
+		Type:       types.EventError,
+		DownloadID: "generic-error-job",
+		Filename:   "artifact.bin",
+		Artifact:   types.ArtifactPolicy{OnExists: "replace", ReplacementID: "generic-error-marker"},
+		Err:        fmt.Errorf("category move failed for %s", rawPath),
+	}
+	close(ch)
+	<-done
+
+	if gotMessage != errReplacementFailed.Error() {
+		t.Fatalf("replacement error notification = %q, want %q", gotMessage, errReplacementFailed.Error())
+	}
+	if strings.Contains(gotMessage, rawPath) {
+		t.Fatalf("replacement error notification leaked a path: %q", gotMessage)
+	}
+	record, err := store.GetDownload("generic-error-job")
+	if err != nil || record == nil {
+		t.Fatalf("load persisted error record: %v %v", record, err)
+	}
+	if record.Error != errReplacementFailed.Error() {
+		t.Fatalf("persisted replacement error = %q, want %q", record.Error, errReplacementFailed.Error())
+	}
+	if strings.Contains(record.Error, rawPath) {
+		t.Fatalf("persisted replacement error leaked a path: %q", record.Error)
 	}
 }

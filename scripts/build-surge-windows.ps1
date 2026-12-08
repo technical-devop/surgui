@@ -107,7 +107,19 @@ $CollisionTestNames = @(
   'TestCollisionReplaceDoesNotClobberRacingDestination',
   'TestCollisionReplaceFailsClosedWhenNoReplaceUnsupported',
   'TestCollisionReplaceFailsClosedWhenDestinationChangedBeforeBackupMove',
-  'TestCollisionReplacePolicyRejectedWithoutMutation'
+  'TestCollisionReplacePolicyRejectedWithoutMutation',
+  'TestCollisionReplaceReplayWithoutAuthorizationFailsClosed',
+  'TestCollisionReplaceIntegrityFailureBeforeBackup',
+  'TestCollisionReplaceAuthorizedRejectsSymlinkTarget',
+  'TestCollisionReplaceDuplicateCompletionClaimsAuthorizationOnce',
+  'TestCollisionReplaceResumeRequiresLiveAuthorization',
+  'TestCollisionReplaceConcurrentBindClaimsOnce',
+  'TestCollisionReplaceCancelRevokesAuthorizationOnce',
+  'TestCollisionReplaceRemovalEventRevokesAuthorizationOnce',
+  'TestCollisionReplaceIntegrityFailureRevokesAuthorizationOnce',
+  'TestCollisionReplacePauseDoesNotRevokeAuthorization',
+  'TestCollisionReplaceEnqueueCleanupFailureIsStable',
+  'TestCollisionReplaceErrorEventStaysGeneric'
 )
 $Out = Join-Path $RepoRoot 'src-tauri\resources\surge-x86_64-pc-windows-msvc.exe'
 $CommittedLicense = Join-Path $RepoRoot 'src-tauri\resources\Surge-LICENSE'
@@ -283,7 +295,7 @@ try {
   Pop-Location
 }
 
-Write-Host 'Applying collision replace isolation patch (production replace disabled) strictly after naming (fail closed on mismatch)...'
+Write-Host 'Applying collision replace lifecycle patch (authorized replacement only) strictly after naming (fail closed on mismatch)...'
 Push-Location $SrcDir
 try {
   & git -c core.autocrlf=false apply --check --verbose $ReplacePatch

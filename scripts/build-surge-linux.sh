@@ -81,6 +81,18 @@ COLLISION_TEST_NAMES=(
   "TestCollisionReplaceFailsClosedWhenNoReplaceUnsupported"
   "TestCollisionReplaceFailsClosedWhenDestinationChangedBeforeBackupMove"
   "TestCollisionReplacePolicyRejectedWithoutMutation"
+  "TestCollisionReplaceReplayWithoutAuthorizationFailsClosed"
+  "TestCollisionReplaceIntegrityFailureBeforeBackup"
+  "TestCollisionReplaceAuthorizedRejectsSymlinkTarget"
+  "TestCollisionReplaceDuplicateCompletionClaimsAuthorizationOnce"
+  "TestCollisionReplaceResumeRequiresLiveAuthorization"
+  "TestCollisionReplaceConcurrentBindClaimsOnce"
+  "TestCollisionReplaceCancelRevokesAuthorizationOnce"
+  "TestCollisionReplaceRemovalEventRevokesAuthorizationOnce"
+  "TestCollisionReplaceIntegrityFailureRevokesAuthorizationOnce"
+  "TestCollisionReplacePauseDoesNotRevokeAuthorization"
+  "TestCollisionReplaceEnqueueCleanupFailureIsStable"
+  "TestCollisionReplaceErrorEventStaysGeneric"
 )
 
 echo "Surge pinned build: version=${VERSION}"
@@ -191,7 +203,7 @@ echo "Applying collision naming patch strictly after loopback (fail closed on mi
   fi
 )
 
-echo "Applying collision replace isolation patch (production replace disabled) strictly after naming (fail closed on mismatch)..."
+echo "Applying collision replace lifecycle patch (authorized replacement only) strictly after naming (fail closed on mismatch)..."
 (
   cd "$SRC_DIR"
   if ! git apply --check --verbose "$PATCH_REPLACE"; then
