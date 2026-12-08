@@ -88,6 +88,7 @@ COLLISION_TEST_NAMES=(
   "TestCollisionReplaceResumeRequiresLiveAuthorization"
   "TestCollisionReplaceConcurrentBindClaimsOnce"
   "TestCollisionReplaceCancelRevokesAuthorizationOnce"
+  "TestCollisionReplaceCancellationCannotReturnBeforePublication"
   "TestCollisionReplaceRemovalEventRevokesAuthorizationOnce"
   "TestCollisionReplaceIntegrityFailureRevokesAuthorizationOnce"
   "TestCollisionReplacePauseDoesNotRevokeAuthorization"

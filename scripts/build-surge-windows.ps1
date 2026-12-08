@@ -115,6 +115,7 @@ $CollisionTestNames = @(
   'TestCollisionReplaceResumeRequiresLiveAuthorization',
   'TestCollisionReplaceConcurrentBindClaimsOnce',
   'TestCollisionReplaceCancelRevokesAuthorizationOnce',
+  'TestCollisionReplaceCancellationCannotReturnBeforePublication',
   'TestCollisionReplaceRemovalEventRevokesAuthorizationOnce',
   'TestCollisionReplaceIntegrityFailureRevokesAuthorizationOnce',
   'TestCollisionReplacePauseDoesNotRevokeAuthorization',

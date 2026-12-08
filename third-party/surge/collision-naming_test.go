@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/SurgeDM/Surge/internal/config"
 	"github.com/SurgeDM/Surge/internal/scheduler"
@@ -874,6 +875,186 @@ func TestCollisionReplaceCancelRevokesAuthorizationOnce(t *testing.T) {
 	}
 	if err := mgr.Cancel("cancel-job"); err != nil {
 		t.Fatalf("repeated cancel must stay idempotent: %v", err)
+	}
+}
+
+func TestCollisionReplaceCancellationCannotReturnBeforePublication(t *testing.T) {
+	resetReplacementAuthorizationsForTest()
+	t.Cleanup(resetReplacementAuthorizationsForTest)
+	_ = setupEventStateDB(t)
+
+	const (
+		id          = "cancel-publication-race-job"
+		oldContents = "OLD target bytes must survive cancellation before publication"
+		newContents = "NEW completed bytes must not publish after Cancel returned"
+	)
+
+	dir := t.TempDir()
+	target := filepath.Join(dir, "artifact.bin")
+	working := target + types.IncompleteSuffix
+	if err := os.WriteFile(target, []byte(oldContents), 0o600); err != nil {
+		t.Fatalf("seed existing target: %v", err)
+	}
+	if err := os.WriteFile(working, []byte(newContents), 0o600); err != nil {
+		t.Fatalf("seed completed working artifact: %v", err)
+	}
+	info, err := statRegularFile(target)
+	if err != nil {
+		t.Fatalf("snapshot target: %v", err)
+	}
+	auth, err := NewReplacementAuthorization(target, info)
+	if err != nil {
+		t.Fatalf("create authorization: %v", err)
+	}
+	if err := auth.beginEnqueue(); err != nil {
+		t.Fatalf("begin authorization enqueue: %v", err)
+	}
+	if err := auth.bind(id); err != nil {
+		t.Fatalf("bind authorization: %v", err)
+	}
+	policy := types.ArtifactPolicy{OnExists: "replace", ReplacementID: auth.markerID()}
+	url := "http://example.com/cancel-publication-race.bin"
+	if err := store.AddToMasterList(types.DownloadRecord{
+		Artifact: policy,
+		ID:       id,
+		URL:      url,
+		URLHash:  store.URLHash(url),
+		DestPath: target,
+		Filename: "artifact.bin",
+		Status:   "downloading",
+	}); err != nil {
+		t.Fatalf("seed master list: %v", err)
+	}
+
+	mgr := NewLifecycleManager(nil, nil, config.DefaultSettings())
+	t.Cleanup(mgr.Shutdown)
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseGate := func() {
+		releaseOnce.Do(func() { close(release) })
+	}
+	t.Cleanup(releaseGate)
+
+	previousRename := renameArtifactNoReplace
+	var gateOnce sync.Once
+	renameArtifactNoReplace = func(from, to string) error {
+		if from == target && to == artifactBackupPath(target, 1) {
+			gateOnce.Do(func() { close(entered) })
+			<-release
+		}
+		return previousRename(from, to)
+	}
+	t.Cleanup(func() { renameArtifactNoReplace = previousRename })
+
+	events := make(chan types.DownloadEvent, 1)
+	workerDone := make(chan struct{})
+	go func() {
+		mgr.StartEventWorker(events)
+		close(workerDone)
+	}()
+	events <- types.DownloadEvent{
+		Type:       types.EventComplete,
+		DownloadID: id,
+		Total:      int64(len(newContents)),
+		Elapsed:    time.Millisecond,
+	}
+	close(events)
+	t.Cleanup(func() {
+		releaseGate()
+		select {
+		case <-workerDone:
+		case <-time.After(5 * time.Second):
+		}
+	})
+
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("finalization never reached the gated backup move after claiming authorization")
+	}
+
+	cancelStart := make(chan struct{})
+	cancelResult := make(chan error, 1)
+	go func() {
+		<-cancelStart
+		cancelResult <- mgr.Cancel(id)
+	}()
+	close(cancelStart)
+
+	var (
+		cancelErr                   error
+		cancelReturnedBeforeRelease bool
+	)
+	select {
+	case cancelErr = <-cancelResult:
+		cancelReturnedBeforeRelease = true
+	case <-time.After(5 * time.Second):
+		// A blocking Cancel is the permitted alternative; release the gate to
+		// let finalization finish so the blocked Cancel can report its outcome.
+	}
+
+	releaseGate()
+
+	if !cancelReturnedBeforeRelease {
+		select {
+		case cancelErr = <-cancelResult:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Cancel neither returned before the publication gate nor completed after finalization finished")
+		}
+	}
+
+	select {
+	case <-workerDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("finalization did not finish after the publication gate was released")
+	}
+
+	targetData, targetErr := os.ReadFile(target)
+	workingData, workingErr := os.ReadFile(working)
+	backupPath := artifactBackupPath(target, 1)
+	backupData, backupErr := os.ReadFile(backupPath)
+
+	targetExists := targetErr == nil
+	workingExists := workingErr == nil
+	backupExists := backupErr == nil
+	if targetErr != nil && !os.IsNotExist(targetErr) {
+		t.Fatalf("read final target: %v", targetErr)
+	}
+	if workingErr != nil && !os.IsNotExist(workingErr) {
+		t.Fatalf("read working artifact: %v", workingErr)
+	}
+	if backupErr != nil && !os.IsNotExist(backupErr) {
+		t.Fatalf("read replacement backup: %v", backupErr)
+	}
+
+	published := targetExists && string(targetData) == newContents
+	if cancelReturnedBeforeRelease && cancelErr == nil && published {
+		t.Fatalf("Cancel returned successfully before the gated publication was released, but finalization still published new bytes to %s", target)
+	}
+
+	if published {
+		if !backupExists || string(backupData) != oldContents {
+			t.Fatalf("published replacement must preserve the original bytes in %s, got %q (exists=%v)", backupPath, backupData, backupExists)
+		}
+		if workingExists {
+			t.Fatalf("published replacement must consume the working file, but %s still exists with %q", working, workingData)
+		}
+		return
+	}
+
+	if targetExists && string(targetData) != oldContents {
+		t.Fatalf("unpublished final target changed: got %q, want %q", targetData, oldContents)
+	}
+	if backupExists && string(backupData) != oldContents {
+		t.Fatalf("unpublished backup changed: got %q, want %q", backupData, oldContents)
+	}
+	if !targetExists && !backupExists {
+		t.Fatalf("cancelled finalization lost the original bytes: neither %s nor %s contains %q", target, backupPath, oldContents)
+	}
+	if !workingExists || string(workingData) != newContents {
+		t.Fatalf("cancelled finalization must retain the completed working bytes in %s, got %q (exists=%v)", working, workingData, workingExists)
 	}
 }
 
