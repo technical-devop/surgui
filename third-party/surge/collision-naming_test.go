@@ -1618,10 +1618,6 @@ func TestCollisionEnqueueUnderEventBackpressureMakesProgress(t *testing.T) {
 	var admittedOnce sync.Once
 	var gateOnce sync.Once
 	releaseGate := func() { gateOnce.Do(func() { close(publishGate) }) }
-	mgr.beforeQueuedPublish = func() {
-		admittedOnce.Do(func() { close(admitted) })
-		<-publishGate
-	}
 
 	var fillerDones []<-chan struct{}
 	enqueueDone := make(chan error, 1)
@@ -1651,7 +1647,9 @@ func TestCollisionEnqueueUnderEventBackpressureMakesProgress(t *testing.T) {
 		}
 	})
 
-	if _, _, err := mgr.EnqueueWithID(context.Background(), &DownloadRequest{
+	blockerCtx, cancelBlocker := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancelBlocker()
+	if _, _, err := mgr.EnqueueWithID(blockerCtx, &DownloadRequest{
 		URL:      fixture.URL + "/collision-backpressure-blocker",
 		Path:     root,
 		Filename: "blocker.bin",
@@ -1664,8 +1662,19 @@ func TestCollisionEnqueueUnderEventBackpressureMakesProgress(t *testing.T) {
 		t.Fatal("blocking download did not occupy the scheduler worker")
 	}
 
+	// Activate the hook only after the blocker has been accepted and is
+	// occupying the scheduler worker. Installing it earlier would park the
+	// synchronous blocker enqueue on publishGate before the target goroutine
+	// even starts, turning setup into an unbounded hang.
+	mgr.beforeQueuedPublish = func() {
+		admittedOnce.Do(func() { close(admitted) })
+		<-publishGate
+	}
+
 	go func() {
-		_, _, err := mgr.EnqueueWithID(context.Background(), &DownloadRequest{
+		targetCtx, cancelTarget := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancelTarget()
+		_, _, err := mgr.EnqueueWithID(targetCtx, &DownloadRequest{
 			URL:      fixture.URL,
 			Path:     root,
 			Filename: "blocked.bin",
