@@ -272,7 +272,7 @@
  				}
 --- /dev/null
 +++ b/cmd/collision_prompt.go
-@@ -0,0 +1,364 @@
+@@ -0,0 +1,411 @@
 +package cmd
 +
 +import (
@@ -283,6 +283,8 @@
 +	"fmt"
 +	"io"
 +	"net/http"
++	"os"
++	"path/filepath"
 +	"sync"
 +	"time"
 +
@@ -303,6 +305,7 @@
 +const (
 +	collisionDecisionActionCancel         = "cancel"
 +	collisionDecisionActionDownloadAnyway = "download_anyway"
++	collisionDecisionActionReplace        = "replace"
 +	collisionDecisionRequestMaxBytes      = 1 << 10
 +)
 +
@@ -320,6 +323,7 @@
 +	isExplicitCategory bool
 +	workers            int
 +	minChunkSize       int64
++	replacementTarget  os.FileInfo
 +}
 +
 +type collisionDecisionStore struct {
@@ -408,8 +412,39 @@
 +		isExplicitCategory: resolved.request.IsExplicitCategory,
 +		workers:            resolved.request.Workers,
 +		minChunkSize:       resolved.request.MinChunkSize,
++		replacementTarget:  captureCollisionReplacementTarget(directory, filename, resolved.isActive),
 +	}
 +	return collisionDecisions.put(decision)
++}
++
++func captureCollisionReplacementTarget(directory, filename string, active bool) os.FileInfo {
++	if active || directory == "" || filename == "" || filename == "." || filename == ".." || filepath.Base(filename) != filename {
++		return nil
++	}
++	path := filepath.Join(directory, filename)
++	info, err := os.Lstat(path)
++	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
++		return nil
++	}
++	if _, err := os.Lstat(path + types.IncompleteSuffix); err == nil {
++		return nil
++	} else if !os.IsNotExist(err) {
++		return nil
++	}
++	return info
++}
++
++func collisionReplacementTargetChanged(decision *pendingCollisionDecision) bool {
++	if decision == nil || decision.replacementTarget == nil || decision.destinationPath == "" || decision.filename == "" {
++		return true
++	}
++	path := filepath.Join(decision.destinationPath, decision.filename)
++	current, err := os.Lstat(path)
++	if err != nil || current.Mode()&os.ModeSymlink != 0 || !current.Mode().IsRegular() {
++		return true
++	}
++	expected := decision.replacementTarget
++	return !os.SameFile(expected, current) || expected.Size() != current.Size() || !expected.ModTime().Equal(current.ModTime())
 +}
 +
 +func (store *collisionDecisionStore) put(decision *pendingCollisionDecision) (string, error) {
@@ -541,7 +576,7 @@
 +}
 +
 +func validCollisionDecisionAction(action string) bool {
-+	return action == collisionDecisionActionCancel || action == collisionDecisionActionDownloadAnyway
++	return action == collisionDecisionActionCancel || action == collisionDecisionActionDownloadAnyway || action == collisionDecisionActionReplace
 +}
 +
 +func handleCollisionDecision(w http.ResponseWriter, r *http.Request, service downloadservice.DownloadService) {
@@ -573,6 +608,18 @@
 +		// Cancel discards the pending decision and the request data it carries
 +		// without starting, replacing, or resuming any download.
 +		writeJSONResponse(w, http.StatusOK, map[string]string{"status": "cancelled"})
++		return
++	}
++
++	if request.Action == collisionDecisionActionReplace {
++		if collisionReplacementTargetChanged(decision) {
++			writeJSONResponse(w, http.StatusConflict, map[string]string{
++				"status": "target_changed",
++				"error":  "target_changed",
++			})
++			return
++		}
++		http.Error(w, "REPLACEMENT DISABLED", http.StatusNotImplemented)
 +		return
 +	}
 +

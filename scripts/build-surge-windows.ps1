@@ -90,6 +90,7 @@ $CollisionAPITestNames = @(
   'TestSurguiCollisionDecisionReplaceKeepsOriginalBackup',
   'TestSurguiCollisionReplaceRejectsTargetChangedAfterPrompt',
   'TestSurguiCollisionReplaceStopsIfTargetChangesDuringTransfer',
+  'TestSurguiCollisionReplacementTargetSnapshotRejectsSymlinkAndWorkingOnly',
   'TestSurguiCollisionDecisionRejectsMalformedRequestWithoutConsumingToken',
   'TestSurguiCollisionDecisionRejectsUnknownActionWithoutConsumingToken',
   'TestSurguiCollisionDecisionRejectsWrongMethodWithoutConsumingToken',

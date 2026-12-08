@@ -2497,3 +2497,58 @@ func TestSurguiCollisionReplaceStopsIfTargetChangesDuringTransfer(t *testing.T) 
 		t.Fatalf("retained working download = %q, want origin payload %q", workingBytes, payload)
 	}
 }
+
+func TestSurguiCollisionReplacementTargetSnapshotRejectsSymlinkAndWorkingOnly(t *testing.T) {
+	dir := t.TempDir()
+	const filename = "surgui-collision-snapshot-target.bin"
+	targetPath := filepath.Join(dir, filename)
+	contents := []byte("replacement snapshot target contents")
+	if err := os.WriteFile(targetPath, contents, 0o600); err != nil {
+		t.Fatalf("seed snapshot target: %v", err)
+	}
+
+	snapshot := captureCollisionReplacementTarget(dir, filename, false)
+	if snapshot == nil {
+		t.Fatal("regular target was not captured")
+	}
+	unchanged := &pendingCollisionDecision{destinationPath: dir, filename: filename, replacementTarget: snapshot}
+	if collisionReplacementTargetChanged(unchanged) {
+		t.Fatal("unchanged regular target was reported as changed")
+	}
+	if captureCollisionReplacementTarget(dir, filename, true) != nil {
+		t.Fatal("active target should be unavailable for replacement")
+	}
+
+	if err := os.Remove(targetPath); err != nil {
+		t.Fatalf("remove snapshot target: %v", err)
+	}
+	workingPath := targetPath + types.IncompleteSuffix
+	if err := os.WriteFile(workingPath, []byte("working bytes"), 0o600); err != nil {
+		t.Fatalf("seed working-only snapshot: %v", err)
+	}
+	if captureCollisionReplacementTarget(dir, filename, false) != nil {
+		t.Fatal("working-only target should be unavailable for replacement")
+	}
+	workingOnly := &pendingCollisionDecision{destinationPath: dir, filename: filename}
+	if !collisionReplacementTargetChanged(workingOnly) {
+		t.Fatal("unavailable working-only target was not reported as changed")
+	}
+	if err := os.Remove(workingPath); err != nil {
+		t.Fatalf("remove working-only snapshot: %v", err)
+	}
+
+	realPath := filepath.Join(dir, "surgui-collision-snapshot-real.bin")
+	if err := os.WriteFile(realPath, contents, 0o600); err != nil {
+		t.Fatalf("seed symlink target: %v", err)
+	}
+	if err := os.Symlink(realPath, targetPath); err != nil {
+		t.Skipf("symlink unavailable on this host: %v", err)
+	}
+	if captureCollisionReplacementTarget(dir, filename, false) != nil {
+		t.Fatal("symlink target should be unavailable for replacement")
+	}
+	symlinkOnly := &pendingCollisionDecision{destinationPath: dir, filename: filename}
+	if !collisionReplacementTargetChanged(symlinkOnly) {
+		t.Fatal("unavailable symlink target was not reported as changed")
+	}
+}

@@ -63,6 +63,7 @@ COLLISION_API_TEST_NAMES=(
   "TestSurguiCollisionDecisionReplaceKeepsOriginalBackup"
   "TestSurguiCollisionReplaceRejectsTargetChangedAfterPrompt"
   "TestSurguiCollisionReplaceStopsIfTargetChangesDuringTransfer"
+  "TestSurguiCollisionReplacementTargetSnapshotRejectsSymlinkAndWorkingOnly"
   "TestSurguiCollisionDecisionRejectsMalformedRequestWithoutConsumingToken"
   "TestSurguiCollisionDecisionRejectsUnknownActionWithoutConsumingToken"
   "TestSurguiCollisionDecisionRejectsWrongMethodWithoutConsumingToken"
