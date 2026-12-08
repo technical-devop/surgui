@@ -1584,6 +1584,12 @@ func TestCollisionEnqueueUnderEventBackpressureMakesProgress(t *testing.T) {
 		if r.Method == http.MethodHead {
 			return
 		}
+		// Range probes must complete immediately. Only the actual transfer may
+		// park on the blocker gate; gating the probe would hang enqueue setup.
+		if r.Header.Get("Range") != "" {
+			_, _ = w.Write([]byte("x"))
+			return
+		}
 		if r.URL.Path == "/collision-backpressure-blocker" {
 			blockerStartedOnce.Do(func() { close(blockerStarted) })
 			select {

@@ -158,21 +158,20 @@
  					ID:           m.DownloadID,
  					URL:          m.URL,
  					URLHash:      store.URLHash(m.URL),
-@@ -522,6 +559,13 @@
+@@ -522,6 +559,12 @@
  }
  
  func (mgr *LifecycleManager) finalizeDownload(m types.DownloadEvent) *types.DownloadEvent {
-+	// Serialize completion publication with cancellation for this ID. The lock
-+	// is held from before the first state read through the committed terminal
-+	// record, so Cancel either runs first and prevents publication or observes
-+	// the terminal record after finalization has already finished.
-+	unlock := mgr.lockDownload(m.DownloadID)
-+	defer unlock()
-+
++	// Deliberately do not take the per-ID download lock here. That lock orders
++	// enqueue/removal publication and is held across blocking event-bus ingress;
++	// a lifecycle worker waiting on it cannot drain the reliable queue that the
++	// publisher needs. Replacement finalization instead coordinates with Cancel
++	// through the narrower replacement publication gate, which is never held
++	// across eventBus.Publish.
  	if existing, _ := store.GetDownload(m.DownloadID); existing != nil && existing.Status == "completed" {
  		return nil
  	}
-@@ -549,11 +593,26 @@
+@@ -549,11 +592,26 @@
  	if existing != nil && existing.Artifact != (types.ArtifactPolicy{}) {
  		policy.OnExists = existing.Artifact.OnExists
  		policy.ExpectedSHA256 = existing.Artifact.ExpectedSHA256
@@ -201,7 +200,7 @@
  		errEntry := types.DownloadRecord{Artifact: policy, ErrorCode: artifactErrorCode(err),
  			ID:           m.DownloadID,
  			URL:          url,
-@@ -574,7 +633,11 @@
+@@ -574,7 +632,11 @@
  			errEntry.MinChunkSize = existing.MinChunkSize
  		}
  		if err := store.AddToMasterList(errEntry); err != nil {
@@ -214,7 +213,7 @@
  		}
  		if filename == "" {
  			filename = m.DownloadID
-@@ -613,14 +676,25 @@
+@@ -613,14 +675,25 @@
  		}
  	})
  	if completionErr != nil {
@@ -244,7 +243,7 @@
  		}
  		return &types.DownloadEvent{
  			Type: types.EventError, DownloadID: m.DownloadID, Filename: filename,
-@@ -629,7 +703,13 @@
+@@ -629,7 +702,13 @@
  	}
  	if saved.CategoryOverride != nil && mgr.eventBus != nil {
  		event := types.DownloadEvent{Type: types.EventSystem, DownloadID: m.DownloadID, CategoryOverride: saved.CategoryOverride, DestPath: saved.DestPath}
@@ -259,7 +258,7 @@
  			event.Message = "Category move failed; file kept at original location: " + saved.CategoryMoveError
  		} else if completionErr != nil {
  			event.Message = completionErr.Error()
-@@ -674,7 +754,367 @@
+@@ -674,7 +753,420 @@
  	return ""
  }
  
@@ -510,6 +509,51 @@
 +	return false
 +}
 +
++// replacementPublicationLock is a per-ID gate that serializes only the
++// cancel/revoke decision with replacement claim and file publication. It is
++// intentionally separate from the download lock: that lock is held across
++// blocking queued/removal publication, so a lifecycle worker must never need it
++// to make progress. This gate is never held across eventBus.Publish and is
++// acquired only for the short critical section that decides an outcome.
++type replacementPublicationLock struct {
++	mu    sync.Mutex
++	users int // Includes callers waiting to acquire mu.
++}
++
++var replacementPublicationLocks = struct {
++	sync.Mutex
++	byID map[string]*replacementPublicationLock
++}{byID: make(map[string]*replacementPublicationLock)}
++
++// lockReplacementPublication serializes cancel/revoke decisions with
++// replacement finalization for one ID. Lock order: the existing per-ID download
++// lock may be held before this gate (Cancel), but this gate never acquires the
++// download lock. Scheduler work is never performed while acquiring the gate.
++func lockReplacementPublication(id string) func() {
++	if id == "" {
++		return func() {}
++	}
++	replacementPublicationLocks.Lock()
++	lock := replacementPublicationLocks.byID[id]
++	if lock == nil {
++		lock = &replacementPublicationLock{}
++		replacementPublicationLocks.byID[id] = lock
++	}
++	lock.users++
++	replacementPublicationLocks.Unlock()
++
++	lock.mu.Lock()
++	return func() {
++		lock.mu.Unlock()
++		replacementPublicationLocks.Lock()
++		lock.users--
++		if lock.users == 0 {
++			delete(replacementPublicationLocks.byID, id)
++		}
++		replacementPublicationLocks.Unlock()
++	}
++}
++
 +// finalizeReplacementArtifact is the only production entry point for a
 +// replacement finalization. It verifies the completed digest first, requires
 +// the persisted marker to match a live one-use authorization for the exact job
@@ -532,6 +576,14 @@
 +	if !sameLifecyclePath(existing.DestPath, path) {
 +		return errReplacementNotAuthorized
 +	}
++
++	// Hold the publication gate from before the one-use claim through the final
++	// file move. Cancel either revokes the authorization before this point (so
++	// no replacement can publish) or waits here until the publication outcome is
++	// known. The gate is released on return, before any event publication.
++	unlockPublication := lockReplacementPublication(id)
++	defer unlockPublication()
++
 +	auth, ok := claimReplacementAuthorization(id, policy, path)
 +	if !ok || auth.target == nil {
 +		return errReplacementNotAuthorized
@@ -703,16 +755,21 @@
  
  		if mgr.eventBus != nil {
  			cfg.ProgressCh = mgr.eventBus.InputCh
-@@ -355,6 +372,12 @@
- 		}
+@@ -326,6 +343,17 @@
+ 	if store.IsMoving(id) {
+ 		return types.ErrMoving
  	}
- 
-+	// Cancellation/removal is terminal: revoke any live replacement
-+	// authorization so the cancelled job cannot be resumed or finalized later.
-+	// The helper is idempotent, so repeated cancels and already-missing jobs are
-+	// safe. Pause and resume deliberately do not call this.
-+	revokeReplacementAuthorization(id)
 +
- 	if !found {
- 		// It's safe to treat a missing download as success during cancellation
- 		// because it may have been deleted in a prior session or removed
++	// Decide cancellation under the per-ID replacement publication gate, then
++	// release it before the potentially blocking removal publication below.
++	// If replacement finalization already claimed the gate, this waits until its
++	// publication outcome is known; otherwise revocation makes a later
++	// finalization fail closed without replacing anything. Lock order is the
++	// existing per-ID download lock (held by Cancel) before this gate.
++	unlockPublication := lockReplacementPublication(id)
++	revokeReplacementAuthorization(id)
++	unlockPublication()
++
+ 	var filename, destPath string
+ 	var completed bool
+ 	var found bool
