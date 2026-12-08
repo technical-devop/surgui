@@ -94,6 +94,8 @@ COLLISION_TEST_NAMES=(
   "TestCollisionReplacePauseDoesNotRevokeAuthorization"
   "TestCollisionReplaceEnqueueCleanupFailureIsStable"
   "TestCollisionReplaceErrorEventStaysGeneric"
+  "TestCollisionReplacementCancelUnderEventBackpressureMakesProgress"
+  "TestCollisionEnqueueUnderEventBackpressureMakesProgress"
 )
 
 echo "Surge pinned build: version=${VERSION}"

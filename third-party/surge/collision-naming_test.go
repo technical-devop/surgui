@@ -1,8 +1,11 @@
 package orchestrator
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1296,5 +1299,449 @@ func TestCollisionReplaceErrorEventStaysGeneric(t *testing.T) {
 	}
 	if strings.Contains(record.Error, rawPath) {
 		t.Fatalf("persisted replacement error leaked a path: %q", record.Error)
+	}
+}
+
+func collisionReliableSubscription(bus *EventBus) *eventSubscription {
+	bus.listenerMu.Lock()
+	defer bus.listenerMu.Unlock()
+	for sub := range bus.listeners {
+		if sub.reliable {
+			return sub
+		}
+	}
+	return nil
+}
+
+func collisionStartBackpressureFillers(bus *EventBus, prefix string, count int) []<-chan struct{} {
+	dones := make([]<-chan struct{}, 0, count)
+	for worker := 0; worker < count; worker++ {
+		done := make(chan struct{})
+		go func(worker int) {
+			defer close(done)
+			for index := 0; ; index++ {
+				err := bus.Publish(types.DownloadEvent{
+					Type:       types.EventPaused,
+					DownloadID: fmt.Sprintf("%s-%d-%d", prefix, worker, index),
+				})
+				if err != nil {
+					return
+				}
+			}
+		}(worker)
+		dones = append(dones, done)
+	}
+	return dones
+}
+
+func collisionDownloadLockUsers(mgr *LifecycleManager, id string) int {
+	mgr.downloadLocksMu.Lock()
+	defer mgr.downloadLocksMu.Unlock()
+	if lock := mgr.downloadLocks[id]; lock != nil {
+		return lock.users
+	}
+	return 0
+}
+
+// collisionCompletionOrRemovalCommitted reports an authoritative terminal
+// outcome for the ID: either finalization committed a completed/error record,
+// or cancellation's removal already deleted it. Treating a missing record as
+// success is intentional here because EventRemoved is allowed to win the race
+// with observation, and DeleteState is the removal's durable commit.
+func collisionCompletionOrRemovalCommitted(id string) bool {
+	record, err := store.GetDownload(id)
+	if err != nil {
+		return false
+	}
+	if record == nil {
+		return true
+	}
+	return record.Status == "completed" || record.Status == "error"
+}
+
+func collisionDownloadStatus(id string) string {
+	record, err := store.GetDownload(id)
+	if err != nil {
+		return "<store error>"
+	}
+	if record == nil {
+		return "<deleted>"
+	}
+	return record.Status
+}
+
+func collisionWaitForSaturatedBus(t *testing.T, bus *EventBus, sub *eventSubscription, timeout time.Duration) bool {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	full := func() bool {
+		return sub != nil && len(bus.InputCh) == cap(bus.InputCh) && len(sub.critical) == cap(sub.critical)
+	}
+	for time.Now().Before(deadline) {
+		if full() {
+			// Give every filler Publish time to park as a blocked sender before
+			// the test adds the lock-holding operation to the same sender queue.
+			time.Sleep(5 * time.Millisecond)
+			if full() {
+				return true
+			}
+		}
+		time.Sleep(time.Millisecond)
+	}
+	return false
+}
+
+func collisionWaitForFillers(t *testing.T, dones []<-chan struct{}) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for _, done := range dones {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			t.Log("backpressure filler did not stop before cleanup timeout")
+			return
+		}
+		select {
+		case <-done:
+		case <-time.After(remaining):
+			t.Log("backpressure filler did not stop before cleanup timeout")
+			return
+		}
+	}
+}
+
+// TestCollisionReplacementCancelUnderEventBackpressureMakesProgress forces the
+// cancellation/publication cycle from commit 11cedf1. The completion event for
+// the replacement ID is queued in the real reliable lifecycle stream before the
+// event worker starts. The ingress and reliable queues are then saturated, and
+// public Cancel acquires the real per-ID lock before publishing the removal.
+// Starting the worker makes it wait for that same lock, so it cannot drain the
+// reliable queue that Cancel needs to complete its Publish. A fixed
+// implementation must let both Cancel and finalization finish; this RED test
+// fails on the deadline instead of hanging, and Shutdown releases the cycle.
+func TestCollisionReplacementCancelUnderEventBackpressureMakesProgress(t *testing.T) {
+	resetReplacementAuthorizationsForTest()
+	t.Cleanup(resetReplacementAuthorizationsForTest)
+	_ = setupEventStateDB(t)
+
+	const id = "replacement-cancel-backpressure"
+	dir := t.TempDir()
+	target := filepath.Join(dir, "artifact.bin")
+	if err := os.WriteFile(target, []byte("old target bytes"), 0o600); err != nil {
+		t.Fatalf("seed replacement target: %v", err)
+	}
+	info, err := statRegularFile(target)
+	if err != nil {
+		t.Fatalf("snapshot replacement target: %v", err)
+	}
+	auth, err := NewReplacementAuthorization(target, info)
+	if err != nil {
+		t.Fatalf("create replacement authorization: %v", err)
+	}
+	if err := auth.beginEnqueue(); err != nil {
+		t.Fatalf("begin replacement enqueue: %v", err)
+	}
+	if err := auth.bind(id); err != nil {
+		t.Fatalf("bind replacement authorization: %v", err)
+	}
+	policy := types.ArtifactPolicy{OnExists: "replace", ReplacementID: auth.markerID()}
+	url := "http://example.com/replacement-cancel-backpressure.bin"
+	if err := store.AddToMasterList(types.DownloadRecord{
+		Artifact: policy,
+		ID:       id,
+		URL:      url,
+		URLHash:  store.URLHash(url),
+		DestPath: target,
+		Filename: "artifact.bin",
+		Status:   "downloading",
+	}); err != nil {
+		t.Fatalf("seed replacement record: %v", err)
+	}
+
+	bus := NewEventBus()
+	core, _ := bus.SubscribeLifecycle()
+	mgr := NewLifecycleManager(nil, bus, config.DefaultSettings())
+	sub := collisionReliableSubscription(bus)
+	if sub == nil {
+		t.Fatal("reliable lifecycle subscription was not registered")
+	}
+
+	workerDone := make(chan struct{})
+	var workerStarted atomic.Bool
+	var fillerDones []<-chan struct{}
+	t.Cleanup(func() {
+		if !workerStarted.Load() {
+			go func() { for range core {} }()
+		}
+		bus.Shutdown()
+		collisionWaitForFillers(t, fillerDones)
+		if workerStarted.Load() {
+			select {
+			case <-workerDone:
+			case <-time.After(5 * time.Second):
+				t.Log("lifecycle worker did not stop before cleanup timeout")
+			}
+		}
+	})
+
+	if err := bus.Publish(types.DownloadEvent{
+		Type:       types.EventComplete,
+		DownloadID: id,
+		Filename:   "artifact.bin",
+		DestPath:   target,
+		Total:      int64(len("old target bytes")),
+		Elapsed:    time.Millisecond,
+	}); err != nil {
+		t.Fatalf("queue same-ID completion: %v", err)
+	}
+
+	fillerDones = collisionStartBackpressureFillers(bus, "cancel-backpressure", 4)
+	if !collisionWaitForSaturatedBus(t, bus, sub, 3*time.Second) {
+		t.Fatalf("event ingress did not saturate (ingress=%d/%d reliable=%d/%d)", len(bus.InputCh), cap(bus.InputCh), len(sub.critical), cap(sub.critical))
+	}
+
+	cancelDone := make(chan error, 1)
+	go func() { cancelDone <- mgr.Cancel(id) }()
+
+	revokeDeadline := time.Now().Add(3 * time.Second)
+	revoked := false
+	for time.Now().Before(revokeDeadline) {
+		if !replacementResumeAllowed(id, policy) {
+			revoked = true
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if !revoked {
+		t.Fatal("Cancel did not revoke the authorization while holding the per-ID lock")
+	}
+
+	workerStarted.Store(true)
+	go func() {
+		defer close(workerDone)
+		mgr.StartEventWorker(core)
+	}()
+
+	// The completion was queued first, so this proves the worker consumed that
+	// exact same-ID event. It either parks on the per-ID lock Cancel holds, or
+	// (after a correct lock-scope fix) commits a terminal outcome immediately.
+	setupDeadline := time.Now().Add(5 * time.Second)
+	workerReached := false
+	for time.Now().Before(setupDeadline) {
+		if collisionDownloadLockUsers(mgr, id) >= 2 || collisionCompletionOrRemovalCommitted(id) {
+			workerReached = true
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if !workerReached {
+		t.Fatalf("same-ID completion never reached the lifecycle worker while Cancel held the per-ID lock (lockUsers=%d status=%s ingress=%d/%d reliable=%d/%d)",
+			collisionDownloadLockUsers(mgr, id), collisionDownloadStatus(id), len(bus.InputCh), cap(bus.InputCh), len(sub.critical), cap(sub.critical))
+	}
+
+	progressDeadline := time.Now().Add(5 * time.Second)
+	var cancelErr error
+	cancelReturned := false
+	advanced := false
+	for time.Now().Before(progressDeadline) && !(cancelReturned && advanced) {
+		if !cancelReturned {
+			select {
+			case cancelErr = <-cancelDone:
+				cancelReturned = true
+			default:
+			}
+		}
+		if !advanced {
+			advanced = collisionCompletionOrRemovalCommitted(id)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !cancelReturned || !advanced {
+		t.Fatalf("Cancel and same-ID EventComplete made no progress under saturated lifecycle ingress (cancelReturned=%v advanced=%v status=%s); the per-ID lock and reliable lifecycle queue are deadlocked",
+			cancelReturned, advanced, collisionDownloadStatus(id))
+	}
+	if cancelErr != nil {
+		t.Fatalf("Cancel returned an error after making progress: %v", cancelErr)
+	}
+}
+
+// TestCollisionEnqueueUnderEventBackpressureMakesProgress covers the enqueue
+// side of the same deadlock. A blocking download first occupies the scheduler's
+// only worker, so the target task cannot start and publish unrelated same-ID
+// lifecycle events. The real beforeQueuedPublish hook then holds the target's
+// per-ID lock immediately before its queued Publish. A same-ID EventComplete is
+// queued and the real lifecycle worker either parks on that lock or (after a
+// correct lock-scope fix) completes it. Saturating the real ingress/reliable
+// queues and releasing the hook makes enqueue's Publish block. A fixed
+// implementation must let both enqueue and finalization finish.
+func TestCollisionEnqueueUnderEventBackpressureMakesProgress(t *testing.T) {
+	root := setupEventStateDB(t)
+	blockerStarted := make(chan struct{})
+	blockerRelease := make(chan struct{})
+	var blockerStartedOnce sync.Once
+	var blockerReleaseOnce sync.Once
+	releaseBlocker := func() { blockerReleaseOnce.Do(func() { close(blockerRelease) }) }
+	fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "1")
+		if r.Method == http.MethodHead {
+			return
+		}
+		if r.URL.Path == "/collision-backpressure-blocker" {
+			blockerStartedOnce.Do(func() { close(blockerStarted) })
+			select {
+			case <-blockerRelease:
+				_, _ = w.Write([]byte("x"))
+			case <-r.Context().Done():
+			}
+			return
+		}
+		_, _ = w.Write([]byte("x"))
+	}))
+	t.Cleanup(fixture.Close)
+
+	const (
+		id        = "replacement-enqueue-backpressure"
+		blockerID = "replacement-enqueue-backpressure-blocker"
+	)
+	bus := NewEventBus()
+	pool := scheduler.New(bus.InputCh, 1)
+	mgr := NewLifecycleManager(pool, bus, config.DefaultSettings())
+	core, _ := bus.SubscribeLifecycle()
+	sub := collisionReliableSubscription(bus)
+	if sub == nil {
+		t.Fatal("reliable lifecycle subscription was not registered")
+	}
+
+	workerDone := make(chan struct{})
+	var workerStarted atomic.Bool
+
+	admitted := make(chan struct{})
+	publishGate := make(chan struct{})
+	var admittedOnce sync.Once
+	var gateOnce sync.Once
+	releaseGate := func() { gateOnce.Do(func() { close(publishGate) }) }
+	mgr.beforeQueuedPublish = func() {
+		admittedOnce.Do(func() { close(admitted) })
+		<-publishGate
+	}
+
+	var fillerDones []<-chan struct{}
+	enqueueDone := make(chan error, 1)
+	t.Cleanup(func() {
+		releaseGate()
+		// Remove the target from the pool before freeing the blocker so it can
+		// never start downloading during teardown.
+		pool.Cancel(id)
+		releaseBlocker()
+		if !workerStarted.Load() {
+			go func() { for range core {} }()
+		}
+		bus.Shutdown()
+		collisionWaitForFillers(t, fillerDones)
+		select {
+		case <-enqueueDone:
+		case <-time.After(5 * time.Second):
+			t.Log("enqueue did not stop before cleanup timeout")
+		}
+		mgr.Shutdown()
+		if workerStarted.Load() {
+			select {
+			case <-workerDone:
+			case <-time.After(5 * time.Second):
+				t.Log("lifecycle worker did not stop before cleanup timeout")
+			}
+		}
+	})
+
+	if _, _, err := mgr.EnqueueWithID(context.Background(), &DownloadRequest{
+		URL:      fixture.URL + "/collision-backpressure-blocker",
+		Path:     root,
+		Filename: "blocker.bin",
+	}, blockerID); err != nil {
+		t.Fatalf("seed blocking download: %v", err)
+	}
+	select {
+	case <-blockerStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("blocking download did not occupy the scheduler worker")
+	}
+
+	go func() {
+		_, _, err := mgr.EnqueueWithID(context.Background(), &DownloadRequest{
+			URL:      fixture.URL,
+			Path:     root,
+			Filename: "blocked.bin",
+		}, id)
+		enqueueDone <- err
+	}()
+
+	select {
+	case <-admitted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("enqueue did not reach queued publication while holding the per-ID lock")
+	}
+
+	if err := bus.Publish(types.DownloadEvent{
+		Type:       types.EventComplete,
+		DownloadID: id,
+		Filename:   "blocked.bin",
+		Total:      1,
+		Elapsed:    time.Millisecond,
+	}); err != nil {
+		t.Fatalf("queue same-ID completion: %v", err)
+	}
+
+	fillerDones = collisionStartBackpressureFillers(bus, "enqueue-backpressure", 4)
+	if !collisionWaitForSaturatedBus(t, bus, sub, 3*time.Second) {
+		t.Fatalf("event ingress did not saturate while enqueue held the per-ID lock (ingress=%d/%d reliable=%d/%d)",
+			len(bus.InputCh), cap(bus.InputCh), len(sub.critical), cap(sub.critical))
+	}
+
+	workerStarted.Store(true)
+	go func() {
+		defer close(workerDone)
+		mgr.StartEventWorker(core)
+	}()
+
+	// Verify the queued same-ID completion actually reached the lifecycle
+	// worker before releasing the hook. Blocked-on-lock is the interleaving for
+	// the bug; an immediate terminal record is the legitimate lock-scope fix.
+	setupDeadline := time.Now().Add(5 * time.Second)
+	workerReached := false
+	for time.Now().Before(setupDeadline) {
+		if collisionDownloadLockUsers(mgr, id) >= 2 || collisionCompletionOrRemovalCommitted(id) {
+			workerReached = true
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if !workerReached {
+		t.Fatalf("same-ID completion never reached the lifecycle worker while enqueue held the per-ID lock (lockUsers=%d status=%s ingress=%d/%d reliable=%d/%d)",
+			collisionDownloadLockUsers(mgr, id), collisionDownloadStatus(id), len(bus.InputCh), cap(bus.InputCh), len(sub.critical), cap(sub.critical))
+	}
+
+	releaseGate()
+
+	progressDeadline := time.Now().Add(5 * time.Second)
+	var enqueueErr error
+	enqueueReturned := false
+	advanced := false
+	for time.Now().Before(progressDeadline) && !(enqueueReturned && advanced) {
+		if !enqueueReturned {
+			select {
+			case enqueueErr = <-enqueueDone:
+				enqueueReturned = true
+			default:
+			}
+		}
+		if !advanced {
+			advanced = collisionCompletionOrRemovalCommitted(id)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !enqueueReturned || !advanced {
+		t.Fatalf("enqueue and same-ID EventComplete made no progress under saturated lifecycle ingress (enqueueReturned=%v advanced=%v status=%s); the per-ID lock and reliable lifecycle queue are deadlocked",
+			enqueueReturned, advanced, collisionDownloadStatus(id))
+	}
+	if enqueueErr != nil {
+		t.Fatalf("enqueue returned an error after making progress: %v", enqueueErr)
 	}
 }

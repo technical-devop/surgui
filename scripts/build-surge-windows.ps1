@@ -120,7 +120,9 @@ $CollisionTestNames = @(
   'TestCollisionReplaceIntegrityFailureRevokesAuthorizationOnce',
   'TestCollisionReplacePauseDoesNotRevokeAuthorization',
   'TestCollisionReplaceEnqueueCleanupFailureIsStable',
-  'TestCollisionReplaceErrorEventStaysGeneric'
+  'TestCollisionReplaceErrorEventStaysGeneric',
+  'TestCollisionReplacementCancelUnderEventBackpressureMakesProgress',
+  'TestCollisionEnqueueUnderEventBackpressureMakesProgress'
 )
 $Out = Join-Path $RepoRoot 'src-tauri\resources\surge-x86_64-pc-windows-msvc.exe'
 $CommittedLicense = Join-Path $RepoRoot 'src-tauri\resources\Surge-LICENSE'
