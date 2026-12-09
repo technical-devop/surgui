@@ -3312,6 +3312,13 @@ impl ConnectionManager {
         if state.collisions.contains_key(&handle) {
             return Err(BridgeError::State);
         }
+        // Validate the next insertion order before mutating the registry. The
+        // single state lock is held across this check and the insert below, so
+        // an exhausted sequence fails closed without evicting the oldest entry.
+        let created = state
+            .collision_seq
+            .checked_add(1)
+            .ok_or(BridgeError::State)?;
         if state.collisions.len() >= MAX_PENDING_COLLISIONS {
             let oldest = state
                 .collisions
@@ -3322,11 +3329,7 @@ impl ConnectionManager {
                 state.collisions.remove(&oldest);
             }
         }
-        state.collision_seq = state
-            .collision_seq
-            .checked_add(1)
-            .ok_or(BridgeError::State)?;
-        let created = state.collision_seq;
+        state.collision_seq = created;
         state.collisions.insert(
             handle.clone(),
             PendingCollision {
@@ -6645,9 +6648,12 @@ mod tests {
         String::from_utf8_lossy(&head).to_string()
     }
 
-    fn rate_test_capture(stream: &mut TcpStream) -> RateTestCaptured {
+    fn rate_test_capture_with_timeout(
+        stream: &mut TcpStream,
+        timeout: std::time::Duration,
+    ) -> RateTestCaptured {
         stream
-            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .set_read_timeout(Some(timeout))
             .expect("set read timeout");
         let head = rate_test_read_head(stream);
         let head_end = head
@@ -6693,6 +6699,10 @@ mod tests {
         }
     }
 
+    fn rate_test_capture(stream: &mut TcpStream) -> RateTestCaptured {
+        rate_test_capture_with_timeout(stream, std::time::Duration::from_secs(2))
+    }
+
     fn rate_test_settings(rate: i64) -> String {
         format!(r#"{{"network":{{"global_rate_limit":"{rate} B/s"}}}}"#)
     }
@@ -6731,7 +6741,10 @@ mod tests {
     /// Keep the listener alive for a bounded window and capture anything that
     /// arrives after the scripted requests. This proves "no subsequent HTTP
     /// POST" instead of merely observing that a finite scripted response list
-    /// was exhausted.
+    /// was exhausted. The window is bounded overall: the deadline is checked
+    /// before every accept and after every captured stream, and each stream's
+    /// read timeout is capped to the remaining window so a slow peer cannot
+    /// stretch the observation past the deadline.
     fn rate_test_watch_bounded(
         listener: &TcpListener,
         captured: &mut Vec<RateTestCaptured>,
@@ -6742,17 +6755,31 @@ mod tests {
             .expect("nonblocking listener");
         let deadline = std::time::Instant::now() + window;
         loop {
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
                     stream.set_nonblocking(false).expect("blocking stream");
-                    captured.push(rate_test_capture(&mut stream));
+                    captured.push(rate_test_capture_with_timeout(&mut stream, remaining));
                     rate_test_write_response(&mut stream, "500 Internal Server Error", "{}");
+                    if std::time::Instant::now() >= deadline {
+                        break;
+                    }
                 }
                 Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     if std::time::Instant::now() >= deadline {
                         break;
                     }
-                    thread::sleep(std::time::Duration::from_millis(10));
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    thread::sleep(std::cmp::min(
+                        std::time::Duration::from_millis(10),
+                        remaining,
+                    ));
                 }
                 Err(_) => break,
             }
@@ -6761,9 +6788,14 @@ mod tests {
 
     fn rate_test_spawn_scripted_watching(
         responses: Vec<(&'static str, String)>,
-    ) -> (String, thread::JoinHandle<Vec<RateTestCaptured>>) {
+    ) -> (
+        String,
+        thread::JoinHandle<Vec<RateTestCaptured>>,
+        mpsc::Sender<()>,
+    ) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback test server");
         let addr = listener.local_addr().expect("local addr");
+        let (watch_tx, watch_rx) = mpsc::channel();
         let server = thread::spawn(move || {
             let mut captured = Vec::with_capacity(responses.len() + 1);
             for (status_line, body) in responses {
@@ -6774,6 +6806,10 @@ mod tests {
                 }
                 rate_test_write_response(&mut stream, status_line, &body);
             }
+            // Start the bounded no-extra-POST window only after the test signals
+            // that the operation under observation (discard/decision) finished.
+            // The wait itself is bounded so a missing signal cannot hang the suite.
+            let _ = watch_rx.recv_timeout(std::time::Duration::from_secs(5));
             rate_test_watch_bounded(
                 &listener,
                 &mut captured,
@@ -6781,7 +6817,7 @@ mod tests {
             );
             captured
         });
-        (format!("http://{addr}"), server)
+        (format!("http://{addr}"), server, watch_tx)
     }
 
     async fn install_rate_test_managed(
@@ -13587,7 +13623,7 @@ mod tests {
         // Three prompts the UI cannot present. Each discard must consume only
         // its own local handle, be safe to repeat, and send nothing at all, so
         // repeated failures cannot accumulate decision ids.
-        let (base, server) = rate_test_spawn_scripted_watching(vec![
+        let (base, server, watch_start) = rate_test_spawn_scripted_watching(vec![
             ("200 OK", RATE_TEST_LIST.to_string()),
             ("409 Conflict", collision_test_add_body("one.iso")),
             ("409 Conflict", collision_test_add_body("two.iso")),
@@ -13628,6 +13664,9 @@ mod tests {
             );
         }
 
+        // Start the bounded observation only after the discards finished, so the
+        // window provably covers the operations under test.
+        watch_start.send(()).expect("start bounded watch");
         let captured = server.join().expect("server thread panicked");
         assert_eq!(
             captured.len(),
@@ -13834,7 +13873,7 @@ mod tests {
 
     #[tokio::test]
     async fn collision_discard_first_sends_no_decision_and_consumes_the_handle() {
-        let (base, server) = rate_test_spawn_scripted_watching(vec![
+        let (base, server, watch_start) = rate_test_spawn_scripted_watching(vec![
             ("200 OK", RATE_TEST_LIST.to_string()),
             ("409 Conflict", collision_test_add_body("file.iso")),
         ]);
@@ -13859,6 +13898,7 @@ mod tests {
             BridgeError::CollisionStale
         );
 
+        watch_start.send(()).expect("start bounded watch");
         let captured = server.join().expect("server thread panicked");
         assert_eq!(
             captured.len(),
@@ -13875,7 +13915,7 @@ mod tests {
 
     #[tokio::test]
     async fn collision_delayed_old_discard_does_not_remove_a_newer_prompt() {
-        let (base, server) = rate_test_spawn_scripted_watching(vec![
+        let (base, server, watch_start) = rate_test_spawn_scripted_watching(vec![
             ("200 OK", RATE_TEST_LIST.to_string()),
             ("409 Conflict", collision_test_add_body("old.iso")),
             ("409 Conflict", collision_test_add_body("new.iso")),
@@ -13924,6 +13964,7 @@ mod tests {
             .expect("newer decision");
         assert_eq!(decision.status, CollisionDecisionStatus::Queued);
 
+        watch_start.send(()).expect("start bounded watch");
         let captured = server.join().expect("server thread panicked");
         assert_eq!(
             captured.len(),
@@ -13939,7 +13980,7 @@ mod tests {
 
     #[tokio::test]
     async fn collision_duplicate_handle_insertion_fails_closed_without_overwriting() {
-        let (base, server) = rate_test_spawn_scripted_watching(vec![
+        let (base, server, watch_start) = rate_test_spawn_scripted_watching(vec![
             ("200 OK", RATE_TEST_LIST.to_string()),
             ("409 Conflict", collision_test_add_body("old.iso")),
             ("409 Conflict", collision_test_add_body("new.iso")),
@@ -13981,6 +14022,7 @@ mod tests {
             .collisions
             .is_empty());
 
+        watch_start.send(()).expect("start bounded watch");
         let captured = server.join().expect("server thread panicked");
         assert_eq!(
             captured.len(),
@@ -13997,7 +14039,7 @@ mod tests {
 
     #[tokio::test]
     async fn collision_cap_is_bounded_and_stale_discard_never_removes_newer() {
-        let (base, server) =
+        let (base, server, watch_start) =
             rate_test_spawn_scripted_watching(vec![("200 OK", RATE_TEST_LIST.to_string())]);
         let manager = ConnectionManager::default();
         let (client, epoch) = install_rate_test_managed(&manager, &base, 4242).await;
@@ -14057,11 +14099,97 @@ mod tests {
             .collisions
             .contains_key(&handles[2]));
 
+        watch_start.send(()).expect("start bounded watch");
         let captured = server.join().expect("server thread panicked");
         assert_eq!(
             captured.len(),
             1,
             "cap maintenance and discard must never send a request"
+        );
+    }
+
+    #[tokio::test]
+    async fn collision_exhausted_sequence_while_full_leaves_registry_untouched() {
+        let (base, server, watch_start) =
+            rate_test_spawn_scripted_watching(vec![("200 OK", RATE_TEST_LIST.to_string())]);
+        let manager = ConnectionManager::default();
+        let (client, epoch) = install_rate_test_managed(&manager, &base, 4242).await;
+        let handles: Vec<String> = (0..MAX_PENDING_COLLISIONS)
+            .map(|index| format!("seq-full-{index:03}"))
+            .collect();
+        {
+            let mut injected = manager
+                .collision_handle_override
+                .lock()
+                .expect("collision handle override lock");
+            *injected = Some(handles.iter().cloned().collect());
+        }
+        let challenge = CollisionChallenge {
+            decision_id: COLLISION_TEST_ID.to_string(),
+            filename: "full.iso".to_string(),
+        };
+        for _ in &handles {
+            manager
+                .store_collision(&client, epoch, &challenge, false)
+                .expect("fill registry to the cap");
+        }
+        // Exhaust the insertion order while the registry is full. The next
+        // insertion must fail closed before any eviction.
+        let before: std::collections::HashSet<String> = {
+            let mut state = manager.state.lock().expect("state lock");
+            state.collision_seq = u64::MAX;
+            state.collisions.keys().cloned().collect()
+        };
+        assert_eq!(before.len(), MAX_PENDING_COLLISIONS);
+        {
+            let mut injected = manager
+                .collision_handle_override
+                .lock()
+                .expect("collision handle override lock");
+            *injected = Some(vec!["seq-exhausted".to_string()].into_iter().collect());
+        }
+        assert_eq!(
+            manager
+                .store_collision(&client, epoch, &challenge, false)
+                .expect_err("exhausted sequence must fail closed"),
+            BridgeError::State
+        );
+        {
+            let state = manager.state.lock().expect("state lock");
+            assert_eq!(
+                state.collision_seq,
+                u64::MAX,
+                "a failed insertion must not advance the sequence"
+            );
+            assert_eq!(
+                state.collisions.len(),
+                MAX_PENDING_COLLISIONS,
+                "an exhausted sequence while full must not evict"
+            );
+            let after: std::collections::HashSet<String> =
+                state.collisions.keys().cloned().collect();
+            assert_eq!(
+                after, before,
+                "all full-registry handles must be untouched"
+            );
+            assert!(
+                !state.collisions.contains_key("seq-exhausted"),
+                "the rejected handle must never be retained"
+            );
+        }
+
+        watch_start.send(()).expect("start bounded watch");
+        let captured = server.join().expect("server thread panicked");
+        assert_eq!(
+            captured.len(),
+            1,
+            "sequence exhaustion must never send a request"
+        );
+        assert!(
+            captured
+                .iter()
+                .all(|request| !request.request_line.contains("/collision-decision")),
+            "the bounded listener saw no decision for an exhausted sequence"
         );
     }
 
