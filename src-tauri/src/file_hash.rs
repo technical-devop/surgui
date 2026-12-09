@@ -558,6 +558,11 @@ mod windows {
         hash_with_hook(path, expected_size, cancel, hook)
     }
 
+    #[cfg(test)]
+    pub(super) fn identity_for_test(path: &Path) -> Result<FileIdentity, FileHashError> {
+        Ok(OpenedFile::open(path)?.before)
+    }
+
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     struct ObjectIdentity {
         volume: u64,
@@ -1228,6 +1233,20 @@ mod tests {
     }
 
     #[cfg(windows)]
+    fn report_windows_race_identity(stage: &str, identity: &FileIdentity) {
+        eprintln!(
+            "windows hash race {stage}: dev={} ino={} size={} last_write={}.{:09} change_time={}.{:09}",
+            identity.dev,
+            identity.ino,
+            identity.size,
+            identity.mtime_sec,
+            identity.mtime_nsec,
+            identity.ctime_sec,
+            identity.ctime_nsec,
+        );
+    }
+
+    #[cfg(windows)]
     fn windows_link_error_is_privilege(error: &std::io::Error) -> bool {
         matches!(error.raw_os_error(), Some(5) | Some(1314))
             || error.kind() == std::io::ErrorKind::PermissionDenied
@@ -1739,28 +1758,121 @@ mod tests {
         let data = vec![b'a'; 1_048_576];
         std::fs::write(&file, &data).expect("write live file");
 
+        let mut before_snapshot = None;
+        let mut after_snapshot = None;
         let result = hash_file_with_hook(
             &file.to_string_lossy(),
             Some(data.len() as u64),
             &cancel(),
             |path| {
+                let before = super::windows::identity_for_test(path)
+                    .expect("snapshot initial file identity before mutation");
+                before_snapshot = Some(before);
                 let mut changed = std::fs::read(path).expect("read before modification");
                 changed[1234] = b'b';
-                std::fs::write(path, changed).expect("modify in place");
+                std::fs::write(path, &changed).expect("modify in place");
+                let after = super::windows::identity_for_test(path)
+                    .expect("snapshot post-mutation file identity");
+                after_snapshot = Some(after);
+                let persisted = std::fs::read(path).expect("read after modification");
+                assert_eq!(
+                    persisted.len(),
+                    data.len(),
+                    "same-size mutation must keep the file length unchanged"
+                );
+                assert_eq!(
+                    persisted[1234], b'b',
+                    "hook must actually mutate the same-size file content"
+                );
+                assert_eq!(
+                    after.size, before.size,
+                    "same-size mutation must not change the identity size"
+                );
             },
         );
+        let before = before_snapshot.expect("initial Windows identity snapshot");
+        let after = after_snapshot.expect("post-hook Windows identity snapshot");
+        report_windows_race_identity("same-size before hook", &before);
+        report_windows_race_identity("same-size after hook", &after);
         assert_eq!(result, Err(FileHashError::Changed));
 
         std::fs::write(&file, &data).expect("reset file");
         let replacement = root.join("replacement.bin");
         std::fs::write(&replacement, vec![b'c'; data.len()]).expect("write replacement");
+        let mut before_snapshot = None;
+        let mut after_snapshot = None;
         let result = hash_file_with_hook(
             &file.to_string_lossy(),
             Some(data.len() as u64),
             &cancel(),
             |path| {
+                let before = super::windows::identity_for_test(path)
+                    .expect("snapshot initial file identity before replacement");
+                before_snapshot = Some(before);
                 std::fs::rename(&replacement, path).expect("replace path");
+                let after = super::windows::identity_for_test(path)
+                    .expect("snapshot post-replacement file identity");
+                after_snapshot = Some(after);
+                let persisted = std::fs::read(path).expect("read after replacement");
+                assert_eq!(
+                    persisted[0], b'c',
+                    "the replacement file content must be visible at the hashed path"
+                );
             },
+        );
+        let before = before_snapshot.expect("initial Windows identity snapshot");
+        let after = after_snapshot.expect("post-replacement Windows identity snapshot");
+        report_windows_race_identity("replacement before hook", &before);
+        report_windows_race_identity("replacement after hook", &after);
+        assert_ne!(
+            (before.dev, before.ino),
+            (after.dev, after.ino),
+            "replacement must change the file identity"
+        );
+        assert_eq!(result, Err(FileHashError::Changed));
+        remove_all_best_effort(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_detects_length_changing_mutation_during_hash() {
+        let root = temp_dir("windows-race-length");
+        let file = root.join("live.bin");
+        let data = vec![b'a'; 1_048_576];
+        std::fs::write(&file, &data).expect("write live file");
+
+        let mut before_snapshot = None;
+        let mut after_snapshot = None;
+        let result = hash_file_with_hook(
+            &file.to_string_lossy(),
+            Some(data.len() as u64),
+            &cancel(),
+            |path| {
+                let before = super::windows::identity_for_test(path)
+                    .expect("snapshot initial file identity before length mutation");
+                before_snapshot = Some(before);
+                let mut changed = std::fs::read(path).expect("read before length mutation");
+                changed.pop();
+                std::fs::write(path, &changed).expect("shorten in place");
+                let after = super::windows::identity_for_test(path)
+                    .expect("snapshot post-mutation file identity after length change");
+                after_snapshot = Some(after);
+                let persisted = std::fs::read(path).expect("read after length mutation");
+                assert_eq!(
+                    persisted.len(),
+                    data.len() - 1,
+                    "hook must actually change the file length"
+                );
+            },
+        );
+        let before = before_snapshot.expect("initial Windows identity snapshot");
+        let after = after_snapshot.expect("post-hook Windows identity snapshot");
+        report_windows_race_identity("length-change before hook", &before);
+        report_windows_race_identity("length-change after hook", &after);
+        assert_eq!(
+            after.size + 1,
+            before.size,
+            "the length-changing mutation must be visible in the identity size"
         );
         assert_eq!(result, Err(FileHashError::Changed));
         remove_all_best_effort(&root);
