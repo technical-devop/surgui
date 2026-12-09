@@ -89,6 +89,8 @@ COLLISION_TEST_NAMES=(
   "TestCollisionReplaceConcurrentBindClaimsOnce"
   "TestCollisionReplaceCancelRevokesAuthorizationOnce"
   "TestCollisionReplaceCancellationCannotReturnBeforePublication"
+  "TestCollisionReplaceCancelDuringPublicationPersistenceWindow"
+  "TestCollisionReplaceCancelBeforeCompletionDoesNotResurrectRecord"
   "TestCollisionReplaceRemovalEventRevokesAuthorizationOnce"
   "TestCollisionReplaceIntegrityFailureRevokesAuthorizationOnce"
   "TestCollisionReplacePauseDoesNotRevokeAuthorization"
