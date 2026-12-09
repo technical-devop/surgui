@@ -3300,6 +3300,114 @@ fn spawn_connect_then_add_then_decision(
 
 const COLLISION_ID: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
+/// Serve `GET /list`, then one `collision_policy: "ask"` POST answered with
+/// `501`, then watch briefly for any further request. The rejected opt-in must
+/// fail closed, so a second POST is captured and failed rather than executed.
+fn spawn_connect_then_collision_ask_501(
+    reject_body: &'static str,
+) -> (String, JoinHandle<(Captured, Vec<CapturedDownload>)>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback test server");
+    let addr = listener.local_addr().expect("local addr");
+    let server = thread::spawn(move || {
+        let mut first = accept_one(&listener);
+        first
+            .set_read_timeout(Some(READ_TIMEOUT))
+            .expect("set read timeout");
+        let first_captured = parse_head(&read_head(&mut first));
+        write_json_response(&mut first, "200 OK", LIST_BODY);
+        drop(first);
+
+        let mut posts = Vec::new();
+        let mut ask = accept_one(&listener);
+        ask.set_read_timeout(Some(READ_TIMEOUT))
+            .expect("set read timeout");
+        posts.push(read_request_with_body(&mut ask));
+        write_json_response(&mut ask, "501 Not Implemented", reject_body);
+        drop(ask);
+
+        // Watch briefly for a legacy-add retry that must never be sent.
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let deadline = Instant::now() + Duration::from_millis(300);
+        loop {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).expect("blocking stream");
+                    stream
+                        .set_read_timeout(Some(READ_TIMEOUT))
+                        .expect("set read timeout");
+                    posts.push(read_request_with_body(&mut stream));
+                    write_json_response(&mut stream, "500 Internal Server Error", "{}");
+                }
+                Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+        (first_captured, posts)
+    });
+    (format!("http://{}", addr), server)
+}
+
+#[tokio::test]
+async fn collision_ask_501_with_interactive_approval_fails_closed_without_retry() {
+    const URL: &str = "https://dl.example.test/file.iso";
+    const REJECT_BODY: &str =
+        "collision_policy is not supported with interactive approval; daemon-secret-xyz\n";
+    let (base, server) = spawn_connect_then_collision_ask_501(REJECT_BODY);
+    let client = SurgeClient::connect(&base, "test-token")
+        .await
+        .expect("connect");
+    let err = client
+        .add_download_collision_receipt(URL)
+        .await
+        .expect_err("interactive approval plus collision protection must fail closed");
+    assert_eq!(err, ConnectError::CollisionApprovalUnsupported);
+
+    // The specific failure is safe to display: it names the incompatible
+    // features without echoing the bearer token or the daemon response body.
+    let shown = format!("{err} {err:?}");
+    assert!(shown.contains("interactive approval"));
+    assert!(shown.contains("collision protection"));
+    assert!(!shown.contains("test-token"));
+    assert!(!shown.contains("daemon-secret-xyz"));
+    assert!(!shown.contains("collision_policy is not supported"));
+
+    let (_, posts) = server.join().expect("server thread panicked");
+    assert_eq!(
+        posts.len(),
+        1,
+        "the rejected ask must never be retried as a legacy add"
+    );
+    let ask: serde_json::Value =
+        serde_json::from_str(&posts[0].body).expect("ask body must be JSON");
+    assert_eq!(ask.get("collision_policy").and_then(|v| v.as_str()), Some("ask"));
+    assert!(posts[0].request_line.starts_with("POST /download "));
+}
+
+#[tokio::test]
+async fn collision_ask_unrelated_501_is_not_retried() {
+    let (base, server) = spawn_connect_then_collision_ask_501(
+        "collision_policy is not supported for this request\n",
+    );
+    let client = SurgeClient::connect(&base, "test-token")
+        .await
+        .expect("connect");
+    let err = client
+        .add_download_collision_receipt("https://dl.example.test/file.iso")
+        .await
+        .expect_err("unrelated 501 must stay a definitive error");
+    assert_eq!(err, ConnectError::InvalidResponse);
+
+    let (_, posts) = server.join().expect("server thread panicked");
+    assert_eq!(posts.len(), 1, "an unrelated 501 must never trigger a retry");
+}
+
 #[tokio::test]
 async fn collision_add_posts_ask_policy_and_returns_opaque_challenge() {
     use surge_desktop_lib::surge_client::AddOutcome;

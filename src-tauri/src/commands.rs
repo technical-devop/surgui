@@ -257,6 +257,10 @@ pub enum BridgeError {
     /// The collision decision is unknown to this app (already used, expired, or
     /// from a superseded connection). Nothing was queued or replaced.
     CollisionStale,
+    /// Interactive approval and collision protection cannot be combined. The
+    /// add was rejected before admission and nothing was queued; it is never
+    /// retried as a legacy add because that would drop collision protection.
+    CollisionApprovalUnsupported,
     /// The collision decision may have reached the daemon but could not be
     /// confirmed. The decision was consumed locally and is never retried.
     CollisionUnconfirmed,
@@ -291,6 +295,7 @@ impl fmt::Debug for BridgeError {
             Self::LocationUnsupported => "LocationUnsupported",
             Self::LocationLaunchFailed => "LocationLaunchFailed",
             Self::CollisionStale => "CollisionStale",
+            Self::CollisionApprovalUnsupported => "CollisionApprovalUnsupported",
             Self::CollisionUnconfirmed => "CollisionUnconfirmed",
         };
         f.write_str(code)
@@ -326,6 +331,9 @@ impl fmt::Display for BridgeError {
             Self::LocationUnsupported => "download location is unsupported",
             Self::LocationLaunchFailed => "download location could not be opened",
             Self::CollisionStale => "collision decision is stale or already used",
+            Self::CollisionApprovalUnsupported => {
+                "interactive approval and collision protection cannot be combined; nothing was queued"
+            }
             Self::CollisionUnconfirmed => "collision decision could not be confirmed",
         };
         f.write_str(message)
@@ -453,6 +461,7 @@ impl From<ConnectError> for BridgeError {
             ConnectError::SettingsConflict => Self::SettingsConflict,
             ConnectError::SettingsUnconfirmed => Self::SettingsUnconfirmed,
             ConnectError::BulkUnconfirmed => Self::BulkUnconfirmed,
+            ConnectError::CollisionApprovalUnsupported => Self::CollisionApprovalUnsupported,
             ConnectError::CollisionUnconfirmed => Self::CollisionUnconfirmed,
         }
     }
@@ -2017,8 +2026,10 @@ impl ConnectionState {
         self.hash_connection_id = None;
         self.active = ActiveConnection::None;
         // A collision decision is bound to one exact client + epoch. Any
-        // connection change invalidates every retained decision; stale handles
-        // must fail closed rather than reach a replacement daemon.
+        // connection change invalidates every not-yet-issued retained
+        // decision; stale handles must fail closed rather than reach a
+        // replacement daemon. An already-issued POST is fenced by
+        // `resolve_download_collision` when its reply arrives.
         self.collisions.clear();
         #[cfg(test)]
         {
@@ -3159,8 +3170,10 @@ impl ConnectionManager {
     ///
     /// The handle is bound to the exact `Arc<SurgeClient>` and connection epoch
     /// that produced it. A superseding reconnect/disconnect bumps the epoch and
-    /// clears the registry, so a late handle can never reach a replacement
-    /// daemon.
+    /// clears the registry, so a not-yet-issued handle can never reach a
+    /// replacement daemon. A decision POST already in flight cannot be
+    /// recalled; its reply is fenced separately in
+    /// [`Self::resolve_download_collision`].
     fn store_collision(
         &self,
         client: &Arc<SurgeClient>,
@@ -3197,6 +3210,12 @@ impl ConnectionManager {
     /// decision id on receipt, so an ambiguous POST is never retried. A stale
     /// handle (expired, already used, or superseded connection) fails closed
     /// with [`BridgeError::CollisionStale`].
+    ///
+    /// A POST that has already been sent cannot be cancelled if the connection
+    /// changes. If the epoch moves while its reply is in flight, the outcome is
+    /// reported as [`BridgeError::CollisionUnconfirmed`] (ambiguous, not
+    /// success and not retried) so a prior daemon's result never crosses the
+    /// epoch boundary into the replacement connection.
     pub async fn resolve_download_collision(
         &self,
         handle: &str,
@@ -3230,6 +3249,24 @@ impl ConnectionManager {
         };
 
         let result = pending.client.post_collision_decision(&pending.decision_id, action).await;
+
+        // The decision POST may already have been applied by the daemon and
+        // cannot be recalled. If the connection moved while the reply was in
+        // flight, the outcome is ambiguous: report it as unconfirmed so the UI
+        // shows the notice and never retries, and never attribute the old
+        // daemon's result to the replacement connection.
+        let still_current = {
+            let state = self.state.lock().map_err(|_| BridgeError::State)?;
+            state
+                .active_snapshot()
+                .ok()
+                .is_some_and(|(client, epoch)| {
+                    epoch == pending.epoch && Arc::ptr_eq(&client, &pending.client)
+                })
+        };
+        if !still_current {
+            return Err(BridgeError::CollisionUnconfirmed);
+        }
 
         match result {
             Ok(CollisionResolution::Cancelled) => Ok(CollisionDecisionDto {
@@ -12875,6 +12912,67 @@ mod tests {
         )
     }
 
+    /// Serve list + add + a gated decision POST. The decision reply is held
+    /// until the test releases it, and any request after the reply is captured
+    /// so a retry can be detected.
+    fn collision_test_spawn_gated_decision(
+        decision_body: String,
+    ) -> (
+        String,
+        thread::JoinHandle<Vec<RateTestCaptured>>,
+        mpsc::Receiver<()>,
+        mpsc::Sender<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback test server");
+        let addr = listener.local_addr().expect("local addr");
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let mut captured = Vec::with_capacity(3);
+            let mut first = rate_test_accept(&listener);
+            captured.push(rate_test_capture(&mut first));
+            rate_test_write_response(&mut first, "200 OK", RATE_TEST_LIST);
+
+            let mut add = rate_test_accept(&listener);
+            captured.push(rate_test_capture(&mut add));
+            rate_test_write_response(
+                &mut add,
+                "409 Conflict",
+                &collision_test_add_body("file.iso"),
+            );
+
+            let mut decision = rate_test_accept(&listener);
+            captured.push(rate_test_capture(&mut decision));
+            let _ = started_tx.send(());
+            let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
+            rate_test_write_response(&mut decision, "200 OK", &decision_body);
+
+            // Watch briefly for a retry or stale request that must be fenced.
+            listener
+                .set_nonblocking(true)
+                .expect("nonblocking listener");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+            loop {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).expect("blocking stream");
+                        captured.push(rate_test_capture(&mut stream));
+                        rate_test_write_response(&mut stream, "500 Internal Server Error", "{}");
+                    }
+                    Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        if std::time::Instant::now() >= deadline {
+                            break;
+                        }
+                        thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+            captured
+        });
+        (format!("http://{addr}"), server, started_rx, release_tx)
+    }
+
     #[tokio::test]
     async fn collision_handle_is_one_use_bound_to_the_add_epoch() {
         let (base, server) = rate_test_spawn_scripted(vec![
@@ -12942,6 +13040,44 @@ mod tests {
         assert_eq!(err, BridgeError::CollisionStale);
         let captured = server.join().expect("server thread panicked");
         assert_eq!(captured.len(), 2, "a stale decision must never reach a replacement daemon");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn collision_decision_reply_after_reconnect_is_ambiguous_and_not_retried() {
+        let body = r#"{"status":"queued","id":"q-old","filename":"file.iso"}"#.to_string();
+        let (base, server, started, release) = collision_test_spawn_gated_decision(body);
+        let manager = Arc::new(ConnectionManager::default());
+        let (_client, _epoch) = install_rate_test_managed(&manager, &base, 4242).await;
+        let receipt = manager
+            .add_download_with_options("https://dl.example.test/file.iso", false)
+            .await
+            .expect("collision add");
+        let handle = receipt.collision.expect("challenge").handle;
+
+        let worker_manager = Arc::clone(&manager);
+        let worker = tokio::spawn(async move {
+            worker_manager
+                .resolve_download_collision(&handle, CollisionAction::Replace)
+                .await
+        });
+        started
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("decision POST must be in flight");
+
+        // The POST is already on the wire; reconnect cannot cancel it. Its
+        // late reply must be reported as ambiguous, not success, and must not
+        // be retried on the replacement connection.
+        manager.disconnect();
+        release.send(()).expect("release decision response");
+
+        let result = worker.await.expect("decision task");
+        assert_eq!(
+            result.expect_err("in-flight reply after reconnect must be ambiguous"),
+            BridgeError::CollisionUnconfirmed
+        );
+        let captured = server.join().expect("server thread panicked");
+        assert_eq!(captured.len(), 3, "the late reply must not trigger a retry");
+        assert!(captured[2].request_line.starts_with("POST /collision-decision "));
     }
 
     #[tokio::test]

@@ -380,6 +380,9 @@ function mapToSafeMessage(err: unknown, fallback: string): string | null {
   if (text.includes("invalidendpoint")) return "Check the daemon address and try again.";
   if (text.includes("emptytoken")) return "Enter a bearer token to connect.";
   if (text.includes("unauthorized")) return "Connection refused — check the bearer token.";
+  if (text.includes("collisionapprovalunsupported")) {
+    return "Interactive approval and collision protection cannot be combined right now. Nothing was queued; disable interactive approval in Surge and try again.";
+  }
   if (text.includes("bodytoolarge")) return "Daemon response was too large. Try again.";
   if (text.includes("invalidresponse")) return "Daemon returned an unexpected response.";
   if (text.includes("notconnected")) return "Not connected to a daemon.";
@@ -453,6 +456,9 @@ function classifyAddError(err: unknown): "stopped" | "failed" | "ambiguous" {
   ) {
     return "failed";
   }
+  // The daemon rejected the collision opt-in before admission, so nothing was
+  // queued. This is a definitive failure, not an ambiguous in-flight request.
+  if (text.includes("collisionapprovalunsupported")) return "failed";
   return "ambiguous";
 }
 
@@ -939,12 +945,19 @@ export class NativeQueueController {
   private bulkReconcilePending = false;
   private addEpoch: number | null = null;
   /**
-   * Pending collision decision waiter. Bound to the connection epoch at prompt
-   * time; a connection change resolves it with `null` so the stale handle is
-   * never sent to a replacement daemon.
+   * Monotonic id for the prompt currently owned by this controller. A late
+   * continuation from an old prompt must never clear or overwrite a newer one.
+   */
+  private collisionSeq = 0;
+  private collisionPromptId: number | null = null;
+  /**
+   * Pending collision decision waiter. Bound to the connection epoch and the
+   * prompt identity at prompt time; a connection change resolves it with
+   * `null` so the stale handle is never sent to a replacement daemon.
    */
   private collisionWait: {
     epoch: number;
+    promptId: number;
     resolve: (action: CollisionAction | null) => void;
   } | null = null;
   private managedEpoch: number | null = null;
@@ -1174,6 +1187,7 @@ export class NativeQueueController {
       controllingId: this.state.controllingId,
       adding: this.state.adding ?? false,
       addOutcome: this.state.addOutcome ?? null,
+      collision: this.state.collision ? { ...this.state.collision } : null,
       batch: this.state.batch
         ? {
             ...this.state.batch,
@@ -3292,9 +3306,9 @@ export class NativeQueueController {
   }
 
   /** Resolve with the user's choice, or null if the connection epoch moved. */
-  private waitForCollision(epoch: number): Promise<CollisionAction | null> {
+  private waitForCollision(epoch: number, promptId: number): Promise<CollisionAction | null> {
     return new Promise<CollisionAction | null>((resolve) => {
-      this.collisionWait = { epoch, resolve };
+      this.collisionWait = { epoch, promptId, resolve };
     });
   }
 
@@ -3302,6 +3316,7 @@ export class NativeQueueController {
   private cancelPendingCollision(): void {
     const wait = this.collisionWait;
     this.collisionWait = null;
+    this.collisionPromptId = null;
     this.state.collision = null;
     if (wait) wait.resolve(null);
   }
@@ -3318,7 +3333,11 @@ export class NativeQueueController {
     const wait = this.collisionWait;
     const prompt = this.state.collision;
     if (!wait || !prompt || prompt.phase !== "pending") return false;
-    if (wait.epoch !== this.epoch || this.state.phase !== "connected") {
+    if (
+      wait.epoch !== this.epoch ||
+      wait.promptId !== this.collisionPromptId ||
+      this.state.phase !== "connected"
+    ) {
       this.cancelPendingCollision();
       this.emit();
       return false;
@@ -3334,12 +3353,19 @@ export class NativeQueueController {
   dismissCollision(): void {
     if (this.disposed) return;
     if (!this.state.collision || this.state.collision.phase !== "error") return;
+    this.collisionPromptId = null;
     this.state.collision = null;
     this.emit();
   }
 
-  private clearCollision(): void {
+  /**
+   * Clear only the prompt owned by `promptId`. A late continuation from an
+   * older prompt must not erase a newer prompt or clear its waiter.
+   */
+  private clearCollision(promptId?: number): void {
+    if (promptId !== undefined && promptId !== this.collisionPromptId) return;
     this.collisionWait = null;
+    this.collisionPromptId = null;
     if (this.state.collision !== null) {
       this.state.collision = null;
       this.emit();
@@ -3371,23 +3397,27 @@ export class NativeQueueController {
     onAck?: (outcome: AcceptedAddOutcome, hashWarning?: string) => void,
     onInflightChange?: (inflight: boolean) => void,
   ): Promise<AddAttempt> {
+    const promptId = ++this.collisionSeq;
+    this.collisionPromptId = promptId;
     this.state.collision = {
       handle: challenge.handle,
       filename: challenge.filename,
       phase: "pending",
     };
     this.emit();
+    const ownsPrompt = (): boolean =>
+      this.collisionPromptId === promptId && this.state.collision !== null;
     // The original add definitively collided; nothing was queued. Mark the
     // link settled for recovery until a decision is actually sent.
     onInflightChange?.(false);
 
-    const action = await this.waitForCollision(epoch);
+    const action = await this.waitForCollision(epoch, promptId);
     if (this.disposed) {
-      this.clearCollision();
+      this.clearCollision(promptId);
       return { kind: "stopped", code: "disposed" };
     }
     if (action === null || epoch !== this.epoch || this.addEpoch !== epoch) {
-      this.clearCollision();
+      this.clearCollision(promptId);
       return { kind: "ambiguous", code: "superseded" };
     }
 
@@ -3402,22 +3432,22 @@ export class NativeQueueController {
       });
     } catch (err) {
       if (this.disposed) {
-        this.clearCollision();
+        this.clearCollision(promptId);
         return { kind: "stopped", code: "disposed" };
       }
       if (action === "cancel") {
         // A cancel can never queue a download. An unknown cancel outcome is
         // still not an add, so never mark the link recoverable or ambiguous.
-        this.clearCollision();
+        this.clearCollision(promptId);
         return { kind: "cancelled" };
       }
       if (epoch !== this.epoch) {
-        this.clearCollision();
+        this.clearCollision(promptId);
         return { kind: "ambiguous", code: "superseded" };
       }
       const text = extractCodeText(err).toLowerCase();
       if (text.includes("superseded")) {
-        this.clearCollision();
+        this.clearCollision(promptId);
         return { kind: "ambiguous", code: "superseded" };
       }
       let kind: "failed" | "ambiguous";
@@ -3440,28 +3470,30 @@ export class NativeQueueController {
         kind = "ambiguous";
         message = COLLISION_UNCONFIRMED_MESSAGE;
       }
-      this.state.collision = {
-        ...(this.state.collision ?? {
-          handle: challenge.handle,
-          filename: challenge.filename,
+      if (ownsPrompt()) {
+        this.state.collision = {
+          ...(this.state.collision ?? {
+            handle: challenge.handle,
+            filename: challenge.filename,
+            phase: "pending" as const,
+          }),
           phase: "error" as const,
-        }),
-        phase: "error" as const,
-        error: message,
-      };
-      this.emit();
+          error: message,
+        };
+        this.emit();
+      }
       return { kind, code: extractCodeText(err), message };
     }
     if (this.disposed) {
-      this.clearCollision();
+      this.clearCollision(promptId);
       return { kind: "stopped", code: "disposed" };
     }
     if (action === "cancel") {
-      this.clearCollision();
+      this.clearCollision(promptId);
       return { kind: "cancelled" };
     }
     if (epoch !== this.epoch) {
-      this.clearCollision();
+      this.clearCollision(promptId);
       return { kind: "ambiguous", code: "superseded" };
     }
 
@@ -3474,29 +3506,31 @@ export class NativeQueueController {
     }
 
     if (status === "cancelled") {
-      this.clearCollision();
+      this.clearCollision(promptId);
       return { kind: "cancelled" };
     }
     if (status === "targetChanged") {
-      this.clearCollision();
+      this.clearCollision(promptId);
       return { kind: "failed", code: "targetchanged", message: COLLISION_TARGET_CHANGED_MESSAGE };
     }
     if (status !== "queued") {
       // A success response we cannot parse may still have queued the file.
-      this.state.collision = {
-        ...(this.state.collision ?? {
-          handle: challenge.handle,
-          filename: challenge.filename,
+      if (ownsPrompt()) {
+        this.state.collision = {
+          ...(this.state.collision ?? {
+            handle: challenge.handle,
+            filename: challenge.filename,
+            phase: "pending" as const,
+          }),
           phase: "error" as const,
-        }),
-        phase: "error" as const,
-        error: COLLISION_UNCONFIRMED_MESSAGE,
-      };
-      this.emit();
+          error: COLLISION_UNCONFIRMED_MESSAGE,
+        };
+        this.emit();
+      }
       return { kind: "ambiguous", code: "invalidresponse", message: COLLISION_UNCONFIRMED_MESSAGE };
     }
 
-    this.clearCollision();
+    this.clearCollision(promptId);
     // A queued decision that requested hashing but did not persist the intent
     // leaves the accepted download without automatic hashing. Record one
     // bounded warning; the accepted download is never retried.
@@ -3544,6 +3578,11 @@ export class NativeQueueController {
           return { kind: "ambiguous", code: "superseded" };
         }
         const classification = classifyAddError(err);
+        const definitiveMessage =
+          classification === "failed" &&
+          extractCodeText(err).toLowerCase().includes("collisionapprovalunsupported")
+            ? mapToSafeMessage(err, ADD_FALLBACK) ?? ADD_FALLBACK
+            : undefined;
         if (reportError) {
           this.state.addOutcome = null;
           this.state.error =
@@ -3554,7 +3593,7 @@ export class NativeQueueController {
         return classification === "stopped"
           ? { kind: "stopped", code: extractCodeText(err) }
           : classification === "failed"
-            ? { kind: "failed", code: extractCodeText(err) }
+            ? { kind: "failed", code: extractCodeText(err), message: definitiveMessage }
             : { kind: "ambiguous", code: extractCodeText(err) };
       }
       if (this.disposed) return { kind: "stopped", code: "disposed" };

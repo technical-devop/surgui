@@ -252,6 +252,204 @@ describe("NativeQueueController destination collisions", () => {
       if (batch) await batch.catch(() => {});
     }
   });
+
+  it("emits a cloned collision prompt through the real onChange subscription", async () => {
+    const row = {
+      id: "q-emit",
+      name: "emit.iso",
+      status: "queued",
+      bytesDone: 0,
+      bytesTotal: 10,
+      speedBps: 0,
+      addedAt: 4,
+    };
+    const { invoke } = makeInvoke((command, args) => {
+      if (command === "connect_surge") return [];
+      if (command === "add_download_with_options") {
+        return collisionReceipt("emit-handle", "emit.iso");
+      }
+      if (command === "resolve_download_collision") {
+        assert.equal(args.handle, "emit-handle");
+        assert.equal(args.action, "download_anyway");
+        return { status: "queued", id: "q-emit", filename: "emit.iso" };
+      }
+      if (command === "list_downloads") return [row];
+      throw new Error(`unexpected command: ${command}`);
+    });
+    const seen = [];
+    const c = new NativeQueueController(invoke, (snapshot) => seen.push(snapshot), 60_000);
+    let batch = null;
+    try {
+      await c.connect(TEST_ENDPOINT, TEST_TOKEN);
+      batch = c.addBatch(URL_ONE, false);
+      await waitFor(
+        () => seen.some((snapshot) => snapshot.collision?.phase === "pending"),
+        "emitted collision prompt",
+      );
+
+      const pendingSnapshot = seen.find(
+        (snapshot) => snapshot.collision?.phase === "pending",
+      )?.collision;
+      assert.equal(pendingSnapshot.filename, "emit.iso");
+      assert.equal(pendingSnapshot.handle, "emit-handle");
+      assert.ok(
+        !JSON.stringify(pendingSnapshot).includes(TEST_TOKEN),
+        "the emitted prompt must never carry the bearer token",
+      );
+
+      // The subscriber receives a copy, so UI-local mutation cannot corrupt
+      // the controller's decision state.
+      pendingSnapshot.filename = "tampered.iso";
+      assert.equal(c.state.collision.filename, "emit.iso");
+
+      assert.equal(c.resolveCollision("download_anyway"), true);
+      await waitFor(
+        () => seen.some((snapshot) => snapshot.collision?.phase === "submitting"),
+        "emitted submitting state",
+      );
+      const result = await batch;
+      batch = null;
+      assert.equal(result.results[0].status, "queued");
+      assert.equal(
+        seen[seen.length - 1].collision,
+        null,
+        "the terminal snapshot must clear the prompt",
+      );
+    } finally {
+      c.dispose();
+      // Do not await a batch that may still be waiting for a decision.
+      if (batch) void batch.catch(() => {});
+    }
+  });
+
+  it("fences a late old decision reply so a new prompt survives and resolves", async () => {
+    let releaseOldDecision = null;
+    const { invoke, calls } = makeInvoke((command, args) => {
+      if (command === "connect_surge") return [];
+      if (command === "add_download_with_options") {
+        if (args.url === URL_ONE) return collisionReceipt("old-handle", "old.iso");
+        if (args.url === URL_TWO) return collisionReceipt("new-handle", "new.iso");
+        throw new Error(`unexpected add url: ${args.url}`);
+      }
+      if (command === "resolve_download_collision") {
+        if (args.handle === "old-handle") {
+          assert.equal(args.action, "replace");
+          return new Promise((resolve) => {
+            releaseOldDecision = () =>
+              resolve({ status: "queued", id: "q-old", filename: "old.iso" });
+          });
+        }
+        if (args.handle === "new-handle") {
+          assert.equal(args.action, "download_anyway");
+          return { status: "queued", id: "q-new", filename: "new.iso" };
+        }
+        throw new Error(`unexpected decision handle: ${args.handle}`);
+      }
+      if (command === "list_downloads") return [];
+      throw new Error(`unexpected command: ${command}`);
+    });
+    const c = new NativeQueueController(invoke, () => {}, 60_000);
+    let oldBatch = null;
+    let newBatch = null;
+    try {
+      await c.connect(TEST_ENDPOINT, TEST_TOKEN);
+      oldBatch = c.addBatch(URL_ONE, false);
+      await waitFor(
+        () => c.state.collision?.phase === "pending" && c.state.collision.filename === "old.iso",
+        "old collision prompt",
+      );
+      assert.equal(c.resolveCollision("replace"), true);
+      await waitFor(
+        () => calls.some(
+          (call) =>
+            call.command === "resolve_download_collision" &&
+            call.args.handle === "old-handle",
+        ),
+        "old decision POST in flight",
+      );
+      assert.equal(typeof releaseOldDecision, "function");
+
+      // Reconnect while the old decision POST has not been answered.
+      await c.connect(TEST_ENDPOINT, TEST_TOKEN);
+      assert.equal(c.state.collision, null, "reconnect clears the old prompt");
+
+      newBatch = c.addBatch(URL_TWO, false);
+      await waitFor(
+        () => c.state.collision?.phase === "pending" && c.state.collision.filename === "new.iso",
+        "new collision prompt",
+      );
+
+      // Release the old, stale response only after the new prompt exists.
+      releaseOldDecision();
+      releaseOldDecision = null;
+      const oldResult = await oldBatch;
+      oldBatch = null;
+      assert.equal(oldResult.results[0].status, "ambiguous");
+      assert.equal(c.state.collision?.phase, "pending");
+      assert.equal(c.state.collision.filename, "new.iso");
+
+      assert.equal(c.resolveCollision("download_anyway"), true);
+      const newResult = await newBatch;
+      newBatch = null;
+      assert.equal(newResult.results[0].status, "queued");
+      assert.equal(c.state.collision, null);
+
+      const decisions = calls.filter(
+        (call) => call.command === "resolve_download_collision",
+      );
+      assert.deepEqual(
+        decisions.map((call) => call.args.handle),
+        ["old-handle", "new-handle"],
+        "the late old reply must not be retried and the new decision must be sent once",
+      );
+    } finally {
+      c.dispose();
+      // These may still be waiting if an assertion failed before release.
+      // Attach handlers without awaiting a promise that may never settle.
+      if (oldBatch) void oldBatch.catch(() => {});
+      if (newBatch) void newBatch.catch(() => {});
+    }
+  });
+
+  it("fails an interactive-approval collision conflict closed without retrying", async () => {
+    const { invoke, calls } = makeInvoke((command) => {
+      if (command === "connect_surge") return [];
+      if (command === "add_download_with_options") {
+        // Rust BridgeError::CollisionApprovalUnsupported serializes camelCase.
+        throw "collisionApprovalUnsupported";
+      }
+      if (command === "list_downloads") return [];
+      throw new Error(`unexpected command: ${command}`);
+    });
+    const c = new NativeQueueController(invoke, () => {}, 60_000);
+    let batch = null;
+    try {
+      await c.connect(TEST_ENDPOINT, TEST_TOKEN);
+      batch = c.addBatch(URL_ONE, false);
+      const result = await batch;
+      batch = null;
+      assert.equal(result.results[0].status, "failed");
+      assert.match(result.results[0].message, /interactive approval/i);
+      assert.match(result.results[0].message, /collision protection/i);
+      assert.match(result.results[0].message, /cannot be combined/i);
+      assert.match(result.results[0].message, /nothing was queued/i);
+      assert.ok(!JSON.stringify(result).includes(TEST_TOKEN));
+      assert.ok(!JSON.stringify(c.state).includes(TEST_TOKEN));
+      assert.equal(
+        calls.filter((call) => call.command === "add_download_with_options").length,
+        1,
+        "the rejected add must not be retried",
+      );
+      assert.equal(
+        calls.filter((call) => call.command === "resolve_download_collision").length,
+        0,
+        "no collision decision can be sent for a pre-admission rejection",
+      );
+    } finally {
+      c.dispose();
+      if (batch) void batch.catch(() => {});
+    }
+  });
 });
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -280,6 +478,13 @@ describe("collision dialog wiring", () => {
     assert.match(dialog, /disabled=\{!pending\}/);
     assert.match(dialog, /role="alert"/);
     assert.match(dialog, /role="status"/);
-    assert.match(dialog, /\.surge-backup-1/);
+    assert.match(dialog, /moved aside to a backup beside it/);
+    assert.doesNotMatch(
+      dialog,
+      /\.surge-backup-1/,
+      "the dialog must not promise a specific backup name",
+    );
+    assert.match(dialog, /tabindex="-1"/);
+    assert.match(dialog, /onkeydown=\{handleKeydown\}/);
   });
 });

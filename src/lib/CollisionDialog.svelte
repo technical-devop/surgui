@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { CollisionAction, CollisionPromptState } from "./queue/native-controller";
+  import { trapFocusIndex } from "./dialog-focus";
 
   let {
     prompt,
@@ -14,6 +15,10 @@
   let dialogEl = $state<HTMLDialogElement | null>(null);
   let cancelButton = $state<HTMLButtonElement | null>(null);
   let closeButton = $state<HTMLButtonElement | null>(null);
+  // Set only when showModal() is unavailable. The dialog then renders as a
+  // centred non-modal overlay with manual focus containment and Escape.
+  let fallbackActive = $state(false);
+  let returnFocus: HTMLElement | null = null;
 
   const open = $derived(prompt !== null);
   const pending = $derived(prompt?.phase === "pending");
@@ -30,13 +35,27 @@
     const el = dialogEl;
     if (!el) return;
     if (open && !el.open) {
+      if (typeof document !== "undefined") {
+        const active = document.activeElement;
+        returnFocus = active instanceof HTMLElement && active !== el ? active : null;
+      }
       try {
         el.showModal();
+        fallbackActive = false;
       } catch {
-        // A browser without modal dialog support still renders the content.
+        // Explicit non-hanging fallback: render the same prompt non-modally,
+        // keep focus inside it with handleKeydown, and allow Escape to abort.
+        fallbackActive = true;
+        el.setAttribute("open", "");
       }
-    } else if (!open && el.open) {
-      el.close();
+    } else if (!open) {
+      if (el.open) el.close();
+      if (fallbackActive) {
+        const target = returnFocus;
+        returnFocus = null;
+        fallbackActive = false;
+        target?.focus();
+      }
     }
   });
 
@@ -48,19 +67,66 @@
     }
   });
 
+  // Every action is disabled while submitting. Keep focus on the dialog
+  // itself so it does not fall back to the page or browser chrome.
+  $effect(() => {
+    if (open && submitting) {
+      dialogEl?.focus();
+    }
+  });
+
   $effect(() => {
     if (open && failed) {
       closeButton?.focus();
     }
   });
 
-  function handleCancel(event: Event) {
-    // Escape is always handled by the app so the decision contract stays in
-    // one place. Escape while pending means Cancel; while failed it only
+  function abortDecision() {
+    // Escape/backdrop while pending means Cancel; while failed it only
     // dismisses the terminal notice (never retries).
-    event.preventDefault();
     if (pending) onchoose("cancel");
     else if (failed) ondismiss();
+  }
+
+  function handleCancel(event: Event) {
+    // Escape is always handled by the app so the decision contract stays in
+    // one place.
+    event.preventDefault();
+    abortDecision();
+  }
+
+  function handleKeydown(event: KeyboardEvent) {
+    if (!fallbackActive) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      abortDecision();
+      return;
+    }
+    if (event.key !== "Tab") return;
+    const focusables = dialogEl
+      ? Array.from(
+          dialogEl.querySelectorAll<HTMLElement>(
+            "button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex='-1'])",
+          ),
+        ).filter((element) => element.tabIndex >= 0)
+      : [];
+    const active = typeof document !== "undefined" ? document.activeElement : null;
+    const activeIndex =
+      active instanceof HTMLElement ? focusables.indexOf(active) : -1;
+    const nextIndex = trapFocusIndex(focusables.length, activeIndex, event.shiftKey);
+    event.preventDefault();
+    if (nextIndex < 0) {
+      dialogEl?.focus();
+      return;
+    }
+    focusables[nextIndex]?.focus();
+  }
+
+  function handleBackdropClick(event: MouseEvent) {
+    // A non-modal <dialog> has no ::backdrop hit target, so a click on the
+    // dialog element itself is the fallback's background click.
+    if (!fallbackActive || event.target !== dialogEl) return;
+    abortDecision();
   }
 
   function choose(action: CollisionAction) {
@@ -72,11 +138,16 @@
 <dialog
   class="collision-dialog"
   class:busy={submitting}
+  class:fallback={fallbackActive}
   bind:this={dialogEl}
+  tabindex="-1"
   aria-labelledby="collision-title"
   aria-describedby="collision-desc"
   aria-busy={submitting ? "true" : undefined}
+  aria-modal={fallbackActive ? "true" : undefined}
   oncancel={handleCancel}
+  onkeydown={handleKeydown}
+  onclick={handleBackdropClick}
 >
   {#if prompt}
     <div class="collision-body">
@@ -93,9 +164,8 @@
           <dt>Replace</dt>
           <dd>
             Replaces the existing file only when the new download finishes. The existing file is
-            moved to a backup beside it (for example, <code>{prompt.filename}.surge-backup-1</code>)
-            before the new file is put in place, so nothing is deleted. If the existing file changes
-            first, the replace is refused and both files stay.
+            moved aside to a backup beside it before the new file is put in place, so nothing is
+            deleted. If the existing file changes first, the replace is refused and both files stay.
           </dd>
         </div>
         <div class="collision-option">
@@ -171,7 +241,8 @@
   /* Hallmark · component: collision-dialog · genre: editorial
    * theme: existing silver-on-black workbench (tokens.css, dark only)
    * states: default · hover · focus-visible · active · disabled · loading · error
-   * a11y: native modal dialog, labelled/described, Esc = Cancel, safe initial focus
+   * a11y: native modal dialog, labelled/described, Esc = Cancel, safe initial
+   * focus, non-modal focus-contained fallback when showModal() is unavailable
    */
   .collision-dialog {
     /* A scrim is the one value the shared tokens do not carry; keep it local
@@ -192,6 +263,16 @@
 
   .collision-dialog::backdrop {
     background: var(--collision-scrim, rgb(0 0 0 / 0.62));
+  }
+
+  /* showModal() unavailable: a non-modal <dialog> is not centred or layered
+     by the UA. Pin it explicitly and keep it above the page. */
+  .collision-dialog.fallback {
+    position: fixed;
+    inset: 0;
+    margin: auto;
+    height: fit-content;
+    z-index: var(--z-modal);
   }
 
   .collision-body {
@@ -358,6 +439,7 @@
   }
 
   .collision-btn:focus-visible,
+  .collision-dialog:focus-visible,
   .collision-dialog :focus-visible {
     outline: 2px solid var(--color-focus);
     outline-offset: 2px;
