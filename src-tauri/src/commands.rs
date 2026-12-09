@@ -1927,7 +1927,8 @@ struct PendingCollision {
 
 impl ConnectionState {
     fn active_snapshot(&self) -> Result<(Arc<SurgeClient>, u64), BridgeError> {
-        self.active_mode_snapshot().map(|(_, client, epoch)| (client, epoch))
+        self.active_mode_snapshot()
+            .map(|(_, client, epoch)| (client, epoch))
     }
 
     /// Capture the active connection mode, client, and epoch together under the
@@ -1948,7 +1949,11 @@ impl ConnectionState {
                     if test.exited {
                         return Err(BridgeError::NotConnected);
                     }
-                    return Ok((ActiveConnection::Managed, Arc::clone(&test.client), self.epoch));
+                    return Ok((
+                        ActiveConnection::Managed,
+                        Arc::clone(&test.client),
+                        self.epoch,
+                    ));
                 }
                 let server = self.managed.as_ref().ok_or(BridgeError::NotConnected)?;
                 if server.has_exited() {
@@ -3265,10 +3270,7 @@ impl ConnectionManager {
         handle: &str,
         action: CollisionAction,
     ) -> Result<CollisionDecisionDto, BridgeError> {
-        if handle.is_empty()
-            || handle.len() > 512
-            || handle.chars().any(char::is_control)
-        {
+        if handle.is_empty() || handle.len() > 512 || handle.chars().any(char::is_control) {
             return Err(BridgeError::CollisionStale);
         }
         let pending = {
@@ -3292,7 +3294,10 @@ impl ConnectionManager {
             pending
         };
 
-        let result = pending.client.post_collision_decision(&pending.decision_id, action).await;
+        let result = pending
+            .client
+            .post_collision_decision(&pending.decision_id, action)
+            .await;
 
         // The decision POST may already have been applied by the daemon and
         // cannot be recalled. If the connection moved while the reply was in
@@ -3301,12 +3306,9 @@ impl ConnectionManager {
         // daemon's result to the replacement connection.
         let still_current = {
             let state = self.state.lock().map_err(|_| BridgeError::State)?;
-            state
-                .active_snapshot()
-                .ok()
-                .is_some_and(|(client, epoch)| {
-                    epoch == pending.epoch && Arc::ptr_eq(&client, &pending.client)
-                })
+            state.active_snapshot().ok().is_some_and(|(client, epoch)| {
+                epoch == pending.epoch && Arc::ptr_eq(&client, &pending.client)
+            })
         };
         if !still_current {
             return Err(BridgeError::CollisionUnconfirmed);
@@ -13184,7 +13186,11 @@ mod tests {
         let (entered_rx, release_tx) = manager.add_mode_pause.arm();
         let add = tokio::spawn({
             let manager = Arc::clone(&manager);
-            async move { manager.add_download("https://dl.example.test/file.iso").await }
+            async move {
+                manager
+                    .add_download("https://dl.example.test/file.iso")
+                    .await
+            }
         });
         entered_rx
             .recv_timeout(std::time::Duration::from_secs(5))
@@ -13215,7 +13221,10 @@ mod tests {
         let (base, server) = rate_test_spawn_scripted(vec![
             ("200 OK", RATE_TEST_LIST.to_string()),
             ("409 Conflict", collision_test_add_body("file.iso")),
-            ("200 OK", r#"{"status":"queued","id":"q-1","filename":"file.iso"}"#.to_string()),
+            (
+                "200 OK",
+                r#"{"status":"queued","id":"q-1","filename":"file.iso"}"#.to_string(),
+            ),
         ]);
         let manager = ConnectionManager::default();
         let (_client, _epoch) = install_rate_test_managed(&manager, &base, 4242).await;
@@ -13251,7 +13260,9 @@ mod tests {
         let captured = server.join().expect("server thread panicked");
         assert_eq!(captured.len(), 3);
         assert!(captured[1].request_line.starts_with("POST /download "));
-        assert!(captured[2].request_line.starts_with("POST /collision-decision "));
+        assert!(captured[2]
+            .request_line
+            .starts_with("POST /collision-decision "));
     }
 
     #[tokio::test]
@@ -13276,7 +13287,11 @@ mod tests {
             .expect_err("stale handle");
         assert_eq!(err, BridgeError::CollisionStale);
         let captured = server.join().expect("server thread panicked");
-        assert_eq!(captured.len(), 2, "a stale decision must never reach a replacement daemon");
+        assert_eq!(
+            captured.len(),
+            2,
+            "a stale decision must never reach a replacement daemon"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -13314,7 +13329,9 @@ mod tests {
         );
         let captured = server.join().expect("server thread panicked");
         assert_eq!(captured.len(), 3, "the late reply must not trigger a retry");
-        assert!(captured[2].request_line.starts_with("POST /collision-decision "));
+        assert!(captured[2]
+            .request_line
+            .starts_with("POST /collision-decision "));
     }
 
     #[tokio::test]
@@ -13322,7 +13339,10 @@ mod tests {
         let (base, server) = rate_test_spawn_scripted(vec![
             ("200 OK", RATE_TEST_LIST.to_string()),
             ("409 Conflict", collision_test_add_body("file.iso")),
-            ("200 OK", r#"{"status":"queued","id":"q-1","filename":"file.iso"}"#.to_string()),
+            (
+                "200 OK",
+                r#"{"status":"queued","id":"q-1","filename":"file.iso"}"#.to_string(),
+            ),
         ]);
         let manager = ConnectionManager::default();
         let (_client, _epoch) = install_rate_test_managed(&manager, &base, 4242).await;
@@ -13348,7 +13368,11 @@ mod tests {
         assert_eq!(accepted, 1);
         assert_eq!(stale, 1);
         let captured = server.join().expect("server thread panicked");
-        assert_eq!(captured.len(), 3, "only one decision POST may leave for a one-use handle");
+        assert_eq!(
+            captured.len(),
+            3,
+            "only one decision POST may leave for a one-use handle"
+        );
     }
 
     #[tokio::test]
@@ -13379,7 +13403,11 @@ mod tests {
         assert_eq!(stale, BridgeError::CollisionStale);
 
         let captured = server.join().expect("server thread panicked");
-        assert_eq!(captured.len(), 3, "an ambiguous decision POST must never be retried");
+        assert_eq!(
+            captured.len(),
+            3,
+            "an ambiguous decision POST must never be retried"
+        );
     }
 
     #[tokio::test]
@@ -13420,7 +13448,10 @@ mod tests {
         let (base, server) = rate_test_spawn_scripted(vec![
             ("200 OK", RATE_TEST_LIST.to_string()),
             ("409 Conflict", collision_test_add_body("file.iso")),
-            ("200 OK", r#"{"status":"queued","id":"q-hash","filename":"file.iso"}"#.to_string()),
+            (
+                "200 OK",
+                r#"{"status":"queued","id":"q-hash","filename":"file.iso"}"#.to_string(),
+            ),
             ("200 OK", item.to_string()),
             // The background hash worker reconciles the newly bound intent
             // against one authoritative /list before it can exit.
