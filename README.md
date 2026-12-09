@@ -58,6 +58,120 @@ affiliated with it. It targets the Surge v0.13.0 API. The app bundles a patched 
   folder**. Typing or pasting the daemon-side path remains available as a
   fallback.
 
+## Replacement backup recovery (local admin only)
+
+An explicitly authorized replacement keeps the original destination as a
+sibling backup. Before any file is moved, the daemon creates two independent
+pieces of metadata:
+
+- a no-overwrite crash marker in the destination directory
+  (`.surge-recovery-<digest>`). Its name reveals only the marker suffix and its
+  presence in that directory; its content contains only a format version and
+  creation time.
+- a separate create-only recovery record in the daemon's local state database
+  under the normal state directory. It contains the job ID, the **original**
+  destination, the working path, the retained candidate path, the marker path,
+  and its creation time. It contains no request headers, URLs, or tokens.
+
+The state record is committed and then read back through the production store
+path before the original is moved. It has an explicit independent lifecycle:
+cancel, normal job removal, completed/failed cleanup, and success never delete
+it, and a category move or `DestPath` update never rewrites the stored original
+destination. A lookup therefore remains anchored to the original
+destination/candidate even after the download row is gone or has moved. The
+record is not an authorization token and grants nothing by itself. Its
+confidentiality is the same as existing download paths: it lives under the
+daemon state directory as an owner-only (`0600`) file on Unix. On Windows,
+inherited permissions are not verified and no ACL confidentiality is claimed;
+the state record relies on the same local-data boundary as other download
+state, while the crash marker additionally minimizes its own content.
+
+The original is not moved until the daemon has (a) written the marker, (b)
+verified the exact number of bytes written, (c) synced and closed it, (d)
+reopened it through the same production read/validation path, (e) committed the
+independent durable mapping, and (f) read that mapping back and confirmed it
+matches exactly. A pre-existing marker, candidate, or durable mapping, a short
+write, sync/close failure, a restrictive umask that leaves the marker mode
+`000`, an oversized or escaped path, a marker that fails reopen validation, or
+a mapping that cannot be committed/read back all fail closed **before any
+move**, leaving the original destination and the completed working file in
+place. The second pre-move marker reopen compares the exact marker that was
+created, not merely any valid marker. On any error the daemon does **not**
+delete the marker or the mapping, even when it can no longer prove it created
+the marker: another process may already have substituted that path. A partial,
+unsynced, mode-`000`, or otherwise invalid marker is therefore retained for
+explicit inspection and may make a later attempt fail closed instead of
+silently retrying or overwriting. A valid mapping and marker remain inspectable
+after an ambiguous read-back failure, but the mapping is never authorization
+and no automatic retry is attempted. After a successful move, cancellation,
+normal removal, or process crash the marker and the durable mapping are
+retained. They are never restored automatically and never used to overwrite or
+delete user data.
+
+A post-backup publish failure is reported with a generic recovery-needed
+status; raw paths, URLs, headers, and tokens are not added to public events or
+logs. Recovery is a **process-crash** aid, not a power-loss guarantee, and it
+does not claim race freedom against arbitrary external writers.
+
+### Supported user-facing lookup
+
+The supported recovery path is the authenticated, read-only daemon route:
+
+```
+GET /collision-recovery?id=<job ID>
+Authorization: Bearer <daemon token>
+```
+
+It returns a fixed availability status, **observable existence booleans**
+(`manifest_present`, `destination_present`, `working_present`,
+`candidate_present`), and file **basenames** only. It reads the durable
+create-only mapping by job ID, so it still works after the download record has
+been cancelled/removed or its destination has been changed by a category move.
+It never returns absolute paths, the job ID, or the replacement marker;
+basenames are the only path-derived fields. It never infers a phase or history
+from which files happen to exist, and never modifies, restores, or deletes
+anything.
+
+On Unix the marker and the durable mapping are opened with no-follow,
+non-blocking primitives, so a path substituted with a FIFO at the pre-open seam
+cannot block the read; the opened descriptor must still be a regular file. The
+pinned regressions create a valid regular marker/mapping and swap it at that
+seam (the equivalent pre-open seam on Unix, where no `Lstat` precedes the safe
+open; after the regular-file `Lstat` and before `os.Open` on Windows), then
+assert a bounded rejection with the substituted path retained. The Unix
+regressions use a FIFO; Windows exercises the same marker seam with a directory
+and skips FIFO construction, and has no mapping substitution case. A separate
+mapping case opens a FIFO substituted before any validation; that is a
+pre-existing-FIFO rejection check, not evidence about the former
+`Lstat`-to-open window. This bounds only that specific seam and does not claim
+race freedom against arbitrary external writers. Windows keeps its existing
+pre-open symlink/non-regular rejection plus the same-file check.
+
+The route is available in the patched bundled daemon. For a manual local check,
+run the staged patched binary as a normal loopback server and use its token:
+
+```sh
+# Linux: from the directory containing the staged patched binary
+./surge-x86_64-unknown-linux-gnu server --port 1700
+./surge-x86_64-unknown-linux-gnu token   # prints the bearer token
+curl -fsS -H "Authorization: Bearer <token>" \
+  "http://127.0.0.1:1700/collision-recovery?id=<job ID>"
+```
+
+```powershell
+# Windows PowerShell
+.\surge-x86_64-pc-windows-msvc.exe server --port 1700
+.\surge-x86_64-pc-windows-msvc.exe token
+Invoke-RestMethod -Uri "http://127.0.0.1:1700/collision-recovery?id=<job ID>" `
+  -Headers @{ Authorization = "Bearer <token>" }
+```
+
+`orchestrator.LookupReplacementRecoveryAt` is an internal Go library API for
+embedders that already hold an exact destination and persisted marker. When a
+durable mapping exists it wins, so the lookup stays anchored to the original
+destination/candidate. It is **not** a standalone command or CLI and is not
+required for normal recovery. There is no frontend or automatic recovery UI.
+
 ## Advanced: Running the daemon (Windows)
 
 Surge runs as a separate server process. Download `surge.exe` for Windows from the
@@ -473,6 +587,22 @@ the daemon's own configuration as the source of truth.
   during hashing, cancellation, and identity/descriptor stability. The Windows
   link tests explicitly skip only when the test account lacks symlink/junction
   creation privilege.
+- Pinned Surge recovery tests cover marker retention for a short/partial write,
+  sync failure, close failure, restrictive mode-`000` umask, reopen-validation
+  failure, and a deterministic cleanup-point substitution (the substituted file
+  must survive byte-identical). Mapping retention and inspectability are covered
+  only when the orchestrator's `putReplacementRecovery`/`getReplacementRecovery`
+  boundary returns a commit or read-back error, including no automatic retry and
+  no ownership claim. Failures inside the store's own create-only mapping
+  write/sync/close/stat/read-back are not injected, so those retention paths are
+  implemented but untested. The bounded substitution regression swaps a valid
+  regular marker or mapping at the pre-open seam and asserts a bounded,
+  non-clobbering rejection: on Unix that seam is immediately before the
+  no-follow, non-blocking open (there is no preceding `Lstat`), and Windows
+  exercises the marker seam after its regular-file `Lstat` with a directory
+  substitute while skipping FIFO construction. A separate mapping case only
+  proves pre-existing-FIFO rejection, not the former `Lstat`-to-open window.
+  Both build scripts register and zero-match-guard the same top-level test names.
 - Windows CI: the manual workflow above (`.github/workflows/windows-build.yml`)
   runs those same frontend and Rust checks on `windows-latest` and then builds
   the NSIS setup EXE, uploaded as a 7-day artifact. A green run covers checks

@@ -94,7 +94,12 @@ $CollisionAPITestNames = @(
   'TestSurguiCollisionDecisionRejectsMalformedRequestWithoutConsumingToken',
   'TestSurguiCollisionDecisionRejectsUnknownActionWithoutConsumingToken',
   'TestSurguiCollisionDecisionRejectsWrongMethodWithoutConsumingToken',
-  'TestSurguiCollisionDecisionRejectsOversizeBodyWithoutConsumingToken'
+  'TestSurguiCollisionDecisionRejectsOversizeBodyWithoutConsumingToken',
+  'TestSurguiCollisionRecoveryLookupRejectsUnauthorized',
+  'TestSurguiCollisionRecoveryLookupRejectsWrongMethod',
+  'TestSurguiCollisionRecoveryLookupReturnsBasenamesOnly',
+  'TestSurguiCollisionRecoveryLookupMissingOrTamperedIsGeneric',
+  'TestSurguiCollisionRecoveryLookupAfterRestart'
 )
 $CollisionTestName = 'TestCollisionNamingBrowserSuffixPreservesExistingFile'
 $ReplacementTestName = 'TestCollisionNamingReplacePolicyPreservesOriginalAsBackup'
@@ -131,6 +136,26 @@ $CollisionTestNames = @(
   'TestCollisionReplaceSparseErrorEventSavedSnapshotPreservesDigestIntent',
   'TestCollisionReplaceEventErrorSerializedWithCancel',
   'TestCollisionReplaceCancelWinsEventErrorPublicationGate',
+  'TestCollisionReplaceRecoveryManifestPersistsExactMapping',
+  'TestCollisionReplaceRecoveryFailsClosedOnPreexistingCandidateOrManifest',
+  'TestCollisionReplaceRecoveryManifestWriteFailurePreservesFiles',
+  'TestCollisionReplaceRecoveryPostBackupPublishFailureRequiresRecovery',
+  'TestCollisionReplaceRecoveryManifestLookupRejectsTampering',
+  'TestCollisionReplaceRecoverySurvivesChildProcessCrash',
+  'TestCollisionReplaceRecoveryPartialManifestWriteFailsClosed',
+  'TestCollisionReplaceRecoveryManifestSyncFailureFailsClosed',
+  'TestCollisionReplaceRecoveryManifestCloseFailureFailsClosed',
+  'TestCollisionReplaceRecoveryRestrictiveUmaskFailsClosed',
+  'TestCollisionReplaceRecoveryManifestHasNoSensitiveData',
+  'TestCollisionReplaceRecoveryWindowsPrivacyIsDataMinimization',
+  'TestCollisionReplaceRecoveryRejectsInvalidPathsBeforeMove',
+  'TestCollisionReplaceRecoveryManifestReopenFailurePreservesFiles',
+  'TestCollisionReplaceRecoveryStatusReportsExistenceOnly',
+  'TestCollisionReplaceRecoveryMappingIndependentLifecycle',
+  'TestCollisionReplaceRecoveryLookupAnchoredAcrossCategoryMove',
+  'TestCollisionReplaceRecoveryMappingCommitFailurePreservesFiles',
+  'TestCollisionReplaceRecoveryMappingFailureRetainsSubstitutedMarker',
+  'TestCollisionReplaceRecoveryManifestReadDoesNotBlockOnSubstitutedSpecialFile',
   'TestCollisionReplacementCancelUnderEventBackpressureMakesProgress',
   'TestCollisionEnqueueUnderEventBackpressureMakesProgress'
 )

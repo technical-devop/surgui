@@ -1,11 +1,14 @@
 --- a/cmd/http_api.go
 +++ b/cmd/http_api.go
-@@ -174,6 +174,9 @@
+@@ -174,6 +174,12 @@
  	mux.HandleFunc("/download/batch", func(w http.ResponseWriter, r *http.Request) {
  		handleBatchDownload(w, r, defaultOutputDir, service)
  	})
 +	mux.HandleFunc("/collision-decision", requireMethod(http.MethodPost, func(w http.ResponseWriter, r *http.Request) {
 +		handleCollisionDecision(w, r, service)
++	}))
++	mux.HandleFunc("/collision-recovery", requireMethod(http.MethodGet, func(w http.ResponseWriter, r *http.Request) {
++		handleCollisionRecoveryLookup(w, r)
 +	}))
  
  	mux.HandleFunc("/pause", requireMethod(http.MethodPost, withRequiredID(func(w http.ResponseWriter, _ *http.Request, id string) {
@@ -423,7 +426,7 @@
  		}
 --- /dev/null
 +++ b/cmd/collision_prompt.go
-@@ -0,0 +1,462 @@
+@@ -0,0 +1,528 @@
 +package cmd
 +
 +import (
@@ -436,6 +439,7 @@
 +	"net/http"
 +	"os"
 +	"path/filepath"
++	"strings"
 +	"sync"
 +	"time"
 +
@@ -880,6 +884,71 @@
 +		MinChunkSize:       decision.minChunkSize,
 +	}
 +	return lifecycle.EnqueueReplacement(currentEnqueueContext(), request, auth)
++}
++
++// handleCollisionRecoveryLookup is an explicit, authenticated, read-only local
++// admin lookup. It never mutates, restores, or deletes files. It returns only
++// observable existence booleans and basenames: ordinary events and the daemon
++// API must not expose absolute filesystem paths, job IDs, or markers. The
++// response status is a fixed availability marker and is never derived from
++// file presence. This is the supported user-facing recovery path; the exported
++// Go lookup is an internal library API, not a standalone tool.
++func handleCollisionRecoveryLookup(w http.ResponseWriter, r *http.Request) {
++	jobID := r.URL.Query().Get("id")
++	if !validCollisionRecoveryJobID(jobID) {
++		http.Error(w, "Invalid collision recovery request", http.StatusBadRequest)
++		return
++	}
++	recovery, err := orchestrator.LookupReplacementRecovery(jobID)
++	if err != nil {
++		// Do not echo metadata, paths, job IDs, markers, or the underlying error.
++		http.Error(w, "Collision recovery record not available", http.StatusNotFound)
++		return
++	}
++	response := map[string]interface{}{
++		"status":              recovery.Status,
++		"manifest_present":    recovery.ManifestPresent,
++		"destination_present": recovery.DestinationPresent,
++		"working_present":     recovery.WorkingPresent,
++		"candidate_present":   recovery.CandidatePresent,
++		"ownership_verified":  false,
++	}
++	if name := collisionRecoveryBasename(recovery.Destination); name != "" {
++		response["destination_name"] = name
++	}
++	if name := collisionRecoveryBasename(recovery.Working); name != "" {
++		response["working_name"] = name
++	}
++	if name := collisionRecoveryBasename(recovery.Candidate); name != "" {
++		response["candidate_name"] = name
++	}
++	writeJSONResponse(w, http.StatusOK, response)
++}
++
++// collisionRecoveryBasename returns only a single safe path component. It never
++// returns a separator, a drive/UNC prefix, "." or "..", so a malformed stored
++// path cannot turn the basename-only response into a path disclosure.
++func collisionRecoveryBasename(path string) string {
++	if path == "" {
++		return ""
++	}
++	base := filepath.Base(path)
++	if base == "" || base == "." || base == ".." || strings.ContainsAny(base, `/\:`) || strings.ContainsRune(base, 0) {
++		return ""
++	}
++	return base
++}
++
++func validCollisionRecoveryJobID(id string) bool {
++	if id == "" || len(id) > 512 || strings.ContainsAny(id, "/\\") || strings.ContainsRune(id, 0) {
++		return false
++	}
++	for _, r := range id {
++		if r < 0x20 || r == 0x7f {
++			return false
++		}
++	}
++	return true
 +}
 +
 +func shutdownCollisionDecisions(err error) error {
