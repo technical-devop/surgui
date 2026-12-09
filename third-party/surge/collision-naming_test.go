@@ -207,6 +207,7 @@ func TestCollisionReplacePolicyRejectedWithoutMutation(t *testing.T) {
 		t.Fatalf("seed completed working artifact: %v", err)
 	}
 	backupSnapshot := seedReplacementBackupFixtures(t, dir, target)
+	directorySnapshot := snapshotRegularFiles(t, dir)
 
 	err := finalizeArtifact(target, types.ArtifactPolicy{OnExists: "replace"})
 	if err == nil {
@@ -225,6 +226,7 @@ func TestCollisionReplacePolicyRejectedWithoutMutation(t *testing.T) {
 		t.Fatalf("working file changed: %q %v", data, readErr)
 	}
 
+	assertRegularFilesUnchanged(t, dir, directorySnapshot)
 	assertReplacementBackupsUnchanged(t, dir, backupSnapshot)
 }
 
@@ -483,6 +485,7 @@ func TestCollisionReplaceFailsClosedWhenNoReplaceUnsupported(t *testing.T) {
 		t.Fatalf("seed completed working artifact: %v", err)
 	}
 	backupSnapshot := seedReplacementBackupFixtures(t, dir, target)
+	directorySnapshot := snapshotRegularFiles(t, dir)
 
 	previous := renameArtifactNoReplace
 	renameArtifactNoReplace = func(string, string) error { return errors.ErrUnsupported }
@@ -497,6 +500,7 @@ func TestCollisionReplaceFailsClosedWhenNoReplaceUnsupported(t *testing.T) {
 	if data, err := os.ReadFile(working); err != nil || string(data) != newContents {
 		t.Fatalf("working bytes changed: %q %v", data, err)
 	}
+	assertRegularFilesUnchanged(t, dir, directorySnapshot)
 	assertReplacementBackupsUnchanged(t, dir, backupSnapshot)
 }
 
@@ -678,6 +682,7 @@ func TestCollisionReplaceReplayWithoutAuthorizationFailsClosed(t *testing.T) {
 		t.Fatalf("seed working artifact: %v", err)
 	}
 	backupSnapshot := seedReplacementBackupFixtures(t, dir, target)
+	directorySnapshot := snapshotRegularFiles(t, dir)
 
 	policy := types.ArtifactPolicy{OnExists: "replace", ReplacementID: "persisted-restart-marker"}
 	record := &types.DownloadRecord{ID: "restart-job", DestPath: target, Artifact: policy}
@@ -691,6 +696,7 @@ func TestCollisionReplaceReplayWithoutAuthorizationFailsClosed(t *testing.T) {
 	if data, err := os.ReadFile(working); err != nil || string(data) != string(newContents) {
 		t.Fatalf("working file changed after unauthorized replay: %q %v", data, err)
 	}
+	assertRegularFilesUnchanged(t, dir, directorySnapshot)
 	assertReplacementBackupsUnchanged(t, dir, backupSnapshot)
 }
 
@@ -3247,14 +3253,16 @@ func TestCollisionReplaceSchedulerHashMismatchRevokesAuthorization(t *testing.T)
 // The real scheduler hashes the completed .surge working path and marks the
 // completion verified before publishing EventComplete. The lifecycle consumer
 // later moves that same working pathname to the destination without re-hashing
-// it. This test uses the real scheduler and lifecycle bus with an explicit
-// barrier that holds the lifecycle consumer until after the scheduler has
-// verified the original bytes and an external writer substitutes the working
-// file. The substituted bytes are then published even though they do not match
-// the verified digest. This is not an accepted security property; it is a
-// deterministic reproduction of the remaining working-file race pending a
-// production fix. The external writer is assumed to have same-user filesystem
-// access during the verification-to-rename window.
+// it. This test reads the reliable lifecycle stream directly because ordinary
+// observers intentionally never receive the raw scheduler EventComplete. It
+// holds that exact event until after the scheduler has verified the original
+// bytes and an external writer substitutes the working file, then feeds the
+// event to the production lifecycle worker. The substituted bytes are then
+// published even though they do not match the verified digest. This is not an
+// accepted security property; it is a deterministic reproduction of the
+// remaining working-file race pending a production fix. The external writer is
+// assumed to have same-user filesystem access during the verification-to-rename
+// window.
 func TestCollisionReplaceVerifiedWorkingBytesCanChangeBeforeLifecycleRename(t *testing.T) {
 	resetReplacementAuthorizationsForTest()
 	t.Cleanup(resetReplacementAuthorizationsForTest)
@@ -3300,28 +3308,20 @@ func TestCollisionReplaceVerifiedWorkingBytesCanChangeBeforeLifecycleRename(t *t
 	lifecycleEvents, lifecycleCleanup := bus.SubscribeLifecycle()
 	observer, observerCleanup := bus.Subscribe()
 
-	// gated is the explicit lifecycle barrier. The lifecycle worker runs, but no
-	// lifecycle event reaches it until startForwarder is called below.
-	gated := make(chan types.DownloadEvent)
+	// gated is a bounded handoff to the single production lifecycle worker. The
+	// test reads the reliable lifecycle stream itself so the raw scheduler
+	// EventComplete (which ordinary observers never receive) can be intercepted
+	// before the worker sees it.
+	gated := make(chan types.DownloadEvent, 16)
 	workerDone := make(chan struct{})
 	go func() {
 		defer close(workerDone)
 		mgr.StartEventWorker(gated)
 	}()
-
-	var startForwarderOnce sync.Once
-	startForwarder := func() {
-		startForwarderOnce.Do(func() {
-			go func() {
-				defer close(gated)
-				for event := range lifecycleEvents {
-					gated <- event
-				}
-			}()
-		})
-	}
+	var closeGatedOnce sync.Once
+	closeGated := func() { closeGatedOnce.Do(func() { close(gated) }) }
 	t.Cleanup(func() {
-		startForwarder()
+		closeGated()
 		lifecycleCleanup()
 		observerCleanup()
 		busDone := make(chan struct{})
@@ -3363,15 +3363,25 @@ func TestCollisionReplaceVerifiedWorkingBytesCanChangeBeforeLifecycleRename(t *t
 		t.Fatalf("enqueue replacement: %v", err)
 	}
 
+	// Prerequisite lifecycle events reach the worker, but the real scheduler
+	// completion is withheld until the working file has been substituted below.
 	verifyDeadline := time.After(15 * time.Second)
 	var verifiedEvent types.DownloadEvent
 waitVerified:
 	for {
 		select {
-		case event := <-observer:
+		case event, ok := <-lifecycleEvents:
+			if !ok {
+				t.Fatal("reliable lifecycle stream closed before the scheduler completion was observed")
+			}
 			if event.DownloadID == id && event.Type == types.EventComplete {
 				verifiedEvent = event
 				break waitVerified
+			}
+			select {
+			case gated <- event:
+			case <-verifyDeadline:
+				t.Fatal("timed out waiting for the real scheduler to verify and publish completion")
 			}
 		case <-verifyDeadline:
 			t.Fatal("timed out waiting for the real scheduler to verify and publish completion")
@@ -3399,7 +3409,14 @@ waitVerified:
 		t.Fatalf("substitute working bytes after verification: %v", err)
 	}
 
-	startForwarder()
+	// Feed the exact intercepted scheduler event to the worker only now, after
+	// the working pathname has been substituted.
+	select {
+	case gated <- verifiedEvent:
+	case <-time.After(5 * time.Second):
+		t.Fatal("lifecycle worker did not accept the intercepted scheduler completion")
+	}
+	closeGated()
 
 	terminalDeadline := time.After(15 * time.Second)
 	var terminal types.DownloadEvent
