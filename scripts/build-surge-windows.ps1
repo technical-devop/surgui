@@ -121,6 +121,12 @@ $CollisionTestNames = @(
   'TestCollisionReplacePauseDoesNotRevokeAuthorization',
   'TestCollisionReplaceEnqueueCleanupFailureIsStable',
   'TestCollisionReplaceErrorEventStaysGeneric',
+  'TestCollisionReplaceRecoveryManifestPersistsExactMapping',
+  'TestCollisionReplaceRecoveryFailsClosedOnPreexistingCandidateOrManifest',
+  'TestCollisionReplaceRecoveryManifestWriteFailurePreservesFiles',
+  'TestCollisionReplaceRecoveryPostBackupPublishFailureRequiresRecovery',
+  'TestCollisionReplaceRecoveryManifestLookupRejectsTampering',
+  'TestCollisionReplaceRecoverySurvivesChildProcessCrash',
   'TestCollisionReplacementCancelUnderEventBackpressureMakesProgress',
   'TestCollisionEnqueueUnderEventBackpressureMakesProgress'
 )

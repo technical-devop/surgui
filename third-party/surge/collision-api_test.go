@@ -3,6 +3,7 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -2070,8 +2071,11 @@ func TestSurguiCollisionDecisionReplaceKeepsOriginalBackup(t *testing.T) {
 		if !strings.HasPrefix(name, backupPrefix) {
 			continue
 		}
-		attempt, convErr := strconv.Atoi(strings.TrimPrefix(name, backupPrefix))
-		if convErr != nil || attempt < 1 {
+		suffix := strings.TrimPrefix(name, backupPrefix)
+		if len(suffix) != 64 {
+			continue
+		}
+		if _, convErr := hex.DecodeString(suffix); convErr != nil {
 			continue
 		}
 		contents, readErr := os.ReadFile(filepath.Join(collisionDir, name))
@@ -2084,10 +2088,7 @@ func TestSurguiCollisionDecisionReplaceKeepsOriginalBackup(t *testing.T) {
 		backups = append(backups, name)
 	}
 	if len(backups) != 1 {
-		t.Fatalf("want exactly one numbered .surge-backup sibling containing the original bytes, found %d: %v", len(backups), backups)
-	}
-	if backups[0] != backupPrefix+"1" {
-		t.Fatalf("replacement backup name = %q, want fresh no-overwrite name %q", backups[0], backupPrefix+"1")
+		t.Fatalf("want exactly one hashed .surge-backup sibling containing the original bytes, found %d: %v", len(backups), backups)
 	}
 
 	workingPath := originalPath + types.IncompleteSuffix

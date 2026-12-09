@@ -71,7 +71,7 @@
  				if m.Err != nil {
 -					entry.Error = m.Err.Error()
 +					if replacement {
-+						entry.Error = errReplacementFailed.Error()
++						entry.Error = replacementPublicError(m.Err).Error()
 +					} else {
 +						entry.Error = m.Err.Error()
 +					}
@@ -108,7 +108,7 @@
  				if m.Err != nil {
 -					existing.Error = m.Err.Error()
 +					if replacement {
-+						existing.Error = errReplacementFailed.Error()
++						existing.Error = replacementPublicError(m.Err).Error()
 +					} else {
 +						existing.Error = m.Err.Error()
 +					}
@@ -134,7 +134,7 @@
  				msg := "Download failed"
 -				if m.Err != nil {
 +				if replacement {
-+					msg = errReplacementFailed.Error()
++					msg = replacementPublicError(m.Err).Error()
 +				} else if m.Err != nil {
  					msg = m.Err.Error()
  				}
@@ -258,7 +258,7 @@
  			event.Message = "Category move failed; file kept at original location: " + saved.CategoryMoveError
  		} else if completionErr != nil {
  			event.Message = completionErr.Error()
-@@ -674,7 +753,420 @@
+@@ -674,7 +753,495 @@
  	return ""
  }
  
@@ -267,8 +267,39 @@
 +	artifactBackupAttempts = 1000
 +)
 +
-+func artifactBackupPath(path string, attempt int) string {
-+	return fmt.Sprintf("%s%s%d", path, artifactBackupSuffix, attempt)
++// artifactBackupPath supports the legacy numeric package tests and the
++// deterministic per-job form used by recovery. Production replacement always
++// uses replacementBackupPath directly; no recovery decision is based on the
++// legacy numeric spelling.
++func artifactBackupPath(path string, identity ...any) string {
++	if len(identity) == 2 {
++		jobID, jobOK := identity[0].(string)
++		marker, markerOK := identity[1].(string)
++		if jobOK && markerOK {
++			return replacementBackupPath(path, jobID, marker)
++		}
++	}
++	if len(identity) == 1 {
++		if attempt, ok := identity[0].(int); ok {
++			return fmt.Sprintf("%s%s%d", path, artifactBackupSuffix, attempt)
++		}
++	}
++	return path + artifactBackupSuffix + "invalid"
++}
++
++// replacementBackupPath derives a stable, non-guessable backup candidate from
++// the exact job ID and the random replacement marker. The raw values never
++// appear in a filesystem name.
++func replacementBackupPath(destination, jobID, marker string) string {
++	return destination + artifactBackupSuffix + replacementRecoveryDigest(jobID, marker)
++}
++
++func artifactBackupCandidate(destination, jobID, marker string) string {
++	return replacementBackupPath(destination, jobID, marker)
++}
++
++func replacementBackupCandidate(destination, jobID, marker string) string {
++	return replacementBackupPath(destination, jobID, marker)
 +}
 +
 +func statRegularFile(path string) (os.FileInfo, error) {
@@ -323,6 +354,16 @@
 +	errReplacementTargetChanged   = fmt.Errorf("artifact replacement target changed; files retained: %w", types.ErrDestinationExists)
 +	errReplacementDigest          = fmt.Errorf("artifact replacement digest verification failed; working file retained: %w", types.ErrIntegrityMismatch)
 +	errReplacementConflict        = fmt.Errorf("artifact replacement conflicts with an active download; files retained: %w", types.ErrDestinationExists)
++	// errReplacementRecoveryRequired is deliberately distinct from the
++	// pre-move target-changed error. Once the original destination has been
++	// moved to its recovery candidate, a publish conflict means local recovery
++	// is needed, not that the approved target changed before the backup.
++	errReplacementRecoveryRequired  = errors.New("artifact replacement requires local recovery; files retained")
++	errReplacementCandidateExists   = errors.New("artifact replacement backup candidate already exists; files retained")
++	errReplacementManifestExists    = errors.New("artifact replacement recovery record already exists; files retained")
++	errReplacementManifestWrite     = errors.New("artifact replacement recovery record could not be created; files retained")
++	errReplacementRecoveryInvalid   = errors.New("artifact replacement recovery record is invalid")
++	errReplacementRecoveryUnavailable = errors.New("artifact replacement recovery record is unavailable")
 +)
 +
 +func isReplacementPolicy(policy types.ArtifactPolicy) bool {
@@ -598,10 +639,18 @@
 +	if err != nil || !sameFileInfo(auth.target, current) {
 +		return errReplacementTargetChanged
 +	}
-+	if err := finalizeArtifactReplaceWithSnapshot(path, auth.target); err != nil {
++	if err := finalizeArtifactReplaceWithRecovery(id, policy.ReplacementID, path, auth.target); err != nil {
 +		switch {
++		case errors.Is(err, errReplacementRecoveryRequired):
++			return errReplacementRecoveryRequired
 +		case errors.Is(err, errors.ErrUnsupported):
 +			return errReplacementUnsupported
++		case errors.Is(err, errReplacementCandidateExists),
++			errors.Is(err, errReplacementManifestExists),
++			errors.Is(err, errReplacementManifestWrite):
++			// Recovery metadata could not be established safely. No target file
++			// was moved, so retain the generic replacement failure status.
++			return errReplacementFailed
 +		case errors.Is(err, types.ErrDestinationExists):
 +			return errReplacementTargetChanged
 +		default:
@@ -614,15 +663,18 @@
 +// finalizeArtifactReplace is retained for internal package tests. Production
 +// replacement goes through finalizeReplacementArtifact so it cannot bypass
 +// process-local authorization or the persisted marker checks.
-+func finalizeArtifactReplace(path string) error {
++func finalizeArtifactReplace(path string, identity ...string) error {
 +	originalInfo, err := statRegularFile(path)
 +	if err != nil {
 +		return fmt.Errorf("replace artifact: existing destination: %w", err)
 +	}
-+	return finalizeArtifactReplaceWithSnapshot(path, originalInfo)
++	return finalizeArtifactReplaceWithSnapshot(path, originalInfo, identity...)
 +}
 +
-+func finalizeArtifactReplaceWithSnapshot(path string, expected os.FileInfo) error {
++func finalizeArtifactReplaceWithSnapshot(path string, expected os.FileInfo, identity ...string) error {
++	if len(identity) == 2 {
++		return finalizeArtifactReplaceWithRecovery(identity[0], identity[1], path, expected)
++	}
 +	workingPath := path + types.IncompleteSuffix
 +	if _, err := statRegularFile(workingPath); err != nil {
 +		return fmt.Errorf("replace artifact: completed working file: %w", err)
@@ -647,7 +699,30 @@
 +	return nil
 +}
 +
-+func moveArtifactToUniqueBackup(path string, expected os.FileInfo) (string, error) {
++func moveArtifactToUniqueBackup(path string, expected os.FileInfo, identity ...string) (string, error) {
++	if len(identity) == 2 {
++		candidate := replacementBackupPath(path, identity[0], identity[1])
++		current, err := statRegularFile(path)
++		if err != nil {
++			return "", fmt.Errorf("replace artifact: recheck destination before backup: %w", err)
++		}
++		if !sameFileInfo(expected, current) {
++			return "", fmt.Errorf("replace artifact: destination changed before backup: %w", types.ErrDestinationExists)
++		}
++		if err := replacementCandidateMustBeAbsent(candidate); err != nil {
++			return "", err
++		}
++		if err := renameArtifactNoReplace(path, candidate); err != nil {
++			if errors.Is(err, errors.ErrUnsupported) {
++				return "", fmt.Errorf("replace artifact: no-replace backup unsupported: %w", err)
++			}
++			if os.IsExist(err) {
++				return "", errReplacementCandidateExists
++			}
++			return "", errReplacementFailed
++		}
++		return candidate, nil
++	}
 +	for attempt := 1; attempt <= artifactBackupAttempts; attempt++ {
 +		current, err := statRegularFile(path)
 +		if err != nil {
@@ -773,3 +848,419 @@
  	var filename, destPath string
  	var completed bool
  	var found bool
+--- /dev/null
++++ b/internal/orchestrator/replacement_recovery.go
+@@ -0,0 +1,413 @@
++package orchestrator
++
++import (
++	"crypto/sha256"
++	"encoding/hex"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"os"
++	"path/filepath"
++	"runtime"
++	"strings"
++	"time"
++
++	"github.com/SurgeDM/Surge/internal/store"
++	"github.com/SurgeDM/Surge/internal/types"
++	"github.com/SurgeDM/Surge/internal/utils"
++)
++
++const (
++	replacementRecoveryVersion       = 1
++	replacementRecoverySuffix        = ".surge-recovery-"
++	replacementRecoveryMaxBytes      = 16 << 10
++	replacementRecoveryMaxJobIDBytes = 512
++)
++
++// ReplacementRecoveryManifest is the immutable, private process-crash recovery
++// record written before any replacement file is moved. It is deliberately not
++// an authorization token: the live one-use replacement authorization remains
++// the only thing that can permit a replacement.
++type ReplacementRecoveryManifest struct {
++	Version       int       `json:"version"`
++	JobID         string    `json:"job_id"`
++	ReplacementID string    `json:"replacement_id"`
++	Destination   string    `json:"destination"`
++	Working       string    `json:"working"`
++	Candidate     string    `json:"candidate"`
++	CreatedAt     time.Time `json:"created_at"`
++}
++
++type replacementRecoveryManifest = ReplacementRecoveryManifest
++
++// ReplacementRecoveryLookup is a read-only, explicitly requested view of one
++// job's retained recovery metadata. Ordinary lifecycle events never contain
++// these paths. OwnershipVerified is always false: a file merely existing at the
++// recorded candidate name is not proof that it still belongs to this job.
++type ReplacementRecoveryLookup struct {
++	JobID             string `json:"job_id"`
++	Status            string `json:"status"`
++	Destination       string `json:"destination,omitempty"`
++	Working           string `json:"working,omitempty"`
++	Candidate         string `json:"candidate,omitempty"`
++	Manifest          string `json:"manifest,omitempty"`
++	CandidatePresent  bool   `json:"candidate_present"`
++	OwnershipVerified bool   `json:"ownership_verified"`
++}
++
++type ReplacementRecoveryInfo = ReplacementRecoveryLookup
++
++func replacementRecoveryDigest(jobID, marker string) string {
++	sum := sha256.Sum256([]byte(jobID + "\x00" + marker))
++	return hex.EncodeToString(sum[:])
++}
++
++func replacementRecoveryManifestPath(destination, jobID, marker string) string {
++	return filepath.Join(filepath.Dir(destination), replacementRecoverySuffix+replacementRecoveryDigest(jobID, marker))
++}
++
++func replacementRecoveryManifestPathForJob(destination, jobID, marker string) string {
++	return replacementRecoveryManifestPath(destination, jobID, marker)
++}
++
++func newReplacementRecoveryManifest(destination, jobID, marker string) *ReplacementRecoveryManifest {
++	destination = utils.EnsureAbsPath(filepath.Clean(destination))
++	return &ReplacementRecoveryManifest{
++		Version:       replacementRecoveryVersion,
++		JobID:         jobID,
++		ReplacementID: marker,
++		Destination:   destination,
++		Working:       destination + types.IncompleteSuffix,
++		Candidate:     replacementBackupPath(destination, jobID, marker),
++		CreatedAt:     time.Now().UTC(),
++	}
++}
++
++func validReplacementRecoveryText(value string) bool {
++	return value != "" && len(value) <= 4096 && !strings.ContainsRune(value, 0)
++}
++
++func cleanReplacementRecoveryPath(value string) (string, error) {
++	if !validReplacementRecoveryText(value) || !filepath.IsAbs(value) {
++		return "", errReplacementRecoveryInvalid
++	}
++	clean := filepath.Clean(value)
++	if clean != value || !filepath.IsAbs(clean) {
++		return "", errReplacementRecoveryInvalid
++	}
++	return clean, nil
++}
++
++func validateReplacementRecoveryManifest(manifest *ReplacementRecoveryManifest) error {
++	if manifest == nil || manifest.Version != replacementRecoveryVersion ||
++		!validReplacementRecoveryText(manifest.JobID) ||
++		len(manifest.JobID) > replacementRecoveryMaxJobIDBytes ||
++		!validReplacementRecoveryText(manifest.ReplacementID) {
++		return errReplacementRecoveryInvalid
++	}
++	destination, err := cleanReplacementRecoveryPath(manifest.Destination)
++	if err != nil {
++		return err
++	}
++	working, err := cleanReplacementRecoveryPath(manifest.Working)
++	if err != nil {
++		return err
++	}
++	candidate, err := cleanReplacementRecoveryPath(manifest.Candidate)
++	if err != nil {
++		return err
++	}
++	if working != destination+types.IncompleteSuffix {
++		return errReplacementRecoveryInvalid
++	}
++	if candidate != replacementBackupPath(destination, manifest.JobID, manifest.ReplacementID) {
++		return errReplacementRecoveryInvalid
++	}
++	if filepath.Dir(candidate) != filepath.Dir(destination) {
++		return errReplacementRecoveryInvalid
++	}
++	return nil
++}
++
++func readReplacementRecoveryManifest(manifestPath string) (*ReplacementRecoveryManifest, error) {
++	info, err := os.Lstat(manifestPath)
++	if err != nil {
++		return nil, errReplacementRecoveryUnavailable
++	}
++	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
++		return nil, errReplacementRecoveryInvalid
++	}
++	if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
++		return nil, errReplacementRecoveryInvalid
++	}
++	if info.Size() <= 0 || info.Size() > replacementRecoveryMaxBytes {
++		return nil, errReplacementRecoveryInvalid
++	}
++	file, err := os.Open(manifestPath)
++	if err != nil {
++		return nil, errReplacementRecoveryUnavailable
++	}
++	defer file.Close()
++
++	decoder := json.NewDecoder(io.LimitReader(file, replacementRecoveryMaxBytes+1))
++	decoder.DisallowUnknownFields()
++	var manifest ReplacementRecoveryManifest
++	if err := decoder.Decode(&manifest); err != nil {
++		return nil, errReplacementRecoveryInvalid
++	}
++	if err := decoder.Decode(&struct{}{}); err != io.EOF {
++		return nil, errReplacementRecoveryInvalid
++	}
++	if err := validateReplacementRecoveryManifest(&manifest); err != nil {
++		return nil, err
++	}
++	expectedPath := replacementRecoveryManifestPath(manifest.Destination, manifest.JobID, manifest.ReplacementID)
++	if !sameLifecyclePath(expectedPath, manifestPath) {
++		return nil, errReplacementRecoveryInvalid
++	}
++	return &manifest, nil
++}
++
++func ReadReplacementRecoveryManifest(manifestPath string) (*ReplacementRecoveryManifest, error) {
++	return readReplacementRecoveryManifest(manifestPath)
++}
++
++func writeReplacementRecoveryManifestFile(manifestPath string, manifest *ReplacementRecoveryManifest) error {
++	data, err := json.Marshal(manifest)
++	if err != nil {
++		return errReplacementManifestWrite
++	}
++	file, err := os.OpenFile(manifestPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
++	if err != nil {
++		if os.IsExist(err) {
++			return errReplacementManifestExists
++		}
++		return errReplacementManifestWrite
++	}
++	_, writeErr := file.Write(data)
++	if writeErr == nil {
++		writeErr = file.Sync()
++	}
++	closeErr := file.Close()
++	if writeErr != nil || closeErr != nil {
++		return errReplacementManifestWrite
++	}
++	return nil
++}
++
++// writeReplacementRecoveryManifest is a package variable so deterministic tests
++// can force a pre-move metadata failure without touching user files.
++var writeReplacementRecoveryManifest = writeReplacementRecoveryManifestFile
++
++func createReplacementRecoveryManifest(destination, jobID, marker string) (*ReplacementRecoveryManifest, string, error) {
++	if !validReplacementRecoveryText(jobID) || len(jobID) > replacementRecoveryMaxJobIDBytes ||
++		!validReplacementRecoveryText(marker) {
++		return nil, "", errReplacementRecoveryInvalid
++	}
++	manifest := newReplacementRecoveryManifest(destination, jobID, marker)
++	manifestPath := replacementRecoveryManifestPath(manifest.Destination, jobID, marker)
++	if err := writeReplacementRecoveryManifest(manifestPath, manifest); err != nil {
++		return nil, "", err
++	}
++	return manifest, manifestPath, nil
++}
++
++func replacementCandidateMustBeAbsent(candidate string) error {
++	_, err := os.Lstat(candidate)
++	if err == nil {
++		return errReplacementCandidateExists
++	}
++	if !os.IsNotExist(err) {
++		return errReplacementManifestWrite
++	}
++	return nil
++}
++
++func finalizeArtifactReplaceWithRecovery(jobID, marker, path string, expected os.FileInfo) error {
++	if !validReplacementRecoveryText(jobID) || len(jobID) > replacementRecoveryMaxJobIDBytes ||
++		!validReplacementRecoveryText(marker) {
++		return errReplacementNotAuthorized
++	}
++	path = utils.EnsureAbsPath(filepath.Clean(path))
++	workingPath := path + types.IncompleteSuffix
++	if _, err := statRegularFile(workingPath); err != nil {
++		return errReplacementWorking
++	}
++	originalInfo, err := statRegularFile(path)
++	if err != nil {
++		return errReplacementTargetChanged
++	}
++	if !sameFileInfo(expected, originalInfo) {
++		return errReplacementTargetChanged
++	}
++
++	candidate := replacementBackupPath(path, jobID, marker)
++	manifestPath := replacementRecoveryManifestPath(path, jobID, marker)
++	if err := replacementCandidateMustBeAbsent(candidate); err != nil {
++		return err
++	}
++	if _, err := os.Lstat(manifestPath); err == nil {
++		return errReplacementManifestExists
++	} else if !os.IsNotExist(err) {
++		return errReplacementManifestWrite
++	}
++	if _, _, err := createReplacementRecoveryManifest(path, jobID, marker); err != nil {
++		return err
++	}
++
++	// Recheck both sides after the manifest becomes durable, then move with the
++	// no-replace primitive. The candidate was chosen deterministically, so a
++	// conflict is a hard fail-closed condition rather than a new suffix.
++	if err := replacementCandidateMustBeAbsent(candidate); err != nil {
++		return err
++	}
++	current, err := statRegularFile(path)
++	if err != nil || !sameFileInfo(expected, current) {
++		return errReplacementTargetChanged
++	}
++	if err := renameArtifactNoReplace(path, candidate); err != nil {
++		switch {
++		case errors.Is(err, errors.ErrUnsupported):
++			return fmt.Errorf("replace artifact: no-replace backup unsupported: %w", err)
++		case os.IsExist(err):
++			return errReplacementCandidateExists
++		default:
++			return errReplacementFailed
++		}
++	}
++
++	// From this point on the original destination is at the recorded candidate.
++	// Any publish failure is recoverable only by explicit local examination.
++	if err := renameArtifactNoReplace(workingPath, path); err != nil {
++		return errReplacementRecoveryRequired
++	}
++	return nil
++}
++
++func replacementPublicError(err error) error {
++	if errors.Is(err, errReplacementRecoveryRequired) {
++		return errReplacementRecoveryRequired
++	}
++	return errReplacementFailed
++}
++
++func lookupReplacementRecovery(jobID string) (*ReplacementRecoveryLookup, error) {
++	if !validReplacementRecoveryText(jobID) || len(jobID) > replacementRecoveryMaxJobIDBytes {
++		return nil, errReplacementRecoveryInvalid
++	}
++	record, err := store.GetDownload(jobID)
++	if err != nil || record == nil || record.Artifact.ReplacementID == "" || record.DestPath == "" {
++		return nil, errReplacementRecoveryUnavailable
++	}
++	destination, err := cleanReplacementRecoveryPath(utils.EnsureAbsPath(filepath.Clean(record.DestPath)))
++	if err != nil {
++		return nil, err
++	}
++	marker := record.Artifact.ReplacementID
++	manifestPath := replacementRecoveryManifestPath(destination, jobID, marker)
++	manifest, err := readReplacementRecoveryManifest(manifestPath)
++	if err != nil {
++		return nil, err
++	}
++	if manifest.JobID != jobID || manifest.ReplacementID != marker ||
++		!sameLifecyclePath(manifest.Destination, destination) {
++		return nil, errReplacementRecoveryInvalid
++	}
++
++	candidatePresent := false
++	candidateInfo, candidateErr := os.Lstat(manifest.Candidate)
++	if candidateErr == nil {
++		if candidateInfo.Mode()&os.ModeSymlink != 0 || !candidateInfo.Mode().IsRegular() {
++			return nil, errReplacementRecoveryInvalid
++		}
++		candidatePresent = true
++	} else if !os.IsNotExist(candidateErr) {
++		return nil, errReplacementRecoveryUnavailable
++	}
++
++	status := "manifest_only"
++	switch {
++	case candidatePresent:
++		status = "candidate_present"
++	case fileExists(manifest.Working):
++		status = "candidate_missing"
++	case fileExists(manifest.Destination):
++		status = "published_without_candidate"
++	}
++
++	return &ReplacementRecoveryLookup{
++		JobID:             jobID,
++		Status:            status,
++		Destination:       manifest.Destination,
++		Working:           manifest.Working,
++		Candidate:         manifest.Candidate,
++		Manifest:          manifestPath,
++		CandidatePresent:  candidatePresent,
++		OwnershipVerified: false,
++	}, nil
++}
++
++func fileExists(path string) bool {
++	_, err := os.Lstat(path)
++	return err == nil
++}
++
++// LookupReplacementRecovery is the explicit local, read-only recovery lookup.
++// It never mutates, restores, or deletes anything and never inspects a
++// candidate unless the immutable manifest maps it to the requested job.
++func LookupReplacementRecovery(jobID string) (*ReplacementRecoveryLookup, error) {
++	return lookupReplacementRecovery(jobID)
++}
++
++func LookupReplacementRecoveryStatus(jobID string) (*ReplacementRecoveryLookup, error) {
++	return lookupReplacementRecovery(jobID)
++}
++
++// LookupReplacementRecoveryAt is the same read-only check for local admin
++// tooling that already has the exact destination and persisted marker (for
++// example after the master record itself was removed).
++func LookupReplacementRecoveryAt(destination, jobID, marker string) (*ReplacementRecoveryLookup, error) {
++	if !validReplacementRecoveryText(jobID) || len(jobID) > replacementRecoveryMaxJobIDBytes ||
++		!validReplacementRecoveryText(marker) {
++		return nil, errReplacementRecoveryInvalid
++	}
++	destination, err := cleanReplacementRecoveryPath(utils.EnsureAbsPath(filepath.Clean(destination)))
++	if err != nil {
++		return nil, err
++	}
++	manifestPath := replacementRecoveryManifestPath(destination, jobID, marker)
++	manifest, err := readReplacementRecoveryManifest(manifestPath)
++	if err != nil {
++		return nil, err
++	}
++	candidatePresent := false
++	candidateInfo, candidateErr := os.Lstat(manifest.Candidate)
++	if candidateErr == nil {
++		if candidateInfo.Mode()&os.ModeSymlink != 0 || !candidateInfo.Mode().IsRegular() {
++			return nil, errReplacementRecoveryInvalid
++		}
++		candidatePresent = true
++	} else if !os.IsNotExist(candidateErr) {
++		return nil, errReplacementRecoveryUnavailable
++	}
++	status := "manifest_only"
++	switch {
++	case candidatePresent:
++		status = "candidate_present"
++	case fileExists(manifest.Working):
++		status = "candidate_missing"
++	case fileExists(manifest.Destination):
++		status = "published_without_candidate"
++	}
++	return &ReplacementRecoveryLookup{
++		JobID:             manifest.JobID,
++		Status:            status,
++		Destination:       manifest.Destination,
++		Working:           manifest.Working,
++		Candidate:         manifest.Candidate,
++		Manifest:          manifestPath,
++		CandidatePresent:  candidatePresent,
++		OwnershipVerified: false,
++	}, nil
++}

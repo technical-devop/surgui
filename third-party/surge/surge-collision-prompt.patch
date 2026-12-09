@@ -1,11 +1,14 @@
 --- a/cmd/http_api.go
 +++ b/cmd/http_api.go
-@@ -174,6 +174,9 @@
+@@ -174,6 +174,12 @@
  	mux.HandleFunc("/download/batch", func(w http.ResponseWriter, r *http.Request) {
  		handleBatchDownload(w, r, defaultOutputDir, service)
  	})
 +	mux.HandleFunc("/collision-decision", requireMethod(http.MethodPost, func(w http.ResponseWriter, r *http.Request) {
 +		handleCollisionDecision(w, r, service)
++	}))
++	mux.HandleFunc("/collision-recovery", requireMethod(http.MethodGet, func(w http.ResponseWriter, r *http.Request) {
++		handleCollisionRecoveryLookup(w, r)
 +	}))
  
  	mux.HandleFunc("/pause", requireMethod(http.MethodPost, withRequiredID(func(w http.ResponseWriter, _ *http.Request, id string) {
@@ -423,7 +426,7 @@
  		}
 --- /dev/null
 +++ b/cmd/collision_prompt.go
-@@ -0,0 +1,462 @@
+@@ -0,0 +1,509 @@
 +package cmd
 +
 +import (
@@ -436,6 +439,7 @@
 +	"net/http"
 +	"os"
 +	"path/filepath"
++	"strings"
 +	"sync"
 +	"time"
 +
@@ -880,6 +884,52 @@
 +		MinChunkSize:       decision.minChunkSize,
 +	}
 +	return lifecycle.EnqueueReplacement(currentEnqueueContext(), request, auth)
++}
++
++// handleCollisionRecoveryLookup is an explicit, authenticated, read-only local
++// admin lookup. It never mutates or restores files and deliberately returns
++// only basenames: ordinary events and the daemon API must not expose absolute
++// filesystem paths. Local tooling that already has filesystem access can call
++// orchestrator.LookupReplacementRecovery directly for the full recorded paths.
++func handleCollisionRecoveryLookup(w http.ResponseWriter, r *http.Request) {
++	jobID := r.URL.Query().Get("id")
++	if !validCollisionRecoveryJobID(jobID) {
++		http.Error(w, "Invalid collision recovery request", http.StatusBadRequest)
++		return
++	}
++	recovery, err := orchestrator.LookupReplacementRecovery(jobID)
++	if err != nil {
++		// Do not echo metadata, paths, or the underlying error.
++		http.Error(w, "Collision recovery record not available", http.StatusNotFound)
++		return
++	}
++	response := map[string]interface{}{
++		"status":             recovery.Status,
++		"candidate_present":  recovery.CandidatePresent,
++		"ownership_verified": false,
++	}
++	if recovery.Destination != "" {
++		response["destination_name"] = filepath.Base(recovery.Destination)
++	}
++	if recovery.Working != "" {
++		response["working_name"] = filepath.Base(recovery.Working)
++	}
++	if recovery.Candidate != "" {
++		response["candidate_name"] = filepath.Base(recovery.Candidate)
++	}
++	writeJSONResponse(w, http.StatusOK, response)
++}
++
++func validCollisionRecoveryJobID(id string) bool {
++	if id == "" || len(id) > 512 || strings.ContainsAny(id, "/\\") || strings.ContainsRune(id, 0) {
++		return false
++	}
++	for _, r := range id {
++		if r < 0x20 || r == 0x7f {
++			return false
++		}
++	}
++	return true
 +}
 +
 +func shutdownCollisionDecisions(err error) error {

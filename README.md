@@ -58,6 +58,31 @@ affiliated with it. It targets the Surge v0.13.0 API. The app bundles a patched 
   folder**. Typing or pasting the daemon-side path remains available as a
   fallback.
 
+## Replacement backup recovery (local admin only)
+
+An explicitly authorized replacement keeps the original destination as a
+sibling backup. Before any file is moved, the daemon writes a private,
+no-overwrite recovery manifest in the destination directory. The manifest
+records the exact destination, the working path, and a deterministic backup
+candidate derived from the job ID and the random replacement marker; raw IDs
+never appear in file names. A pre-existing manifest or candidate, or a manifest
+write failure, fails closed before any move. The manifest is retained after
+success, cancellation, and process crashes. It is never deleted, never restored
+automatically, and the existence of a file at the candidate name is not proof
+of ownership.
+
+A post-backup publish failure is reported with a generic recovery-needed
+status; raw paths, URLs, headers, and tokens are not added to public events or
+logs. Recovery is a **process-crash** aid, not a power-loss guarantee, and it
+does not claim race freedom against arbitrary external writers.
+
+The managed daemon exposes an authenticated, read-only lookup at
+`GET /collision-recovery?id=<job ID>`. It returns only a status, presence, and
+file basenames, never absolute paths, and it does not modify or restore
+anything. Local administrators who already have filesystem access can use
+`orchestrator.LookupReplacementRecoveryAt` for the recorded paths. There is no
+frontend or automatic recovery UI for this path.
+
 ## Advanced: Running the daemon (Windows)
 
 Surge runs as a separate server process. Download `surge.exe` for Windows from the
