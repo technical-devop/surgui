@@ -850,7 +850,7 @@
  	var found bool
 --- /dev/null
 +++ b/internal/orchestrator/replacement_recovery.go
-@@ -0,0 +1,484 @@
+@@ -0,0 +1,582 @@
 +package orchestrator
 +
 +import (
@@ -883,13 +883,14 @@
 +	replacementRecoveryStatusAvailable = "recovery_record_present"
 +)
 +
-+// ReplacementRecoveryManifest is an immutable, non-sensitive process-crash
++// ReplacementRecoveryManifest is the immutable, non-sensitive process-crash
 +// marker written before any replacement file is moved. It deliberately records
-+// no destination path, job ID, or replacement marker: the exact mapping is
-+// derived from the authenticated store record plus the deterministic manifest
-+// name, so a permissive platform ACL cannot disclose path or marker data. The
-+// marker is not an authorization token; the live one-use replacement
-+// authorization remains the only thing that can permit a replacement.
++// no destination path, job ID, or replacement marker: the exact mapping lives
++// in the daemon's create-only local recovery record instead. Because the
++// marker itself carries no path or marker data, a permissive platform ACL
++// cannot disclose that data through it. The marker is not an authorization
++// token; the live one-use replacement authorization remains the only thing
++// that can permit a replacement.
 +type ReplacementRecoveryManifest struct {
 +	Version   int       `json:"version"`
 +	CreatedAt time.Time `json:"created_at"`
@@ -960,7 +961,8 @@
 +
 +// validateReplacementRecoveryManifestReopen mirrors readReplacementRecoveryManifest
 +// so a freshly written marker is checked through the exact same production
-+// reader before the original destination is touched.
++// reader before the original destination is touched. When expected is non-nil
++// the reopened marker must match that exact marker, not merely be a valid one.
 +func validateReplacementRecoveryManifestReopen(manifestPath string, expected *ReplacementRecoveryManifest) error {
 +	reopened, err := readReplacementRecoveryManifest(manifestPath)
 +	if err != nil {
@@ -1041,6 +1043,8 @@
 +	replacementManifestClose = func(file *os.File) error {
 +		return file.Close()
 +	}
++	putReplacementRecovery = store.PutReplacementRecovery
++	getReplacementRecovery = store.GetReplacementRecovery
 +)
 +
 +func cleanupReplacementRecoveryManifest(manifestPath string, created os.FileInfo) {
@@ -1113,6 +1117,95 @@
 +// can force a pre-move metadata failure without touching user files.
 +var writeReplacementRecoveryManifest = writeReplacementRecoveryManifestFile
 +
++func newReplacementRecoveryMapping(jobID, destination, working, candidate, manifestPath string, createdAt time.Time) *store.ReplacementRecoveryRecord {
++	return &store.ReplacementRecoveryRecord{
++		Version:     replacementRecoveryVersion,
++		JobID:       jobID,
++		Destination: destination,
++		Working:     working,
++		Candidate:   candidate,
++		Manifest:    manifestPath,
++		CreatedAt:   createdAt,
++	}
++}
++
++func sameReplacementRecoveryMapping(left, right *store.ReplacementRecoveryRecord) bool {
++	if left == nil || right == nil {
++		return false
++	}
++	return left.Version == right.Version &&
++		left.JobID == right.JobID &&
++		left.Destination == right.Destination &&
++		left.Working == right.Working &&
++		left.Candidate == right.Candidate &&
++		left.Manifest == right.Manifest &&
++		left.CreatedAt.Equal(right.CreatedAt)
++}
++
++// persistReplacementRecoveryMapping commits the independent mapping and then
++// reads it back through the production store path. Movement is not allowed
++// unless both the create-only commit and the independent read-back succeed.
++func persistReplacementRecoveryMapping(mapping *store.ReplacementRecoveryRecord) error {
++	if err := putReplacementRecovery(mapping); err != nil {
++		if errors.Is(err, store.ErrReplacementRecoveryExists) {
++			return errReplacementManifestExists
++		}
++		return errReplacementManifestWrite
++	}
++	stored, err := getReplacementRecovery(mapping.JobID)
++	if err != nil || !sameReplacementRecoveryMapping(stored, mapping) {
++		return errReplacementManifestWrite
++	}
++	return nil
++}
++
++func replacementMappingLookup(jobID string, mapping *store.ReplacementRecoveryRecord) (*ReplacementRecoveryLookup, error) {
++	if mapping == nil || mapping.Version != replacementRecoveryVersion || mapping.JobID != jobID || mapping.CreatedAt.IsZero() {
++		return nil, errReplacementRecoveryInvalid
++	}
++	destination, err := cleanReplacementRecoveryPath(mapping.Destination)
++	if err != nil {
++		return nil, err
++	}
++	working, err := cleanReplacementRecoveryPath(mapping.Working)
++	if err != nil {
++		return nil, err
++	}
++	candidate, err := cleanReplacementRecoveryPath(mapping.Candidate)
++	if err != nil {
++		return nil, err
++	}
++	manifestPath, err := cleanReplacementRecoveryPath(mapping.Manifest)
++	if err != nil {
++		return nil, err
++	}
++	if working != destination+types.IncompleteSuffix ||
++		filepath.Dir(candidate) != filepath.Dir(destination) ||
++		filepath.Dir(manifestPath) != filepath.Dir(destination) {
++		return nil, errReplacementRecoveryInvalid
++	}
++	manifest, err := readReplacementRecoveryManifest(manifestPath)
++	if err != nil {
++		return nil, err
++	}
++	if manifest.Version != mapping.Version || !manifest.CreatedAt.Equal(mapping.CreatedAt) {
++		return nil, errReplacementRecoveryInvalid
++	}
++	return &ReplacementRecoveryLookup{
++		JobID:              jobID,
++		Status:             replacementRecoveryStatusAvailable,
++		Destination:        destination,
++		Working:            working,
++		Candidate:          candidate,
++		Manifest:           manifestPath,
++		ManifestPresent:    true,
++		DestinationPresent: replacementPathExists(destination),
++		WorkingPresent:     replacementPathExists(working),
++		CandidatePresent:   replacementPathExists(candidate),
++		OwnershipVerified:  false,
++	}, nil
++}
++
 +func validateReplacementRecoveryPaths(destination, jobID, marker string) (string, string, error) {
 +	if !validReplacementRecoveryText(jobID) || len(jobID) > replacementRecoveryMaxJobIDBytes ||
 +		!validReplacementRecoveryText(marker) {
@@ -1140,11 +1233,22 @@
 +	if err != nil {
 +		return nil, "", err
 +	}
++	destination, err = cleanReplacementRecoveryPath(destination)
++	if err != nil {
++		return nil, "", err
++	}
 +	if err := replacementCandidateMustBeAbsent(candidate); err != nil {
 +		return nil, "", err
 +	}
 +	manifest := newReplacementRecoveryManifest()
 +	if err := writeReplacementRecoveryManifest(manifestPath, manifest); err != nil {
++		return nil, "", err
++	}
++	mapping := newReplacementRecoveryMapping(jobID, destination, destination+types.IncompleteSuffix, candidate, manifestPath, manifest.CreatedAt)
++	if err := persistReplacementRecoveryMapping(mapping); err != nil {
++		if created, statErr := os.Lstat(manifestPath); statErr == nil {
++			cleanupReplacementRecoveryManifest(manifestPath, created)
++		}
 +		return nil, "", err
 +	}
 +	return manifest, manifestPath, nil
@@ -1191,17 +1295,18 @@
 +	} else if !os.IsNotExist(err) {
 +		return errReplacementManifestWrite
 +	}
-+	if _, _, err := createReplacementRecoveryManifest(path, jobID, marker); err != nil {
++	manifest, _, err := createReplacementRecoveryManifest(path, jobID, marker)
++	if err != nil {
 +		return err
 +	}
 +
-+	// Recheck both sides after the manifest becomes durable, then move with the
++	// Recheck both sides after the mapping becomes durable, then move with the
 +	// no-replace primitive. The candidate was chosen deterministically, so a
 +	// conflict is a hard fail-closed condition rather than a new suffix.
 +	if err := replacementCandidateMustBeAbsent(candidate); err != nil {
 +		return err
 +	}
-+	if err := validateReplacementRecoveryManifestReopen(manifestPath, nil); err != nil {
++	if err := validateReplacementRecoveryManifestReopen(manifestPath, manifest); err != nil {
 +		// The marker changed between creation and the move. Fail closed without
 +		// touching the original or the working file.
 +		return errReplacementManifestWrite
@@ -1280,29 +1385,17 @@
 +	if !validReplacementRecoveryText(jobID) || len(jobID) > replacementRecoveryMaxJobIDBytes {
 +		return nil, errReplacementRecoveryInvalid
 +	}
-+	record, err := store.GetDownload(jobID)
-+	if err != nil || record == nil || record.Artifact.ReplacementID == "" || record.DestPath == "" {
++	mapping, err := getReplacementRecovery(jobID)
++	if err != nil || mapping == nil {
 +		return nil, errReplacementRecoveryUnavailable
 +	}
-+	destination, err := cleanReplacementRecoveryPath(utils.EnsureAbsPath(filepath.Clean(record.DestPath)))
-+	if err != nil {
-+		return nil, err
-+	}
-+	marker := record.Artifact.ReplacementID
-+	_, manifestPath, err := validateReplacementRecoveryPaths(destination, jobID, marker)
-+	if err != nil {
-+		return nil, err
-+	}
-+	manifest, err := readReplacementRecoveryManifest(manifestPath)
-+	if err != nil {
-+		return nil, err
-+	}
-+	return buildReplacementRecoveryLookup(jobID, destination, marker, manifestPath, manifest)
++	return replacementMappingLookup(jobID, mapping)
 +}
 +
 +// LookupReplacementRecovery is the explicit local, read-only recovery lookup.
 +// It never mutates, restores, or deletes anything and never inspects a
-+// candidate unless the immutable manifest maps it to the requested job.
++// candidate unless the durable, independent mapping names it for the requested
++// job. It does not require the download record to still exist.
 +func LookupReplacementRecovery(jobID string) (*ReplacementRecoveryLookup, error) {
 +	return lookupReplacementRecovery(jobID)
 +}
@@ -1312,10 +1405,12 @@
 +}
 +
 +// LookupReplacementRecoveryAt is the same read-only check for embedders that
-+// already have the exact destination and persisted marker (for example after
-+// the master record itself was removed). It is an internal Go library entry
-+// point, not a standalone command or CLI. It performs no mutation and never
-+// restores anything.
++// already have the exact destination and persisted marker. The durable mapping
++// wins when it exists, so a later category move or download-record change
++// cannot re-anchor the lookup. If no mapping exists it falls back to the
++// deterministic marker path for compatibility. It is an internal Go library
++// entry point, not a standalone command or CLI. It performs no mutation and
++// never restores anything.
 +func LookupReplacementRecoveryAt(destination, jobID, marker string) (*ReplacementRecoveryLookup, error) {
 +	if !validReplacementRecoveryText(jobID) || len(jobID) > replacementRecoveryMaxJobIDBytes ||
 +		!validReplacementRecoveryText(marker) {
@@ -1324,6 +1419,9 @@
 +	destination, err := cleanReplacementRecoveryPath(utils.EnsureAbsPath(filepath.Clean(destination)))
 +	if err != nil {
 +		return nil, err
++	}
++	if mapping, mappingErr := getReplacementRecovery(jobID); mappingErr == nil && mapping != nil {
++		return replacementMappingLookup(jobID, mapping)
 +	}
 +	_, manifestPath, err := validateReplacementRecoveryPaths(destination, jobID, marker)
 +	if err != nil {
@@ -1334,6 +1432,256 @@
 +		return nil, err
 +	}
 +	return buildReplacementRecoveryLookup(jobID, destination, marker, manifestPath, manifest)
++}
+--- /dev/null
++++ b/internal/store/replacement_recovery.go
+@@ -0,0 +1,247 @@
++package store
++
++import (
++	"bytes"
++	"crypto/sha256"
++	"encoding/gob"
++	"encoding/hex"
++	"errors"
++	"io"
++	"os"
++	"path/filepath"
++	"strings"
++	"time"
++)
++
++const (
++	// ReplacementRecoveryVersion is the durable recovery-record format version.
++	ReplacementRecoveryVersion = 1
++
++	replacementRecoveryDirName      = "replacements"
++	replacementRecoveryMaxBytes     = 16 << 10
++	replacementRecoveryMaxJobIDSize = 512
++	replacementRecoveryMaxPathSize  = 4096
++)
++
++var (
++	ErrReplacementRecoveryExists      = errors.New("replacement recovery record already exists")
++	ErrReplacementRecoveryInvalid     = errors.New("replacement recovery record invalid")
++	ErrReplacementRecoveryUnavailable = errors.New("replacement recovery record unavailable")
++)
++
++// ReplacementRecoveryRecord is a durable, create-only mapping from a job ID to
++// the original destination and retained candidate. It deliberately contains no
++// request headers, URLs, or tokens. It is not an authorization token and grants
++// nothing by itself.
++type ReplacementRecoveryRecord struct {
++	Version     int
++	JobID       string
++	Destination string
++	Working     string
++	Candidate   string
++	Manifest    string
++	CreatedAt   time.Time
++}
++
++func validReplacementRecoveryJobID(jobID string) bool {
++	if jobID == "" || len(jobID) > replacementRecoveryMaxJobIDSize || strings.ContainsRune(jobID, 0) {
++		return false
++	}
++	for _, r := range jobID {
++		if r < 0x20 || r == 0x7f {
++			return false
++		}
++	}
++	return true
++}
++
++func validReplacementRecoveryStoredPath(path string) bool {
++	if path == "" || len(path) > replacementRecoveryMaxPathSize || strings.ContainsRune(path, 0) {
++		return false
++	}
++	return filepath.IsAbs(path) && filepath.Clean(path) == path
++}
++
++func validateReplacementRecoveryRecord(record *ReplacementRecoveryRecord) error {
++	if record == nil || record.Version != ReplacementRecoveryVersion ||
++		!validReplacementRecoveryJobID(record.JobID) || record.CreatedAt.IsZero() {
++		return ErrReplacementRecoveryInvalid
++	}
++	for _, path := range []string{record.Destination, record.Working, record.Candidate, record.Manifest} {
++		if !validReplacementRecoveryStoredPath(path) {
++			return ErrReplacementRecoveryInvalid
++		}
++	}
++	dir := filepath.Dir(record.Destination)
++	if filepath.Dir(record.Working) != dir || filepath.Dir(record.Candidate) != dir || filepath.Dir(record.Manifest) != dir {
++		return ErrReplacementRecoveryInvalid
++	}
++	return nil
++}
++
++func replacementRecoveryKey(jobID string) string {
++	sum := sha256.Sum256([]byte("surge-replacement-recovery\x00" + jobID))
++	return hex.EncodeToString(sum[:])
++}
++
++func replacementRecoveryFilePath(dir, jobID string) string {
++	return filepath.Join(dir, replacementRecoveryDirName, replacementRecoveryKey(jobID)+".gob")
++}
++
++func replacementRecoveryStateDir() (string, error) {
++	masterMu.RLock()
++	dir := baseDir
++	masterMu.RUnlock()
++	if dir == "" {
++		return "", ErrReplacementRecoveryUnavailable
++	}
++	return dir, nil
++}
++
++func removeReplacementRecoveryFile(path string, created os.FileInfo) {
++	if path == "" || created == nil {
++		return
++	}
++	current, err := os.Lstat(path)
++	if err != nil || current.Mode()&os.ModeSymlink != 0 || !os.SameFile(created, current) {
++		return
++	}
++	_ = os.Remove(path)
++}
++
++func readReplacementRecoveryFile(path string) (*ReplacementRecoveryRecord, error) {
++	info, err := os.Lstat(path)
++	if err != nil {
++		return nil, ErrReplacementRecoveryUnavailable
++	}
++	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() ||
++		info.Size() <= 0 || info.Size() > replacementRecoveryMaxBytes {
++		return nil, ErrReplacementRecoveryInvalid
++	}
++	file, err := os.Open(path)
++	if err != nil {
++		return nil, ErrReplacementRecoveryUnavailable
++	}
++	defer func() { _ = file.Close() }()
++
++	opened, err := file.Stat()
++	if err != nil || !opened.Mode().IsRegular() || !os.SameFile(info, opened) ||
++		opened.Size() != info.Size() {
++		return nil, ErrReplacementRecoveryInvalid
++	}
++
++	decoder := gob.NewDecoder(io.LimitReader(file, replacementRecoveryMaxBytes+1))
++	var record ReplacementRecoveryRecord
++	if err := decoder.Decode(&record); err != nil {
++		return nil, ErrReplacementRecoveryInvalid
++	}
++	if err := decoder.Decode(&struct{}{}); err != io.EOF {
++		return nil, ErrReplacementRecoveryInvalid
++	}
++	if err := validateReplacementRecoveryRecord(&record); err != nil {
++		return nil, err
++	}
++	return &record, nil
++}
++
++func sameReplacementRecoveryRecord(left, right *ReplacementRecoveryRecord) bool {
++	if left == nil || right == nil {
++		return false
++	}
++	return left.Version == right.Version &&
++		left.JobID == right.JobID &&
++		left.Destination == right.Destination &&
++		left.Working == right.Working &&
++		left.Candidate == right.Candidate &&
++		left.Manifest == right.Manifest &&
++		left.CreatedAt.Equal(right.CreatedAt)
++}
++
++// PutReplacementRecovery creates one durable recovery mapping for a job. It is
++// create-only: an existing mapping is never overwritten, and the record is
++// validated by an independent read-back before this function reports success.
++// Nothing in the normal download lifecycle removes this record.
++func PutReplacementRecovery(record *ReplacementRecoveryRecord) error {
++	if err := validateReplacementRecoveryRecord(record); err != nil {
++		return err
++	}
++	if err := ensureDirs(); err != nil {
++		return ErrReplacementRecoveryUnavailable
++	}
++	dir, err := replacementRecoveryStateDir()
++	if err != nil {
++		return err
++	}
++	recoveryDir := filepath.Join(dir, replacementRecoveryDirName)
++	if err := os.MkdirAll(recoveryDir, 0o755); err != nil {
++		return ErrReplacementRecoveryUnavailable
++	}
++	path := replacementRecoveryFilePath(dir, record.JobID)
++
++	var buffer bytes.Buffer
++	if err := gob.NewEncoder(&buffer).Encode(*record); err != nil {
++		return ErrReplacementRecoveryInvalid
++	}
++	data := buffer.Bytes()
++	if len(data) == 0 || len(data) > replacementRecoveryMaxBytes {
++		return ErrReplacementRecoveryInvalid
++	}
++
++	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
++	if err != nil {
++		if os.IsExist(err) {
++			return ErrReplacementRecoveryExists
++		}
++		return ErrReplacementRecoveryUnavailable
++	}
++	created, err := file.Stat()
++	if err != nil || !created.Mode().IsRegular() {
++		_ = file.Close()
++		return ErrReplacementRecoveryUnavailable
++	}
++	failed := func() error {
++		_ = file.Close()
++		removeReplacementRecoveryFile(path, created)
++		return ErrReplacementRecoveryUnavailable
++	}
++	if written, writeErr := file.Write(data); writeErr != nil || written != len(data) {
++		return failed()
++	}
++	if err := file.Sync(); err != nil {
++		return failed()
++	}
++	writtenInfo, err := file.Stat()
++	if err != nil || !writtenInfo.Mode().IsRegular() || writtenInfo.Size() != int64(len(data)) {
++		return failed()
++	}
++	if err := file.Close(); err != nil {
++		removeReplacementRecoveryFile(path, created)
++		return ErrReplacementRecoveryUnavailable
++	}
++	readBack, err := readReplacementRecoveryFile(path)
++	if err != nil || !sameReplacementRecoveryRecord(readBack, record) {
++		removeReplacementRecoveryFile(path, created)
++		return ErrReplacementRecoveryInvalid
++	}
++	return nil
++}
++
++// GetReplacementRecovery reads a durable recovery mapping by job ID without
++// consulting the download record, its destination, or its replacement marker.
++func GetReplacementRecovery(jobID string) (*ReplacementRecoveryRecord, error) {
++	if !validReplacementRecoveryJobID(jobID) {
++		return nil, ErrReplacementRecoveryInvalid
++	}
++	dir, err := replacementRecoveryStateDir()
++	if err != nil {
++		return nil, err
++	}
++	record, err := readReplacementRecoveryFile(replacementRecoveryFilePath(dir, jobID))
++	if err != nil {
++		return nil, err
++	}
++	if record.JobID != jobID {
++		return nil, ErrReplacementRecoveryInvalid
++	}
++	return record, nil
 +}
 --- /dev/null
 +++ b/internal/orchestrator/replacement_recovery_perms_unix.go

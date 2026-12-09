@@ -114,6 +114,9 @@ COLLISION_TEST_NAMES=(
   "TestCollisionReplaceRecoveryRejectsInvalidPathsBeforeMove"
   "TestCollisionReplaceRecoveryManifestReopenFailurePreservesFiles"
   "TestCollisionReplaceRecoveryStatusReportsExistenceOnly"
+  "TestCollisionReplaceRecoveryMappingIndependentLifecycle"
+  "TestCollisionReplaceRecoveryLookupAnchoredAcrossCategoryMove"
+  "TestCollisionReplaceRecoveryMappingCommitFailurePreservesFiles"
   "TestCollisionReplacementCancelUnderEventBackpressureMakesProgress"
   "TestCollisionEnqueueUnderEventBackpressureMakesProgress"
 )

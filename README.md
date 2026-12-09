@@ -61,30 +61,47 @@ affiliated with it. It targets the Surge v0.13.0 API. The app bundles a patched 
 ## Replacement backup recovery (local admin only)
 
 An explicitly authorized replacement keeps the original destination as a
-sibling backup. Before any file is moved, the daemon creates a no-overwrite
-crash marker in the destination directory (`.surge-recovery-<digest>`). The
-marker deliberately stores **no destination path, job ID, replacement marker,
-or other sensitive data**; it contains only a format version and creation time.
-The exact mapping is derived at lookup time from the persisted download record
-and the deterministic marker file name (a fixed-length SHA-256 digest, not a
-reversible path or marker). This is the privacy boundary: because the marker
-itself carries no path or marker data, a permissive platform ACL cannot disclose
-that data. On Unix the marker is also created with mode `0600` and its actual
-mode is verified; on Windows no ACL-based privacy is claimed and confidentiality
-comes from data minimization. The marker is not an authorization token and
-grants nothing by itself.
+sibling backup. Before any file is moved, the daemon creates two independent
+pieces of metadata:
+
+- a no-overwrite crash marker in the destination directory
+  (`.surge-recovery-<digest>`). Its name reveals only the marker suffix and its
+  presence in that directory; its content contains only a format version and
+  creation time.
+- a separate create-only recovery record in the daemon's local state database
+  under the normal state directory. It contains the job ID, the **original**
+  destination, the working path, the retained candidate path, the marker path,
+  and its creation time. It contains no request headers, URLs, or tokens.
+
+The state record is committed and then read back through the production store
+path before the original is moved. It has an explicit independent lifecycle:
+cancel, normal job removal, completed/failed cleanup, and success never delete
+it, and a category move or `DestPath` update never rewrites the stored original
+destination. A lookup therefore remains anchored to the original
+destination/candidate even after the download row is gone or has moved. The
+record is not an authorization token and grants nothing by itself. Its
+confidentiality is the same as existing download paths: it lives under the
+daemon state directory as an owner-only (`0600`) file on Unix. On Windows,
+inherited permissions are not verified and no ACL confidentiality is claimed;
+the state record relies on the same local-data boundary as other download
+state, while the crash marker additionally minimizes its own content.
 
 The original is not moved until the daemon has (a) written the marker, (b)
-verified the exact number of bytes written, (c) synced and closed it, and (d)
-reopened it through the same production read/validation path. A pre-existing
-marker or candidate, a short write, sync/close failure, a restrictive umask
-that leaves the marker mode `000`, an oversized or escaped path, or a marker
-that fails reopen validation all fail closed **before any move**, leaving the
-original destination and the completed working file in place. A marker that
-fails its own creation validation is removed only if the daemon can still prove
-it created that exact file; existing files are never overwritten. After a
-successful move, cancellation, or process crash the marker is retained. It is
-never restored automatically and never used to overwrite or delete user data.
+verified the exact number of bytes written, (c) synced and closed it, (d)
+reopened it through the same production read/validation path, (e) committed the
+independent durable mapping, and (f) read that mapping back and confirmed it
+matches exactly. A pre-existing marker, candidate, or durable mapping, a short
+write, sync/close failure, a restrictive umask that leaves the marker mode
+`000`, an oversized or escaped path, a marker that fails reopen validation, or
+a mapping that cannot be committed/read back all fail closed **before any
+move**, leaving the original destination and the completed working file in
+place. The second pre-move marker reopen compares the exact marker that was
+created, not merely any valid marker. A marker that fails its own creation
+validation is removed only if the daemon can still prove it created that exact
+file; existing files are never overwritten. After a successful move,
+cancellation, normal removal, or process crash the marker and the durable
+mapping are retained. They are never restored automatically and never used to
+overwrite or delete user data.
 
 A post-backup publish failure is reported with a generic recovery-needed
 status; raw paths, URLs, headers, and tokens are not added to public events or
@@ -102,10 +119,13 @@ Authorization: Bearer <daemon token>
 
 It returns a fixed availability status, **observable existence booleans**
 (`manifest_present`, `destination_present`, `working_present`,
-`candidate_present`), and file **basenames** only. It never returns absolute
-paths or the replacement marker; basenames are the only path-derived fields.
-It never infers a phase or history from which files happen to exist, and never
-modifies, restores, or deletes anything.
+`candidate_present`), and file **basenames** only. It reads the durable
+create-only mapping by job ID, so it still works after the download record has
+been cancelled/removed or its destination has been changed by a category move.
+It never returns absolute paths, the job ID, or the replacement marker;
+basenames are the only path-derived fields. It never infers a phase or history
+from which files happen to exist, and never modifies, restores, or deletes
+anything.
 
 The route is available in the patched bundled daemon. For a manual local check,
 run the staged patched binary as a normal loopback server and use its token:
@@ -127,9 +147,10 @@ Invoke-RestMethod -Uri "http://127.0.0.1:1700/collision-recovery?id=<job ID>" `
 ```
 
 `orchestrator.LookupReplacementRecoveryAt` is an internal Go library API for
-embedders that already hold the exact destination and persisted marker. It is
-**not** a standalone command or CLI and is not required for normal recovery.
-There is no frontend or automatic recovery UI.
+embedders that already hold an exact destination and persisted marker. When a
+durable mapping exists it wins, so the lookup stays anchored to the original
+destination/candidate. It is **not** a standalone command or CLI and is not
+required for normal recovery. There is no frontend or automatic recovery UI.
 
 ## Advanced: Running the daemon (Windows)
 

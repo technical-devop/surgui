@@ -2560,6 +2560,11 @@ func surguiCollisionRecoveryManifestPath(destination, jobID, marker string) stri
 	return filepath.Join(filepath.Dir(destination), ".surge-recovery-"+hex.EncodeToString(sum[:]))
 }
 
+func surguiCollisionRecoveryCandidate(destination, jobID, marker string) string {
+	sum := sha256.Sum256([]byte(jobID + "\x00" + marker))
+	return destination + ".surge-backup-" + hex.EncodeToString(sum[:])
+}
+
 func seedSurguiCollisionRecoveryRecord(t *testing.T, jobID, destination, marker string) {
 	t.Helper()
 	if err := store.AddToMasterList(types.DownloadRecord{
@@ -2577,10 +2582,22 @@ func seedSurguiCollisionRecoveryRecord(t *testing.T, jobID, destination, marker 
 
 func writeSurguiCollisionRecoveryManifest(t *testing.T, destination, jobID, marker string) string {
 	t.Helper()
+	createdAt := time.Now().UTC()
 	manifestPath := surguiCollisionRecoveryManifestPath(destination, jobID, marker)
-	body := []byte(`{"version":1,"created_at":"` + time.Now().UTC().Format(time.RFC3339Nano) + `"}`)
+	body := []byte(`{"version":1,"created_at":"` + createdAt.Format(time.RFC3339Nano) + `"}`)
 	if err := os.WriteFile(manifestPath, body, 0o600); err != nil {
 		t.Fatalf("write recovery manifest: %v", err)
+	}
+	if err := store.PutReplacementRecovery(&store.ReplacementRecoveryRecord{
+		Version:     1,
+		JobID:       jobID,
+		Destination: destination,
+		Working:     destination + types.IncompleteSuffix,
+		Candidate:   surguiCollisionRecoveryCandidate(destination, jobID, marker),
+		Manifest:    manifestPath,
+		CreatedAt:   createdAt,
+	}); err != nil {
+		t.Fatalf("write durable recovery mapping: %v", err)
 	}
 	return manifestPath
 }
@@ -2676,8 +2693,7 @@ func TestSurguiCollisionRecoveryLookupReturnsBasenamesOnly(t *testing.T) {
 	dir := t.TempDir()
 	destination := filepath.Join(dir, "artifact.bin")
 	working := destination + types.IncompleteSuffix
-	candidateDigest := sha256.Sum256([]byte(jobID + "\x00" + marker))
-	candidate := destination + ".surge-backup-" + hex.EncodeToString(candidateDigest[:])
+	candidate := surguiCollisionRecoveryCandidate(destination, jobID, marker)
 	for path, contents := range map[string]string{
 		destination: "destination bytes",
 		working:     "working bytes",
@@ -2777,6 +2793,12 @@ func TestSurguiCollisionRecoveryLookupAfterRestart(t *testing.T) {
 	}
 	seedSurguiCollisionRecoveryRecord(t, jobID, destination, marker)
 	writeSurguiCollisionRecoveryManifest(t, destination, jobID, marker)
+	if err := store.DeleteState(jobID); err != nil {
+		t.Fatalf("remove actual download record before restart: %v", err)
+	}
+	if record, err := store.GetDownload(jobID); err != nil || record != nil {
+		t.Fatalf("download record before restart = %#v (%v), want nil", record, err)
+	}
 
 	stateDB := filepath.Join(config.GetStateDir(), "surge.db")
 	store.CloseDB()
