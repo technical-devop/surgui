@@ -1541,8 +1541,8 @@ func TestCollisionReplaceRecoveryFailsClosedOnPreexistingCandidateOrManifest(t *
 		if _, err := os.Lstat(candidate); !os.IsNotExist(err) {
 			t.Fatalf("mapping conflict must not move the target: %v", err)
 		}
-		if _, err := os.Lstat(manifestPath); !os.IsNotExist(err) {
-			t.Fatalf("mapping conflict must clean up the newly created manifest: %v", err)
+		if _, err := ReadReplacementRecoveryManifest(manifestPath); err != nil {
+			t.Fatalf("mapping conflict must retain the newly created manifest for inspection: %v", err)
 		}
 	})
 }
@@ -1615,8 +1615,13 @@ func TestCollisionReplaceRecoveryPartialManifestWriteFailsClosed(t *testing.T) {
 		t.Fatal("short manifest write must fail closed")
 	}
 	assertReplacementRecoveryFilesPreserved(t, target, working)
-	if _, err := os.Lstat(replacementRecoveryManifestPath(target, id, auth.markerID())); !os.IsNotExist(err) {
-		t.Fatalf("short write must clean up its own manifest marker: %v", err)
+	manifestPath := replacementRecoveryManifestPath(target, id, auth.markerID())
+	retained, statErr := os.Lstat(manifestPath)
+	if statErr != nil || !retained.Mode().IsRegular() {
+		t.Fatalf("short write must retain its manifest marker for inspection: %v %v", retained, statErr)
+	}
+	if data, readErr := os.ReadFile(manifestPath); readErr != nil || len(data) == 0 {
+		t.Fatalf("short-write marker bytes = %q (%v), want the partial bytes retained", data, readErr)
 	}
 	if _, err := os.Lstat(replacementBackupPath(target, id, auth.markerID())); !os.IsNotExist(err) {
 		t.Fatalf("short write must not move the target: %v", err)
@@ -1643,8 +1648,9 @@ func TestCollisionReplaceRecoveryManifestSyncFailureFailsClosed(t *testing.T) {
 		t.Fatal("manifest sync failure must fail closed")
 	}
 	assertReplacementRecoveryFilesPreserved(t, target, working)
-	if _, err := os.Lstat(replacementRecoveryManifestPath(target, id, auth.markerID())); !os.IsNotExist(err) {
-		t.Fatalf("sync failure must clean up its own manifest marker: %v", err)
+	manifestPath := replacementRecoveryManifestPath(target, id, auth.markerID())
+	if _, err := ReadReplacementRecoveryManifest(manifestPath); err != nil {
+		t.Fatalf("sync failure must retain a valid, inspectable manifest marker: %v", err)
 	}
 	if _, err := os.Lstat(replacementBackupPath(target, id, auth.markerID())); !os.IsNotExist(err) {
 		t.Fatalf("sync failure must not move the target: %v", err)
@@ -1674,8 +1680,9 @@ func TestCollisionReplaceRecoveryManifestCloseFailureFailsClosed(t *testing.T) {
 		t.Fatal("manifest close failure must fail closed")
 	}
 	assertReplacementRecoveryFilesPreserved(t, target, working)
-	if _, err := os.Lstat(replacementRecoveryManifestPath(target, id, auth.markerID())); !os.IsNotExist(err) {
-		t.Fatalf("close failure must clean up its own manifest marker: %v", err)
+	manifestPath := replacementRecoveryManifestPath(target, id, auth.markerID())
+	if _, err := ReadReplacementRecoveryManifest(manifestPath); err != nil {
+		t.Fatalf("close failure must retain a valid, inspectable manifest marker: %v", err)
 	}
 	if _, err := os.Lstat(replacementBackupPath(target, id, auth.markerID())); !os.IsNotExist(err) {
 		t.Fatalf("close failure must not move the target: %v", err)
@@ -1704,8 +1711,13 @@ func TestCollisionReplaceRecoveryRestrictiveUmaskFailsClosed(t *testing.T) {
 		t.Fatal("a manifest created mode 000 by a restrictive umask must fail closed before any move")
 	}
 	assertReplacementRecoveryFilesPreserved(t, target, working)
-	if _, err := os.Lstat(replacementRecoveryManifestPath(target, id, auth.markerID())); !os.IsNotExist(err) {
-		t.Fatalf("mode-000 manifest must be cleaned up: %v", err)
+	manifestPath := replacementRecoveryManifestPath(target, id, auth.markerID())
+	retained, statErr := os.Lstat(manifestPath)
+	if statErr != nil || !retained.Mode().IsRegular() {
+		t.Fatalf("mode-000 manifest must be retained for inspection: %v %v", retained, statErr)
+	}
+	if retained.Mode().Perm() != 0 {
+		t.Fatalf("retained mode-000 manifest permissions = %o, want 0", retained.Mode().Perm())
 	}
 	if _, err := os.Lstat(replacementBackupPath(target, id, auth.markerID())); !os.IsNotExist(err) {
 		t.Fatalf("mode-000 manifest failure must not move the target: %v", err)
@@ -2200,8 +2212,9 @@ func TestCollisionReplaceRecoveryMappingCommitFailurePreservesFiles(t *testing.T
 		if _, err := os.Lstat(replacementBackupPath(target, id, auth.markerID())); !os.IsNotExist(err) {
 			t.Fatalf("mapping commit failure must not move the target: %v", err)
 		}
-		if _, err := os.Lstat(replacementRecoveryManifestPath(target, id, auth.markerID())); !os.IsNotExist(err) {
-			t.Fatalf("mapping commit failure must clean up its new marker: %v", err)
+		manifestPath := replacementRecoveryManifestPath(target, id, auth.markerID())
+		if _, err := ReadReplacementRecoveryManifest(manifestPath); err != nil {
+			t.Fatalf("mapping commit failure must retain a valid, inspectable marker: %v", err)
 		}
 	})
 
@@ -2227,11 +2240,234 @@ func TestCollisionReplaceRecoveryMappingCommitFailurePreservesFiles(t *testing.T
 			t.Fatal("mapping read-back failure must fail closed before any move")
 		}
 		assertReplacementRecoveryFilesPreserved(t, target, working)
-		if _, err := os.Lstat(replacementBackupPath(target, id, auth.markerID())); !os.IsNotExist(err) {
+		candidate := replacementBackupPath(target, id, auth.markerID())
+		if _, err := os.Lstat(candidate); !os.IsNotExist(err) {
 			t.Fatalf("mapping read-back failure must not move the target: %v", err)
 		}
-		if _, err := os.Lstat(replacementRecoveryManifestPath(target, id, auth.markerID())); !os.IsNotExist(err) {
-			t.Fatalf("mapping read-back failure must clean up its new marker: %v", err)
+		manifestPath := replacementRecoveryManifestPath(target, id, auth.markerID())
+		manifest, err := ReadReplacementRecoveryManifest(manifestPath)
+		if err != nil {
+			t.Fatalf("mapping read-back failure must retain a valid, inspectable marker: %v", err)
+		}
+		stored, err := previousGet(id)
+		if err != nil || stored == nil {
+			t.Fatalf("transient read-back failure must leave the durable mapping inspectable: %#v (%v)", stored, err)
+		}
+		if stored.Destination != target || stored.Working != working ||
+			stored.Candidate != candidate || stored.Manifest != manifestPath ||
+			!stored.CreatedAt.Equal(manifest.CreatedAt) {
+			t.Fatalf("retained mapping = %#v, want destination %q working %q candidate %q manifest %q", stored, target, working, candidate, manifestPath)
+		}
+		// An ambiguous read-back is never retried automatically; it must be
+		// inspected explicitly. Restoring the real reader proves the mapping and
+		// marker are still available without treating the mapping as authority.
+		getReplacementRecovery = previousGet
+		lookup, lookupErr := LookupReplacementRecovery(id)
+		if lookupErr != nil {
+			t.Fatalf("retained mapping and marker must be inspectable after read-back failure: %v", lookupErr)
+		}
+		if lookup.Manifest != manifestPath || !lookup.ManifestPresent ||
+			!lookup.DestinationPresent || !lookup.WorkingPresent ||
+			lookup.CandidatePresent || lookup.OwnershipVerified {
+			t.Fatalf("read-back failure lookup = %#v, want retained marker/destination/working with no candidate and no ownership claim", lookup)
+		}
+	})
+}
+
+func TestCollisionReplaceRecoveryMappingFailureRetainsSubstitutedMarker(t *testing.T) {
+	resetReplacementAuthorizationsForTest()
+	t.Cleanup(resetReplacementAuthorizationsForTest)
+	_ = setupEventStateDB(t)
+
+	const (
+		id       = "mapping-substitution-job"
+		distinct = "a distinct file substituted at the cleanup point must survive byte-identical"
+	)
+	dir := t.TempDir()
+	target, working := seedReplacementRecoveryFixture(t, dir)
+	auth := bindReplacementAuthorizationForTest(t, id, target)
+	policy := types.ArtifactPolicy{OnExists: "replace", ReplacementID: auth.markerID()}
+	record := &types.DownloadRecord{ID: id, DestPath: target, Artifact: policy}
+	manifestPath := replacementRecoveryManifestPath(target, id, auth.markerID())
+
+	previousGet := getReplacementRecovery
+	getReplacementRecovery = func(string) (*store.ReplacementRecoveryRecord, error) {
+		return nil, store.ErrReplacementRecoveryUnavailable
+	}
+	t.Cleanup(func() { getReplacementRecovery = previousGet })
+
+	previousRetain := replacementRecoveryRetentionPoint
+	replacementRecoveryRetentionPoint = func(path string) {
+		if path != manifestPath {
+			t.Fatalf("retention point path = %q, want %q", path, manifestPath)
+		}
+		if err := os.Remove(path); err != nil {
+			t.Fatalf("substitute marker at cleanup point: %v", err)
+		}
+		if err := os.WriteFile(path, []byte(distinct), 0o600); err != nil {
+			t.Fatalf("write substituted marker at cleanup point: %v", err)
+		}
+	}
+	t.Cleanup(func() { replacementRecoveryRetentionPoint = previousRetain })
+
+	if err := finalizeReplacementArtifact(id, target, policy, record, nil); err == nil {
+		t.Fatal("mapping persistence failure must fail closed")
+	}
+	got, err := os.ReadFile(manifestPath)
+	if err != nil || string(got) != distinct {
+		t.Fatalf("substituted marker = %q (%v), want byte-identical %q retained", got, err, distinct)
+	}
+	assertReplacementRecoveryFilesPreserved(t, target, working)
+	if _, err := os.Lstat(replacementBackupPath(target, id, auth.markerID())); !os.IsNotExist(err) {
+		t.Fatalf("substituted-marker cleanup must not move the target: %v", err)
+	}
+}
+
+func TestCollisionReplaceRecoveryManifestReadDoesNotBlockOnSubstitutedSpecialFile(t *testing.T) {
+	const id = "special-file-read-job"
+	marker := "special-file-read-marker"
+
+	writeManifest := func(t *testing.T) (string, string) {
+		t.Helper()
+		dir := t.TempDir()
+		target := filepath.Join(dir, "artifact.bin")
+		manifestPath := replacementRecoveryManifestPath(target, id, marker)
+		if err := writeReplacementRecoveryManifestFile(manifestPath, newReplacementRecoveryManifest()); err != nil {
+			t.Fatalf("write valid manifest fixture: %v", err)
+		}
+		return target, manifestPath
+	}
+	boundedRead := func(t *testing.T, manifestPath string) {
+		t.Helper()
+		done := make(chan error, 1)
+		go func() {
+			_, err := ReadReplacementRecoveryManifest(manifestPath)
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatal("substituted non-regular manifest must be rejected")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("manifest read blocked on a substituted special file")
+		}
+	}
+
+	t.Run("regular manifest stays readable", func(t *testing.T) {
+		_, manifestPath := writeManifest(t)
+		if _, err := ReadReplacementRecoveryManifest(manifestPath); err != nil {
+			t.Fatalf("read regular manifest: %v", err)
+		}
+	})
+
+	t.Run("directory substitution is bounded and retained", func(t *testing.T) {
+		_, manifestPath := writeManifest(t)
+		previousOpen := replacementRecoveryBeforeOpen
+		replaced := false
+		var hookErr error
+		replacementRecoveryBeforeOpen = func(path string) {
+			if path != manifestPath || replaced {
+				return
+			}
+			replaced = true
+			if hookErr = os.Remove(path); hookErr != nil {
+				return
+			}
+			hookErr = os.Mkdir(path, 0o700)
+		}
+		t.Cleanup(func() { replacementRecoveryBeforeOpen = previousOpen })
+		boundedRead(t, manifestPath)
+		if hookErr != nil {
+			t.Fatalf("substitute directory before open: %v", hookErr)
+		}
+		if info, err := os.Lstat(manifestPath); err != nil || !info.IsDir() {
+			t.Fatalf("substituted directory = %v (%v), want it retained untouched", info, err)
+		}
+	})
+
+	t.Run("FIFO substitution is bounded on Unix", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("FIFO is a Unix-specific blocking hazard; Windows keeps the non-regular substitution regression")
+		}
+		_, manifestPath := writeManifest(t)
+		previousOpen := replacementRecoveryBeforeOpen
+		replaced := false
+		var hookErr error
+		replacementRecoveryBeforeOpen = func(path string) {
+			if path != manifestPath || replaced {
+				return
+			}
+			replaced = true
+			if hookErr = os.Remove(path); hookErr != nil {
+				return
+			}
+			hookErr = replacementRecoveryMakeFIFOForTest(path, 0o600)
+		}
+		t.Cleanup(func() { replacementRecoveryBeforeOpen = previousOpen })
+		boundedRead(t, manifestPath)
+		if hookErr != nil {
+			t.Fatalf("create FIFO before open: %v", hookErr)
+		}
+		if info, err := os.Lstat(manifestPath); err != nil || info.Mode()&os.ModeNamedPipe == 0 {
+			t.Fatalf("substituted FIFO = %v (%v), want it retained untouched", info, err)
+		}
+	})
+
+	t.Run("durable mapping FIFO substitution is bounded on Unix", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("FIFO is a Unix-specific blocking hazard; the mapping reader keeps its Windows identity checks")
+		}
+		_ = setupEventStateDB(t)
+		dir := t.TempDir()
+		const jobID = "special-file-store-job"
+		destination := filepath.Join(dir, "artifact.bin")
+		if err := store.PutReplacementRecovery(&store.ReplacementRecoveryRecord{
+			Version:     replacementRecoveryVersion,
+			JobID:       jobID,
+			Destination: destination,
+			Working:     destination + types.IncompleteSuffix,
+			Candidate:   replacementBackupPath(destination, jobID, "store-marker"),
+			Manifest:    replacementRecoveryManifestPath(destination, jobID, "store-marker"),
+			CreatedAt:   time.Now().UTC(),
+		}); err != nil {
+			t.Fatalf("seed durable mapping: %v", err)
+		}
+		entries, err := os.ReadDir(filepath.Join(store.StateDirectory(), "replacements"))
+		if err != nil {
+			t.Fatalf("enumerate durable mappings: %v", err)
+		}
+		mappingPath := ""
+		for _, entry := range entries {
+			if strings.HasSuffix(entry.Name(), ".gob") {
+				mappingPath = filepath.Join(store.StateDirectory(), "replacements", entry.Name())
+				break
+			}
+		}
+		if mappingPath == "" {
+			t.Fatal("durable mapping file not found")
+		}
+		if err := os.Remove(mappingPath); err != nil {
+			t.Fatalf("remove durable mapping before FIFO swap: %v", err)
+		}
+		if err := replacementRecoveryMakeFIFOForTest(mappingPath, 0o600); err != nil {
+			t.Fatalf("create mapping FIFO: %v", err)
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, err := store.GetReplacementRecovery(jobID)
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatal("durable mapping read must reject a substituted FIFO")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("durable mapping read blocked on a substituted FIFO")
+		}
+		if info, err := os.Lstat(mappingPath); err != nil || info.Mode()&os.ModeNamedPipe == 0 {
+			t.Fatalf("substituted mapping FIFO = %v (%v), want it retained untouched", info, err)
 		}
 	})
 }

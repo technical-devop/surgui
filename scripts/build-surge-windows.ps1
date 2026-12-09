@@ -144,6 +144,8 @@ $CollisionTestNames = @(
   'TestCollisionReplaceRecoveryMappingIndependentLifecycle',
   'TestCollisionReplaceRecoveryLookupAnchoredAcrossCategoryMove',
   'TestCollisionReplaceRecoveryMappingCommitFailurePreservesFiles',
+  'TestCollisionReplaceRecoveryMappingFailureRetainsSubstitutedMarker',
+  'TestCollisionReplaceRecoveryManifestReadDoesNotBlockOnSubstitutedSpecialFile',
   'TestCollisionReplacementCancelUnderEventBackpressureMakesProgress',
   'TestCollisionEnqueueUnderEventBackpressureMakesProgress'
 )

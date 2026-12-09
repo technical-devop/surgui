@@ -850,7 +850,7 @@
  	var found bool
 --- /dev/null
 +++ b/internal/orchestrator/replacement_recovery.go
-@@ -0,0 +1,582 @@
+@@ -0,0 +1,577 @@
 +package orchestrator
 +
 +import (
@@ -982,27 +982,17 @@
 +}
 +
 +func readReplacementRecoveryManifest(manifestPath string) (*ReplacementRecoveryManifest, error) {
-+	info, err := os.Lstat(manifestPath)
++	// This seam lets the bounded adversarial regression replace the pathname
++	// between validation and open. Production does nothing here.
++	replacementRecoveryBeforeOpen(manifestPath)
++	file, err := openReplacementRecoveryManifest(manifestPath)
 +	if err != nil {
-+		return nil, errReplacementRecoveryUnavailable
-+	}
-+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-+		return nil, errReplacementRecoveryInvalid
-+	}
-+	if info.Size() <= 0 || info.Size() > replacementRecoveryMaxBytes {
-+		return nil, errReplacementRecoveryInvalid
-+	}
-+	if !replacementRecoveryManifestPermissionsOK(info) {
-+		return nil, errReplacementRecoveryInvalid
-+	}
-+	file, err := os.Open(manifestPath)
-+	if err != nil {
-+		return nil, errReplacementRecoveryUnavailable
++		return nil, err
 +	}
 +	defer func() { _ = file.Close() }()
 +
 +	opened, err := file.Stat()
-+	if err != nil || !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
++	if err != nil || !opened.Mode().IsRegular() {
 +		return nil, errReplacementRecoveryInvalid
 +	}
 +	if opened.Size() <= 0 || opened.Size() > replacementRecoveryMaxBytes {
@@ -1045,19 +1035,17 @@
 +	}
 +	putReplacementRecovery = store.PutReplacementRecovery
 +	getReplacementRecovery = store.GetReplacementRecovery
-+)
 +
-+func cleanupReplacementRecoveryManifest(manifestPath string, created os.FileInfo) {
-+	if manifestPath == "" || created == nil {
-+		return
-+	}
-+	current, err := os.Lstat(manifestPath)
-+	if err != nil || current.Mode()&os.ModeSymlink != 0 || !os.SameFile(created, current) {
-+		// Never remove a path we cannot prove we created.
-+		return
-+	}
-+	_ = os.Remove(manifestPath)
-+}
++	// replacementRecoveryBeforeOpen is a deterministic test seam for a path
++	// swap between validation and the safe open. Production does nothing.
++	replacementRecoveryBeforeOpen = func(string) {}
++	// replacementRecoveryRetentionPoint runs when a marker may have been
++	// created but the operation failed. Production deliberately retains the
++	// marker and mapping: after an error it no longer has a trustworthy
++	// original identity, and another process may have substituted the path.
++	// Tests substitute a distinct file here to prove nothing is removed.
++	replacementRecoveryRetentionPoint = func(string) {}
++)
 +
 +func writeReplacementRecoveryManifestFile(manifestPath string, manifest *ReplacementRecoveryManifest) error {
 +	data, err := json.Marshal(manifest)
@@ -1075,12 +1063,13 @@
 +	created, statErr := file.Stat()
 +	if statErr != nil || !created.Mode().IsRegular() {
 +		_ = file.Close()
++		replacementRecoveryRetentionPoint(manifestPath)
 +		return errReplacementManifestWrite
 +	}
 +
 +	failed := func() error {
 +		_ = file.Close()
-+		cleanupReplacementRecoveryManifest(manifestPath, created)
++		replacementRecoveryRetentionPoint(manifestPath)
 +		return errReplacementManifestWrite
 +	}
 +
@@ -1103,11 +1092,11 @@
 +	}
 +	closeErr := replacementManifestClose(file)
 +	if closeErr != nil {
-+		cleanupReplacementRecoveryManifest(manifestPath, created)
++		replacementRecoveryRetentionPoint(manifestPath)
 +		return errReplacementManifestWrite
 +	}
 +	if err := validateReplacementRecoveryManifestReopen(manifestPath, manifest); err != nil {
-+		cleanupReplacementRecoveryManifest(manifestPath, created)
++		replacementRecoveryRetentionPoint(manifestPath)
 +		return errReplacementManifestWrite
 +	}
 +	return nil
@@ -1145,6 +1134,10 @@
 +// persistReplacementRecoveryMapping commits the independent mapping and then
 +// reads it back through the production store path. Movement is not allowed
 +// unless both the create-only commit and the independent read-back succeed.
++// A read-back error is ambiguous: the mapping may already be durable. It is
++// never retried automatically; the caller fails closed and retains both the
++// mapping and the marker for explicit, read-only inspection. A retained
++// mapping is never authorization and cannot itself permit a replacement.
 +func persistReplacementRecoveryMapping(mapping *store.ReplacementRecoveryRecord) error {
 +	if err := putReplacementRecovery(mapping); err != nil {
 +		if errors.Is(err, store.ErrReplacementRecoveryExists) {
@@ -1246,9 +1239,11 @@
 +	}
 +	mapping := newReplacementRecoveryMapping(jobID, destination, destination+types.IncompleteSuffix, candidate, manifestPath, manifest.CreatedAt)
 +	if err := persistReplacementRecoveryMapping(mapping); err != nil {
-+		if created, statErr := os.Lstat(manifestPath); statErr == nil {
-+			cleanupReplacementRecoveryManifest(manifestPath, created)
-+		}
++		// Never delete the marker here. A fresh Lstat is not proof of the
++		// original identity: another process may have substituted the path
++		// after this marker was created. Retain it even when ownership is
++		// uncertain, preserving no-clobber and no-auto-restore.
++		replacementRecoveryRetentionPoint(manifestPath)
 +		return nil, "", err
 +	}
 +	return manifest, manifestPath, nil
@@ -1435,7 +1430,7 @@
 +}
 --- /dev/null
 +++ b/internal/store/replacement_recovery.go
-@@ -0,0 +1,247 @@
+@@ -0,0 +1,231 @@
 +package store
 +
 +import (
@@ -1536,35 +1531,18 @@
 +	return dir, nil
 +}
 +
-+func removeReplacementRecoveryFile(path string, created os.FileInfo) {
-+	if path == "" || created == nil {
-+		return
-+	}
-+	current, err := os.Lstat(path)
-+	if err != nil || current.Mode()&os.ModeSymlink != 0 || !os.SameFile(created, current) {
-+		return
-+	}
-+	_ = os.Remove(path)
-+}
-+
 +func readReplacementRecoveryFile(path string) (*ReplacementRecoveryRecord, error) {
-+	info, err := os.Lstat(path)
++	file, err := openReplacementRecoveryFile(path)
 +	if err != nil {
-+		return nil, ErrReplacementRecoveryUnavailable
-+	}
-+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() ||
-+		info.Size() <= 0 || info.Size() > replacementRecoveryMaxBytes {
-+		return nil, ErrReplacementRecoveryInvalid
-+	}
-+	file, err := os.Open(path)
-+	if err != nil {
-+		return nil, ErrReplacementRecoveryUnavailable
++		return nil, err
 +	}
 +	defer func() { _ = file.Close() }()
 +
 +	opened, err := file.Stat()
-+	if err != nil || !opened.Mode().IsRegular() || !os.SameFile(info, opened) ||
-+		opened.Size() != info.Size() {
++	if err != nil || !opened.Mode().IsRegular() {
++		return nil, ErrReplacementRecoveryInvalid
++	}
++	if opened.Size() <= 0 || opened.Size() > replacementRecoveryMaxBytes {
 +		return nil, ErrReplacementRecoveryInvalid
 +	}
 +
@@ -1598,7 +1576,11 @@
 +// PutReplacementRecovery creates one durable recovery mapping for a job. It is
 +// create-only: an existing mapping is never overwritten, and the record is
 +// validated by an independent read-back before this function reports success.
-+// Nothing in the normal download lifecycle removes this record.
++// Nothing in the normal download lifecycle removes this record. On any error
++// after the create-only open, the record is retained even when it is partial or
++// its ownership is uncertain: another process may have substituted the path,
++// and a retained record is never authorization. Errors are not retried
++// automatically; callers fail closed and can inspect what remains.
 +func PutReplacementRecovery(record *ReplacementRecoveryRecord) error {
 +	if err := validateReplacementRecoveryRecord(record); err != nil {
 +		return err
@@ -1639,7 +1621,6 @@
 +	}
 +	failed := func() error {
 +		_ = file.Close()
-+		removeReplacementRecoveryFile(path, created)
 +		return ErrReplacementRecoveryUnavailable
 +	}
 +	if written, writeErr := file.Write(data); writeErr != nil || written != len(data) {
@@ -1653,12 +1634,10 @@
 +		return failed()
 +	}
 +	if err := file.Close(); err != nil {
-+		removeReplacementRecoveryFile(path, created)
 +		return ErrReplacementRecoveryUnavailable
 +	}
 +	readBack, err := readReplacementRecoveryFile(path)
 +	if err != nil || !sameReplacementRecoveryRecord(readBack, record) {
-+		removeReplacementRecoveryFile(path, created)
 +		return ErrReplacementRecoveryInvalid
 +	}
 +	return nil
@@ -1736,3 +1715,155 @@
 +// replacementRecoverySetUmaskForTest is a no-op because Windows has no umask.
 +// The Unix-only restrictive-umask regression is skipped on Windows.
 +func replacementRecoverySetUmaskForTest(int) func() { return func() {} }
+--- /dev/null
++++ b/internal/orchestrator/replacement_recovery_open_unix.go
+@@ -0,0 +1,40 @@
++//go:build !windows
++
++package orchestrator
++
++import (
++	"errors"
++	"os"
++
++	"golang.org/x/sys/unix"
++)
++
++// openReplacementRecoveryManifest opens a marker without following a symbolic
++// link and without blocking when the pathname has been swapped for a FIFO or
++// other special file. O_NONBLOCK makes a FIFO return immediately even when no
++// writer is present; the caller then rejects every non-regular opened file.
++// This bounds the known validation-to-open blocking window. It does not claim
++// race freedom against arbitrary external writers.
++func openReplacementRecoveryManifest(manifestPath string) (*os.File, error) {
++	fd, err := unix.Open(manifestPath, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
++	if err != nil {
++		if errors.Is(err, unix.ELOOP) {
++			return nil, errReplacementRecoveryInvalid
++		}
++		return nil, errReplacementRecoveryUnavailable
++	}
++	file := os.NewFile(uintptr(fd), manifestPath)
++	if file == nil {
++		_ = unix.Close(fd)
++		return nil, errReplacementRecoveryUnavailable
++	}
++	return file, nil
++}
++
++// replacementRecoveryMakeFIFOForTest lets the bounded adversarial regression
++// create a FIFO without importing Unix-only packages into the cross-platform
++// test file. The regression explicitly skips the FIFO case on Windows, where
++// it instead exercises the supported non-regular substitution path.
++func replacementRecoveryMakeFIFOForTest(path string, mode uint32) error {
++	return unix.Mkfifo(path, mode)
++}
+--- /dev/null
++++ b/internal/orchestrator/replacement_recovery_open_windows.go
+@@ -0,0 +1,38 @@
++//go:build windows
++
++package orchestrator
++
++import (
++	"errors"
++	"os"
++)
++
++// openReplacementRecoveryManifest preserves the Windows behavior: reject a
++// symlink or non-regular pathname before opening, then require the opened file
++// to be the same regular file. The standard os package has no O_NOFOLLOW or
++// O_NONBLOCK equivalent here, so this path keeps the existing identity check
++// rather than weakening file safety. FIFO blocking is a Unix-specific hazard;
++// Windows still exercises the non-regular substitution regression.
++func openReplacementRecoveryManifest(manifestPath string) (*os.File, error) {
++	info, err := os.Lstat(manifestPath)
++	if err != nil {
++		return nil, errReplacementRecoveryUnavailable
++	}
++	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
++		return nil, errReplacementRecoveryInvalid
++	}
++	file, err := os.Open(manifestPath)
++	if err != nil {
++		return nil, errReplacementRecoveryUnavailable
++	}
++	opened, err := file.Stat()
++	if err != nil || !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
++		_ = file.Close()
++		return nil, errReplacementRecoveryInvalid
++	}
++	return file, nil
++}
++
++func replacementRecoveryMakeFIFOForTest(string, uint32) error {
++	return errors.New("FIFO construction is unavailable on Windows")
++}
+--- /dev/null
++++ b/internal/store/replacement_recovery_open_unix.go
+@@ -0,0 +1,32 @@
++//go:build !windows
++
++package store
++
++import (
++	"errors"
++	"os"
++
++	"golang.org/x/sys/unix"
++)
++
++// openReplacementRecoveryFile opens a durable mapping without following a
++// symbolic link and without blocking when the pathname was swapped for a FIFO
++// or other special file. O_NONBLOCK makes a FIFO return immediately even when
++// no writer is present; the caller then rejects every non-regular file. This
++// bounds the known validation-to-open blocking window and does not claim race
++// freedom against arbitrary external writers.
++func openReplacementRecoveryFile(path string) (*os.File, error) {
++	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
++	if err != nil {
++		if errors.Is(err, unix.ELOOP) {
++			return nil, ErrReplacementRecoveryInvalid
++		}
++		return nil, ErrReplacementRecoveryUnavailable
++	}
++	file := os.NewFile(uintptr(fd), path)
++	if file == nil {
++		_ = unix.Close(fd)
++		return nil, ErrReplacementRecoveryUnavailable
++	}
++	return file, nil
++}
+--- /dev/null
++++ b/internal/store/replacement_recovery_open_windows.go
+@@ -0,0 +1,30 @@
++//go:build windows
++
++package store
++
++import "os"
++
++// openReplacementRecoveryFile preserves the Windows behavior: reject a symlink
++// or non-regular pathname before opening, then require the opened file to be
++// the same regular file. The standard os package has no O_NOFOLLOW or
++// O_NONBLOCK equivalent here, so this path keeps the existing identity check
++// rather than weakening file safety. FIFO blocking is a Unix-specific hazard.
++func openReplacementRecoveryFile(path string) (*os.File, error) {
++	info, err := os.Lstat(path)
++	if err != nil {
++		return nil, ErrReplacementRecoveryUnavailable
++	}
++	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
++		return nil, ErrReplacementRecoveryInvalid
++	}
++	file, err := os.Open(path)
++	if err != nil {
++		return nil, ErrReplacementRecoveryUnavailable
++	}
++	opened, err := file.Stat()
++	if err != nil || !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
++		_ = file.Close()
++		return nil, ErrReplacementRecoveryInvalid
++	}
++	return file, nil
++}

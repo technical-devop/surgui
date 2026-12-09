@@ -117,6 +117,8 @@ COLLISION_TEST_NAMES=(
   "TestCollisionReplaceRecoveryMappingIndependentLifecycle"
   "TestCollisionReplaceRecoveryLookupAnchoredAcrossCategoryMove"
   "TestCollisionReplaceRecoveryMappingCommitFailurePreservesFiles"
+  "TestCollisionReplaceRecoveryMappingFailureRetainsSubstitutedMarker"
+  "TestCollisionReplaceRecoveryManifestReadDoesNotBlockOnSubstitutedSpecialFile"
   "TestCollisionReplacementCancelUnderEventBackpressureMakesProgress"
   "TestCollisionEnqueueUnderEventBackpressureMakesProgress"
 )

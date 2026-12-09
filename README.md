@@ -96,12 +96,17 @@ write, sync/close failure, a restrictive umask that leaves the marker mode
 a mapping that cannot be committed/read back all fail closed **before any
 move**, leaving the original destination and the completed working file in
 place. The second pre-move marker reopen compares the exact marker that was
-created, not merely any valid marker. A marker that fails its own creation
-validation is removed only if the daemon can still prove it created that exact
-file; existing files are never overwritten. After a successful move,
-cancellation, normal removal, or process crash the marker and the durable
-mapping are retained. They are never restored automatically and never used to
-overwrite or delete user data.
+created, not merely any valid marker. On any error the daemon does **not**
+delete the marker or the mapping, even when it can no longer prove it created
+the marker: another process may already have substituted that path. A partial,
+unsynced, mode-`000`, or otherwise invalid marker is therefore retained for
+explicit inspection and may make a later attempt fail closed instead of
+silently retrying or overwriting. A valid mapping and marker remain inspectable
+after an ambiguous read-back failure, but the mapping is never authorization
+and no automatic retry is attempted. After a successful move, cancellation,
+normal removal, or process crash the marker and the durable mapping are
+retained. They are never restored automatically and never used to overwrite or
+delete user data.
 
 A post-backup publish failure is reported with a generic recovery-needed
 status; raw paths, URLs, headers, and tokens are not added to public events or
@@ -126,6 +131,13 @@ It never returns absolute paths, the job ID, or the replacement marker;
 basenames are the only path-derived fields. It never infers a phase or history
 from which files happen to exist, and never modifies, restores, or deletes
 anything.
+
+On Unix the marker and the durable mapping are reopened with no-follow,
+non-blocking primitives, so a path substituted with a FIFO after validation
+cannot block the lookup; the opened descriptor must still be a regular file.
+This bounds that specific validation-to-open window and does not claim race
+freedom against arbitrary external writers. Windows keeps its existing pre-open
+symlink/non-regular rejection plus the same-file check.
 
 The route is available in the patched bundled daemon. For a manual local check,
 run the staged patched binary as a normal loopback server and use its token:
@@ -567,6 +579,13 @@ the daemon's own configuration as the source of truth.
   during hashing, cancellation, and identity/descriptor stability. The Windows
   link tests explicitly skip only when the test account lacks symlink/junction
   creation privilege.
+- Pinned Surge recovery tests cover marker and mapping retention on every error
+  path, a deterministic cleanup-point marker substitution (the substituted file
+  must survive byte-identical), ambiguous read-back inspectability without
+  automatic retry or authorization, and a bounded non-regular/FIFO read
+  substitution regression. The FIFO case runs on Unix; Windows keeps the
+  non-regular substitution case and its pre-open symlink rejection. Both build
+  scripts register and zero-match-guard the same test names.
 - Windows CI: the manual workflow above (`.github/workflows/windows-build.yml`)
   runs those same frontend and Rust checks on `windows-latest` and then builds
   the NSIS setup EXE, uploaded as a 7-day artifact. A green run covers checks
