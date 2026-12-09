@@ -30,7 +30,27 @@ import { sanitizeDownloadHashes, type DownloadHash } from "./hashes.ts";
 
 export type NativePhase = "offline" | "connecting" | "connected" | "error";
 
-export type AddOutcome = "queued" | "pendingApproval" | "duplicate";
+export type AddOutcome = "queued" | "pendingApproval" | "duplicate" | "collision";
+
+/** One of the pinned daemon collision decisions. */
+export type CollisionAction = "replace" | "download_anyway" | "cancel";
+
+/**
+ * Display-safe collision prompt. `handle` is a local opaque one-use token from
+ * Rust; the daemon's decision id never reaches the frontend. `filename` is
+ * untrusted daemon text and is rendered only as text.
+ */
+export interface CollisionPromptState {
+  handle: string;
+  filename: string;
+  /**
+   * pending   — waiting for the user's choice
+   * submitting — decision POST is in flight
+   * error     — the decision was consumed and failed; dismiss only (never retry)
+   */
+  phase: "pending" | "submitting" | "error";
+  error?: string | null;
+}
 
 export interface BatchLinkResult {
   index: number;
@@ -115,6 +135,8 @@ export interface NativeState {
   controllingId?: string | null;
   adding?: boolean;
   addOutcome?: AddOutcome | null;
+  /** Pending destination collision prompt; null when nothing is waiting. */
+  collision?: CollisionPromptState | null;
   batch?: BatchState | null;
   /** True only when the active connection is the owned bundled (managed) daemon. */
   managed?: boolean;
@@ -358,6 +380,12 @@ function mapToSafeMessage(err: unknown, fallback: string): string | null {
   if (text.includes("invalidendpoint")) return "Check the daemon address and try again.";
   if (text.includes("emptytoken")) return "Enter a bearer token to connect.";
   if (text.includes("unauthorized")) return "Connection refused — check the bearer token.";
+  if (text.includes("collisionapprovalunsupported")) {
+    return "Interactive approval and collision protection cannot be combined right now. Nothing was queued; disable interactive approval in Surge and try again.";
+  }
+  if (text.includes("collisionpromptrequired")) {
+    return "This add route cannot show the destination collision prompt. Nothing was queued; add the link from the app's add field.";
+  }
   if (text.includes("bodytoolarge")) return "Daemon response was too large. Try again.";
   if (text.includes("invalidresponse")) return "Daemon returned an unexpected response.";
   if (text.includes("notconnected")) return "Not connected to a daemon.";
@@ -373,6 +401,16 @@ const REFRESH_FALLBACK = "Refresh failed. Check the connection and retry.";
 const ADD_FALLBACK = "Could not add download. Check the URL and try again.";
 const ADD_AMBIGUOUS_MESSAGE =
   "Add outcome could not be confirmed. The daemon may have accepted this URL; it was not retried.";
+const COLLISION_STALE_MESSAGE =
+  "This collision decision is no longer available (expired, already used, or the connection changed). Nothing was queued or replaced.";
+const COLLISION_UNCONFIRMED_MESSAGE =
+  "Collision decision outcome could not be confirmed. The daemon may have applied it; it was not retried.";
+const COLLISION_TARGET_CHANGED_MESSAGE =
+  "The existing file changed before replacement. Nothing was replaced or downloaded.";
+const COLLISION_FALLBACK =
+  "Could not apply the collision decision. Nothing was retried.";
+export const COLLISION_FALLBACK_UNSUPPORTED_MESSAGE =
+  "This system cannot safely show the destination collision prompt because the page behind it cannot be isolated from keyboard focus. Nothing was queued or replaced; update the app or WebView and try again.";
 const MANAGED_FALLBACK = "Could not start the bundled daemon. Try again.";
 const RATE_FALLBACK = "Could not load the download speed limit. Try again.";
 const RATE_SAVE_FALLBACK = "Could not save the download speed limit. Try again.";
@@ -396,12 +434,16 @@ function isSuperseded(err: unknown): boolean {
   return extractCodeText(err).toLowerCase().includes("superseded");
 }
 
+/** Add outcomes that are settled without a collision decision. */
+type AcceptedAddOutcome = Exclude<AddOutcome, "collision">;
+
 type AddAttempt =
-  | { kind: "ok"; outcome: AddOutcome }
+  | { kind: "ok"; outcome: AcceptedAddOutcome }
+  | { kind: "cancelled" }
   | { kind: "busy" }
   | { kind: "stopped"; code: string }
-  | { kind: "failed"; code: string }
-  | { kind: "ambiguous"; code: string };
+  | { kind: "failed"; code: string; message?: string }
+  | { kind: "ambiguous"; code: string; message?: string };
 
 /**
  * Classify an add error without retrying anything.
@@ -419,6 +461,11 @@ function classifyAddError(err: unknown): "stopped" | "failed" | "ambiguous" {
   ) {
     return "failed";
   }
+  // The daemon rejected the collision opt-in before admission, so nothing was
+  // queued. This is a definitive failure, not an ambiguous in-flight request.
+  if (text.includes("collisionapprovalunsupported")) return "failed";
+  // The legacy route cannot present the managed prompt; nothing was sent.
+  if (text.includes("collisionpromptrequired")) return "failed";
   return "ambiguous";
 }
 
@@ -661,7 +708,30 @@ function mapManagedStartError(err: unknown): string {
   return MANAGED_FALLBACK;
 }
 
-const KNOWN_ADD_OUTCOMES: ReadonlySet<string> = new Set(["queued", "pendingApproval", "duplicate"]);
+const KNOWN_ADD_OUTCOMES: ReadonlySet<string> = new Set([
+  "queued",
+  "pendingApproval",
+  "duplicate",
+  "collision",
+]);
+
+interface CollisionChallenge {
+  handle: string;
+  filename: string;
+}
+
+/** Parse the display-safe challenge from a Rust add receipt, or null. */
+function parseCollisionChallenge(value: unknown): CollisionChallenge | null {
+  if (value === null || typeof value !== "object") return null;
+  const raw = value as Record<string, unknown>;
+  const handle = raw.handle;
+  const filename = raw.filename;
+  if (typeof handle !== "string" || handle.length === 0 || handle.length > 512) return null;
+  if (typeof filename !== "string" || filename.length === 0 || filename.length > 4096) {
+    return null;
+  }
+  return { handle, filename };
+}
 
 interface RefreshResult {
   ok: boolean;
@@ -796,6 +866,7 @@ export class NativeQueueController {
     controllingId: null,
     adding: false,
     addOutcome: null,
+    collision: null,
     batch: null,
     managed: false,
     rateLimitBps: null,
@@ -880,6 +951,24 @@ export class NativeQueueController {
   private bulkAwaitingReply = false;
   private bulkReconcilePending = false;
   private addEpoch: number | null = null;
+  /**
+   * Monotonic id for the prompt currently owned by this controller. A late
+   * continuation from an old prompt must never clear or overwrite a newer one.
+   */
+  private collisionSeq = 0;
+  private collisionPromptId: number | null = null;
+  /**
+   * Pending collision decision waiter. Bound to the connection epoch and the
+   * prompt identity at prompt time; a connection change resolves it with
+   * `null` so the stale handle is never sent to a replacement daemon, and a
+   * UI that cannot safely present choices resolves it with `{ failed }` so the
+   * pending add settles instead of hanging.
+   */
+  private collisionWait: {
+    epoch: number;
+    promptId: number;
+    resolve: (action: CollisionAction | { failed: string } | null) => void;
+  } | null = null;
   private managedEpoch: number | null = null;
   /** Epoch whose connection targets the persisted managed default store. */
   private managedStoreEpoch: number | null = null;
@@ -1107,6 +1196,7 @@ export class NativeQueueController {
       controllingId: this.state.controllingId,
       adding: this.state.adding ?? false,
       addOutcome: this.state.addOutcome ?? null,
+      collision: this.state.collision ? { ...this.state.collision } : null,
       batch: this.state.batch
         ? {
             ...this.state.batch,
@@ -2608,6 +2698,7 @@ export class NativeQueueController {
     if (this.disposed) return;
     this.epoch += 1;
     this.captureAbandonedBatch();
+    this.cancelPendingCollision();
     const epoch = this.epoch;
     this.clearStreamState();
     this.resetBulkState();
@@ -2764,6 +2855,7 @@ export class NativeQueueController {
     if (this.managedEpoch === this.epoch) return false;
     this.epoch += 1;
     this.captureAbandonedBatch();
+    this.cancelPendingCollision();
     const epoch = this.epoch;
     this.managedEpoch = epoch;
     this.managedStoreEpoch = epoch;
@@ -3222,11 +3314,321 @@ export class NativeQueueController {
     await this.startRefresh();
   }
 
+  /** Resolve with the user's choice, null if the connection moved, or a
+   * `{ failed }` signal when the UI cannot safely present the decision. */
+  private waitForCollision(
+    epoch: number,
+    promptId: number,
+  ): Promise<CollisionAction | { failed: string } | null> {
+    return new Promise<CollisionAction | { failed: string } | null>((resolve) => {
+      this.collisionWait = { epoch, promptId, resolve };
+    });
+  }
+
+  /** Invalidate a pending prompt on a connection change; never retries. */
+  private cancelPendingCollision(): void {
+    const wait = this.collisionWait;
+    this.collisionWait = null;
+    this.collisionPromptId = null;
+    this.state.collision = null;
+    if (wait) wait.resolve(null);
+  }
+
+  /**
+   * Apply the user's collision choice exactly once.
+   *
+   * Returns false when no prompt is pending or it was already claimed; a
+   * double click therefore sends at most one decision POST. A stale epoch
+   * refuses the choice instead of forwarding it to a replacement daemon.
+   */
+  resolveCollision(action: CollisionAction): boolean {
+    if (this.disposed) return false;
+    const wait = this.collisionWait;
+    const prompt = this.state.collision;
+    if (!wait || !prompt || prompt.phase !== "pending") return false;
+    if (
+      wait.epoch !== this.epoch ||
+      wait.promptId !== this.collisionPromptId ||
+      this.state.phase !== "connected"
+    ) {
+      this.cancelPendingCollision();
+      this.emit();
+      return false;
+    }
+    this.state.collision = { ...prompt, phase: "submitting" as const };
+    this.collisionWait = null;
+    this.emit();
+    wait.resolve(action);
+    return true;
+  }
+
+  /**
+   * Fail a pending collision prompt closed when the UI cannot present choices
+   * safely (for example a fallback modal whose environment has no usable
+   * `inert`). The waiter is claimed before it is settled, so no decision can
+   * ever be sent, a second call cannot settle it twice, and the interrupted add
+   * resolves instead of hanging. The prompt is cleared; `message` is surfaced
+   * through the add result so the failure is visible and actionable. No daemon
+   * decision is sent; the unused one-use handle is discarded locally without
+   * blocking the UI, so nothing can be queued or replaced and the backend does
+   * not retain it until the next connection change.
+   */
+  failCollision(message: string): boolean {
+    if (this.disposed) return false;
+    const wait = this.collisionWait;
+    const prompt = this.state.collision;
+    if (!wait || !prompt || prompt.phase !== "pending") return false;
+    if (wait.promptId !== this.collisionPromptId || this.state.phase !== "connected") {
+      // The normal connection-change path owns this settlement.
+      this.cancelPendingCollision();
+      this.emit();
+      return false;
+    }
+    const handle = prompt.handle;
+    this.collisionWait = null;
+    this.collisionPromptId = null;
+    this.state.collision = null;
+    // A single add has no batch row to carry the message; a batch records it on
+    // the failed link instead.
+    if (this.activeBatch === null) {
+      this.state.addOutcome = null;
+      this.state.error = message;
+    }
+    this.emit();
+    wait.resolve({ failed: message });
+    this.discardCollisionHandle(handle);
+    return true;
+  }
+
+  /**
+   * Best-effort local discard of a handle the UI could not present. This never
+   * sends a daemon decision and never touches a newer prompt: it carries only
+   * the captured one-use handle, and the backend additionally fences the
+   * discard by connection epoch. Failures are ignored because a connection
+   * change also drops retained handles.
+   */
+  private discardCollisionHandle(handle: string): void {
+    try {
+      void this.invoke("discard_download_collision", { handle }).catch(() => {});
+    } catch {
+      // Local cleanup is best-effort and must never delay the failure path.
+    }
+  }
+
+  /** Close a terminal collision error notice. Never retries the decision. */
+  dismissCollision(): void {
+    if (this.disposed) return;
+    if (!this.state.collision || this.state.collision.phase !== "error") return;
+    this.collisionPromptId = null;
+    this.state.collision = null;
+    this.emit();
+  }
+
+  /**
+   * Clear only the prompt owned by `promptId`. A late continuation from an
+   * older prompt must not erase a newer prompt or clear its waiter.
+   */
+  private clearCollision(promptId?: number): void {
+    if (promptId !== undefined && promptId !== this.collisionPromptId) return;
+    this.collisionWait = null;
+    this.collisionPromptId = null;
+    if (this.state.collision !== null) {
+      this.state.collision = null;
+      this.emit();
+    }
+  }
+
+  /** Adopt the queued row after an accepted decision or plain add. */
+  private async adoptQueued(epoch: number): Promise<void> {
+    // Row adoption is best-effort. The queued acknowledgement is already
+    // accepted; a reconnect during this refresh must not downgrade it.
+    const prior =
+      this.refreshPromise !== null && this.refreshEpoch === epoch ? this.refreshPromise : null;
+    if (prior) {
+      await prior.then(
+        () => {},
+        () => {},
+      );
+    }
+    if (!this.disposed && epoch === this.epoch && this.addEpoch === epoch) {
+      await this.startRefresh();
+    }
+  }
+
+  /** Run the collision prompt, one decision POST, and the authoritative result. */
+  private async applyCollisionDecision(
+    epoch: number,
+    challenge: CollisionChallenge,
+    hashEnabled: boolean | undefined,
+    onAck?: (outcome: AcceptedAddOutcome, hashWarning?: string) => void,
+    onInflightChange?: (inflight: boolean) => void,
+  ): Promise<AddAttempt> {
+    const promptId = ++this.collisionSeq;
+    this.collisionPromptId = promptId;
+    this.state.collision = {
+      handle: challenge.handle,
+      filename: challenge.filename,
+      phase: "pending",
+    };
+    // The original add definitively collided; nothing was queued and no
+    // decision is in flight yet. Mark the link settled for recovery before
+    // announcing the prompt so a synchronous reconnect cannot mistake it for an
+    // in-flight add.
+    onInflightChange?.(false);
+    // Install the waiter BEFORE emitting. An onChange subscriber can
+    // synchronously resolve the prompt, dispose the controller, or reconnect.
+    // If the waiter did not exist yet, those paths would find no one to settle
+    // and this prompt would stay pending forever.
+    const pendingAction = this.waitForCollision(epoch, promptId);
+    this.emit();
+    const ownsPrompt = (): boolean =>
+      this.collisionPromptId === promptId && this.state.collision !== null;
+
+    const action = await pendingAction;
+    if (this.disposed) {
+      this.clearCollision(promptId);
+      return { kind: "stopped", code: "disposed" };
+    }
+    if (action === null || epoch !== this.epoch || this.addEpoch !== epoch) {
+      this.clearCollision(promptId);
+      return { kind: "ambiguous", code: "superseded" };
+    }
+    if (typeof action !== "string") {
+      // The UI could not safely present the decision. `failCollision` already
+      // cleared the prompt and claimed the waiter, so no choice is sent and the
+      // link settles as a definitive failure instead of hanging.
+      return { kind: "failed", code: "unsupported", message: action.failed };
+    }
+
+    // The decision POST may now reach the daemon; a reconnect from here on is
+    // genuinely ambiguous.
+    onInflightChange?.(true);
+    let raw: unknown;
+    try {
+      raw = await this.invoke("resolve_download_collision", {
+        handle: challenge.handle,
+        action,
+      });
+    } catch (err) {
+      if (this.disposed) {
+        this.clearCollision(promptId);
+        return { kind: "stopped", code: "disposed" };
+      }
+      if (action === "cancel") {
+        // A cancel can never queue a download. An unknown cancel outcome is
+        // still not an add, so never mark the link recoverable or ambiguous.
+        this.clearCollision(promptId);
+        return { kind: "cancelled" };
+      }
+      if (epoch !== this.epoch) {
+        this.clearCollision(promptId);
+        return { kind: "ambiguous", code: "superseded" };
+      }
+      const text = extractCodeText(err).toLowerCase();
+      if (text.includes("superseded")) {
+        this.clearCollision(promptId);
+        return { kind: "ambiguous", code: "superseded" };
+      }
+      let kind: "failed" | "ambiguous";
+      let message: string;
+      if (text.includes("collisionstale")) {
+        kind = "failed";
+        message = COLLISION_STALE_MESSAGE;
+      } else if (text.includes("collisionunconfirmed")) {
+        kind = "ambiguous";
+        message = COLLISION_UNCONFIRMED_MESSAGE;
+      } else if (
+        text.includes("unauthorized") ||
+        text.includes("invalidendpoint") ||
+        text.includes("emptytoken") ||
+        text.includes("invalidresponse")
+      ) {
+        kind = "failed";
+        message = COLLISION_FALLBACK;
+      } else {
+        kind = "ambiguous";
+        message = COLLISION_UNCONFIRMED_MESSAGE;
+      }
+      if (ownsPrompt()) {
+        this.state.collision = {
+          ...(this.state.collision ?? {
+            handle: challenge.handle,
+            filename: challenge.filename,
+            phase: "pending" as const,
+          }),
+          phase: "error" as const,
+          error: message,
+        };
+        this.emit();
+      }
+      return { kind, code: extractCodeText(err), message };
+    }
+    if (this.disposed) {
+      this.clearCollision(promptId);
+      return { kind: "stopped", code: "disposed" };
+    }
+    if (action === "cancel") {
+      this.clearCollision(promptId);
+      return { kind: "cancelled" };
+    }
+    if (epoch !== this.epoch) {
+      this.clearCollision(promptId);
+      return { kind: "ambiguous", code: "superseded" };
+    }
+
+    let status = "";
+    let hashRecorded: unknown;
+    if (raw !== null && typeof raw === "object") {
+      const dto = raw as Record<string, unknown>;
+      if (typeof dto.status === "string") status = dto.status;
+      hashRecorded = dto.hashRecorded;
+    }
+
+    if (status === "cancelled") {
+      this.clearCollision(promptId);
+      return { kind: "cancelled" };
+    }
+    if (status === "targetChanged") {
+      this.clearCollision(promptId);
+      return { kind: "failed", code: "targetchanged", message: COLLISION_TARGET_CHANGED_MESSAGE };
+    }
+    if (status !== "queued") {
+      // A success response we cannot parse may still have queued the file.
+      if (ownsPrompt()) {
+        this.state.collision = {
+          ...(this.state.collision ?? {
+            handle: challenge.handle,
+            filename: challenge.filename,
+            phase: "pending" as const,
+          }),
+          phase: "error" as const,
+          error: COLLISION_UNCONFIRMED_MESSAGE,
+        };
+        this.emit();
+      }
+      return { kind: "ambiguous", code: "invalidresponse", message: COLLISION_UNCONFIRMED_MESSAGE };
+    }
+
+    this.clearCollision(promptId);
+    // A queued decision that requested hashing but did not persist the intent
+    // leaves the accepted download without automatic hashing. Record one
+    // bounded warning; the accepted download is never retried.
+    const hashUnsaved =
+      hashEnabled === true && hashRecorded !== true;
+    if (hashUnsaved) this.recordHashIntentWarning();
+    onAck?.("queued", hashUnsaved ? HASH_INTENT_UNSAVED_MESSAGE : undefined);
+    this.state.addOutcome = "queued";
+    this.state.error = null;
+    await this.adoptQueued(epoch);
+    return { kind: "ok", outcome: "queued" };
+  }
+
   private async addAttempt(
     url: string,
     reportError: boolean,
-    onAck?: (outcome: AddOutcome, hashWarning?: string) => void,
+    onAck?: (outcome: AcceptedAddOutcome, hashWarning?: string) => void,
     hashEnabled?: boolean,
+    onInflightChange?: (inflight: boolean) => void,
   ): Promise<AddAttempt> {
     if (this.disposed) return { kind: "stopped", code: "disposed" };
     if (this.state.phase !== "connected") return { kind: "stopped", code: "notconnected" };
@@ -3240,12 +3642,16 @@ export class NativeQueueController {
     try {
       let raw: unknown;
       try {
-        // Per-batch hash choice is snapshotted once at submission. When the
-        // caller passes an explicit boolean, use the options IPC so the
-        // durable intent is bound to the confirmed queued id. Legacy callers
-        // without a snapshot keep the single-add route unchanged.
-        if (typeof hashEnabled === "boolean") {
-          raw = await this.invoke("add_download_with_options", { url, hash: hashEnabled });
+        // Managed daemons must always use the collision-capable options route
+        // so a destination prompt can be presented; the bare route now fails
+        // closed there. A manual connection keeps the legacy shape unless the
+        // caller supplied an explicit per-batch hash choice.
+        const collisionRoute = typeof hashEnabled === "boolean" || this.state.managed;
+        if (collisionRoute) {
+          raw = await this.invoke("add_download_with_options", {
+            url,
+            hash: hashEnabled === true,
+          });
         } else {
           raw = await this.invoke("add_download", { url });
         }
@@ -3255,6 +3661,13 @@ export class NativeQueueController {
           return { kind: "ambiguous", code: "superseded" };
         }
         const classification = classifyAddError(err);
+        const errorText = extractCodeText(err).toLowerCase();
+        const definitiveMessage =
+          classification === "failed" &&
+          (errorText.includes("collisionapprovalunsupported") ||
+            errorText.includes("collisionpromptrequired"))
+            ? mapToSafeMessage(err, ADD_FALLBACK) ?? ADD_FALLBACK
+            : undefined;
         if (reportError) {
           this.state.addOutcome = null;
           this.state.error =
@@ -3265,7 +3678,7 @@ export class NativeQueueController {
         return classification === "stopped"
           ? { kind: "stopped", code: extractCodeText(err) }
           : classification === "failed"
-            ? { kind: "failed", code: extractCodeText(err) }
+            ? { kind: "failed", code: extractCodeText(err), message: definitiveMessage }
             : { kind: "ambiguous", code: extractCodeText(err) };
       }
       if (this.disposed) return { kind: "stopped", code: "disposed" };
@@ -3282,12 +3695,14 @@ export class NativeQueueController {
       // download needs a bounded warning; it never enters a message as data.
       let outcome = "";
       let hashRecorded: unknown;
+      let collisionRaw: unknown;
       if (typeof raw === "string") {
         outcome = raw;
       } else if (raw !== null && typeof raw === "object") {
         const receipt = raw as Record<string, unknown>;
         if (typeof receipt.status === "string") outcome = receipt.status;
         hashRecorded = receipt.hashRecorded;
+        collisionRaw = receipt.collision;
       }
       if (!KNOWN_ADD_OUTCOMES.has(outcome)) {
         if (reportError) {
@@ -3296,7 +3711,24 @@ export class NativeQueueController {
         }
         return { kind: "ambiguous", code: "invalidresponse" };
       }
-      const accepted = outcome as AddOutcome;
+      if (outcome === "collision") {
+        const challenge = parseCollisionChallenge(collisionRaw);
+        if (!challenge) {
+          if (reportError) {
+            this.state.addOutcome = null;
+            this.state.error = ADD_FALLBACK;
+          }
+          return { kind: "ambiguous", code: "invalidresponse" };
+        }
+        return await this.applyCollisionDecision(
+          epoch,
+          challenge,
+          hashEnabled,
+          onAck,
+          onInflightChange,
+        );
+      }
+      const accepted = outcome as AcceptedAddOutcome;
       // A queued add that explicitly requested hashing but did not persist the
       // intent leaves the accepted download without automatic hashing. Record
       // one bounded, redacted warning; the accepted download is never retried.
@@ -3308,19 +3740,7 @@ export class NativeQueueController {
       this.state.error = null;
       if (accepted !== "queued") return { kind: "ok", outcome: accepted };
 
-      // Row adoption is best-effort. The queued acknowledgement above is
-      // already accepted; a reconnect during this refresh must not downgrade
-      // it to ambiguous.
-      const prior = this.refreshPromise !== null && this.refreshEpoch === epoch ? this.refreshPromise : null;
-      if (prior) {
-        await prior.then(
-          () => {},
-          () => {},
-        );
-      }
-      if (!this.disposed && epoch === this.epoch && this.addEpoch === epoch) {
-        await this.startRefresh();
-      }
+      await this.adoptQueued(epoch);
       return { kind: "ok", outcome: accepted };
     } finally {
       if (this.addEpoch === epoch && epoch === this.epoch && !this.disposed) {
@@ -3333,7 +3753,13 @@ export class NativeQueueController {
     }
   }
 
-  /** Preserve the existing single-add contract for callers that only need a boolean. */
+  /**
+   * Preserve the existing single-add boolean contract while letting a managed
+   * connection use the collision-capable route. The legacy bare `add_download`
+   * IPC cannot present the managed destination prompt, so `addAttempt` selects
+   * the options route whenever the connection is managed. A manual connection
+   * keeps the legacy route for external compatibility.
+   */
   async add(url: string): Promise<boolean> {
     const result = await this.addAttempt(url, true);
     return result.kind === "ok";
@@ -3345,8 +3771,8 @@ export class NativeQueueController {
    * unconfirmed request stops the batch; remaining links stay unattempted and
    * are returned for the input box. No link is ever retried automatically.
    * When `hashEnabled` is an explicit boolean it is snapshotted once for the
-   * whole batch and sent via `add_download_with_options`; legacy callers
-   * without a snapshot keep the single-add route unchanged.
+   * whole batch; managed connections always use the collision-capable options
+   * route, and only a manual legacy caller keeps the bare route.
    */
   async addBatch(input: string, hashEnabled?: boolean): Promise<BatchResult> {
     const plan = planUrlLines(input);
@@ -3475,6 +3901,9 @@ export class NativeQueueController {
               push(this.batchResult(entry, outcome, undefined, hashWarning));
             },
             hashEnabled,
+            (inflight) => {
+              if (ownsBatch()) context.inFlight = inflight;
+            },
           );
         } finally {
           context.inFlight = false;
@@ -3483,6 +3912,8 @@ export class NativeQueueController {
           // Already recorded at the acknowledgement boundary above.
         } else if (attempt.kind === "ok") {
           push(this.batchResult(entry, attempt.outcome));
+        } else if (attempt.kind === "cancelled") {
+          push(this.batchResult(entry, "cancelled"));
         } else if (attempt.kind === "busy") {
           stop("Another add is already in progress. Remaining links were not attempted.");
           push(this.batchResult(entry, "unattempted"));
@@ -3494,13 +3925,19 @@ export class NativeQueueController {
           markRemainingUnattempted(index + 1);
           break;
         } else if (attempt.kind === "failed") {
-          push(this.batchResult(entry, "failed"));
-          stop("Batch stopped after a definitive failure. Remaining links were not attempted.");
+          push(this.batchResult(entry, "failed", undefined, attempt.message));
+          stop(
+            attempt.message ??
+              "Batch stopped after a definitive failure. Remaining links were not attempted.",
+          );
           markRemainingUnattempted(index + 1);
           break;
         } else {
-          push(this.batchResult(entry, "ambiguous"));
-          stop("Batch stopped on an unconfirmed request. Remaining links were not attempted.");
+          push(this.batchResult(entry, "ambiguous", undefined, attempt.message));
+          stop(
+            attempt.message ??
+              "Batch stopped on an unconfirmed request. Remaining links were not attempted.",
+          );
           markRemainingUnattempted(index + 1);
           break;
         }
@@ -4260,6 +4697,7 @@ export class NativeQueueController {
   async disconnect(): Promise<void> {
     this.epoch += 1;
     this.captureAbandonedBatch();
+    this.cancelPendingCollision();
     this.clearStreamState();
     this.resetBulkState();
     this.stopTimer();
@@ -4314,6 +4752,7 @@ export class NativeQueueController {
     if (this.disposed) return;
     this.epoch += 1;
     this.disposed = true;
+    this.cancelPendingCollision();
     this.hashDefaultStore.listeners.delete(this.hashDefaultStoreListener);
     this.clearStreamState();
     for (const unlisten of this.unlisteners.splice(0)) {

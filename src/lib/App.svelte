@@ -1,10 +1,11 @@
 <script lang="ts">
   import QueueScreen from "./QueueScreen.svelte";
+  import CollisionDialog from "./CollisionDialog.svelte";
   import { SAMPLE_ITEMS } from "./sampleData";
   import type { BulkAction, QueueItem } from "./queue/types";
   import { NativeQueueController } from "./queue/native-controller";
   import { projectBatchRecovery } from "./queue/native-controller";
-  import type { BatchRecoveryView, NativeState } from "./queue/native-controller";
+  import type { BatchRecoveryView, CollisionAction, NativeState } from "./queue/native-controller";
   import {
     BATCH_STATUS_LABELS,
     MAX_BATCH_LINES,
@@ -50,7 +51,7 @@
   // folder and advanced connection. Drafts live outside the tab conditional so
   // switching tabs never clears edits and never restarts the daemon.
   let activeTab = $state<AppTab>("downloads");
-  let snapshot = $state<NativeState>({ phase: "offline", items: [], error: null, refreshing: false, controllingId: null, adding: false, addOutcome: null, batch: null, managed: false, rateLimitBps: null, rateLoading: false, rateSaving: false, rateError: null, rateUnconfirmed: false, maxConcurrent: null, maxConcurrentLoading: false, maxConcurrentSaving: false, maxConcurrentError: null, maxConcurrentUnconfirmed: false, maxConcurrentRestartPending: false, downloadDir: null, downloadDirLoading: false, downloadDirSaving: false, downloadDirError: null, downloadDirUnconfirmed: false, locationOpeningId: null, locationError: null, locationErrorId: null, bulkAction: null, bulkSummary: null, bulkUncertainties: [], bulkUncertaintyOverflow: 0, hashIntentWarnings: [], hashIntentWarningOverflow: 0, hashDefaultEnabled: null, hashDefaultLoading: false, hashDefaultSaving: false, hashDefaultError: null, hashes: [], hashesLoading: false, hashError: null });
+  let snapshot = $state<NativeState>({ phase: "offline", items: [], error: null, refreshing: false, controllingId: null, adding: false, addOutcome: null, collision: null, batch: null, managed: false, rateLimitBps: null, rateLoading: false, rateSaving: false, rateError: null, rateUnconfirmed: false, maxConcurrent: null, maxConcurrentLoading: false, maxConcurrentSaving: false, maxConcurrentError: null, maxConcurrentUnconfirmed: false, maxConcurrentRestartPending: false, downloadDir: null, downloadDirLoading: false, downloadDirSaving: false, downloadDirError: null, downloadDirUnconfirmed: false, locationOpeningId: null, locationError: null, locationErrorId: null, bulkAction: null, bulkSummary: null, bulkUncertainties: [], bulkUncertaintyOverflow: 0, hashIntentWarnings: [], hashIntentWarningOverflow: 0, hashDefaultEnabled: null, hashDefaultLoading: false, hashDefaultSaving: false, hashDefaultError: null, hashes: [], hashesLoading: false, hashError: null });
   // Per-batch hash choice. Initialized from the persisted default; the user
   // may override per batch without changing the default. Snapshotted once at
   // submission so an in-flight toggle cannot retarget the running batch.
@@ -126,6 +127,7 @@
   const isAdding = $derived(snapshot.adding === true);
   const isManaged = $derived(snapshot.managed === true);
   const batch = $derived(snapshot.batch ?? null);
+  const collisionPrompt = $derived(snapshot.collision ?? null);
   const batchRunning = $derived(batch?.running === true);
   // Disable the whole add surface for the entire batch, not just the gaps
   // between individual add requests.
@@ -1011,6 +1013,21 @@
     controller?.dismissHashIntentWarningOverflow();
   }
 
+  function handleCollisionChoose(action: CollisionAction) {
+    if (!isTauri) return;
+    controller?.resolveCollision(action);
+  }
+
+  function handleCollisionDismiss() {
+    if (!isTauri) return;
+    controller?.dismissCollision();
+  }
+
+  function handleCollisionUnsupported(message: string) {
+    if (!isTauri) return;
+    controller?.failCollision(message);
+  }
+
   async function handleAdd(event: SubmitEvent) {
     event.preventDefault();
     if (!isTauri || !controller) return;
@@ -1569,6 +1586,12 @@
         </section>
       {/if}
     </div>
+    <CollisionDialog
+      prompt={collisionPrompt}
+      onchoose={handleCollisionChoose}
+      onunsupported={handleCollisionUnsupported}
+      ondismiss={handleCollisionDismiss}
+    />
   {/if}
 </main>
 

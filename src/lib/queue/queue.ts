@@ -295,6 +295,7 @@ export type BatchLinkStatus =
   | "pendingApproval"
   | "duplicate"
   | "duplicateInBatch"
+  | "cancelled"
   | "invalid"
   | "failed"
   | "ambiguous"
@@ -305,6 +306,7 @@ export const BATCH_STATUS_LABELS: Record<BatchLinkStatus, string> = {
   pendingApproval: "Pending approval",
   duplicate: "Duplicate",
   duplicateInBatch: "Repeated in batch",
+  cancelled: "Cancelled",
   invalid: "Invalid",
   failed: "Failed",
   ambiguous: "Unconfirmed",
@@ -341,6 +343,8 @@ export function batchStatusMessage(status: BatchLinkStatus, reason?: UrlLineErro
       return "Daemon already tracks this URL; not queued.";
     case "duplicateInBatch":
       return "This exact URL already appeared earlier in the batch; it was not sent again.";
+    case "cancelled":
+      return "Cancelled at the destination collision prompt. Nothing was queued or replaced.";
     case "invalid":
       return reason ? urlLineErrorMessage(reason) : "Not a valid download URL.";
     case "failed":

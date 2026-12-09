@@ -1,8 +1,9 @@
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -19,8 +20,9 @@ use crate::open_location::{
 };
 use crate::progress_stream::ProgressStream;
 use crate::surge_client::{
-    AddOutcome, BulkControlAction, BulkControlOutcome, ConnectError, ControlAction, Download,
-    SurgeClient, MAX_CONCURRENT_DOWNLOADS_MAX, MAX_CONCURRENT_DOWNLOADS_MIN, MAX_DOWNLOAD_DIR_LEN,
+    AddOutcome, BulkControlAction, BulkControlOutcome, CollisionAction, CollisionChallenge,
+    CollisionResolution, ConnectError, ControlAction, Download, SurgeClient,
+    MAX_CONCURRENT_DOWNLOADS_MAX, MAX_CONCURRENT_DOWNLOADS_MIN, MAX_DOWNLOAD_DIR_LEN,
     MAX_RATE_LIMIT_BPS,
 };
 
@@ -145,11 +147,75 @@ pub struct AddReceiptDto {
     /// the UI explicitly rebinds the id.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hash_recorded: Option<bool>,
+    /// Present only for a destination collision. `handle` is a local opaque
+    /// one-use token; the daemon's decision id never crosses IPC.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub collision: Option<CollisionChallengeDto>,
 }
 
 impl fmt::Debug for AddReceiptDto {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AddReceiptDto")
+            .field("status", &self.status)
+            .field("has_id", &self.id.is_some())
+            .field("has_collision", &self.collision.is_some())
+            .finish()
+    }
+}
+
+/// Display-safe collision challenge. The local handle is opaque and one-use;
+/// it is not a daemon credential and cannot be replayed after the app consumes
+/// it. The filename is untrusted daemon text shown only after local bounding.
+#[derive(Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CollisionChallengeDto {
+    pub handle: String,
+    pub filename: String,
+}
+
+impl fmt::Debug for CollisionChallengeDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CollisionChallengeDto")
+            .field("has_handle", &!self.handle.is_empty())
+            .field("has_filename", &!self.filename.is_empty())
+            .finish()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CollisionDecisionStatus {
+    Queued,
+    Cancelled,
+    TargetChanged,
+}
+
+impl fmt::Debug for CollisionDecisionStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Queued => "Queued",
+            Self::Cancelled => "Cancelled",
+            Self::TargetChanged => "TargetChanged",
+        })
+    }
+}
+
+/// Authoritative result of one collision decision.
+#[derive(Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CollisionDecisionDto {
+    pub status: CollisionDecisionStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hash_recorded: Option<bool>,
+}
+
+impl fmt::Debug for CollisionDecisionDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CollisionDecisionDto")
             .field("status", &self.status)
             .field("has_id", &self.id.is_some())
             .finish()
@@ -188,6 +254,20 @@ pub enum BridgeError {
     LocationUnavailable,
     LocationUnsupported,
     LocationLaunchFailed,
+    /// The collision decision is unknown to this app (already used, expired, or
+    /// from a superseded connection). Nothing was queued or replaced.
+    CollisionStale,
+    /// Interactive approval and collision protection cannot be combined. The
+    /// add was rejected before admission and nothing was queued; it is never
+    /// retried as a legacy add because that would drop collision protection.
+    CollisionApprovalUnsupported,
+    /// The legacy add route cannot present the managed destination collision
+    /// prompt. The add was rejected before any request was sent and nothing was
+    /// queued; managed add routes that can present a prompt must be used.
+    CollisionPromptRequired,
+    /// The collision decision may have reached the daemon but could not be
+    /// confirmed. The decision was consumed locally and is never retried.
+    CollisionUnconfirmed,
 }
 
 impl fmt::Debug for BridgeError {
@@ -218,6 +298,10 @@ impl fmt::Debug for BridgeError {
             Self::LocationUnavailable => "LocationUnavailable",
             Self::LocationUnsupported => "LocationUnsupported",
             Self::LocationLaunchFailed => "LocationLaunchFailed",
+            Self::CollisionStale => "CollisionStale",
+            Self::CollisionApprovalUnsupported => "CollisionApprovalUnsupported",
+            Self::CollisionPromptRequired => "CollisionPromptRequired",
+            Self::CollisionUnconfirmed => "CollisionUnconfirmed",
         };
         f.write_str(code)
     }
@@ -251,6 +335,14 @@ impl fmt::Display for BridgeError {
             Self::LocationUnavailable => "download location is unavailable",
             Self::LocationUnsupported => "download location is unsupported",
             Self::LocationLaunchFailed => "download location could not be opened",
+            Self::CollisionStale => "collision decision is stale or already used",
+            Self::CollisionApprovalUnsupported => {
+                "interactive approval and collision protection cannot be combined; nothing was queued"
+            }
+            Self::CollisionPromptRequired => {
+                "the legacy add route cannot show the destination collision prompt; nothing was queued"
+            }
+            Self::CollisionUnconfirmed => "collision decision could not be confirmed",
         };
         f.write_str(message)
     }
@@ -377,6 +469,8 @@ impl From<ConnectError> for BridgeError {
             ConnectError::SettingsConflict => Self::SettingsConflict,
             ConnectError::SettingsUnconfirmed => Self::SettingsUnconfirmed,
             ConnectError::BulkUnconfirmed => Self::BulkUnconfirmed,
+            ConnectError::CollisionApprovalUnsupported => Self::CollisionApprovalUnsupported,
+            ConnectError::CollisionUnconfirmed => Self::CollisionUnconfirmed,
         }
     }
 }
@@ -739,6 +833,53 @@ fn new_hash_connection_id() -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
     format!("fallback-{:x}-{:x}", now.as_nanos(), std::process::id())
+}
+
+/// Number of random bytes in an opaque collision handle.
+const COLLISION_NONCE_LEN: usize = 16;
+
+/// Process-local sequence for collision handles.
+///
+/// A handle is never reused for the lifetime of the process. The sequence is
+/// checked rather than wrapping, so counter exhaustion fails closed instead of
+/// eventually repeating an old key. No historical set of issued handles is
+/// retained; the monotonic sequence plus the random nonce provides uniqueness.
+static NEXT_COLLISION_HANDLE: AtomicU64 = AtomicU64::new(1);
+
+/// Build an opaque collision handle from a checked sequence and random nonce.
+///
+/// The caller supplies the nonce source so tests can inject deterministic
+/// bytes. Production uses [`getrandom`] and fails closed if it is unavailable:
+/// there is deliberately no timestamp/PID or other state-derived fallback that
+/// could repeat a handle or embed the daemon's one-use decision id.
+fn new_collision_handle_with<F>(
+    sequence: &AtomicU64,
+    nonce_source: F,
+) -> Result<String, BridgeError>
+where
+    F: FnOnce() -> Result<[u8; COLLISION_NONCE_LEN], BridgeError>,
+{
+    let nonce = nonce_source()?;
+    let number = sequence
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            current.checked_add(1)
+        })
+        .map_err(|_| BridgeError::State)?;
+    use std::fmt::Write as _;
+    let mut handle = String::with_capacity(16 + COLLISION_NONCE_LEN * 2);
+    write!(handle, "{number:016x}").map_err(|_| BridgeError::State)?;
+    for byte in nonce {
+        write!(handle, "{byte:02x}").map_err(|_| BridgeError::State)?;
+    }
+    Ok(handle)
+}
+
+fn new_collision_handle() -> Result<String, BridgeError> {
+    new_collision_handle_with(&NEXT_COLLISION_HANDLE, || {
+        let mut nonce = [0u8; COLLISION_NONCE_LEN];
+        getrandom::fill(&mut nonce).map_err(|_| BridgeError::State)?;
+        Ok(nonce)
+    })
 }
 
 struct HashSlot {
@@ -1797,6 +1938,15 @@ struct TestManagedConnection {
     exited: bool,
 }
 
+/// Upper bound on locally retained collision handles for one connection.
+///
+/// A presented prompt discards its handle when the UI cannot show it, and every
+/// connection change clears the map. This cap only protects against a caller
+/// that abandons prompts without either path running (for example a crashed
+/// frontend), so an unbounded accumulation of one-use decision ids cannot
+/// outlive the daemon's own pending-decision expiry.
+const MAX_PENDING_COLLISIONS: usize = 128;
+
 #[derive(Default)]
 struct ConnectionState {
     epoch: u64,
@@ -1810,15 +1960,48 @@ struct ConnectionState {
     test_managed: Option<TestManagedConnection>,
     hash_connection_id: Option<String>,
     active: ActiveConnection,
+    /// Opaque local handle -> pending daemon collision decision. Entries are
+    /// bound to the exact client and connection epoch that produced them and
+    /// are cleared on every connection change. `Debug` is never derived.
+    collisions: HashMap<String, PendingCollision>,
+    /// Monotonic insertion order for the bounded map above.
+    collision_seq: u64,
+}
+
+/// One daemon collision decision retained only in process memory.
+///
+/// The daemon's `decision_id` is a one-use capability, so it is never logged,
+/// serialized, or sent to the frontend. The frontend receives only the map key
+/// (`handle`). Claims are atomic (`remove`), so a second decision on the same
+/// handle can never be sent.
+struct PendingCollision {
+    client: Arc<SurgeClient>,
+    epoch: u64,
+    decision_id: String,
+    #[allow(dead_code)]
+    filename: String,
+    hash: bool,
+    /// Insertion order, used only to evict the oldest handle at the cap.
+    created: u64,
 }
 
 impl ConnectionState {
     fn active_snapshot(&self) -> Result<(Arc<SurgeClient>, u64), BridgeError> {
+        self.active_mode_snapshot()
+            .map(|(_, client, epoch)| (client, epoch))
+    }
+
+    /// Capture the active connection mode, client, and epoch together under the
+    /// caller's lock. `mode` is always the mode of the returned `client`, so a
+    /// caller cannot read a mode that was meant for a different connection.
+    fn active_mode_snapshot(
+        &self,
+    ) -> Result<(ActiveConnection, Arc<SurgeClient>, u64), BridgeError> {
         match self.active {
             ActiveConnection::None => Err(BridgeError::NotConnected),
             ActiveConnection::Manual => {
                 let client = self.manual.clone().ok_or(BridgeError::NotConnected)?;
-                Ok((client, self.epoch))
+                Ok((ActiveConnection::Manual, client, self.epoch))
             }
             ActiveConnection::Managed => {
                 #[cfg(test)]
@@ -1826,13 +2009,17 @@ impl ConnectionState {
                     if test.exited {
                         return Err(BridgeError::NotConnected);
                     }
-                    return Ok((Arc::clone(&test.client), self.epoch));
+                    return Ok((
+                        ActiveConnection::Managed,
+                        Arc::clone(&test.client),
+                        self.epoch,
+                    ));
                 }
                 let server = self.managed.as_ref().ok_or(BridgeError::NotConnected)?;
                 if server.has_exited() {
                     return Err(BridgeError::NotConnected);
                 }
-                Ok((server.client(), self.epoch))
+                Ok((ActiveConnection::Managed, server.client(), self.epoch))
             }
         }
     }
@@ -1920,6 +2107,12 @@ impl ConnectionState {
         self.manual = None;
         self.hash_connection_id = None;
         self.active = ActiveConnection::None;
+        // A collision decision is bound to one exact client + epoch. Any
+        // connection change invalidates every not-yet-issued retained
+        // decision; stale handles must fail closed rather than reach a
+        // replacement daemon. An already-issued POST is fenced by
+        // `resolve_download_collision` when its reply arrives.
+        self.collisions.clear();
         #[cfg(test)]
         {
             self.test_managed = None;
@@ -2139,8 +2332,15 @@ pub struct ConnectionManager {
     verified_list_pause: VerifiedPause,
     #[cfg(test)]
     record_intents_pause: VerifiedPause,
+    #[cfg(all(test, target_os = "linux"))]
+    add_mode_pause: VerifiedPause,
     #[cfg(test)]
     lifecycle_fence_pause: VerifiedPause,
+    /// Deterministic collision handles for tests. A runner that needs exact
+    /// handles installs a queue here; normal tests still exercise the real
+    /// sequence+nonce generator.
+    #[cfg(test)]
+    collision_handle_override: Mutex<Option<std::collections::VecDeque<String>>>,
 }
 
 impl fmt::Debug for ConnectionManager {
@@ -2450,6 +2650,19 @@ impl ConnectionManager {
         state.active_snapshot()
     }
 
+    /// Capture the active mode, client, and epoch atomically under one lock.
+    ///
+    /// Callers that must choose a request shape by connection mode (for
+    /// example, the managed-only collision prompt) use this so a reconnect
+    /// between reading the client and reading the mode can never pair a mode
+    /// with the wrong connection.
+    fn acquire_active_with_mode(
+        &self,
+    ) -> Result<(ActiveConnection, Arc<SurgeClient>, u64), BridgeError> {
+        let state = self.state.lock().map_err(|_| BridgeError::State)?;
+        state.active_mode_snapshot()
+    }
+
     /// Re-query `/list` on the active connection.
     ///
     /// The client handle is cloned under the lock; the network round trip and
@@ -2757,23 +2970,35 @@ impl ConnectionManager {
         result.map_err(BridgeError::from)
     }
 
-    /// Enqueue a download on the active connection.
+    /// Enqueue a download on the active connection through the legacy route.
     ///
-    /// Mirrors [`Self::control_download`]: the client and epoch are cloned/
-    /// taken under the lock, the network round trip runs without it, and the
-    /// epoch is re-checked after a successful POST so a superseding
-    /// `connect`/`disconnect` cannot let a stale acknowledgment surface as
-    /// success. The cached queue snapshot is never mutated here; this only
-    /// forwards the request and reports Surge's sanitized outcome.
+    /// This route cannot surface the managed daemon's destination collision
+    /// prompt, so it is only valid for an explicitly manual connection. The
+    /// mode, client, and epoch are captured together under one lock; a managed
+    /// (or disconnected) snapshot fails closed before any request is sent
+    /// instead of silently falling back to the legacy, overwrite-prone managed
+    /// add. Manual external clients retain the previous legacy behavior.
+    ///
+    /// Mirrors [`Self::control_download`]: the network round trip runs without
+    /// the lock, and the epoch is re-checked after a successful POST so a
+    /// superseding `connect`/`disconnect` cannot let a stale acknowledgment
+    /// surface as success. The cached queue snapshot is never mutated here.
     pub async fn add_download(&self, url: &str) -> Result<AddOutcome, BridgeError> {
-        let (client, epoch) = self.acquire_active()?;
+        let (mode, client, epoch) = self.acquire_active_with_mode()?;
+        #[cfg(all(test, target_os = "linux"))]
+        self.add_mode_pause.wait();
+        match mode {
+            // The legacy IPC contract has no way to present the collision
+            // prompt, so a managed add must fail closed rather than overwrite.
+            ActiveConnection::Managed => return Err(BridgeError::CollisionPromptRequired),
+            ActiveConnection::Manual => {}
+            ActiveConnection::None => return Err(BridgeError::NotConnected),
+        }
         let outcome = client.add_download(url).await?;
 
-        let state = self.state.lock().map_err(|_| BridgeError::State)?;
-        if state.epoch != epoch {
+        if !self.connection_mode_epoch_is_current(mode, epoch) {
             return Err(BridgeError::Superseded);
         }
-        drop(state);
         Ok(outcome)
     }
 
@@ -3012,29 +3237,322 @@ impl ConnectionManager {
         }
     }
 
+    /// Bind an accepted queued id to a durable hash intent using the
+    /// authoritative queue provenance read back from the same client/epoch.
+    /// Fails closed (returns `false`, records nothing) if the connection moved,
+    /// the id cannot be proven, or persistence is unavailable.
+    async fn bind_accepted_hash(&self, client: &SurgeClient, epoch: u64, id: &str) -> bool {
+        let ticket = match self.capture_hash_write_ticket(epoch) {
+            Ok(Some(ticket)) => ticket,
+            _ => return false,
+        };
+        let download = match client.get_download(id).await {
+            Ok(download) => download,
+            Err(_) => return false,
+        };
+        let Some(namespace) = ticket.namespace.clone() else {
+            return false;
+        };
+        let provenance = crate::hash_state::HashProvenance {
+            namespace,
+            added_at: download.added_at,
+            fingerprint: crate::hash_state::queue_fingerprint(
+                &download.id,
+                download.added_at,
+                &download.url,
+            ),
+        };
+        mutate_hash_at_ticket(&self.state, &self.hashes, &ticket, |slot| {
+            if !slot.loaded {
+                return Err(BridgeError::State);
+            }
+            slot.store
+                .record_intents_with(
+                    &[HashIntent {
+                        id: id.to_owned(),
+                        enabled: true,
+                    }],
+                    &[(id.to_owned(), provenance)],
+                )
+                .map(|_| ())
+                .map_err(|_| BridgeError::State)
+        })
+        .is_ok()
+    }
+
+    /// Retain a daemon collision decision and return the opaque local handle.
+    ///
+    /// The handle is bound to the exact `Arc<SurgeClient>` and connection epoch
+    /// that produced it. A superseding reconnect/disconnect bumps the epoch and
+    /// clears the registry, so a not-yet-issued handle can never reach a
+    /// replacement daemon. A decision POST already in flight cannot be
+    /// recalled; its reply is fenced separately in
+    /// [`Self::resolve_download_collision`].
+    fn store_collision(
+        &self,
+        client: &Arc<SurgeClient>,
+        epoch: u64,
+        challenge: &CollisionChallenge,
+        hash: bool,
+    ) -> Result<String, BridgeError> {
+        let mut state = self.state.lock().map_err(|_| BridgeError::State)?;
+        if state.epoch != epoch {
+            return Err(BridgeError::Superseded);
+        }
+        let (active, _) = state.active_snapshot()?;
+        if !Arc::ptr_eq(&active, client) {
+            return Err(BridgeError::Superseded);
+        }
+        let handle = self.next_collision_handle()?;
+        // Never replace an existing entry, even if a future generator change or
+        // an injected test handle repeats one. A stale discard carries only the
+        // handle string, so overwriting it would let that discard remove the
+        // newer prompt under the same key. Failing closed here leaves the newer
+        // entry untouched.
+        if state.collisions.contains_key(&handle) {
+            return Err(BridgeError::State);
+        }
+        // Validate the next insertion order before mutating the registry. The
+        // single state lock is held across this check and the insert below, so
+        // an exhausted sequence fails closed without evicting the oldest entry.
+        let created = state
+            .collision_seq
+            .checked_add(1)
+            .ok_or(BridgeError::State)?;
+        if state.collisions.len() >= MAX_PENDING_COLLISIONS {
+            let oldest = state
+                .collisions
+                .iter()
+                .min_by_key(|(_, pending)| pending.created)
+                .map(|(key, _)| key.clone());
+            if let Some(oldest) = oldest {
+                state.collisions.remove(&oldest);
+            }
+        }
+        state.collision_seq = created;
+        state.collisions.insert(
+            handle.clone(),
+            PendingCollision {
+                client: Arc::clone(client),
+                epoch,
+                decision_id: challenge.decision_id.clone(),
+                filename: challenge.filename.clone(),
+                hash,
+                created,
+            },
+        );
+        Ok(handle)
+    }
+
+    /// Return the next opaque local collision handle.
+    ///
+    /// Tests can inject an exact queue to make handle values deterministic; all
+    /// other paths use the process-local checked sequence plus a fresh random
+    /// nonce and fail closed if either is unavailable.
+    fn next_collision_handle(&self) -> Result<String, BridgeError> {
+        #[cfg(test)]
+        {
+            let mut injected = self
+                .collision_handle_override
+                .lock()
+                .map_err(|_| BridgeError::State)?;
+            if let Some(handles) = injected.as_mut() {
+                return handles.pop_front().ok_or(BridgeError::State);
+            }
+        }
+        new_collision_handle()
+    }
+
+    /// Apply one collision decision to the exact client/epoch that created it.
+    ///
+    /// The handle is claimed atomically before any network work, so it is
+    /// one-use even under concurrent calls. The daemon also consumes its own
+    /// decision id on receipt, so an ambiguous POST is never retried. A stale
+    /// handle (expired, already used, or superseded connection) fails closed
+    /// with [`BridgeError::CollisionStale`].
+    ///
+    /// A POST that has already been sent cannot be cancelled if the connection
+    /// changes. If the epoch moves while its reply is in flight, the outcome is
+    /// reported as [`BridgeError::CollisionUnconfirmed`] (ambiguous, not
+    /// success and not retried) so a prior daemon's result never crosses the
+    /// epoch boundary into the replacement connection.
+    pub async fn resolve_download_collision(
+        &self,
+        handle: &str,
+        action: CollisionAction,
+    ) -> Result<CollisionDecisionDto, BridgeError> {
+        if handle.is_empty() || handle.len() > 512 || handle.chars().any(char::is_control) {
+            return Err(BridgeError::CollisionStale);
+        }
+        let pending = {
+            let mut state = self.state.lock().map_err(|_| BridgeError::State)?;
+            if state.shutting_down {
+                return Err(BridgeError::Superseded);
+            }
+            let Some(pending) = state.collisions.remove(handle) else {
+                return Err(BridgeError::CollisionStale);
+            };
+            let current = state.active_snapshot().ok();
+            let current_ok = match current {
+                Some((client, epoch)) => {
+                    epoch == pending.epoch && Arc::ptr_eq(&client, &pending.client)
+                }
+                None => false,
+            };
+            if !current_ok {
+                return Err(BridgeError::CollisionStale);
+            }
+            pending
+        };
+
+        let result = pending
+            .client
+            .post_collision_decision(&pending.decision_id, action)
+            .await;
+
+        // The decision POST may already have been applied by the daemon and
+        // cannot be recalled. If the connection moved while the reply was in
+        // flight, the outcome is ambiguous: report it as unconfirmed so the UI
+        // shows the notice and never retries, and never attribute the old
+        // daemon's result to the replacement connection.
+        let still_current = {
+            let state = self.state.lock().map_err(|_| BridgeError::State)?;
+            state.active_snapshot().ok().is_some_and(|(client, epoch)| {
+                epoch == pending.epoch && Arc::ptr_eq(&client, &pending.client)
+            })
+        };
+        if !still_current {
+            return Err(BridgeError::CollisionUnconfirmed);
+        }
+
+        match result {
+            Ok(CollisionResolution::Cancelled) => Ok(CollisionDecisionDto {
+                status: CollisionDecisionStatus::Cancelled,
+                id: None,
+                filename: None,
+                hash_recorded: None,
+            }),
+            Ok(CollisionResolution::TargetChanged) => Ok(CollisionDecisionDto {
+                status: CollisionDecisionStatus::TargetChanged,
+                id: None,
+                filename: None,
+                hash_recorded: None,
+            }),
+            Ok(CollisionResolution::Queued { id, filename }) => {
+                let mut hash_recorded = None;
+                if pending.hash {
+                    let recorded = match id.as_deref() {
+                        Some(id) => {
+                            self.bind_accepted_hash(&pending.client, pending.epoch, id)
+                                .await
+                        }
+                        None => false,
+                    };
+                    hash_recorded = Some(recorded);
+                }
+                self.trigger_hashing();
+                Ok(CollisionDecisionDto {
+                    status: CollisionDecisionStatus::Queued,
+                    id,
+                    filename,
+                    hash_recorded,
+                })
+            }
+            Ok(CollisionResolution::Stale) => Err(BridgeError::CollisionStale),
+            Err(ConnectError::Unauthorized) => Err(BridgeError::Unauthorized),
+            Err(ConnectError::InvalidResponse) => Err(BridgeError::InvalidResponse),
+            Err(_) => Err(BridgeError::CollisionUnconfirmed),
+        }
+    }
+
+    /// Forget one local collision handle without contacting the daemon.
+    ///
+    /// The UI calls this when it cannot safely present a prompt (for example a
+    /// fallback modal without a usable `inert`). Discarding only consumes the
+    /// local one-use handle: no decision POST is sent and nothing is queued or
+    /// replaced, so the daemon's own pending decision continues to expire on
+    /// its normal schedule. The operation is idempotent; an already consumed,
+    /// expired, or superseded handle is a no-op.
+    ///
+    /// The handle is removed only while it still matches the exact client and
+    /// epoch that created it. A stale discard for an old prompt therefore can
+    /// never remove a newer handle from the same (or a replacement) connection.
+    pub fn discard_download_collision(&self, handle: &str) -> Result<(), BridgeError> {
+        if handle.is_empty() || handle.len() > 512 || handle.chars().any(char::is_control) {
+            return Err(BridgeError::CollisionStale);
+        }
+        let mut state = self.state.lock().map_err(|_| BridgeError::State)?;
+        let Some(pending) = state.collisions.get(handle) else {
+            return Ok(());
+        };
+        let current_ok = state.active_snapshot().ok().is_some_and(|(client, epoch)| {
+            epoch == pending.epoch && Arc::ptr_eq(&client, &pending.client)
+        });
+        if !current_ok {
+            return Err(BridgeError::CollisionStale);
+        }
+        state.collisions.remove(handle);
+        Ok(())
+    }
+
+    /// Short alias for [`Self::discard_download_collision`].
+    pub fn discard_collision(&self, handle: &str) -> Result<(), BridgeError> {
+        self.discard_download_collision(handle)
+    }
+
     /// Enqueue a download and, only for a confirmed accepted id, persist the
     /// per-download hash intent before triggering the worker.
     ///
-    /// The intent is bound to the stable per-owned-queue namespace and to the
-    /// authoritative `added_at`/queue-fingerprint provenance read back for the
-    /// acknowledged id. If that association cannot be proven, nothing is
-    /// recorded and `hash_recorded` is false rather than guessing.
-    /// A crash between acceptance and the intent write can lose the intent; no
-    /// retry or exactly-once claim is made.
+    /// The add opts into the patched daemon's destination collision prompt. A
+    /// collision returns a local opaque handle bound to this exact client and
+    /// epoch; no download has been queued yet and no hash intent is written
+    /// until the user's decision resolves to a queued id.
     pub async fn add_download_with_options(
         &self,
         url: &str,
         hash: bool,
     ) -> Result<AddReceiptDto, BridgeError> {
-        let (client, epoch) = self.acquire_active()?;
-        let receipt = client.add_download_receipt(url).await?;
+        // Capture the mode, client, and epoch under one lock. Reading the mode
+        // again after the snapshot would let a reconnect in between pair a
+        // manual/legacy request with the previous managed client, bypassing the
+        // destination collision prompt.
+        let (mode, client, epoch) = self.acquire_active_with_mode()?;
+        #[cfg(all(test, target_os = "linux"))]
+        self.add_mode_pause.wait();
+        // Collision prompting is a capability of the bundled patched daemon.
+        // It is requested only for the mode captured with this exact client, so
+        // an older or unpatched manual daemon never receives an unsupported
+        // field and a managed client never silently falls back to a legacy add.
+        let receipt = match mode {
+            ActiveConnection::Managed => client.add_download_collision_receipt(url).await?,
+            ActiveConnection::Manual => client.add_download_receipt(url).await?,
+            ActiveConnection::None => return Err(BridgeError::NotConnected),
+        };
+
+        if let Some(challenge) = receipt.collision {
+            let handle = self.store_collision(&client, epoch, &challenge, hash)?;
+            return Ok(AddReceiptDto {
+                status: AddOutcome::Collision,
+                id: None,
+                hash_recorded: None,
+                collision: Some(CollisionChallengeDto {
+                    handle,
+                    filename: challenge.filename,
+                }),
+            });
+        }
+
+        // A request that was already on the wire when the connection changed is
+        // ambiguous. Never retry it and never report the old connection's
+        // acknowledgement as a success on the replacement connection.
+        if !self.connection_mode_epoch_is_current(mode, epoch) {
+            return Err(BridgeError::Superseded);
+        }
 
         // Bind the eventual intent write to the exact daemon lifecycle that
         // acknowledged the add. The ticket is captured before the status read
         // and revalidated atomically with the mutation, so a reconnect during
         // that read can never install an old intent into the new lifecycle.
-        let ticket = self.capture_hash_write_ticket(epoch)?;
-
         let mut hash_recorded = None;
         if hash {
             let Some(id) = receipt.id.as_deref() else {
@@ -3043,51 +3561,17 @@ impl ConnectionManager {
                     status: receipt.outcome,
                     id: receipt.id,
                     hash_recorded,
+                    collision: None,
                 });
             };
-            let recorded = match ticket {
-                Some(ticket) => match client.get_download(id).await {
-                    Ok(download) => match ticket.namespace.clone() {
-                        Some(namespace) => {
-                            let provenance = crate::hash_state::HashProvenance {
-                                namespace,
-                                added_at: download.added_at,
-                                fingerprint: crate::hash_state::queue_fingerprint(
-                                    &download.id,
-                                    download.added_at,
-                                    &download.url,
-                                ),
-                            };
-                            mutate_hash_at_ticket(&self.state, &self.hashes, &ticket, |slot| {
-                                if !slot.loaded {
-                                    return Err(BridgeError::State);
-                                }
-                                slot.store
-                                    .record_intents_with(
-                                        &[HashIntent {
-                                            id: id.to_owned(),
-                                            enabled: true,
-                                        }],
-                                        &[(id.to_owned(), provenance)],
-                                    )
-                                    .map(|_| ())
-                                    .map_err(|_| BridgeError::State)
-                            })
-                            .is_ok()
-                        }
-                        None => false,
-                    },
-                    Err(_) => false,
-                },
-                None => false,
-            };
-            hash_recorded = Some(recorded);
+            hash_recorded = Some(self.bind_accepted_hash(&client, epoch, id).await);
         }
         self.trigger_hashing();
         Ok(AddReceiptDto {
             status: receipt.outcome,
             id: receipt.id,
             hash_recorded,
+            collision: None,
         })
     }
 
@@ -3826,6 +4310,7 @@ impl ConnectionManager {
         slot.store.fence_in_flight();
         state.epoch = state.epoch.wrapping_add(1);
         state.manual = None;
+        state.collisions.clear();
         state.test_managed = Some(TestManagedConnection {
             client,
             pid,
@@ -4424,13 +4909,18 @@ pub async fn bulk_control(
     state.bulk_control(action).await
 }
 
-/// Enqueue a download on the active connection.
+/// Enqueue a download on the active connection through the legacy route.
 ///
 /// The URL is validated locally by the client before any network request; only
 /// the sanitized [`AddOutcome`] crosses back to the frontend, and no response
 /// field (`id`, `filename`, `status`, `message`) is projected. A stale
 /// connection epoch surfaces as [`BridgeError::Superseded`] rather than a
 /// stale success.
+///
+/// This route cannot present the managed destination collision prompt, so it
+/// fails closed with [`BridgeError::CollisionPromptRequired`] on a managed
+/// connection instead of silently using the legacy managed add. Manual
+/// connections keep the legacy behavior deliberately.
 #[tauri::command]
 pub async fn add_download(
     url: String,
@@ -4536,6 +5026,57 @@ pub async fn add_download_with_options(
 ) -> Result<AddReceiptDto, BridgeError> {
     state.ensure_hash_state(&app)?;
     state.add_download_with_options(&url, hash).await
+}
+
+/// Apply one user decision to a pending destination collision.
+///
+/// `handle` is the opaque local one-use token returned by
+/// [`add_download_with_options`]. `action` is a strict allowlist. The daemon's
+/// own decision id never crosses IPC and is never logged. A stale, expired, or
+/// superseded handle fails with `CollisionStale`; an ambiguous POST fails with
+/// `CollisionUnconfirmed` and is never retried.
+#[tauri::command]
+pub async fn resolve_download_collision(
+    handle: String,
+    action: String,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, ConnectionManager>,
+) -> Result<CollisionDecisionDto, BridgeError> {
+    let action = match action.as_str() {
+        "replace" => CollisionAction::Replace,
+        "download_anyway" => CollisionAction::DownloadAnyway,
+        "cancel" => CollisionAction::Cancel,
+        _ => return Err(BridgeError::InvalidResponse),
+    };
+    // Best-effort: a queued decision that requested hashing needs the hash
+    // store loaded. Failure here never blocks the already-queued download; the
+    // decision result reports `hash_recorded: false` instead.
+    let _ = state.ensure_hash_state(&app);
+    state.resolve_download_collision(&handle, action).await
+}
+
+/// Forget a pending destination collision handle locally.
+///
+/// Used when the UI cannot safely present the prompt. No decision POST is sent
+/// and nothing is queued or replaced. The call is idempotent and epoch-fenced:
+/// a stale handle is either already gone (success) or does not match the
+/// current client/epoch (`CollisionStale`), and is never allowed to remove a
+/// newer handle.
+#[tauri::command]
+pub fn discard_download_collision(
+    handle: String,
+    state: tauri::State<'_, ConnectionManager>,
+) -> Result<(), BridgeError> {
+    state.discard_download_collision(&handle)
+}
+
+/// Short alias for [`discard_download_collision`].
+#[tauri::command]
+pub fn discard_collision(
+    handle: String,
+    state: tauri::State<'_, ConnectionManager>,
+) -> Result<(), BridgeError> {
+    state.discard_download_collision(&handle)
 }
 
 #[cfg(test)]
@@ -6056,6 +6597,7 @@ mod tests {
 
     struct RateTestCaptured {
         request_line: String,
+        body: String,
     }
 
     const RATE_TEST_LIST: &str = r#"[{"id":"r-001","url":"https://dl.example.test/rate.bin","filename":"rate.bin","total_size":10,"downloaded":1,"progress":10.0,"speed":0.0,"status":"downloading","eta":1}]"#;
@@ -6106,9 +6648,12 @@ mod tests {
         String::from_utf8_lossy(&head).to_string()
     }
 
-    fn rate_test_capture(stream: &mut TcpStream) -> RateTestCaptured {
+    fn rate_test_capture_with_timeout(
+        stream: &mut TcpStream,
+        timeout: std::time::Duration,
+    ) -> RateTestCaptured {
         stream
-            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .set_read_timeout(Some(timeout))
             .expect("set read timeout");
         let head = rate_test_read_head(stream);
         let head_end = head
@@ -6125,11 +6670,19 @@ mod tests {
             .and_then(|(_, value)| value.trim().parse().ok())
             .unwrap_or(0);
         let mut remaining = content_length.saturating_sub(head.len().saturating_sub(head_end));
+        let mut body_bytes = head
+            .as_bytes()
+            .get(head_end..)
+            .map(|tail| tail.to_vec())
+            .unwrap_or_default();
         let mut buffer = [0u8; 4096];
         while remaining > 0 {
             match stream.read(&mut buffer) {
                 Ok(0) | Err(_) => break,
-                Ok(count) => remaining = remaining.saturating_sub(count),
+                Ok(count) => {
+                    body_bytes.extend_from_slice(&buffer[..count]);
+                    remaining = remaining.saturating_sub(count);
+                }
             }
         }
         let request_line = head
@@ -6140,7 +6693,14 @@ mod tests {
             .unwrap_or_default()
             .trim()
             .to_string();
-        RateTestCaptured { request_line }
+        RateTestCaptured {
+            request_line,
+            body: String::from_utf8_lossy(&body_bytes).to_string(),
+        }
+    }
+
+    fn rate_test_capture(stream: &mut TcpStream) -> RateTestCaptured {
+        rate_test_capture_with_timeout(stream, std::time::Duration::from_secs(2))
     }
 
     fn rate_test_settings(rate: i64) -> String {
@@ -6176,6 +6736,88 @@ mod tests {
             captured
         });
         (format!("http://{addr}"), server)
+    }
+
+    /// Keep the listener alive for a bounded window and capture anything that
+    /// arrives after the scripted requests. This proves "no subsequent HTTP
+    /// POST" instead of merely observing that a finite scripted response list
+    /// was exhausted. The window is bounded overall: the deadline is checked
+    /// before every accept and after every captured stream, and each stream's
+    /// read timeout is capped to the remaining window so a slow peer cannot
+    /// stretch the observation past the deadline.
+    fn rate_test_watch_bounded(
+        listener: &TcpListener,
+        captured: &mut Vec<RateTestCaptured>,
+        window: std::time::Duration,
+    ) {
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let deadline = std::time::Instant::now() + window;
+        loop {
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    stream.set_nonblocking(false).expect("blocking stream");
+                    captured.push(rate_test_capture_with_timeout(&mut stream, remaining));
+                    rate_test_write_response(&mut stream, "500 Internal Server Error", "{}");
+                    if std::time::Instant::now() >= deadline {
+                        break;
+                    }
+                }
+                Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if std::time::Instant::now() >= deadline {
+                        break;
+                    }
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    thread::sleep(std::cmp::min(
+                        std::time::Duration::from_millis(10),
+                        remaining,
+                    ));
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn rate_test_spawn_scripted_watching(
+        responses: Vec<(&'static str, String)>,
+    ) -> (
+        String,
+        thread::JoinHandle<Vec<RateTestCaptured>>,
+        mpsc::Sender<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback test server");
+        let addr = listener.local_addr().expect("local addr");
+        let (watch_tx, watch_rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let mut captured = Vec::with_capacity(responses.len() + 1);
+            for (status_line, body) in responses {
+                let mut stream = rate_test_accept(&listener);
+                captured.push(rate_test_capture(&mut stream));
+                if status_line == "DROP" {
+                    continue;
+                }
+                rate_test_write_response(&mut stream, status_line, &body);
+            }
+            // Start the bounded no-extra-POST window only after the test signals
+            // that the operation under observation (discard/decision) finished.
+            // The wait itself is bounded so a missing signal cannot hang the suite.
+            let _ = watch_rx.recv_timeout(std::time::Duration::from_secs(5));
+            rate_test_watch_bounded(
+                &listener,
+                &mut captured,
+                std::time::Duration::from_millis(300),
+            );
+            captured
+        });
+        (format!("http://{addr}"), server, watch_tx)
     }
 
     async fn install_rate_test_managed(
@@ -12592,5 +13234,1173 @@ mod tests {
                 "bridge error must never echo the daemon path: {debug} / {display}"
             );
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Destination collision decisions (opaque, one-use, epoch-bound).
+    // -----------------------------------------------------------------------
+
+    const COLLISION_TEST_ID: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+    fn collision_test_add_body(filename: &str) -> String {
+        format!(
+            r#"{{"status":"collision","decision_id":"{COLLISION_TEST_ID}","filename":"{filename}"}}"#
+        )
+    }
+
+    /// Make subsequent collision handles deterministic for one manager.
+    fn inject_collision_handles(manager: &ConnectionManager, handles: &[&str]) {
+        *manager
+            .collision_handle_override
+            .lock()
+            .expect("collision handle override lock") =
+            Some(handles.iter().map(|handle| handle.to_string()).collect());
+    }
+
+    fn collision_test_decision_body(action: &str) -> String {
+        format!(r#"{{"decision_id":"{COLLISION_TEST_ID}","action":"{action}"}}"#)
+    }
+
+    #[test]
+    fn collision_handle_generation_is_deterministic_with_an_injected_nonce() {
+        let sequence = AtomicU64::new(7);
+        let handle = new_collision_handle_with(&sequence, || Ok([0x11; COLLISION_NONCE_LEN]))
+            .expect("handle");
+        assert_eq!(
+            handle,
+            format!("0000000000000007{}", "11".repeat(COLLISION_NONCE_LEN))
+        );
+        assert!(!handle.contains(COLLISION_TEST_ID));
+    }
+
+    #[test]
+    fn collision_handle_generation_fails_closed_on_nonce_failure_and_exhaustion() {
+        let sequence = AtomicU64::new(1);
+        let nonce_error = new_collision_handle_with(&sequence, || Err(BridgeError::State))
+            .expect_err("a random failure must fail closed");
+        assert_eq!(nonce_error, BridgeError::State);
+        assert_eq!(
+            sequence.load(Ordering::Relaxed),
+            1,
+            "a failed nonce must not consume a sequence number"
+        );
+
+        let exhausted = AtomicU64::new(u64::MAX);
+        let exhausted_error =
+            new_collision_handle_with(&exhausted, || Ok([0u8; COLLISION_NONCE_LEN]))
+                .expect_err("counter exhaustion must fail closed");
+        assert_eq!(exhausted_error, BridgeError::State);
+        assert_eq!(exhausted.load(Ordering::Relaxed), u64::MAX);
+    }
+
+    #[test]
+    fn collision_handle_sequence_stays_unique_under_concurrent_generation() {
+        let sequence = Arc::new(AtomicU64::new(1));
+        let handles = Arc::new(Mutex::new(Vec::new()));
+        let mut workers = Vec::new();
+        for _ in 0..8 {
+            let sequence = Arc::clone(&sequence);
+            let handles = Arc::clone(&handles);
+            workers.push(thread::spawn(move || {
+                let mut local = Vec::with_capacity(64);
+                for _ in 0..64 {
+                    local.push(
+                        new_collision_handle_with(&sequence, || Ok([0x5a; COLLISION_NONCE_LEN]))
+                            .expect("concurrent handle"),
+                    );
+                }
+                handles.lock().expect("handles lock").extend(local);
+            }));
+        }
+        for worker in workers {
+            worker.join().expect("handle worker");
+        }
+        let handles = handles.lock().expect("handles lock");
+        assert_eq!(handles.len(), 512);
+        let unique: std::collections::HashSet<_> = handles.iter().collect();
+        assert_eq!(
+            unique.len(),
+            handles.len(),
+            "the checked sequence must keep concurrent handles unique"
+        );
+    }
+
+    /// Serve list + add + a gated decision POST. The decision reply is held
+    /// until the test releases it, and any request after the reply is captured
+    /// so a retry can be detected.
+    fn collision_test_spawn_gated_decision(
+        decision_body: String,
+    ) -> (
+        String,
+        thread::JoinHandle<Vec<RateTestCaptured>>,
+        mpsc::Receiver<()>,
+        mpsc::Sender<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback test server");
+        let addr = listener.local_addr().expect("local addr");
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let mut captured = Vec::with_capacity(3);
+            let mut first = rate_test_accept(&listener);
+            captured.push(rate_test_capture(&mut first));
+            rate_test_write_response(&mut first, "200 OK", RATE_TEST_LIST);
+
+            let mut add = rate_test_accept(&listener);
+            captured.push(rate_test_capture(&mut add));
+            rate_test_write_response(
+                &mut add,
+                "409 Conflict",
+                &collision_test_add_body("file.iso"),
+            );
+
+            let mut decision = rate_test_accept(&listener);
+            captured.push(rate_test_capture(&mut decision));
+            let _ = started_tx.send(());
+            let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
+            rate_test_write_response(&mut decision, "200 OK", &decision_body);
+
+            // Watch briefly for a retry or stale request that must be fenced.
+            listener
+                .set_nonblocking(true)
+                .expect("nonblocking listener");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+            loop {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).expect("blocking stream");
+                        captured.push(rate_test_capture(&mut stream));
+                        rate_test_write_response(&mut stream, "500 Internal Server Error", "{}");
+                    }
+                    Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        if std::time::Instant::now() >= deadline {
+                            break;
+                        }
+                        thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+            captured
+        });
+        (format!("http://{addr}"), server, started_rx, release_tx)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn add_binds_managed_mode_to_the_snapshot_client_across_a_reconnect() {
+        // The add client is captured dead against a managed daemon. A reconnect
+        // is simulated after the atomic snapshot but before the request leaves.
+        // The request must still be the managed collision opt-in on that same
+        // client; it must never be downgraded to a legacy add because the
+        // separate mode read raced the reconnect.
+        let (base, server) = rate_test_spawn_scripted(vec![
+            ("200 OK", RATE_TEST_LIST.to_string()),
+            (
+                "200 OK",
+                r#"{"status":"queued","id":"q-1","filename":"file.iso"}"#.to_string(),
+            ),
+        ]);
+        let manager = Arc::new(ConnectionManager::default());
+        let (_client, _epoch) = install_rate_test_managed(&manager, &base, 4242).await;
+
+        let (entered_rx, release_tx) = manager.add_mode_pause.arm();
+        let add = tokio::spawn({
+            let manager = Arc::clone(&manager);
+            async move {
+                manager
+                    .add_download_with_options("https://dl.example.test/file.iso", false)
+                    .await
+            }
+        });
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("add must capture mode before its request");
+
+        // Simulate a reconnect that switches to a manual connection while the
+        // captured managed client is about to be used.
+        {
+            let mut state = manager.state.lock().expect("state lock");
+            state.active = ActiveConnection::Manual;
+            state.epoch = state.epoch.wrapping_add(1);
+            state.collisions.clear();
+        }
+        release_tx.send(()).expect("release add");
+
+        let result = add.await.expect("add task");
+        manager.add_mode_pause.clear();
+        let captured = server.join().expect("server thread panicked");
+
+        assert_eq!(
+            result.expect_err("a stale add must not surface as success"),
+            BridgeError::Superseded
+        );
+        assert_eq!(captured.len(), 2);
+        assert!(captured[1].request_line.starts_with("POST /download "));
+        assert!(
+            captured[1].body.contains("\"collision_policy\":\"ask\""),
+            "the captured managed client must never receive a legacy add: {}",
+            captured[1].body
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn legacy_add_fails_closed_on_a_managed_connection_without_sending() {
+        // The legacy add IPC cannot present the managed collision prompt. It
+        // must reject the request before any POST instead of silently using
+        // the overwrite-prone managed legacy route.
+        let (base, server) = rate_test_spawn_scripted(vec![("200 OK", RATE_TEST_LIST.to_string())]);
+        let manager = ConnectionManager::default();
+        let (_client, _epoch) = install_rate_test_managed(&manager, &base, 4242).await;
+
+        let result = manager
+            .add_download("https://dl.example.test/file.iso")
+            .await;
+        let captured = server.join().expect("server thread panicked");
+
+        assert_eq!(result, Err(BridgeError::CollisionPromptRequired));
+        assert_eq!(
+            captured.len(),
+            1,
+            "a managed legacy add must fail closed before any POST"
+        );
+        assert!(captured[0].request_line.starts_with("GET /list "));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn legacy_add_remains_explicitly_available_for_a_manual_connection() {
+        // Manual external legacy compatibility is intentional: the same IPC
+        // still performs the released non-collision add for a manual daemon.
+        let (base, server) = rate_test_spawn_scripted(vec![
+            ("200 OK", RATE_TEST_LIST.to_string()),
+            (
+                "200 OK",
+                r#"{"status":"queued","id":"q-manual","filename":"file.iso"}"#.to_string(),
+            ),
+        ]);
+        let client = Arc::new(
+            SurgeClient::connect(&base, "manual-token")
+                .await
+                .expect("manual loopback client"),
+        );
+        let manager = ConnectionManager::default();
+        {
+            let mut state = manager.state.lock().expect("state lock");
+            state.epoch = state.epoch.wrapping_add(1);
+            state.manual = Some(Arc::clone(&client));
+            state.active = ActiveConnection::Manual;
+        }
+
+        let outcome = manager
+            .add_download("https://dl.example.test/file.iso")
+            .await
+            .expect("manual legacy add");
+        let captured = server.join().expect("server thread panicked");
+
+        assert_eq!(outcome, AddOutcome::Queued);
+        assert_eq!(captured.len(), 2);
+        assert!(captured[1].request_line.starts_with("POST /download "));
+        assert!(
+            !captured[1].body.contains("collision_policy"),
+            "a manual legacy add must not receive the managed collision opt-in: {}",
+            captured[1].body
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn legacy_add_binds_managed_mode_to_the_snapshot_across_a_reconnect() {
+        // The mode is captured in the same snapshot as the client. A reconnect
+        // to manual after the snapshot must not let the captured managed client
+        // receive a legacy add; the request fails closed on the captured mode.
+        let (base, server) = rate_test_spawn_scripted(vec![("200 OK", RATE_TEST_LIST.to_string())]);
+        let manager = Arc::new(ConnectionManager::default());
+        let (_client, _epoch) = install_rate_test_managed(&manager, &base, 4242).await;
+
+        let (entered_rx, release_tx) = manager.add_mode_pause.arm();
+        let add = tokio::spawn({
+            let manager = Arc::clone(&manager);
+            async move {
+                manager
+                    .add_download("https://dl.example.test/file.iso")
+                    .await
+            }
+        });
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("add must capture mode before its request");
+
+        {
+            let mut state = manager.state.lock().expect("state lock");
+            state.active = ActiveConnection::Manual;
+            state.epoch = state.epoch.wrapping_add(1);
+            state.collisions.clear();
+        }
+        release_tx.send(()).expect("release add");
+
+        let result = add.await.expect("add task");
+        manager.add_mode_pause.clear();
+        let captured = server.join().expect("server thread panicked");
+
+        assert_eq!(result, Err(BridgeError::CollisionPromptRequired));
+        assert_eq!(
+            captured.len(),
+            1,
+            "the captured managed snapshot must never receive a legacy POST"
+        );
+    }
+
+    #[tokio::test]
+    async fn collision_handle_is_one_use_bound_to_the_add_epoch() {
+        let (base, server) = rate_test_spawn_scripted(vec![
+            ("200 OK", RATE_TEST_LIST.to_string()),
+            ("409 Conflict", collision_test_add_body("file.iso")),
+            (
+                "200 OK",
+                r#"{"status":"queued","id":"q-1","filename":"file.iso"}"#.to_string(),
+            ),
+        ]);
+        let manager = ConnectionManager::default();
+        let (_client, _epoch) = install_rate_test_managed(&manager, &base, 4242).await;
+        let receipt = manager
+            .add_download_with_options("https://dl.example.test/file.iso", false)
+            .await
+            .expect("collision add");
+        assert_eq!(receipt.status, AddOutcome::Collision);
+        let challenge = receipt.collision.clone().expect("collision challenge");
+        assert!(!challenge.handle.is_empty());
+        assert!(
+            !challenge.handle.contains(COLLISION_TEST_ID),
+            "the opaque handle must never embed the daemon decision id"
+        );
+        assert_eq!(challenge.filename, "file.iso");
+        let debug = format!("{receipt:?}");
+        assert!(
+            !debug.contains(COLLISION_TEST_ID),
+            "the daemon decision id must never surface through Debug"
+        );
+
+        let decision = manager
+            .resolve_download_collision(&challenge.handle, CollisionAction::DownloadAnyway)
+            .await
+            .expect("decision");
+        assert_eq!(decision.status, CollisionDecisionStatus::Queued);
+        assert_eq!(decision.id.as_deref(), Some("q-1"));
+
+        // A second decision on the claimed handle fails closed and sends
+        // nothing, so a download can never be added twice.
+        let stale = manager
+            .resolve_download_collision(&challenge.handle, CollisionAction::Replace)
+            .await
+            .expect_err("handle is one-use");
+        assert_eq!(stale, BridgeError::CollisionStale);
+
+        let captured = server.join().expect("server thread panicked");
+        assert_eq!(captured.len(), 3);
+        assert!(captured[1].request_line.starts_with("POST /download "));
+        assert!(
+            captured[1].body.contains("\"collision_policy\":\"ask\""),
+            "the managed add must opt into the collision prompt"
+        );
+        assert!(captured[2]
+            .request_line
+            .starts_with("POST /collision-decision "));
+        assert_eq!(
+            captured[2].body,
+            collision_test_decision_body("download_anyway"),
+            "the decision POST must carry only the expected payload"
+        );
+    }
+
+    #[tokio::test]
+    async fn collision_discard_is_local_idempotent_and_prevents_accumulation() {
+        // Three prompts the UI cannot present. Each discard must consume only
+        // its own local handle, be safe to repeat, and send nothing at all, so
+        // repeated failures cannot accumulate decision ids.
+        let (base, server, watch_start) = rate_test_spawn_scripted_watching(vec![
+            ("200 OK", RATE_TEST_LIST.to_string()),
+            ("409 Conflict", collision_test_add_body("one.iso")),
+            ("409 Conflict", collision_test_add_body("two.iso")),
+            ("409 Conflict", collision_test_add_body("three.iso")),
+        ]);
+        let manager = ConnectionManager::default();
+        let (_client, _epoch) = install_rate_test_managed(&manager, &base, 4242).await;
+
+        for _ in 0..3 {
+            let receipt = manager
+                .add_download_with_options("https://dl.example.test/file.iso", false)
+                .await
+                .expect("collision add");
+            assert_eq!(receipt.status, AddOutcome::Collision);
+            let handle = receipt.collision.expect("challenge").handle;
+            assert_eq!(
+                manager.state.lock().expect("state lock").collisions.len(),
+                1,
+                "an unsupported prompt retains exactly one handle before discard"
+            );
+            manager
+                .discard_download_collision(&handle)
+                .expect("local discard");
+            assert_eq!(
+                manager.state.lock().expect("state lock").collisions.len(),
+                0,
+                "discard consumes the local handle"
+            );
+            manager
+                .discard_download_collision(&handle)
+                .expect("discard is idempotent");
+            assert_eq!(
+                manager
+                    .resolve_download_collision(&handle, CollisionAction::Replace)
+                    .await
+                    .expect_err("a discarded handle is one-use"),
+                BridgeError::CollisionStale
+            );
+        }
+
+        // Start the bounded observation only after the discards finished, so the
+        // window provably covers the operations under test.
+        watch_start.send(()).expect("start bounded watch");
+        let captured = server.join().expect("server thread panicked");
+        assert_eq!(
+            captured.len(),
+            4,
+            "only the connect list and three adds may reach the daemon"
+        );
+        assert!(
+            captured
+                .iter()
+                .all(|request| !request.request_line.contains("/collision-decision")),
+            "a local discard must never send a decision"
+        );
+    }
+
+    #[tokio::test]
+    async fn collision_discard_is_epoch_fenced_and_never_removes_a_newer_handle() {
+        let (base, server) = rate_test_spawn_scripted(vec![
+            ("200 OK", RATE_TEST_LIST.to_string()),
+            ("409 Conflict", collision_test_add_body("old.iso")),
+        ]);
+        let manager = ConnectionManager::default();
+        let (client, _epoch) = install_rate_test_managed(&manager, &base, 4242).await;
+        inject_collision_handles(&manager, &["old-epoch-handle", "new-epoch-handle"]);
+        let receipt = manager
+            .add_download_with_options("https://dl.example.test/file.iso", false)
+            .await
+            .expect("collision add");
+        let old_handle = receipt.collision.expect("challenge").handle;
+        assert_eq!(old_handle, "old-epoch-handle");
+
+        // Simulate a stale discard racing a newer retained handle. The old
+        // entry is deliberately left in place so the epoch fence itself, not
+        // the normal connection-change clear, must reject the discard.
+        let new_handle = {
+            let mut state = manager.state.lock().expect("state lock");
+            state.epoch = state.epoch.wrapping_add(1);
+            let new_handle = manager.next_collision_handle().expect("new handle");
+            state.collision_seq = state
+                .collision_seq
+                .checked_add(1)
+                .expect("collision sequence");
+            let created = state.collision_seq;
+            let epoch = state.epoch;
+            state.collisions.insert(
+                new_handle.clone(),
+                PendingCollision {
+                    client: Arc::clone(&client),
+                    epoch,
+                    decision_id: COLLISION_TEST_ID.to_string(),
+                    filename: "new.iso".to_string(),
+                    hash: false,
+                    created,
+                },
+            );
+            new_handle
+        };
+        assert_eq!(new_handle, "new-epoch-handle");
+
+        assert_eq!(
+            manager
+                .discard_download_collision(&old_handle)
+                .expect_err("an old epoch handle is stale"),
+            BridgeError::CollisionStale
+        );
+        {
+            let state = manager.state.lock().expect("state lock");
+            assert!(
+                state.collisions.contains_key(&new_handle),
+                "a stale discard must not remove a newer handle"
+            );
+            assert!(
+                state.collisions.contains_key(&old_handle),
+                "a fenced discard removes nothing"
+            );
+        }
+        manager
+            .discard_download_collision(&new_handle)
+            .expect("the current handle can be discarded");
+        assert!(!manager
+            .state
+            .lock()
+            .expect("state lock")
+            .collisions
+            .contains_key(&new_handle));
+
+        let captured = server.join().expect("server thread panicked");
+        assert_eq!(
+            captured.len(),
+            2,
+            "discard must never send a decision or an add"
+        );
+    }
+
+    #[tokio::test]
+    async fn collision_discard_does_not_change_a_normal_decision() {
+        let (base, server) = rate_test_spawn_scripted(vec![
+            ("200 OK", RATE_TEST_LIST.to_string()),
+            ("409 Conflict", collision_test_add_body("file.iso")),
+            (
+                "200 OK",
+                r#"{"status":"queued","id":"q-1","filename":"file.iso"}"#.to_string(),
+            ),
+        ]);
+        let manager = ConnectionManager::default();
+        let (_client, _epoch) = install_rate_test_managed(&manager, &base, 4242).await;
+        let receipt = manager
+            .add_download_with_options("https://dl.example.test/file.iso", false)
+            .await
+            .expect("collision add");
+        let handle = receipt.collision.expect("challenge").handle;
+
+        let decision = manager
+            .resolve_download_collision(&handle, CollisionAction::DownloadAnyway)
+            .await
+            .expect("normal decision");
+        assert_eq!(decision.status, CollisionDecisionStatus::Queued);
+        // A late local discard for the same one-use handle is a harmless no-op
+        // and cannot change or retry the already applied decision.
+        manager
+            .discard_download_collision(&handle)
+            .expect("discard after decision is idempotent");
+        assert!(manager
+            .state
+            .lock()
+            .expect("state lock")
+            .collisions
+            .is_empty());
+
+        let captured = server.join().expect("server thread panicked");
+        assert_eq!(
+            captured.len(),
+            3,
+            "a normal decision sends exactly one decision POST and is not retried"
+        );
+        assert!(captured[1].request_line.starts_with("POST /download "));
+        assert!(captured[2]
+            .request_line
+            .starts_with("POST /collision-decision "));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn collision_discard_during_in_flight_decision_does_not_cancel_or_retry() {
+        let body = r#"{"status":"queued","id":"q-1","filename":"file.iso"}"#.to_string();
+        let (base, server, started, release) = collision_test_spawn_gated_decision(body);
+        let manager = Arc::new(ConnectionManager::default());
+        let (_client, _epoch) = install_rate_test_managed(&manager, &base, 4242).await;
+        inject_collision_handles(&manager, &["in-flight-handle"]);
+        let receipt = manager
+            .add_download_with_options("https://dl.example.test/file.iso", false)
+            .await
+            .expect("collision add");
+        let handle = receipt.collision.expect("challenge").handle;
+        assert_eq!(handle, "in-flight-handle");
+
+        let worker_manager = Arc::clone(&manager);
+        let worker_handle = handle.clone();
+        let worker = tokio::spawn(async move {
+            worker_manager
+                .resolve_download_collision(&worker_handle, CollisionAction::Replace)
+                .await
+        });
+        started
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("decision POST must be in flight");
+
+        // The handle was claimed atomically before the POST left. A discard
+        // arriving now is an idempotent no-op: it must not abort, duplicate, or
+        // alter the in-flight decision.
+        manager
+            .discard_download_collision(&handle)
+            .expect("discard during flight is harmless");
+        manager
+            .discard_download_collision(&handle)
+            .expect("repeated discard during flight is harmless");
+
+        release.send(()).expect("release decision response");
+        let decision = worker
+            .await
+            .expect("decision task")
+            .expect("in-flight decision must still complete");
+        assert_eq!(decision.status, CollisionDecisionStatus::Queued);
+
+        let captured = server.join().expect("server thread panicked");
+        assert_eq!(
+            captured.len(),
+            3,
+            "a discard must not add a POST to an in-flight decision"
+        );
+        assert!(captured[1].request_line.starts_with("POST /download "));
+        assert!(captured[2]
+            .request_line
+            .starts_with("POST /collision-decision "));
+        assert_eq!(
+            captured[2].body,
+            collision_test_decision_body("replace"),
+            "the in-flight decision payload must remain unchanged"
+        );
+        assert!(manager
+            .state
+            .lock()
+            .expect("state lock")
+            .collisions
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn collision_discard_first_sends_no_decision_and_consumes_the_handle() {
+        let (base, server, watch_start) = rate_test_spawn_scripted_watching(vec![
+            ("200 OK", RATE_TEST_LIST.to_string()),
+            ("409 Conflict", collision_test_add_body("file.iso")),
+        ]);
+        let manager = ConnectionManager::default();
+        let (_client, _epoch) = install_rate_test_managed(&manager, &base, 4242).await;
+        inject_collision_handles(&manager, &["discard-first-handle"]);
+        let receipt = manager
+            .add_download_with_options("https://dl.example.test/file.iso", false)
+            .await
+            .expect("collision add");
+        let handle = receipt.collision.expect("challenge").handle;
+        assert_eq!(handle, "discard-first-handle");
+
+        manager
+            .discard_download_collision(&handle)
+            .expect("discard first");
+        assert_eq!(
+            manager
+                .resolve_download_collision(&handle, CollisionAction::Replace)
+                .await
+                .expect_err("a discarded handle is one-use"),
+            BridgeError::CollisionStale
+        );
+
+        watch_start.send(()).expect("start bounded watch");
+        let captured = server.join().expect("server thread panicked");
+        assert_eq!(
+            captured.len(),
+            2,
+            "discard-first must never send a decision POST"
+        );
+        assert!(
+            captured
+                .iter()
+                .all(|request| !request.request_line.contains("/collision-decision")),
+            "the bounded listener saw no decision even after discard-first"
+        );
+    }
+
+    #[tokio::test]
+    async fn collision_delayed_old_discard_does_not_remove_a_newer_prompt() {
+        let (base, server, watch_start) = rate_test_spawn_scripted_watching(vec![
+            ("200 OK", RATE_TEST_LIST.to_string()),
+            ("409 Conflict", collision_test_add_body("old.iso")),
+            ("409 Conflict", collision_test_add_body("new.iso")),
+            (
+                "200 OK",
+                r#"{"status":"queued","id":"q-new","filename":"new.iso"}"#.to_string(),
+            ),
+        ]);
+        let manager = ConnectionManager::default();
+        let (_client, _epoch) = install_rate_test_managed(&manager, &base, 4242).await;
+        inject_collision_handles(&manager, &["old-handle", "new-handle"]);
+
+        let old_handle = manager
+            .add_download_with_options("https://dl.example.test/old.iso", false)
+            .await
+            .expect("old collision add")
+            .collision
+            .expect("old challenge")
+            .handle;
+        let new_handle = manager
+            .add_download_with_options("https://dl.example.test/new.iso", false)
+            .await
+            .expect("new collision add")
+            .collision
+            .expect("new challenge")
+            .handle;
+        assert_eq!(old_handle, "old-handle");
+        assert_eq!(new_handle, "new-handle");
+
+        // The old prompt's discard arrives after the new prompt is retained. It
+        // must remove only its own handle, leaving the newer prompt usable.
+        manager
+            .discard_download_collision(&old_handle)
+            .expect("delayed old discard");
+        {
+            let state = manager.state.lock().expect("state lock");
+            assert!(!state.collisions.contains_key(&old_handle));
+            assert!(
+                state.collisions.contains_key(&new_handle),
+                "a delayed old discard must not remove a newer prompt"
+            );
+        }
+        let decision = manager
+            .resolve_download_collision(&new_handle, CollisionAction::Replace)
+            .await
+            .expect("newer decision");
+        assert_eq!(decision.status, CollisionDecisionStatus::Queued);
+
+        watch_start.send(()).expect("start bounded watch");
+        let captured = server.join().expect("server thread panicked");
+        assert_eq!(
+            captured.len(),
+            4,
+            "only the newer prompt may send a decision POST"
+        );
+        assert_eq!(
+            captured[3].body,
+            collision_test_decision_body("replace"),
+            "the newer prompt's decision payload must be intact"
+        );
+    }
+
+    #[tokio::test]
+    async fn collision_duplicate_handle_insertion_fails_closed_without_overwriting() {
+        let (base, server, watch_start) = rate_test_spawn_scripted_watching(vec![
+            ("200 OK", RATE_TEST_LIST.to_string()),
+            ("409 Conflict", collision_test_add_body("old.iso")),
+            ("409 Conflict", collision_test_add_body("new.iso")),
+        ]);
+        let manager = ConnectionManager::default();
+        let (_client, _epoch) = install_rate_test_managed(&manager, &base, 4242).await;
+        inject_collision_handles(&manager, &["duplicate-handle", "duplicate-handle"]);
+
+        manager
+            .add_download_with_options("https://dl.example.test/old.iso", false)
+            .await
+            .expect("first collision add");
+        assert_eq!(
+            manager
+                .add_download_with_options("https://dl.example.test/new.iso", false)
+                .await
+                .expect_err("a repeated handle must fail closed"),
+            BridgeError::State
+        );
+        {
+            let state = manager.state.lock().expect("state lock");
+            assert_eq!(
+                state.collisions.len(),
+                1,
+                "the failed insertion must never overwrite the retained handle"
+            );
+            assert!(state.collisions.contains_key("duplicate-handle"));
+        }
+
+        // A late discard still refers to the old prompt, which is the only
+        // entry under this key; the rejected newer insertion was never visible.
+        manager
+            .discard_download_collision("duplicate-handle")
+            .expect("old handle discard");
+        assert!(manager
+            .state
+            .lock()
+            .expect("state lock")
+            .collisions
+            .is_empty());
+
+        watch_start.send(()).expect("start bounded watch");
+        let captured = server.join().expect("server thread panicked");
+        assert_eq!(
+            captured.len(),
+            3,
+            "duplicate insertion must not cause any decision POST"
+        );
+        assert!(
+            captured
+                .iter()
+                .all(|request| !request.request_line.contains("/collision-decision")),
+            "the bounded listener saw no decision for a rejected insertion"
+        );
+    }
+
+    #[tokio::test]
+    async fn collision_cap_is_bounded_and_stale_discard_never_removes_newer() {
+        let (base, server, watch_start) =
+            rate_test_spawn_scripted_watching(vec![("200 OK", RATE_TEST_LIST.to_string())]);
+        let manager = ConnectionManager::default();
+        let (client, epoch) = install_rate_test_managed(&manager, &base, 4242).await;
+        let handles: Vec<String> = (0..MAX_PENDING_COLLISIONS + 2)
+            .map(|index| format!("cap-handle-{index:03}"))
+            .collect();
+        {
+            let mut injected = manager
+                .collision_handle_override
+                .lock()
+                .expect("collision handle override lock");
+            *injected = Some(handles.iter().cloned().collect());
+        }
+        let challenge = CollisionChallenge {
+            decision_id: COLLISION_TEST_ID.to_string(),
+            filename: "cap.iso".to_string(),
+        };
+        for _ in &handles {
+            manager
+                .store_collision(&client, epoch, &challenge, false)
+                .expect("retain collision under the cap");
+        }
+
+        {
+            let state = manager.state.lock().expect("state lock");
+            assert_eq!(state.collisions.len(), MAX_PENDING_COLLISIONS);
+            assert!(
+                !state.collisions.contains_key(&handles[0])
+                    && !state.collisions.contains_key(&handles[1]),
+                "the two oldest handles are evicted at the cap"
+            );
+            assert!(
+                state.collisions.contains_key(&handles[2])
+                    && state.collisions.contains_key(&handles[handles.len() - 1]),
+                "the newest handles are retained at the cap"
+            );
+        }
+
+        // A delayed discard for an evicted old handle is a no-op and cannot
+        // remove any newer retained handle.
+        manager
+            .discard_download_collision(&handles[0])
+            .expect("evicted handle discard is a no-op");
+        assert!(manager
+            .state
+            .lock()
+            .expect("state lock")
+            .collisions
+            .contains_key(&handles[2]));
+        manager
+            .discard_download_collision(&handles[2])
+            .expect("current oldest handle can still be discarded");
+        assert!(!manager
+            .state
+            .lock()
+            .expect("state lock")
+            .collisions
+            .contains_key(&handles[2]));
+
+        watch_start.send(()).expect("start bounded watch");
+        let captured = server.join().expect("server thread panicked");
+        assert_eq!(
+            captured.len(),
+            1,
+            "cap maintenance and discard must never send a request"
+        );
+    }
+
+    #[tokio::test]
+    async fn collision_exhausted_sequence_while_full_leaves_registry_untouched() {
+        let (base, server, watch_start) =
+            rate_test_spawn_scripted_watching(vec![("200 OK", RATE_TEST_LIST.to_string())]);
+        let manager = ConnectionManager::default();
+        let (client, epoch) = install_rate_test_managed(&manager, &base, 4242).await;
+        let handles: Vec<String> = (0..MAX_PENDING_COLLISIONS)
+            .map(|index| format!("seq-full-{index:03}"))
+            .collect();
+        {
+            let mut injected = manager
+                .collision_handle_override
+                .lock()
+                .expect("collision handle override lock");
+            *injected = Some(handles.iter().cloned().collect());
+        }
+        let challenge = CollisionChallenge {
+            decision_id: COLLISION_TEST_ID.to_string(),
+            filename: "full.iso".to_string(),
+        };
+        for _ in &handles {
+            manager
+                .store_collision(&client, epoch, &challenge, false)
+                .expect("fill registry to the cap");
+        }
+        // Exhaust the insertion order while the registry is full. The next
+        // insertion must fail closed before any eviction.
+        let before: std::collections::HashSet<String> = {
+            let mut state = manager.state.lock().expect("state lock");
+            state.collision_seq = u64::MAX;
+            state.collisions.keys().cloned().collect()
+        };
+        assert_eq!(before.len(), MAX_PENDING_COLLISIONS);
+        {
+            let mut injected = manager
+                .collision_handle_override
+                .lock()
+                .expect("collision handle override lock");
+            *injected = Some(vec!["seq-exhausted".to_string()].into_iter().collect());
+        }
+        assert_eq!(
+            manager
+                .store_collision(&client, epoch, &challenge, false)
+                .expect_err("exhausted sequence must fail closed"),
+            BridgeError::State
+        );
+        {
+            let state = manager.state.lock().expect("state lock");
+            assert_eq!(
+                state.collision_seq,
+                u64::MAX,
+                "a failed insertion must not advance the sequence"
+            );
+            assert_eq!(
+                state.collisions.len(),
+                MAX_PENDING_COLLISIONS,
+                "an exhausted sequence while full must not evict"
+            );
+            let after: std::collections::HashSet<String> =
+                state.collisions.keys().cloned().collect();
+            assert_eq!(after, before, "all full-registry handles must be untouched");
+            assert!(
+                !state.collisions.contains_key("seq-exhausted"),
+                "the rejected handle must never be retained"
+            );
+        }
+
+        watch_start.send(()).expect("start bounded watch");
+        let captured = server.join().expect("server thread panicked");
+        assert_eq!(
+            captured.len(),
+            1,
+            "sequence exhaustion must never send a request"
+        );
+        assert!(
+            captured
+                .iter()
+                .all(|request| !request.request_line.contains("/collision-decision")),
+            "the bounded listener saw no decision for an exhausted sequence"
+        );
+    }
+
+    #[tokio::test]
+    async fn collision_handle_is_stale_after_reconnect_and_sends_nothing() {
+        let (base, server) = rate_test_spawn_scripted(vec![
+            ("200 OK", RATE_TEST_LIST.to_string()),
+            ("409 Conflict", collision_test_add_body("file.iso")),
+        ]);
+        let manager = ConnectionManager::default();
+        let (_client, _epoch) = install_rate_test_managed(&manager, &base, 4242).await;
+        let receipt = manager
+            .add_download_with_options("https://dl.example.test/file.iso", false)
+            .await
+            .expect("collision add");
+        let handle = receipt.collision.expect("challenge").handle;
+
+        manager.disconnect();
+
+        let err = manager
+            .resolve_download_collision(&handle, CollisionAction::Replace)
+            .await
+            .expect_err("stale handle");
+        assert_eq!(err, BridgeError::CollisionStale);
+        let captured = server.join().expect("server thread panicked");
+        assert_eq!(
+            captured.len(),
+            2,
+            "a stale decision must never reach a replacement daemon"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn collision_decision_reply_after_reconnect_is_ambiguous_and_not_retried() {
+        let body = r#"{"status":"queued","id":"q-old","filename":"file.iso"}"#.to_string();
+        let (base, server, started, release) = collision_test_spawn_gated_decision(body);
+        let manager = Arc::new(ConnectionManager::default());
+        let (_client, _epoch) = install_rate_test_managed(&manager, &base, 4242).await;
+        let receipt = manager
+            .add_download_with_options("https://dl.example.test/file.iso", false)
+            .await
+            .expect("collision add");
+        let handle = receipt.collision.expect("challenge").handle;
+
+        let worker_manager = Arc::clone(&manager);
+        let worker = tokio::spawn(async move {
+            worker_manager
+                .resolve_download_collision(&handle, CollisionAction::Replace)
+                .await
+        });
+        started
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("decision POST must be in flight");
+
+        // The POST is already on the wire; reconnect cannot cancel it. Its
+        // late reply must be reported as ambiguous, not success, and must not
+        // be retried on the replacement connection.
+        manager.disconnect();
+        release.send(()).expect("release decision response");
+
+        let result = worker.await.expect("decision task");
+        assert_eq!(
+            result.expect_err("in-flight reply after reconnect must be ambiguous"),
+            BridgeError::CollisionUnconfirmed
+        );
+        let captured = server.join().expect("server thread panicked");
+        assert_eq!(captured.len(), 3, "the late reply must not trigger a retry");
+        assert!(captured[2]
+            .request_line
+            .starts_with("POST /collision-decision "));
+    }
+
+    #[tokio::test]
+    async fn collision_decision_one_use_under_concurrent_calls() {
+        let (base, server) = rate_test_spawn_scripted(vec![
+            ("200 OK", RATE_TEST_LIST.to_string()),
+            ("409 Conflict", collision_test_add_body("file.iso")),
+            (
+                "200 OK",
+                r#"{"status":"queued","id":"q-1","filename":"file.iso"}"#.to_string(),
+            ),
+        ]);
+        let manager = ConnectionManager::default();
+        let (_client, _epoch) = install_rate_test_managed(&manager, &base, 4242).await;
+        let receipt = manager
+            .add_download_with_options("https://dl.example.test/file.iso", false)
+            .await
+            .expect("collision add");
+        let handle = receipt.collision.expect("challenge").handle;
+
+        let (first, second) = tokio::join!(
+            manager.resolve_download_collision(&handle, CollisionAction::DownloadAnyway),
+            manager.resolve_download_collision(&handle, CollisionAction::Replace),
+        );
+        let mut accepted = 0;
+        let mut stale = 0;
+        for result in [first, second] {
+            match result {
+                Ok(_) => accepted += 1,
+                Err(BridgeError::CollisionStale) => stale += 1,
+                Err(error) => panic!("unexpected collision error: {error:?}"),
+            }
+        }
+        assert_eq!(accepted, 1);
+        assert_eq!(stale, 1);
+        let captured = server.join().expect("server thread panicked");
+        assert_eq!(
+            captured.len(),
+            3,
+            "only one decision POST may leave for a one-use handle"
+        );
+    }
+
+    #[tokio::test]
+    async fn collision_lost_decision_response_is_unconfirmed_and_never_retried() {
+        let (base, server) = rate_test_spawn_scripted(vec![
+            ("200 OK", RATE_TEST_LIST.to_string()),
+            ("409 Conflict", collision_test_add_body("file.iso")),
+            ("DROP", String::new()),
+        ]);
+        let manager = ConnectionManager::default();
+        let (_client, _epoch) = install_rate_test_managed(&manager, &base, 4242).await;
+        let receipt = manager
+            .add_download_with_options("https://dl.example.test/file.iso", false)
+            .await
+            .expect("collision add");
+        let handle = receipt.collision.expect("challenge").handle;
+
+        let err = manager
+            .resolve_download_collision(&handle, CollisionAction::Replace)
+            .await
+            .expect_err("lost response");
+        assert_eq!(err, BridgeError::CollisionUnconfirmed);
+
+        let stale = manager
+            .resolve_download_collision(&handle, CollisionAction::Replace)
+            .await
+            .expect_err("no retry");
+        assert_eq!(stale, BridgeError::CollisionStale);
+
+        let captured = server.join().expect("server thread panicked");
+        assert_eq!(
+            captured.len(),
+            3,
+            "an ambiguous decision POST must never be retried"
+        );
+    }
+
+    #[tokio::test]
+    async fn collision_daemon_404_is_stale_and_never_retried() {
+        let (base, server) = rate_test_spawn_scripted(vec![
+            ("200 OK", RATE_TEST_LIST.to_string()),
+            ("409 Conflict", collision_test_add_body("file.iso")),
+            ("404 Not Found", "Collision decision not found".to_string()),
+        ]);
+        let manager = ConnectionManager::default();
+        let (_client, _epoch) = install_rate_test_managed(&manager, &base, 4242).await;
+        let receipt = manager
+            .add_download_with_options("https://dl.example.test/file.iso", false)
+            .await
+            .expect("collision add");
+        let handle = receipt.collision.expect("challenge").handle;
+
+        let stale = manager
+            .resolve_download_collision(&handle, CollisionAction::Replace)
+            .await
+            .expect_err("daemon 404 is stale");
+        assert_eq!(stale, BridgeError::CollisionStale);
+
+        let again = manager
+            .resolve_download_collision(&handle, CollisionAction::Replace)
+            .await
+            .expect_err("one-use");
+        assert_eq!(again, BridgeError::CollisionStale);
+        let captured = server.join().expect("server thread panicked");
+        assert_eq!(captured.len(), 3, "a stale decision must never be retried");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn collision_decision_preserves_requested_hash_intent() {
+        let root = fresh_dir("collision-hash");
+        let item = r#"{"id":"q-hash","url":"https://dl.example.test/file.iso","filename":"file.iso","total_size":3,"downloaded":0,"progress":0.0,"speed":0.0,"status":"queued","eta":-1,"added_at":77}"#;
+        let (base, server) = rate_test_spawn_scripted(vec![
+            ("200 OK", RATE_TEST_LIST.to_string()),
+            ("409 Conflict", collision_test_add_body("file.iso")),
+            (
+                "200 OK",
+                r#"{"status":"queued","id":"q-hash","filename":"file.iso"}"#.to_string(),
+            ),
+            ("200 OK", item.to_string()),
+            // The background hash worker reconciles the newly bound intent
+            // against one authoritative /list before it can exit.
+            ("200 OK", RATE_TEST_LIST.to_string()),
+        ]);
+        let manager = ConnectionManager::default();
+        manager
+            .hashes
+            .ensure_loaded(&root)
+            .expect("load hash state");
+        let (_client, _epoch) = install_rate_test_managed(&manager, &base, 4242).await;
+        let receipt = manager
+            .add_download_with_options("https://dl.example.test/file.iso", true)
+            .await
+            .expect("collision add");
+        let handle = receipt.collision.expect("challenge").handle;
+
+        let decision = manager
+            .resolve_download_collision(&handle, CollisionAction::Replace)
+            .await
+            .expect("decision");
+        assert_eq!(decision.status, CollisionDecisionStatus::Queued);
+        assert_eq!(decision.hash_recorded, Some(true));
+
+        let captured = server.join().expect("server thread panicked");
+        assert_eq!(captured.len(), 5);
+        manager.hashes.cancel_current();
+        remove_all_best_effort(&root);
     }
 }
