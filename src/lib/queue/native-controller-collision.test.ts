@@ -39,6 +39,16 @@ async function waitFor(predicate, label) {
   throw new Error(`timed out waiting for ${label}`);
 }
 
+function withTimeout(promise, label, ms = 2000) {
+  let timer = null;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`timed out waiting for ${label}`)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => {
+    if (timer !== null) clearTimeout(timer);
+  });
+}
+
 function collisionReceipt(handle = "local-handle-1", filename = "one.iso") {
   return { status: "collision", collision: { handle, filename } };
 }
@@ -408,6 +418,138 @@ describe("NativeQueueController destination collisions", () => {
       // Attach handlers without awaiting a promise that may never settle.
       if (oldBatch) void oldBatch.catch(() => {});
       if (newBatch) void newBatch.catch(() => {});
+    }
+  });
+
+  it("settles a prompt that the onChange subscriber resolves synchronously", async () => {
+    const { invoke, calls } = makeInvoke((command, args) => {
+      if (command === "connect_surge") return [];
+      if (command === "add_download_with_options") {
+        return collisionReceipt("sync-resolve", "one.iso");
+      }
+      if (command === "resolve_download_collision") {
+        assert.equal(args.handle, "sync-resolve");
+        assert.equal(args.action, "download_anyway");
+        return { status: "queued", id: "q-sync", filename: "one.iso" };
+      }
+      if (command === "list_downloads") return [];
+      throw new Error(`unexpected command: ${command}`);
+    });
+    let c;
+    let resolved = false;
+    // The subscriber acts inside emit(), before applyCollisionDecision would
+    // previously have installed its waiter. The prompt must already be
+    // resolvable at that moment.
+    c = new NativeQueueController(
+      invoke,
+      (snapshot) => {
+        if (!resolved && snapshot.collision?.phase === "pending") {
+          resolved = c.resolveCollision("download_anyway");
+        }
+      },
+      60_000,
+    );
+    let batch = null;
+    try {
+      await c.connect(TEST_ENDPOINT, TEST_TOKEN);
+      batch = c.addBatch(URL_ONE, false);
+      const result = await withTimeout(batch, "synchronous prompt resolve");
+      batch = null;
+      assert.equal(resolved, true, "the synchronous resolve must claim the prompt");
+      assert.equal(result.results[0].status, "queued");
+      assert.equal(c.state.collision, null);
+      assert.equal(
+        calls.filter((call) => call.command === "resolve_download_collision").length,
+        1,
+      );
+    } finally {
+      c.dispose();
+      if (batch) void batch.catch(() => {});
+    }
+  });
+
+  it("settles the batch when the onChange subscriber disposes during announce", async () => {
+    const { invoke, calls } = makeInvoke((command) => {
+      if (command === "connect_surge") return [];
+      if (command === "add_download_with_options") {
+        return collisionReceipt("sync-dispose", "one.iso");
+      }
+      if (command === "disconnect_surge") return undefined;
+      if (command === "list_downloads") return [];
+      throw new Error(`unexpected command: ${command}`);
+    });
+    let c;
+    let disposed = false;
+    c = new NativeQueueController(
+      invoke,
+      (snapshot) => {
+        if (!disposed && snapshot.collision?.phase === "pending") {
+          disposed = true;
+          c.dispose();
+        }
+      },
+      60_000,
+    );
+    let batch = null;
+    try {
+      await c.connect(TEST_ENDPOINT, TEST_TOKEN);
+      batch = c.addBatch(URL_ONE, false);
+      const result = await withTimeout(batch, "synchronous dispose");
+      batch = null;
+      assert.equal(disposed, true);
+      assert.equal(result.results[0].status, "unattempted");
+      assert.equal(
+        calls.filter((call) => call.command === "resolve_download_collision").length,
+        0,
+        "a disposed prompt must never send a decision",
+      );
+    } finally {
+      if (batch) void batch.catch(() => {});
+    }
+  });
+
+  it("settles ambiguous when the onChange subscriber reconnects during announce", async () => {
+    const { invoke, calls } = makeInvoke((command) => {
+      if (command === "connect_surge") return [];
+      if (command === "add_download_with_options") {
+        return collisionReceipt("sync-reconnect", "one.iso");
+      }
+      if (command === "list_downloads") return [];
+      throw new Error(`unexpected command: ${command}`);
+    });
+    let c;
+    let reconnecting = false;
+    let reconnect = null;
+    c = new NativeQueueController(
+      invoke,
+      (snapshot) => {
+        if (!reconnecting && snapshot.collision?.phase === "pending") {
+          reconnecting = true;
+          // connect() advances the epoch and cancels the pending prompt
+          // synchronously, before this emit returns.
+          reconnect = c.connect(TEST_ENDPOINT, TEST_TOKEN);
+        }
+      },
+      60_000,
+    );
+    let batch = null;
+    try {
+      await c.connect(TEST_ENDPOINT, TEST_TOKEN);
+      batch = c.addBatch(URL_ONE, false);
+      const result = await withTimeout(batch, "synchronous reconnect");
+      batch = null;
+      assert.equal(reconnecting, true);
+      assert.equal(result.results[0].status, "ambiguous");
+      assert.equal(
+        calls.filter((call) => call.command === "resolve_download_collision").length,
+        0,
+        "the superseded handle must never be sent to the replacement connection",
+      );
+      if (reconnect) await reconnect;
+    } finally {
+      c.dispose();
+      if (batch) void batch.catch(() => {});
+      if (reconnect) await reconnect.catch(() => {});
     }
   });
 

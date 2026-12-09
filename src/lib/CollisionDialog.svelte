@@ -1,6 +1,11 @@
 <script lang="ts">
   import type { CollisionAction, CollisionPromptState } from "./queue/native-controller";
-  import { trapFocusIndex } from "./dialog-focus";
+  import { onDestroy } from "svelte";
+  import {
+    inertDialogBackground,
+    restoreDialogBackground,
+    trapFocusIndex,
+  } from "./dialog-focus";
 
   let {
     prompt,
@@ -12,12 +17,16 @@
     ondismiss: () => void;
   } = $props();
 
+  let modalRoot = $state<HTMLDivElement | null>(null);
   let dialogEl = $state<HTMLDialogElement | null>(null);
   let cancelButton = $state<HTMLButtonElement | null>(null);
   let closeButton = $state<HTMLButtonElement | null>(null);
-  // Set only when showModal() is unavailable. The dialog then renders as a
-  // centred non-modal overlay with manual focus containment and Escape.
+  // Set only when showModal() is unavailable. The dialog then stays visually
+  // modal: an explicit backdrop plus `inert` on the page behind it give real
+  // modality (no background clicks, focus, or screen-reader traversal) with
+  // manual focus containment and Escape.
   let fallbackActive = $state(false);
+  let inertedBackground: HTMLElement[] = [];
   let returnFocus: HTMLElement | null = null;
 
   const open = $derived(prompt !== null);
@@ -31,6 +40,20 @@
     return `${name} (1)`;
   });
 
+  function clearBackgroundInert() {
+    restoreDialogBackground(inertedBackground);
+    inertedBackground = [];
+  }
+
+  function applyBackgroundInert() {
+    // Re-apply from a clean slate so a re-open never leaks a previous list.
+    clearBackgroundInert();
+    inertedBackground = inertDialogBackground(modalRoot);
+  }
+
+  // Unmounting mid-fallback must not leave the page behind permanently inert.
+  onDestroy(clearBackgroundInert);
+
   $effect(() => {
     const el = dialogEl;
     if (!el) return;
@@ -41,21 +64,34 @@
       }
       try {
         el.showModal();
+        clearBackgroundInert();
         fallbackActive = false;
       } catch {
-        // Explicit non-hanging fallback: render the same prompt non-modally,
-        // keep focus inside it with handleKeydown, and allow Escape to abort.
+        // showModal() is unavailable (or this environment cannot run a modal).
+        // Keep the prompt usable without ever leaving the page interactive:
+        // render the dialog as a fixed overlay with a backdrop and mark every
+        // background sibling inert until it closes.
         fallbackActive = true;
         el.setAttribute("open", "");
+        applyBackgroundInert();
       }
     } else if (!open) {
-      if (el.open) el.close();
-      if (fallbackActive) {
-        const target = returnFocus;
-        returnFocus = null;
-        fallbackActive = false;
-        target?.focus();
+      if (el.open) {
+        try {
+          el.close();
+        } catch {
+          // Already closed, detached, or mid-teardown; never strand the
+          // fallback flags or the background inert state below.
+        }
+        // close() is unavailable on a non-conforming dialog shim; make sure the
+        // fallback cannot stay visually open after the prompt is gone.
+        if (el.hasAttribute("open")) el.removeAttribute("open");
       }
+      clearBackgroundInert();
+      fallbackActive = false;
+      const target = returnFocus;
+      returnFocus = null;
+      if (target && target.isConnected) target.focus();
     }
   });
 
@@ -123,9 +159,14 @@
   }
 
   function handleBackdropClick(event: MouseEvent) {
-    // A non-modal <dialog> has no ::backdrop hit target, so a click on the
-    // dialog element itself is the fallback's background click.
-    if (!fallbackActive || event.target !== dialogEl) return;
+    // A native modal reports a backdrop click with the dialog as the target.
+    // The fallback's scrim is a separate element, handled below.
+    if (event.target !== dialogEl) return;
+    abortDecision();
+  }
+
+  function handleBackdropPress(event: MouseEvent) {
+    if (event.target !== event.currentTarget) return;
     abortDecision();
   }
 
@@ -135,119 +176,148 @@
   }
 </script>
 
-<dialog
-  class="collision-dialog"
-  class:busy={submitting}
-  class:fallback={fallbackActive}
-  bind:this={dialogEl}
-  tabindex="-1"
-  aria-labelledby="collision-title"
-  aria-describedby="collision-desc"
-  aria-busy={submitting ? "true" : undefined}
-  aria-modal={fallbackActive ? "true" : undefined}
-  oncancel={handleCancel}
-  onkeydown={handleKeydown}
-  onclick={handleBackdropClick}
->
-  {#if prompt}
-    <div class="collision-body">
-      <p class="collision-eyebrow">Destination collision</p>
-      <h2 class="collision-title" id="collision-title">A file with this name already exists</h2>
-
-      <p class="collision-lead" id="collision-desc">
-        The download folder already contains a file named
-        <code class="collision-file">{prompt.filename}</code>. Choose what Surgui should do.
-      </p>
-
-      <dl class="collision-options">
-        <div class="collision-option">
-          <dt>Replace</dt>
-          <dd>
-            Replaces the existing file only when the new download finishes. The existing file is
-            moved aside to a backup beside it before the new file is put in place, so nothing is
-            deleted. If the existing file changes first, the replace is refused and both files stay.
-          </dd>
-        </div>
-        <div class="collision-option">
-          <dt>Download anyways</dt>
-          <dd>
-            Keeps the existing file and saves the new download under a numbered name such as
-            <code>{anywaysName}</code>. Nothing is overwritten.
-          </dd>
-        </div>
-        <div class="collision-option">
-          <dt>Cancel</dt>
-          <dd>Discards this decision. Nothing is downloaded or replaced.</dd>
-        </div>
-      </dl>
-
-      {#if submitting}
-        <p class="collision-status" role="status">Applying your choice…</p>
-      {/if}
-
-      {#if failed}
-        <p class="collision-error" role="alert">{prompt.error}</p>
-        <p class="collision-status">
-          The decision was consumed. It is not retried automatically; check the queue before
-          adding the link again.
-        </p>
-        <div class="collision-actions">
-          <button
-            type="button"
-            class="collision-btn is-primary"
-            bind:this={closeButton}
-            onclick={ondismiss}
-          >
-            Close
-          </button>
-        </div>
-      {:else}
-        <div class="collision-actions">
-          <button
-            type="button"
-            class="collision-btn"
-            onclick={() => choose("replace")}
-            disabled={!pending}
-          >
-            Replace
-          </button>
-          <button
-            type="button"
-            class="collision-btn is-primary"
-            onclick={() => choose("download_anyway")}
-            disabled={!pending}
-          >
-            Download anyways
-          </button>
-          <button
-            type="button"
-            class="collision-btn"
-            bind:this={cancelButton}
-            onclick={() => choose("cancel")}
-            disabled={!pending}
-          >
-            Cancel
-          </button>
-        </div>
-        <p class="collision-note">
-          This choice can be used once. If the connection drops, nothing is retried automatically.
-        </p>
-      {/if}
-    </div>
+<div class="collision-layer" bind:this={modalRoot}>
+  {#if fallbackActive}
+    <button
+      type="button"
+      class="collision-backdrop"
+      aria-label="Dismiss and cancel"
+      tabindex="-1"
+      onmousedown={(event) => event.preventDefault()}
+      onclick={handleBackdropPress}
+    ></button>
   {/if}
-</dialog>
+  <dialog
+    class="collision-dialog"
+    class:busy={submitting}
+    class:fallback={fallbackActive}
+    bind:this={dialogEl}
+    tabindex="-1"
+    aria-labelledby="collision-title"
+    aria-describedby="collision-desc"
+    aria-busy={submitting ? "true" : undefined}
+    aria-modal={fallbackActive ? "true" : undefined}
+    oncancel={handleCancel}
+    onkeydown={handleKeydown}
+    onclick={handleBackdropClick}
+  >
+    {#if prompt}
+      <div class="collision-body">
+        <p class="collision-eyebrow">Destination collision</p>
+        <h2 class="collision-title" id="collision-title">A file with this name already exists</h2>
+
+        <p class="collision-lead" id="collision-desc">
+          The download folder already contains a file named
+          <code class="collision-file">{prompt.filename}</code>. Choose what Surgui should do.
+        </p>
+
+        <dl class="collision-options">
+          <div class="collision-option">
+            <dt>Replace</dt>
+            <dd>
+              Replaces the existing file only when the new download finishes. The existing file is
+              moved aside to a backup beside it before the new file is put in place, so nothing is
+              deleted. If the existing file changes first, the replace is refused and both files stay.
+            </dd>
+          </div>
+          <div class="collision-option">
+            <dt>Download anyways</dt>
+            <dd>
+              Keeps the existing file and saves the new download under a numbered name such as
+              <code>{anywaysName}</code>. Nothing is overwritten.
+            </dd>
+          </div>
+          <div class="collision-option">
+            <dt>Cancel</dt>
+            <dd>Discards this decision. Nothing is downloaded or replaced.</dd>
+          </div>
+        </dl>
+
+        {#if submitting}
+          <p class="collision-status" role="status">Applying your choice…</p>
+        {/if}
+
+        {#if failed}
+          <p class="collision-error" role="alert">{prompt.error}</p>
+          <p class="collision-status">
+            The decision was consumed. It is not retried automatically; check the queue before
+            adding the link again.
+          </p>
+          <div class="collision-actions">
+            <button
+              type="button"
+              class="collision-btn is-primary"
+              bind:this={closeButton}
+              onclick={ondismiss}
+            >
+              Close
+            </button>
+          </div>
+        {:else}
+          <div class="collision-actions">
+            <button
+              type="button"
+              class="collision-btn"
+              onclick={() => choose("replace")}
+              disabled={!pending}
+            >
+              Replace
+            </button>
+            <button
+              type="button"
+              class="collision-btn is-primary"
+              onclick={() => choose("download_anyway")}
+              disabled={!pending}
+            >
+              Download anyways
+            </button>
+            <button
+              type="button"
+              class="collision-btn"
+              bind:this={cancelButton}
+              onclick={() => choose("cancel")}
+              disabled={!pending}
+            >
+              Cancel
+            </button>
+          </div>
+          <p class="collision-note">
+            This choice can be used once. If the connection drops, nothing is retried automatically.
+          </p>
+        {/if}
+      </div>
+    {/if}
+  </dialog>
+</div>
 
 <style>
   /* Hallmark · component: collision-dialog · genre: editorial
    * theme: existing silver-on-black workbench (tokens.css, dark only)
    * states: default · hover · focus-visible · active · disabled · loading · error
    * a11y: native modal dialog, labelled/described, Esc = Cancel, safe initial
-   * focus, non-modal focus-contained fallback when showModal() is unavailable
+   * focus. If showModal() is unavailable the fallback is still truly modal:
+   * explicit backdrop, `inert` background, trapped focus, and restored focus.
    */
-  .collision-dialog {
+  .collision-layer {
     /* A scrim is the one value the shared tokens do not carry; keep it local
        and named rather than inlining it at the use site. */
     --collision-scrim: rgb(0 0 0 / 0.62);
+    display: contents;
+  }
+
+  .collision-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: calc(var(--z-modal) - 1);
+    margin: 0;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: var(--collision-scrim);
+    cursor: default;
+  }
+
+  .collision-dialog {
     width: min(34rem, calc(100vw - 2rem));
     max-width: 100%;
     max-height: calc(100dvh - 2rem);
@@ -262,11 +332,12 @@
   }
 
   .collision-dialog::backdrop {
-    background: var(--collision-scrim, rgb(0 0 0 / 0.62));
+    background: var(--collision-scrim);
   }
 
-  /* showModal() unavailable: a non-modal <dialog> is not centred or layered
-     by the UA. Pin it explicitly and keep it above the page. */
+  /* showModal() unavailable: a dialog opened with only the `open` attribute is
+     not centred, layered, or made modal by the UA. Pin it above the explicit
+     backdrop and keep the background inert until it closes. */
   .collision-dialog.fallback {
     position: fixed;
     inset: 0;

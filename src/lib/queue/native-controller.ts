@@ -3404,14 +3404,21 @@ export class NativeQueueController {
       filename: challenge.filename,
       phase: "pending",
     };
+    // The original add definitively collided; nothing was queued and no
+    // decision is in flight yet. Mark the link settled for recovery before
+    // announcing the prompt so a synchronous reconnect cannot mistake it for an
+    // in-flight add.
+    onInflightChange?.(false);
+    // Install the waiter BEFORE emitting. An onChange subscriber can
+    // synchronously resolve the prompt, dispose the controller, or reconnect.
+    // If the waiter did not exist yet, those paths would find no one to settle
+    // and this prompt would stay pending forever.
+    const pendingAction = this.waitForCollision(epoch, promptId);
     this.emit();
     const ownsPrompt = (): boolean =>
       this.collisionPromptId === promptId && this.state.collision !== null;
-    // The original add definitively collided; nothing was queued. Mark the
-    // link settled for recovery until a decision is actually sent.
-    onInflightChange?.(false);
 
-    const action = await this.waitForCollision(epoch, promptId);
+    const action = await pendingAction;
     if (this.disposed) {
       this.clearCollision(promptId);
       return { kind: "stopped", code: "disposed" };
