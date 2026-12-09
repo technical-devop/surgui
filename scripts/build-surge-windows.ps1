@@ -128,7 +128,9 @@ $CollisionTestNames = @(
   'TestCollisionReplaceSchedulerHashMismatchRevokesAuthorization',
   'TestCollisionReplaceSparseErrorEventPreservesMarker',
   'TestCollisionReplaceSparseErrorEventPreservesDigestIntent',
+  'TestCollisionReplaceSparseErrorEventSavedSnapshotPreservesDigestIntent',
   'TestCollisionReplaceEventErrorSerializedWithCancel',
+  'TestCollisionReplaceCancelWinsEventErrorPublicationGate',
   'TestCollisionReplacementCancelUnderEventBackpressureMakesProgress',
   'TestCollisionEnqueueUnderEventBackpressureMakesProgress'
 )

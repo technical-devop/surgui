@@ -101,7 +101,9 @@ COLLISION_TEST_NAMES=(
   "TestCollisionReplaceSchedulerHashMismatchRevokesAuthorization"
   "TestCollisionReplaceSparseErrorEventPreservesMarker"
   "TestCollisionReplaceSparseErrorEventPreservesDigestIntent"
+  "TestCollisionReplaceSparseErrorEventSavedSnapshotPreservesDigestIntent"
   "TestCollisionReplaceEventErrorSerializedWithCancel"
+  "TestCollisionReplaceCancelWinsEventErrorPublicationGate"
   "TestCollisionReplacementCancelUnderEventBackpressureMakesProgress"
   "TestCollisionEnqueueUnderEventBackpressureMakesProgress"
 )

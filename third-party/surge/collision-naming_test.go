@@ -1817,7 +1817,9 @@ func TestCollisionReplaceSparseErrorEventPreservesMarker(t *testing.T) {
 // OnExists must not overwrite the persisted ExpectedSHA256 or verification
 // fields with empty values. A later finalization must still reject bytes whose
 // computed digest does not match the original intent, not merely require the
-// marker.
+// marker. Finalization rereads the master row, so this test covers the master
+// effective policy and does not by itself demonstrate a saved-snapshot
+// overwrite; see TestCollisionReplaceSparseErrorEventSavedSnapshotPreservesDigestIntent.
 func TestCollisionReplaceSparseErrorEventPreservesDigestIntent(t *testing.T) {
 	resetReplacementAuthorizationsForTest()
 	t.Cleanup(resetReplacementAuthorizationsForTest)
@@ -1910,6 +1912,120 @@ func TestCollisionReplaceSparseErrorEventPreservesDigestIntent(t *testing.T) {
 	}
 	if _, backupErr := os.Lstat(artifactBackupPath(target, 1)); !os.IsNotExist(backupErr) {
 		t.Fatalf("mismatched late completion created a backup: %v", backupErr)
+	}
+}
+
+// TestCollisionReplaceSparseErrorEventSavedSnapshotPreservesDigestIntent covers
+// the saved resume snapshot rather than the master-list row. A sparse error
+// snapshot may already carry the replacement marker while omitting
+// ExpectedSHA256; the detail state must still merge in the authoritative
+// persisted policy so a later resume keeps the original digest intent. Snapshot
+// progress (verification fields, downloaded bytes, total size) must survive the
+// merge. Finalization rereads the master row, so this test deliberately asserts
+// the saved snapshot and does not claim a demonstrated overwrite.
+func TestCollisionReplaceSparseErrorEventSavedSnapshotPreservesDigestIntent(t *testing.T) {
+	resetReplacementAuthorizationsForTest()
+	t.Cleanup(resetReplacementAuthorizationsForTest)
+	_ = setupEventStateDB(t)
+
+	const (
+		id              = "replacement-sparse-error-saved-snapshot-digest"
+		expectedSHA256  = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+		persistedDigest = "persisted-computed-digest"
+		snapshotDigest  = "snapshot-progress-digest"
+		downloaded      = int64(4096)
+		totalSize       = int64(8192)
+	)
+	dir := t.TempDir()
+	target := filepath.Join(dir, "artifact.bin")
+	if err := os.WriteFile(target, []byte("target bytes"), 0o600); err != nil {
+		t.Fatalf("seed target: %v", err)
+	}
+	info, err := statRegularFile(target)
+	if err != nil {
+		t.Fatalf("snapshot target: %v", err)
+	}
+	auth, err := NewReplacementAuthorization(target, info)
+	if err != nil {
+		t.Fatalf("create authorization: %v", err)
+	}
+	if err := auth.beginEnqueue(); err != nil {
+		t.Fatalf("begin authorization enqueue: %v", err)
+	}
+	if err := auth.bind(id); err != nil {
+		t.Fatalf("bind authorization: %v", err)
+	}
+	policy := types.ArtifactPolicy{
+		OnExists:       "replace",
+		ReplacementID:  auth.markerID(),
+		ExpectedSHA256: expectedSHA256,
+		SHA256:         persistedDigest,
+		Verification:   "verifying",
+	}
+	url := "http://example.com/replacement-sparse-error-saved-snapshot-digest.bin"
+	if err := store.AddToMasterList(types.DownloadRecord{
+		Artifact: policy,
+		ID:       id,
+		URL:      url,
+		URLHash:  store.URLHash(url),
+		DestPath: target,
+		Filename: "artifact.bin",
+		Status:   "downloading",
+	}); err != nil {
+		t.Fatalf("seed master list: %v", err)
+	}
+
+	snapshot := types.DownloadRecord{
+		ID:         id,
+		URL:        url,
+		DestPath:   target,
+		Filename:   "artifact.bin",
+		Status:     "downloading",
+		Downloaded: downloaded,
+		TotalSize:  totalSize,
+		Elapsed:    int64(3 * time.Second),
+		Artifact: types.ArtifactPolicy{
+			OnExists:      "replace",
+			ReplacementID: auth.markerID(),
+			SHA256:        snapshotDigest,
+			Verification:  "verifying",
+		},
+	}
+	dispatchLifecycleEvent(t, types.DownloadEvent{
+		Type:       types.EventError,
+		DownloadID: id,
+		Filename:   "artifact.bin",
+		DestPath:   target,
+		State:      &snapshot,
+		Artifact:   types.ArtifactPolicy{OnExists: "replace"},
+		Err:        errors.New("transient replacement failure"),
+	})
+	record := waitForStatusError(t, id)
+	if record.Artifact.ExpectedSHA256 != expectedSHA256 {
+		t.Fatalf("master row dropped persisted ExpectedSHA256: got %q, want %q", record.Artifact.ExpectedSHA256, expectedSHA256)
+	}
+
+	saved, err := store.LoadState(url, target)
+	if err != nil {
+		t.Fatalf("load saved resume snapshot: %v", err)
+	}
+	if saved.Artifact.ExpectedSHA256 != expectedSHA256 {
+		t.Fatalf("saved sparse error snapshot dropped ExpectedSHA256: got %q, want %q", saved.Artifact.ExpectedSHA256, expectedSHA256)
+	}
+	if saved.Artifact.ReplacementID != auth.markerID() {
+		t.Fatalf("saved sparse error snapshot dropped the replacement marker: %q", saved.Artifact.ReplacementID)
+	}
+	if saved.Artifact.OnExists != "replace" {
+		t.Fatalf("saved sparse error snapshot dropped OnExists: %q", saved.Artifact.OnExists)
+	}
+	if saved.Artifact.SHA256 != snapshotDigest || saved.Artifact.Verification != "verifying" {
+		t.Fatalf("saved snapshot overwrote progress fields: SHA256=%q Verification=%q", saved.Artifact.SHA256, saved.Artifact.Verification)
+	}
+	if saved.Downloaded != downloaded || saved.TotalSize != totalSize {
+		t.Fatalf("saved snapshot lost progress: Downloaded=%d TotalSize=%d", saved.Downloaded, saved.TotalSize)
+	}
+	if !replacementResumeAllowed(id, saved.Artifact) {
+		t.Fatal("saved snapshot must retain live resume authority")
 	}
 }
 
@@ -2075,6 +2191,205 @@ func TestCollisionReplaceEventErrorSerializedWithCancel(t *testing.T) {
 	}
 	if _, backupErr := os.Lstat(artifactBackupPath(target, 1)); !os.IsNotExist(backupErr) {
 		t.Fatalf("error/cancel decision created a backup: %v", backupErr)
+	}
+}
+
+// TestCollisionReplaceCancelWinsEventErrorPublicationGate covers the opposite
+// ordering from the serialization test above: Cancel acquires the replacement
+// publication gate first and is parked inside it before the queued EventError
+// handler can acquire the gate. Cancel then revokes and marks the cancellation;
+// the queued error handler must observe that tombstone and fail closed instead
+// of resurrecting the cancelled row. The real EventBus and lifecycle worker are
+// used, and teardown is bounded.
+func TestCollisionReplaceCancelWinsEventErrorPublicationGate(t *testing.T) {
+	resetReplacementAuthorizationsForTest()
+	t.Cleanup(resetReplacementAuthorizationsForTest)
+	_ = setupEventStateDB(t)
+
+	const (
+		id          = "replacement-cancel-wins-event-error-gate"
+		oldContents = "target bytes must survive cancel-first error ordering"
+	)
+	dir := t.TempDir()
+	target := filepath.Join(dir, "artifact.bin")
+	working := target + types.IncompleteSuffix
+	if err := os.WriteFile(target, []byte(oldContents), 0o600); err != nil {
+		t.Fatalf("seed target: %v", err)
+	}
+	if err := os.WriteFile(working, []byte("working bytes"), 0o600); err != nil {
+		t.Fatalf("seed working artifact: %v", err)
+	}
+	info, err := statRegularFile(target)
+	if err != nil {
+		t.Fatalf("snapshot target: %v", err)
+	}
+	auth, err := NewReplacementAuthorization(target, info)
+	if err != nil {
+		t.Fatalf("create authorization: %v", err)
+	}
+	if err := auth.beginEnqueue(); err != nil {
+		t.Fatalf("begin authorization enqueue: %v", err)
+	}
+	if err := auth.bind(id); err != nil {
+		t.Fatalf("bind authorization: %v", err)
+	}
+	policy := types.ArtifactPolicy{OnExists: "replace", ReplacementID: auth.markerID()}
+	url := "http://example.com/replacement-cancel-wins-event-error-gate.bin"
+	if err := store.AddToMasterList(types.DownloadRecord{
+		Artifact: policy,
+		ID:       id,
+		URL:      url,
+		URLHash:  store.URLHash(url),
+		DestPath: target,
+		Filename: "artifact.bin",
+		Status:   "downloading",
+	}); err != nil {
+		t.Fatalf("seed master list: %v", err)
+	}
+
+	bus := NewEventBus()
+	core, _ := bus.SubscribeLifecycle()
+	mgr := NewLifecycleManager(nil, bus, config.DefaultSettings())
+
+	// Park Cancel inside the publication gate by holding the authorization
+	// registry it must lock while deciding revocation. This makes Cancel the
+	// gate winner deterministically without adding another production hook.
+	replacementAuthorizations.Lock()
+	authLockHeld := true
+	releaseAuth := func() {
+		if authLockHeld {
+			authLockHeld = false
+			replacementAuthorizations.Unlock()
+		}
+	}
+	t.Cleanup(releaseAuth)
+
+	workerDone := make(chan struct{})
+	go func() {
+		defer close(workerDone)
+		mgr.StartEventWorker(core)
+	}()
+	cancelDone := make(chan error, 1)
+	cancelFinished := make(chan struct{})
+	t.Cleanup(func() {
+		releaseAuth()
+		select {
+		case <-cancelFinished:
+		case <-time.After(5 * time.Second):
+			t.Log("Cancel did not finish before cleanup timeout")
+		}
+		busDone := make(chan struct{})
+		go func() {
+			bus.Shutdown()
+			close(busDone)
+		}()
+		select {
+		case <-busDone:
+		case <-time.After(5 * time.Second):
+			t.Log("event bus shutdown did not finish before cleanup timeout")
+		}
+		select {
+		case <-workerDone:
+		case <-time.After(5 * time.Second):
+			t.Log("lifecycle worker did not stop before cleanup timeout")
+		}
+		mgrDone := make(chan struct{})
+		go func() {
+			mgr.Shutdown()
+			close(mgrDone)
+		}()
+		select {
+		case <-mgrDone:
+		case <-time.After(5 * time.Second):
+			t.Log("lifecycle manager shutdown did not finish before cleanup timeout")
+		}
+	})
+
+	go func() {
+		cancelDone <- mgr.Cancel(id)
+		close(cancelFinished)
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	cancelHoldsGate := false
+	for time.Now().Before(deadline) {
+		select {
+		case cancelErr := <-cancelDone:
+			t.Fatalf("Cancel returned before acquiring the replacement publication gate: %v", cancelErr)
+		default:
+		}
+		if collisionReplacementPublicationUsers(id) >= 1 {
+			cancelHoldsGate = true
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if !cancelHoldsGate {
+		t.Fatal("Cancel never acquired the replacement publication gate")
+	}
+
+	if err := bus.Publish(types.DownloadEvent{
+		Type:       types.EventError,
+		DownloadID: id,
+		Filename:   "artifact.bin",
+		DestPath:   target,
+		Artifact:   policy,
+		Err:        errors.New("transient replacement failure"),
+	}); err != nil {
+		t.Fatalf("queue replacement error behind Cancel: %v", err)
+	}
+
+	deadline = time.Now().Add(5 * time.Second)
+	errorQueued := false
+	for time.Now().Before(deadline) {
+		select {
+		case cancelErr := <-cancelDone:
+			t.Fatalf("Cancel returned before the queued error handler was serialized: %v", cancelErr)
+		default:
+		}
+		if collisionReplacementPublicationUsers(id) >= 2 {
+			errorQueued = true
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if !errorQueued {
+		t.Fatalf("EventError never queued behind Cancel on the publication gate (users=%d)", collisionReplacementPublicationUsers(id))
+	}
+	if got := collisionDownloadStatus(id); got != "downloading" {
+		t.Fatalf("cancel-first ordering changed the row before the gate was released, status=%s", got)
+	}
+
+	releaseAuth()
+
+	var cancelErr error
+	select {
+	case cancelErr = <-cancelDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Cancel did not finish after the authorization decision was released")
+	}
+	if cancelErr != nil {
+		t.Fatalf("Cancel returned an error: %v", cancelErr)
+	}
+
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && collisionDownloadStatus(id) != "<deleted>" {
+		time.Sleep(time.Millisecond)
+	}
+	if got := collisionDownloadStatus(id); got != "<deleted>" {
+		t.Fatalf("cancel-first ordering resurrected the cancelled replacement, status=%s", got)
+	}
+	if record, err := store.GetDownload(id); err != nil || record != nil {
+		t.Fatalf("queued replacement error recreated a removed record: record=%+v err=%v", record, err)
+	}
+	if replacementResumeAllowed(id, policy) {
+		t.Fatal("cancel-first ordering left the replacement authorization live")
+	}
+	if data, readErr := os.ReadFile(target); readErr != nil || string(data) != oldContents {
+		t.Fatalf("cancel-first ordering changed the target: %q %v", data, readErr)
+	}
+	if _, backupErr := os.Lstat(artifactBackupPath(target, 1)); !os.IsNotExist(backupErr) {
+		t.Fatalf("cancel-first ordering created a backup: %v", backupErr)
 	}
 }
 

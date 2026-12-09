@@ -143,8 +143,8 @@
  					}
  				}
  
-+				if existing != nil && existing.Artifact.ReplacementID != "" && snapshot.Artifact.ReplacementID == "" {
-+					snapshot.Artifact = existing.Artifact
++				if existing != nil && (replacement || isReplacementPolicy(snapshot.Artifact)) {
++					snapshot.Artifact = mergeReplacementPolicy(snapshot.Artifact, replacementPolicy)
 +				}
  				// Materialize identity into snapshot before SaveStateWithOptions —
  				// the store writes state.URL/DestPath/ID, not the function args.
