@@ -39,6 +39,7 @@ pub fn run() {
             commands::bulk_control,
             commands::add_download,
             commands::add_download_with_options,
+            commands::resolve_download_collision,
             commands::get_automatic_hash_settings,
             commands::set_automatic_hash_default,
             commands::set_download_hash_intents,

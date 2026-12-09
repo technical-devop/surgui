@@ -204,6 +204,10 @@ pub enum ConnectError {
     SettingsConflict,
     SettingsUnconfirmed,
     BulkUnconfirmed,
+    /// A collision decision request may have reached the daemon but its result
+    /// could not be confirmed. The daemon consumes the decision on receipt, so
+    /// the caller must not retry it.
+    CollisionUnconfirmed,
 }
 
 impl fmt::Debug for ConnectError {
@@ -222,6 +226,7 @@ impl fmt::Debug for ConnectError {
             Self::SettingsConflict => write!(f, "SettingsConflict"),
             Self::SettingsUnconfirmed => write!(f, "SettingsUnconfirmed"),
             Self::BulkUnconfirmed => write!(f, "BulkUnconfirmed"),
+            Self::CollisionUnconfirmed => write!(f, "CollisionUnconfirmed"),
         }
     }
 }
@@ -240,6 +245,9 @@ impl fmt::Display for ConnectError {
             Self::SettingsConflict => write!(f, "settings changed since editing began"),
             Self::SettingsUnconfirmed => write!(f, "settings change could not be confirmed"),
             Self::BulkUnconfirmed => write!(f, "bulk queue action could not be confirmed"),
+            Self::CollisionUnconfirmed => {
+                write!(f, "collision decision could not be confirmed")
+            }
         }
     }
 }
@@ -386,7 +394,7 @@ impl fmt::Debug for BulkControlOutcome {
 /// Result of a released `POST /download` request.
 ///
 /// `serde(rename_all = "camelCase")` makes Tauri return exactly `"queued"`,
-/// `"pendingApproval"` and `"duplicate"`.
+/// `"pendingApproval"`, `"duplicate"` and `"collision"`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum AddOutcome {
@@ -396,6 +404,29 @@ pub enum AddOutcome {
     PendingApproval,
     /// HTTP 409: rejected as an already-known duplicate.
     Duplicate,
+    /// HTTP 409 collision (opt-in `collision_policy: "ask"`): the destination
+    /// already exists and the daemon is waiting for a one-use decision.
+    Collision,
+}
+
+/// Opaque daemon decision handle returned with a collision response.
+///
+/// This value is a bearer-like one-use capability: it must never cross IPC or
+/// be logged. It is retained only in the app process and rebound to a local
+/// opaque handle before any UI sees the collision.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CollisionChallenge {
+    pub decision_id: String,
+    pub filename: String,
+}
+
+impl fmt::Debug for CollisionChallenge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CollisionChallenge")
+            .field("has_decision_id", &!self.decision_id.is_empty())
+            .field("has_filename", &!self.filename.is_empty())
+            .finish()
+    }
 }
 
 /// Positive acknowledgment from `POST /download`, including the queued
@@ -409,6 +440,9 @@ pub enum AddOutcome {
 pub struct AddReceipt {
     pub outcome: AddOutcome,
     pub id: Option<String>,
+    /// Present only for [`AddOutcome::Collision`]. The decision id is a
+    /// one-use daemon capability and is never logged or sent to the UI.
+    pub collision: Option<CollisionChallenge>,
 }
 
 impl fmt::Debug for AddReceipt {
@@ -416,19 +450,24 @@ impl fmt::Debug for AddReceipt {
         f.debug_struct("AddReceipt")
             .field("outcome", &self.outcome)
             .field("has_id", &self.id.is_some())
+            .field("has_collision", &self.collision.is_some())
             .finish()
     }
 }
 
 /// Released `POST /download` request body.
 ///
-/// Exactly two fields: the URL verbatim and the approval check. No destination
-/// path, headers or credentials are ever sent. `Debug` is intentionally not
-/// derived so the URL (which may carry signed secrets) cannot leak.
+/// The URL is sent verbatim, the approval check is preserved, and
+/// `collision_policy: "ask"` is included only for the opt-in managed collision
+/// path. No destination path, headers or credentials are ever sent. `Debug` is
+/// intentionally not derived so the URL (which may carry signed secrets) cannot
+/// leak.
 #[derive(Serialize)]
 struct AddRequest<'a> {
     url: &'a str,
     skip_approval: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    collision_policy: Option<&'a str>,
 }
 
 /// One conflict-safe `/settings` edit. `before` is the value the UI loaded;
@@ -478,6 +517,63 @@ struct AddResponse {
     id: Option<String>,
     #[serde(default)]
     message: Option<String>,
+    #[serde(default)]
+    decision_id: Option<String>,
+    #[serde(default)]
+    filename: Option<String>,
+}
+
+/// One collision decision recognized by the pinned patched daemon
+/// (`POST /collision-decision`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CollisionAction {
+    Cancel,
+    DownloadAnyway,
+    Replace,
+}
+
+impl CollisionAction {
+    fn action_str(self) -> &'static str {
+        match self {
+            Self::Cancel => "cancel",
+            Self::DownloadAnyway => "download_anyway",
+            Self::Replace => "replace",
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct CollisionDecisionRequest<'a> {
+    decision_id: &'a str,
+    action: &'a str,
+}
+
+#[derive(Deserialize)]
+struct CollisionDecisionResponse {
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    filename: Option<String>,
+}
+
+/// Authoritative result of one collision decision. The daemon consumes the
+/// decision id on receipt, so any outcome other than a verified one is
+/// ambiguous and must never be retried automatically.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CollisionResolution {
+    Cancelled,
+    Queued {
+        id: Option<String>,
+        filename: Option<String>,
+    },
+    /// The replacement target changed before the decision was applied. The
+    /// daemon kept both files and did not queue anything.
+    TargetChanged,
+    /// The daemon no longer recognizes the decision (expired, already used, or
+    /// from another daemon). Nothing was queued or replaced.
+    Stale,
 }
 
 /// Released control acknowledgment body: `{"status": ..., "id": ...}`.
@@ -570,6 +666,36 @@ fn validate_download_url(url: &str) -> Result<(), ConnectError> {
 /// True only for a present, non-empty queue identifier.
 fn has_nonempty_id(id: &Option<String>) -> bool {
     id.as_deref().is_some_and(|value| !value.is_empty())
+}
+
+/// Bound and sanity-check the opaque daemon decision id before retaining it.
+///
+/// The pinned daemon emits 32 random bytes as unpadded base64url (43 chars).
+/// This accepts that shape without hard-coding it so a compatible daemon can
+/// lengthen the token, while rejecting control characters that could corrupt
+/// logs or request framing.
+fn valid_collision_decision_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 512
+        && !value.chars().any(char::is_control)
+        && value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' || byte == b'='
+        })
+}
+
+/// A collision filename is display-only. It must be non-empty, bounded, and
+/// free of control characters so it cannot break the UI or logs.
+fn valid_collision_filename(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_DOWNLOAD_DIR_LEN
+        && !value.chars().any(char::is_control)
+}
+
+/// A collision decision POST is committed by the daemon on receipt. Any
+/// transport failure therefore leaves the outcome unknown, never cleanly
+/// failed, so it maps to a non-retryable "unconfirmed" error.
+fn map_collision_send_error(_err: reqwest::Error) -> ConnectError {
+    ConnectError::CollisionUnconfirmed
 }
 
 /// Parse a Surge rate string with the pinned `utils.ParseRateLimit` `float64`
@@ -1401,10 +1527,33 @@ impl SurgeClient {
     /// unassociated so callers cannot bind a hash request to an id that is not
     /// a download id. No request is retried on an ambiguous response.
     pub async fn add_download_receipt(&self, url: &str) -> Result<AddReceipt, ConnectError> {
+        self.add_download_receipt_inner(url, false).await
+    }
+
+    /// Enqueue a download while opting into the patched daemon's destination
+    /// collision prompt (`collision_policy: "ask"`).
+    ///
+    /// A destination collision maps to [`AddOutcome::Collision`] with the
+    /// opaque one-use decision handle retained in [`AddReceipt::collision`].
+    /// The handle is loopback-only data for the caller and is never emitted by
+    /// `Debug`.
+    pub async fn add_download_collision_receipt(
+        &self,
+        url: &str,
+    ) -> Result<AddReceipt, ConnectError> {
+        self.add_download_receipt_inner(url, true).await
+    }
+
+    async fn add_download_receipt_inner(
+        &self,
+        url: &str,
+        ask_collision: bool,
+    ) -> Result<AddReceipt, ConnectError> {
         validate_download_url(url)?;
         let body = serde_json::to_vec(&AddRequest {
             url,
             skip_approval: false,
+            collision_policy: ask_collision.then_some("ask"),
         })
         .map_err(|_| ConnectError::InvalidResponse)?;
         let response = self
@@ -1437,6 +1586,7 @@ impl SurgeClient {
                     Ok(AddReceipt {
                         outcome: AddOutcome::Queued,
                         id: Some(id),
+                        collision: None,
                     })
                 } else {
                     Err(ConnectError::InvalidResponse)
@@ -1449,23 +1599,123 @@ impl SurgeClient {
                     Ok(AddReceipt {
                         outcome: AddOutcome::PendingApproval,
                         id: None,
+                        collision: None,
                     })
                 } else {
                     Err(ConnectError::InvalidResponse)
                 }
             }
             _ => {
+                if ask_collision && parsed.status.as_deref() == Some("collision") {
+                    let decision_id = parsed
+                        .decision_id
+                        .filter(|value| valid_collision_decision_id(value.as_str()))
+                        .ok_or(ConnectError::InvalidResponse)?;
+                    let filename = parsed
+                        .filename
+                        .filter(|value| valid_collision_filename(value.as_str()))
+                        .ok_or(ConnectError::InvalidResponse)?;
+                    return Ok(AddReceipt {
+                        outcome: AddOutcome::Collision,
+                        id: None,
+                        collision: Some(CollisionChallenge {
+                            decision_id,
+                            filename,
+                        }),
+                    });
+                }
                 if parsed.status.as_deref() == Some("error")
                     && parsed.message.as_deref().is_some_and(is_duplicate_message)
                 {
                     Ok(AddReceipt {
                         outcome: AddOutcome::Duplicate,
                         id: None,
+                        collision: None,
                     })
                 } else {
                     Err(ConnectError::InvalidResponse)
                 }
             }
+        }
+    }
+
+    /// Apply one opaque collision decision to the exact daemon/client that
+    /// produced it.
+    ///
+    /// The pinned patched daemon consumes the decision id on receipt, so this
+    /// never retries. `404` means the decision is expired, already used, or
+    /// belongs to another daemon; that is returned as [`CollisionResolution::Stale`]
+    /// (definitively not applied). A `400` is a definitive rejection. Any
+    /// `5xx`, transport failure, timeout, or undecodable success body is
+    /// reported as [`ConnectError::CollisionUnconfirmed`] because the daemon
+    /// may already have applied the decision.
+    pub async fn post_collision_decision(
+        &self,
+        decision_id: &str,
+        action: CollisionAction,
+    ) -> Result<CollisionResolution, ConnectError> {
+        if !valid_collision_decision_id(decision_id) {
+            return Err(ConnectError::InvalidResponse);
+        }
+        let body = serde_json::to_vec(&CollisionDecisionRequest {
+            decision_id,
+            action: action.action_str(),
+        })
+        .map_err(|_| ConnectError::CollisionUnconfirmed)?;
+        let response = self
+            .client
+            .post(format!("{}/collision-decision", self.base_url))
+            .bearer_auth(&self.token)
+            .header(CONTENT_TYPE, "application/json")
+            .body(body)
+            .send()
+            .await
+            .map_err(map_collision_send_error)?;
+        let status = response.status();
+        if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+            return Err(ConnectError::Unauthorized);
+        }
+        if status == StatusCode::NOT_FOUND {
+            return Ok(CollisionResolution::Stale);
+        }
+        if status == StatusCode::BAD_REQUEST
+            || status == StatusCode::PAYLOAD_TOO_LARGE
+            || status == StatusCode::NOT_IMPLEMENTED
+        {
+            return Err(ConnectError::InvalidResponse);
+        }
+        if !status.is_success() && status != StatusCode::CONFLICT {
+            return Err(ConnectError::CollisionUnconfirmed);
+        }
+        let bytes = read_bounded_body(response)
+            .await
+            .map_err(|_| ConnectError::CollisionUnconfirmed)?;
+        let parsed: CollisionDecisionResponse =
+            serde_json::from_slice(&bytes).map_err(|_| ConnectError::CollisionUnconfirmed)?;
+        match status {
+            StatusCode::CONFLICT => {
+                if parsed.status.as_deref() == Some("target_changed") {
+                    Ok(CollisionResolution::TargetChanged)
+                } else {
+                    Err(ConnectError::CollisionUnconfirmed)
+                }
+            }
+            _ => match parsed.status.as_deref() {
+                Some("cancelled") => Ok(CollisionResolution::Cancelled),
+                Some("queued") => {
+                    let id = parsed
+                        .id
+                        .filter(|id| !id.trim().is_empty())
+                        .ok_or(ConnectError::CollisionUnconfirmed)?;
+                    let filename =
+                        parsed.filename.filter(|value| valid_collision_filename(value.as_str()));
+                    Ok(CollisionResolution::Queued {
+                        id: Some(id),
+                        filename,
+                    })
+                }
+                _ => Err(ConnectError::CollisionUnconfirmed),
+            },
         }
     }
 

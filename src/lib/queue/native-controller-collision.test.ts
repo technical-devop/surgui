@@ -1,0 +1,285 @@
+// @ts-nocheck — exercised at runtime by node --test (type stripping).
+// Collision-decision integration at the controller/UI boundary. Uses a fake
+// invoke bridge; no daemon, no real token.
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { NativeQueueController } from "./native-controller.ts";
+
+const TEST_ENDPOINT = "http://127.0.0.1:9";
+const TEST_TOKEN = "collision-test-token-red-002";
+const URL_ONE = "https://example.com/one.iso";
+const URL_TWO = "https://example.com/two.iso";
+
+function makeInvoke(handler) {
+  const calls = [];
+  const invoke = async (command, args) => {
+    calls.push({ command, args });
+    if (command === "list_downloads_snapshot") {
+      calls.push({ command: "list_downloads", args });
+      const items = await handler("list_downloads", args);
+      return { epoch: 1, streamSeq: 0, items };
+    }
+    return handler(command, args);
+  };
+  return { invoke, calls };
+}
+
+async function settle(n = 10) {
+  for (let i = 0; i < n; i++) await Promise.resolve();
+}
+
+async function waitFor(predicate, label) {
+  for (let i = 0; i < 400; i++) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 1));
+  }
+  throw new Error(`timed out waiting for ${label}`);
+}
+
+function collisionReceipt(handle = "local-handle-1", filename = "one.iso") {
+  return { status: "collision", collision: { handle, filename } };
+}
+
+describe("NativeQueueController destination collisions", () => {
+  it("shows a prompt, applies one authoritative decision, and adopts the queued row", async () => {
+    const row = {
+      id: "q-1",
+      name: "one.iso",
+      status: "queued",
+      bytesDone: 0,
+      bytesTotal: 10,
+      speedBps: 0,
+      addedAt: 3,
+    };
+    const { invoke, calls } = makeInvoke((command, args) => {
+      if (command === "connect_surge") return [];
+      if (command === "add_download_with_options") return collisionReceipt();
+      if (command === "resolve_download_collision") {
+        assert.equal(args.handle, "local-handle-1");
+        assert.equal(args.action, "download_anyway");
+        return { status: "queued", id: "q-1", filename: "one.iso" };
+      }
+      if (command === "list_downloads") return [row];
+      throw new Error(`unexpected command: ${command}`);
+    });
+    const c = new NativeQueueController(invoke, () => {}, 60_000);
+    let batch = null;
+    try {
+      await c.connect(TEST_ENDPOINT, TEST_TOKEN);
+      batch = c.addBatch(URL_ONE, false);
+      await waitFor(() => c.state.collision?.phase === "pending", "collision prompt");
+
+      const prompt = c.state.collision;
+      assert.equal(prompt.filename, "one.iso");
+      assert.equal(prompt.handle, "local-handle-1");
+      // The frontend only ever sees the local opaque handle; no bearer or
+      // endpoint is present in the prompt or invocation arguments.
+      assert.ok(!JSON.stringify(c.state).includes(TEST_TOKEN));
+      assert.equal(c.resolveCollision("download_anyway"), true);
+      // A second click cannot send another decision for the same handle.
+      assert.equal(c.resolveCollision("replace"), false);
+
+      const result = await batch;
+      batch = null;
+      assert.equal(result.results.length, 1);
+      assert.equal(result.results[0].status, "queued");
+      assert.equal(c.state.collision, null);
+      assert.equal(c.state.addOutcome, "queued");
+
+      const resolves = calls.filter((call) => call.command === "resolve_download_collision");
+      assert.equal(resolves.length, 1);
+      assert.ok(!JSON.stringify(resolves[0].args).includes(TEST_TOKEN));
+      assert.ok(!JSON.stringify(resolves[0].args).includes(TEST_ENDPOINT));
+    } finally {
+      c.dispose();
+      if (batch) await batch.catch(() => {});
+    }
+  });
+
+  it("keeps a batch sequential across a collision and continues after cancel", async () => {
+    const { invoke, calls } = makeInvoke((command, args) => {
+      if (command === "connect_surge") return [];
+      if (command === "add_download_with_options") {
+        return args.url === URL_ONE
+          ? collisionReceipt("h-one", "one.iso")
+          : { status: "queued", id: "q-2" };
+      }
+      if (command === "resolve_download_collision") {
+        assert.equal(args.handle, "h-one");
+        assert.equal(args.action, "cancel");
+        return { status: "cancelled" };
+      }
+      if (command === "list_downloads") return [];
+      throw new Error(`unexpected command: ${command}`);
+    });
+    const c = new NativeQueueController(invoke, () => {}, 60_000);
+    let batch = null;
+    try {
+      await c.connect(TEST_ENDPOINT, TEST_TOKEN);
+      batch = c.addBatch(`${URL_ONE}\n${URL_TWO}`, false);
+      await waitFor(() => c.state.collision?.phase === "pending", "first collision prompt");
+      assert.equal(c.resolveCollision("cancel"), true);
+      const result = await batch;
+      batch = null;
+
+      assert.deepEqual(
+        result.results.map((entry) => entry.status),
+        ["cancelled", "queued"],
+      );
+      const order = calls.map((call) => call.command);
+      assert.ok(
+        order.indexOf("resolve_download_collision") <
+          order.lastIndexOf("add_download_with_options"),
+        "the second add must wait for the first decision",
+      );
+    } finally {
+      c.dispose();
+      if (batch) await batch.catch(() => {});
+    }
+  });
+
+  it("fails a stale prompt safely when the connection epoch changes", async () => {
+    const { invoke, calls } = makeInvoke((command) => {
+      if (command === "connect_surge") return [];
+      if (command === "add_download_with_options") return collisionReceipt("stale-1", "one.iso");
+      if (command === "disconnect_surge") return undefined;
+      if (command === "list_downloads") return [];
+      throw new Error(`unexpected command: ${command}`);
+    });
+    const c = new NativeQueueController(invoke, () => {}, 60_000);
+    let batch = null;
+    try {
+      await c.connect(TEST_ENDPOINT, TEST_TOKEN);
+      batch = c.addBatch(URL_ONE, false);
+      await waitFor(() => c.state.collision?.phase === "pending", "collision prompt");
+      await c.disconnect();
+      await settle();
+      assert.equal(c.state.collision, null);
+      // A stale choice must not be forwarded after the epoch moved.
+      assert.equal(c.resolveCollision("replace"), false);
+
+      const result = await batch;
+      batch = null;
+      assert.ok(
+        result.results.every((entry) => entry.status !== "queued"),
+        "no stale decision may be reported as queued",
+      );
+      assert.equal(
+        calls.filter((call) => call.command === "resolve_download_collision").length,
+        0,
+        "a stale handle must never reach the daemon",
+      );
+      const recoveries = c.drainBatchRecoveries();
+      assert.ok(
+        recoveries.some((recovery) =>
+          recovery.results.some((entry) => entry.line.includes("example.com")),
+        ),
+        "the abandoned link must remain recoverable, never retried",
+      );
+    } finally {
+      c.dispose();
+      if (batch) await batch.catch(() => {});
+    }
+  });
+
+  it("treats a lost decision POST as terminal and never retries", async () => {
+    const { invoke, calls } = makeInvoke((command) => {
+      if (command === "connect_surge") return [];
+      if (command === "add_download_with_options") return collisionReceipt("lost-1", "one.iso");
+      if (command === "resolve_download_collision") {
+        return Promise.reject(new Error("CollisionUnconfirmed"));
+      }
+      if (command === "list_downloads") return [];
+      throw new Error(`unexpected command: ${command}`);
+    });
+    const c = new NativeQueueController(invoke, () => {}, 60_000);
+    let batch = null;
+    try {
+      await c.connect(TEST_ENDPOINT, TEST_TOKEN);
+      batch = c.addBatch(URL_ONE, false);
+      await waitFor(() => c.state.collision?.phase === "pending", "collision prompt");
+      assert.equal(c.resolveCollision("replace"), true);
+      const result = await batch;
+      batch = null;
+
+      assert.equal(result.results[0].status, "ambiguous");
+      assert.match(result.results[0].message, /not retried/i);
+      assert.equal(c.state.collision?.phase, "error");
+      assert.match(c.state.collision.error, /not retried/i);
+      // The failed decision is terminal: resolving again must not send.
+      assert.equal(c.resolveCollision("download_anyway"), false);
+      assert.equal(
+        calls.filter((call) => call.command === "resolve_download_collision").length,
+        1,
+      );
+      c.dismissCollision();
+      assert.equal(c.state.collision, null);
+    } finally {
+      c.dispose();
+      if (batch) await batch.catch(() => {});
+    }
+  });
+
+  it("reports a changed replace target without claiming success or retrying", async () => {
+    const { invoke, calls } = makeInvoke((command) => {
+      if (command === "connect_surge") return [];
+      if (command === "add_download_with_options") return collisionReceipt("changed-1", "one.iso");
+      if (command === "resolve_download_collision") return { status: "targetChanged" };
+      if (command === "list_downloads") return [];
+      throw new Error(`unexpected command: ${command}`);
+    });
+    const c = new NativeQueueController(invoke, () => {}, 60_000);
+    let batch = null;
+    try {
+      await c.connect(TEST_ENDPOINT, TEST_TOKEN);
+      batch = c.addBatch(URL_ONE, false);
+      await waitFor(() => c.state.collision?.phase === "pending", "collision prompt");
+      assert.equal(c.resolveCollision("replace"), true);
+      const result = await batch;
+      batch = null;
+      assert.equal(result.results[0].status, "failed");
+      assert.match(result.results[0].message, /changed/i);
+      assert.equal(c.state.collision, null);
+      assert.equal(
+        calls.filter((call) => call.command === "resolve_download_collision").length,
+        1,
+      );
+    } finally {
+      c.dispose();
+      if (batch) await batch.catch(() => {});
+    }
+  });
+});
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+
+describe("collision dialog wiring", () => {
+  it("App renders the dialog from controller state and routes the decision back", () => {
+    const app = fs.readFileSync(path.join(here, "..", "App.svelte"), "utf8");
+    assert.match(app, /import CollisionDialog from "\.\/CollisionDialog\.svelte";/);
+    assert.match(app, /const collisionPrompt = \$derived\(snapshot\.collision \?\? null\);/);
+    assert.match(app, /<CollisionDialog[\s\S]*prompt=\{collisionPrompt\}/);
+    assert.match(app, /onchoose=\{handleCollisionChoose\}/);
+    assert.match(app, /ondismiss=\{handleCollisionDismiss\}/);
+    assert.match(app, /controller\?\.resolveCollision\(action\);/);
+    assert.match(app, /controller\?\.dismissCollision\(\);/);
+  });
+
+  it("the dialog is a labelled native modal with one-use, disabled and error states", () => {
+    const dialog = fs.readFileSync(path.join(here, "..", "CollisionDialog.svelte"), "utf8");
+    assert.match(dialog, /<dialog\b/);
+    assert.match(dialog, /aria-labelledby="collision-title"/);
+    assert.match(dialog, /aria-describedby="collision-desc"/);
+    assert.match(dialog, /oncancel=\{handleCancel\}/);
+    assert.match(dialog, /Download anyways/);
+    assert.match(dialog, /Replace/);
+    assert.match(dialog, /Cancel/);
+    assert.match(dialog, /disabled=\{!pending\}/);
+    assert.match(dialog, /role="alert"/);
+    assert.match(dialog, /role="status"/);
+    assert.match(dialog, /\.surge-backup-1/);
+  });
+});

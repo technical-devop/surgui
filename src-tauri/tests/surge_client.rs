@@ -3254,3 +3254,238 @@ async fn event_stream_rejects_unauthorized_status() {
     );
     server.join().expect("server thread");
 }
+
+// ---------------------------------------------------------------------------
+// Destination collision contract (pinned third-party patches).
+// ---------------------------------------------------------------------------
+
+/// Sequential loopback helper for the collision flow: `GET /list`, then the
+/// collision `POST /download`, then one `POST /collision-decision`. Each POST
+/// body is captured so the exact contract can be asserted.
+fn spawn_connect_then_add_then_decision(
+    add_status: &'static str,
+    add_body: String,
+    decision_status: &'static str,
+    decision_body: String,
+) -> (String, JoinHandle<(Captured, CapturedDownload, CapturedDownload)>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback test server");
+    let addr = listener.local_addr().expect("local addr");
+    let server = thread::spawn(move || {
+        let mut first = accept_one(&listener);
+        first
+            .set_read_timeout(Some(READ_TIMEOUT))
+            .expect("set read timeout");
+        let first_captured = parse_head(&read_head(&mut first));
+        write_json_response(&mut first, "200 OK", LIST_BODY);
+        drop(first);
+
+        let mut second = accept_one(&listener);
+        second
+            .set_read_timeout(Some(READ_TIMEOUT))
+            .expect("set read timeout");
+        let add = read_request_with_body(&mut second);
+        write_json_response(&mut second, add_status, &add_body);
+        drop(second);
+
+        let mut third = accept_one(&listener);
+        third
+            .set_read_timeout(Some(READ_TIMEOUT))
+            .expect("set read timeout");
+        let decision = read_request_with_body(&mut third);
+        write_json_response(&mut third, decision_status, &decision_body);
+        (first_captured, add, decision)
+    });
+    (format!("http://{}", addr), server)
+}
+
+const COLLISION_ID: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+#[tokio::test]
+async fn collision_add_posts_ask_policy_and_returns_opaque_challenge() {
+    use surge_desktop_lib::surge_client::AddOutcome;
+
+    const URL: &str = "https://dl.example.test/file.iso";
+    let add_body =
+        format!(r#"{{"status":"collision","decision_id":"{COLLISION_ID}","filename":"file.iso"}}"#);
+    let (base, server) =
+        spawn_connect_then_download_with_status(LIST_BODY.to_string(), "409 Conflict", add_body);
+    let client = SurgeClient::connect(&base, "test-token")
+        .await
+        .expect("connect");
+    let receipt = client
+        .add_download_collision_receipt(URL)
+        .await
+        .expect("collision receipt");
+    assert_eq!(receipt.outcome, AddOutcome::Collision);
+    assert!(receipt.id.is_none());
+    let challenge = receipt.collision.expect("collision challenge");
+    assert_eq!(challenge.decision_id, COLLISION_ID);
+    assert_eq!(challenge.filename, "file.iso");
+    let debug = format!("{:?}", receipt);
+    assert!(
+        !debug.contains(COLLISION_ID),
+        "receipt Debug must never include the decision id"
+    );
+
+    let (first, second) = server.join().expect("server thread panicked");
+    assert!(first.request_line.starts_with("GET /list "));
+    let body: serde_json::Value =
+        serde_json::from_str(&second.body).expect("add request body must be JSON");
+    assert_eq!(body.get("url").and_then(|v| v.as_str()), Some(URL));
+    assert_eq!(body.get("collision_policy").and_then(|v| v.as_str()), Some("ask"));
+    assert_eq!(body.get("skip_approval"), Some(&serde_json::Value::Bool(false)));
+}
+
+#[tokio::test]
+async fn collision_response_without_ask_policy_is_rejected() {
+    let add_body =
+        format!(r#"{{"status":"collision","decision_id":"{COLLISION_ID}","filename":"file.iso"}}"#);
+    let (base, server) =
+        spawn_connect_then_download_with_status(LIST_BODY.to_string(), "409 Conflict", add_body);
+    let client = SurgeClient::connect(&base, "test-token")
+        .await
+        .expect("connect");
+    let err = client
+        .add_download_receipt("https://dl.example.test/file.iso")
+        .await
+        .expect_err("collision without opt-in must fail");
+    assert_eq!(err, ConnectError::InvalidResponse);
+    let (_, second) = server.join().expect("server thread panicked");
+    let body: serde_json::Value =
+        serde_json::from_str(&second.body).expect("add request body must be JSON");
+    assert!(
+        body.get("collision_policy").is_none(),
+        "legacy add must not send collision_policy"
+    );
+}
+
+#[tokio::test]
+async fn collision_decision_posts_exact_contract_and_maps_queued() {
+    use surge_desktop_lib::surge_client::{CollisionAction, CollisionResolution};
+
+    let add_body =
+        format!(r#"{{"status":"collision","decision_id":"{COLLISION_ID}","filename":"file.iso"}}"#);
+    let (base, server) = spawn_connect_then_add_then_decision(
+        "409 Conflict",
+        add_body,
+        "200 OK",
+        r#"{"status":"queued","id":"q-42","filename":"file.iso"}"#.to_string(),
+    );
+    let client = SurgeClient::connect(&base, "test-token")
+        .await
+        .expect("connect");
+    let receipt = client
+        .add_download_collision_receipt("https://dl.example.test/file.iso")
+        .await
+        .expect("collision receipt");
+    let challenge = receipt.collision.expect("collision challenge");
+    let resolution = client
+        .post_collision_decision(&challenge.decision_id, CollisionAction::DownloadAnyway)
+        .await
+        .expect("decision");
+    assert_eq!(
+        resolution,
+        CollisionResolution::Queued {
+            id: Some("q-42".to_string()),
+            filename: Some("file.iso".to_string()),
+        }
+    );
+    let (_, _, decision) = server.join().expect("server thread panicked");
+    assert!(
+        decision
+            .request_line
+            .starts_with("POST /collision-decision "),
+        "decision must use the exact collision route"
+    );
+    let body: serde_json::Value =
+        serde_json::from_str(&decision.body).expect("decision body must be JSON");
+    assert_eq!(body.get("decision_id").and_then(|v| v.as_str()), Some(COLLISION_ID));
+    assert_eq!(body.get("action").and_then(|v| v.as_str()), Some("download_anyway"));
+    assert_eq!(decision.authorization.as_deref(), Some("Bearer test-token"));
+}
+
+fn collision_client_flow(
+    decision_status: &'static str,
+    decision_body: String,
+) -> (String, JoinHandle<(Captured, CapturedDownload, CapturedDownload)>) {
+    let add_body =
+        format!(r#"{{"status":"collision","decision_id":"{COLLISION_ID}","filename":"file.iso"}}"#);
+    spawn_connect_then_add_then_decision("409 Conflict", add_body, decision_status, decision_body)
+}
+
+#[tokio::test]
+async fn collision_decision_404_is_stale() {
+    use surge_desktop_lib::surge_client::{CollisionAction, CollisionResolution};
+
+    let (base, server) =
+        collision_client_flow("404 Not Found", "Collision decision not found".to_string());
+    let client = SurgeClient::connect(&base, "test-token")
+        .await
+        .expect("connect");
+    let receipt = client
+        .add_download_collision_receipt("https://dl.example.test/file.iso")
+        .await
+        .expect("collision receipt");
+    let challenge = receipt.collision.expect("collision challenge");
+    let resolution = client
+        .post_collision_decision(&challenge.decision_id, CollisionAction::Replace)
+        .await
+        .expect("stale decision");
+    assert_eq!(resolution, CollisionResolution::Stale);
+    server.join().expect("server thread panicked");
+}
+
+#[tokio::test]
+async fn collision_decision_target_changed_is_reported() {
+    use surge_desktop_lib::surge_client::{CollisionAction, CollisionResolution};
+
+    let (base, server) = collision_client_flow(
+        "409 Conflict",
+        r#"{"status":"target_changed","error":"target_changed"}"#.to_string(),
+    );
+    let client = SurgeClient::connect(&base, "test-token")
+        .await
+        .expect("connect");
+    let receipt = client
+        .add_download_collision_receipt("https://dl.example.test/file.iso")
+        .await
+        .expect("collision receipt");
+    let challenge = receipt.collision.expect("collision challenge");
+    let resolution = client
+        .post_collision_decision(&challenge.decision_id, CollisionAction::Replace)
+        .await
+        .expect("changed target");
+    assert_eq!(resolution, CollisionResolution::TargetChanged);
+    server.join().expect("server thread panicked");
+}
+
+#[tokio::test]
+async fn collision_decision_server_error_is_unconfirmed_and_redacted() {
+    use surge_desktop_lib::surge_client::CollisionAction;
+
+    const SENTINEL: &str = "server-detail-must-not-leak";
+    let (base, server) = collision_client_flow(
+        "500 Internal Server Error",
+        format!(r#"{{"error":"{SENTINEL}"}}"#),
+    );
+    let client = SurgeClient::connect(&base, "test-token")
+        .await
+        .expect("connect");
+    let receipt = client
+        .add_download_collision_receipt("https://dl.example.test/file.iso")
+        .await
+        .expect("collision receipt");
+    let challenge = receipt.collision.expect("collision challenge");
+    let err = client
+        .post_collision_decision(&challenge.decision_id, CollisionAction::Replace)
+        .await
+        .expect_err("5xx must be unconfirmed");
+    assert_eq!(err, ConnectError::CollisionUnconfirmed);
+    let debug = format!("{:?}", err);
+    let display = format!("{}", err);
+    assert!(!debug.contains(SENTINEL));
+    assert!(!display.contains(SENTINEL));
+    assert!(!debug.contains(COLLISION_ID));
+    assert!(!display.contains(COLLISION_ID));
+    server.join().expect("server thread panicked");
+}
