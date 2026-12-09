@@ -2,6 +2,8 @@ package orchestrator
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -204,6 +206,7 @@ func TestCollisionReplacePolicyRejectedWithoutMutation(t *testing.T) {
 	if err := os.WriteFile(working, []byte(newContents), 0o600); err != nil {
 		t.Fatalf("seed completed working artifact: %v", err)
 	}
+	backupSnapshot := seedReplacementBackupFixtures(t, dir, target)
 
 	err := finalizeArtifact(target, types.ArtifactPolicy{OnExists: "replace"})
 	if err == nil {
@@ -222,17 +225,7 @@ func TestCollisionReplacePolicyRejectedWithoutMutation(t *testing.T) {
 		t.Fatalf("working file changed: %q %v", data, readErr)
 	}
 
-	entries, readErr := os.ReadDir(dir)
-	if readErr != nil {
-		t.Fatalf("enumerate temp directory: %v", readErr)
-	}
-	if len(entries) != 2 {
-		names := make([]string, 0, len(entries))
-		for _, entry := range entries {
-			names = append(names, entry.Name())
-		}
-		t.Fatalf("rejected replacement must not create a backup; directory entries: %v", names)
-	}
+	assertReplacementBackupsUnchanged(t, dir, backupSnapshot)
 }
 
 func TestCollisionReplaceSkipsPreexistingBackupNames(t *testing.T) {
@@ -489,6 +482,7 @@ func TestCollisionReplaceFailsClosedWhenNoReplaceUnsupported(t *testing.T) {
 	if err := os.WriteFile(working, []byte(newContents), 0o600); err != nil {
 		t.Fatalf("seed completed working artifact: %v", err)
 	}
+	backupSnapshot := seedReplacementBackupFixtures(t, dir, target)
 
 	previous := renameArtifactNoReplace
 	renameArtifactNoReplace = func(string, string) error { return errors.ErrUnsupported }
@@ -503,13 +497,7 @@ func TestCollisionReplaceFailsClosedWhenNoReplaceUnsupported(t *testing.T) {
 	if data, err := os.ReadFile(working); err != nil || string(data) != newContents {
 		t.Fatalf("working bytes changed: %q %v", data, err)
 	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatalf("enumerate temp directory: %v", err)
-	}
-	if len(entries) != 2 {
-		t.Fatalf("unsupported primitive must not create a backup or copy: %v", entries)
-	}
+	assertReplacementBackupsUnchanged(t, dir, backupSnapshot)
 }
 
 func TestCollisionReplaceFailsClosedWhenDestinationChangedBeforeBackupMove(t *testing.T) {
@@ -530,6 +518,7 @@ func TestCollisionReplaceFailsClosedWhenDestinationChangedBeforeBackupMove(t *te
 	if err := os.WriteFile(target, []byte(changedContents), 0o600); err != nil {
 		t.Fatalf("change target after snapshot: %v", err)
 	}
+	backupSnapshot := snapshotReplacementBackups(t, dir)
 
 	if _, err := moveArtifactToUniqueBackup(target, expected); err == nil {
 		t.Fatal("changed destination must fail the pre-move recheck")
@@ -537,9 +526,7 @@ func TestCollisionReplaceFailsClosedWhenDestinationChangedBeforeBackupMove(t *te
 	if data, err := os.ReadFile(target); err != nil || string(data) != changedContents {
 		t.Fatalf("changed target bytes must be retained: %q %v", data, err)
 	}
-	if _, err := os.Lstat(artifactBackupPath(target, 1)); !os.IsNotExist(err) {
-		t.Fatalf("changed destination must not be moved to a backup: %v", err)
-	}
+	assertReplacementBackupsUnchanged(t, dir, backupSnapshot)
 }
 
 func countReplacementBackups(t *testing.T, dir string) int {
@@ -555,6 +542,99 @@ func countReplacementBackups(t *testing.T, dir string) int {
 		}
 	}
 	return count
+}
+
+type replacementBackupSnapshot map[string]string
+
+// snapshotReplacementBackups records every backup-like sibling in dir, whether
+// it uses the legacy numbered form or the deterministic hashed form. Comparing
+// whole snapshots keeps intentionally seeded backups intact while still catching
+// any unexpected new candidate of either spelling.
+func snapshotReplacementBackups(t *testing.T, dir string) replacementBackupSnapshot {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("enumerate replacement backups in %s: %v", dir, err)
+	}
+	backups := make(replacementBackupSnapshot)
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.Contains(entry.Name(), artifactBackupSuffix) {
+			continue
+		}
+		contents, err := os.ReadFile(filepath.Join(dir, entry.Name()))
+		if err != nil {
+			t.Fatalf("read backup candidate %s: %v", entry.Name(), err)
+		}
+		backups[entry.Name()] = string(contents)
+	}
+	return backups
+}
+
+func seedReplacementBackupFixtures(t *testing.T, dir, target string) replacementBackupSnapshot {
+	t.Helper()
+	writeFixture := func(name, contents string) {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(contents), 0o600); err != nil {
+			t.Fatalf("seed backup fixture %s: %v", name, err)
+		}
+	}
+	writeFixture(filepath.Base(target)+artifactBackupSuffix+"1", "preexisting numbered backup must stay byte-identical")
+	writeFixture(filepath.Base(target)+artifactBackupSuffix+strings.Repeat("f", 64), "preexisting hashed backup must stay byte-identical")
+	return snapshotReplacementBackups(t, dir)
+}
+
+func assertReplacementBackupsUnchanged(t *testing.T, dir string, want replacementBackupSnapshot) {
+	t.Helper()
+	got := snapshotReplacementBackups(t, dir)
+	if len(got) != len(want) {
+		t.Fatalf("backup candidates changed in %s: got %v, want %v", dir, got, want)
+	}
+	for name, wantContents := range want {
+		gotContents, ok := got[name]
+		if !ok {
+			t.Fatalf("preexisting backup candidate %s disappeared", name)
+		}
+		if gotContents != wantContents {
+			t.Fatalf("preexisting backup candidate %s changed: got %q, want %q", name, gotContents, wantContents)
+		}
+	}
+}
+
+func snapshotRegularFiles(t *testing.T, dir string) map[string]string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("enumerate directory %s: %v", dir, err)
+	}
+	snapshot := make(map[string]string, len(entries))
+	for _, entry := range entries {
+		if entry.IsDir() {
+			snapshot[entry.Name()] = "<directory>"
+			continue
+		}
+		contents, err := os.ReadFile(filepath.Join(dir, entry.Name()))
+		if err != nil {
+			t.Fatalf("read directory entry %s: %v", entry.Name(), err)
+		}
+		snapshot[entry.Name()] = string(contents)
+	}
+	return snapshot
+}
+
+func assertRegularFilesUnchanged(t *testing.T, dir string, want map[string]string) {
+	t.Helper()
+	got := snapshotRegularFiles(t, dir)
+	if len(got) != len(want) {
+		t.Fatalf("directory entries changed in %s: got %v, want %v", dir, got, want)
+	}
+	for name, wantContents := range want {
+		gotContents, ok := got[name]
+		if !ok {
+			t.Fatalf("preexisting entry %s disappeared", name)
+		}
+		if gotContents != wantContents {
+			t.Fatalf("preexisting entry %s changed: got %q, want %q", name, gotContents, wantContents)
+		}
+	}
 }
 
 func findReplacementRecoveryManifest(t *testing.T, dir string) string {
@@ -597,6 +677,7 @@ func TestCollisionReplaceReplayWithoutAuthorizationFailsClosed(t *testing.T) {
 	if err := os.WriteFile(working, newContents, 0o600); err != nil {
 		t.Fatalf("seed working artifact: %v", err)
 	}
+	backupSnapshot := seedReplacementBackupFixtures(t, dir, target)
 
 	policy := types.ArtifactPolicy{OnExists: "replace", ReplacementID: "persisted-restart-marker"}
 	record := &types.DownloadRecord{ID: "restart-job", DestPath: target, Artifact: policy}
@@ -610,13 +691,7 @@ func TestCollisionReplaceReplayWithoutAuthorizationFailsClosed(t *testing.T) {
 	if data, err := os.ReadFile(working); err != nil || string(data) != string(newContents) {
 		t.Fatalf("working file changed after unauthorized replay: %q %v", data, err)
 	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatalf("enumerate directory: %v", err)
-	}
-	if len(entries) != 2 {
-		t.Fatalf("unauthorized replay created extra files: %v", entries)
-	}
+	assertReplacementBackupsUnchanged(t, dir, backupSnapshot)
 }
 
 func TestCollisionReplaceIntegrityFailureBeforeBackup(t *testing.T) {
@@ -626,14 +701,21 @@ func TestCollisionReplaceIntegrityFailureBeforeBackup(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(dir, "artifact.bin")
 	working := target + types.IncompleteSuffix
+	sentinel := filepath.Join(dir, "preexisting-sentinel.bin")
 	oldContents := []byte("old target bytes")
 	newContents := []byte("new working bytes")
+	sentinelContents := []byte("preexisting sentinel bytes must stay untouched")
 	if err := os.WriteFile(target, oldContents, 0o600); err != nil {
 		t.Fatalf("seed existing target: %v", err)
 	}
 	if err := os.WriteFile(working, newContents, 0o600); err != nil {
 		t.Fatalf("seed working artifact: %v", err)
 	}
+	if err := os.WriteFile(sentinel, sentinelContents, 0o600); err != nil {
+		t.Fatalf("seed preexisting sentinel: %v", err)
+	}
+	backupSnapshot := seedReplacementBackupFixtures(t, dir, target)
+	directorySnapshot := snapshotRegularFiles(t, dir)
 	info, err := statRegularFile(target)
 	if err != nil {
 		t.Fatalf("snapshot target: %v", err)
@@ -667,9 +749,11 @@ func TestCollisionReplaceIntegrityFailureBeforeBackup(t *testing.T) {
 	if data, readErr := os.ReadFile(working); readErr != nil || string(data) != string(newContents) {
 		t.Fatalf("working file changed before digest rejection: %q %v", data, readErr)
 	}
-	if _, err := os.Lstat(artifactBackupPath(target, 1)); !os.IsNotExist(err) {
-		t.Fatalf("digest failure must not create a backup: %v", err)
+	if data, readErr := os.ReadFile(sentinel); readErr != nil || string(data) != string(sentinelContents) {
+		t.Fatalf("preexisting sentinel changed before digest rejection: %q %v", data, readErr)
 	}
+	assertRegularFilesUnchanged(t, dir, directorySnapshot)
+	assertReplacementBackupsUnchanged(t, dir, backupSnapshot)
 }
 
 func TestCollisionReplaceAuthorizedRejectsSymlinkTarget(t *testing.T) {
@@ -688,6 +772,7 @@ func TestCollisionReplaceAuthorizedRejectsSymlinkTarget(t *testing.T) {
 	if err := os.WriteFile(working, newContents, 0o600); err != nil {
 		t.Fatalf("seed working artifact: %v", err)
 	}
+	backupSnapshot := seedReplacementBackupFixtures(t, dir, target)
 	info, err := statRegularFile(target)
 	if err != nil {
 		t.Fatalf("snapshot target: %v", err)
@@ -727,9 +812,7 @@ func TestCollisionReplaceAuthorizedRejectsSymlinkTarget(t *testing.T) {
 	if data, err := os.ReadFile(working); err != nil || string(data) != string(newContents) {
 		t.Fatalf("working file changed: %q %v", data, err)
 	}
-	if _, err := os.Lstat(replacementBackupPath(target, "symlink-job", auth.markerID())); !os.IsNotExist(err) {
-		t.Fatalf("symlink rejection must not create a backup: %v", err)
-	}
+	assertReplacementBackupsUnchanged(t, dir, backupSnapshot)
 }
 
 func TestCollisionReplaceDuplicateCompletionClaimsAuthorizationOnce(t *testing.T) {
@@ -875,6 +958,7 @@ func TestCollisionReplaceCancelRevokesAuthorizationOnce(t *testing.T) {
 	if err := os.WriteFile(target, []byte("target bytes"), 0o600); err != nil {
 		t.Fatalf("seed target: %v", err)
 	}
+	backupSnapshot := seedReplacementBackupFixtures(t, dir, target)
 	info, err := statRegularFile(target)
 	if err != nil {
 		t.Fatalf("snapshot target: %v", err)
@@ -916,6 +1000,7 @@ func TestCollisionReplaceCancelRevokesAuthorizationOnce(t *testing.T) {
 	if err := mgr.Cancel("cancel-job"); err != nil {
 		t.Fatalf("repeated cancel must stay idempotent: %v", err)
 	}
+	assertReplacementBackupsUnchanged(t, dir, backupSnapshot)
 }
 
 func TestCollisionReplaceCancellationCannotReturnBeforePublication(t *testing.T) {
@@ -1297,6 +1382,7 @@ func TestCollisionReplaceCancelBeforeCompletionDoesNotResurrectRecord(t *testing
 	if err := os.WriteFile(working, []byte(newContents), 0o600); err != nil {
 		t.Fatalf("seed completed working artifact: %v", err)
 	}
+	backupSnapshot := seedReplacementBackupFixtures(t, dir, target)
 	info, err := statRegularFile(target)
 	if err != nil {
 		t.Fatalf("snapshot target: %v", err)
@@ -1353,9 +1439,7 @@ func TestCollisionReplaceCancelBeforeCompletionDoesNotResurrectRecord(t *testing
 	if data, err := os.ReadFile(working); err != nil || string(data) != newContents {
 		t.Fatalf("working artifact changed before removal: %q %v", data, err)
 	}
-	if _, err := os.Lstat(replacementBackupPath(target, id, auth.markerID())); !os.IsNotExist(err) {
-		t.Fatalf("cancelled completion created a backup: %v", err)
-	}
+	assertReplacementBackupsUnchanged(t, dir, backupSnapshot)
 
 	dispatchLifecycleEvent(t, types.DownloadEvent{
 		Type:       types.EventRemoved,
@@ -1379,9 +1463,7 @@ func TestCollisionReplaceCancelBeforeCompletionDoesNotResurrectRecord(t *testing
 	if data, err := os.ReadFile(target); err != nil || string(data) != oldContents {
 		t.Fatalf("target changed after late completion: %q %v", data, err)
 	}
-	if _, err := os.Lstat(replacementBackupPath(target, id, auth.markerID())); !os.IsNotExist(err) {
-		t.Fatalf("late completion created a backup: %v", err)
-	}
+	assertReplacementBackupsUnchanged(t, dir, backupSnapshot)
 }
 
 func TestCollisionReplaceRemovalEventRevokesAuthorizationOnce(t *testing.T) {
@@ -1394,6 +1476,7 @@ func TestCollisionReplaceRemovalEventRevokesAuthorizationOnce(t *testing.T) {
 	if err := os.WriteFile(target, []byte("target bytes"), 0o600); err != nil {
 		t.Fatalf("seed target: %v", err)
 	}
+	backupSnapshot := seedReplacementBackupFixtures(t, dir, target)
 	info, err := statRegularFile(target)
 	if err != nil {
 		t.Fatalf("snapshot target: %v", err)
@@ -1418,6 +1501,7 @@ func TestCollisionReplaceRemovalEventRevokesAuthorizationOnce(t *testing.T) {
 		t.Fatal("removed authorization must not be claimable")
 	}
 	dispatchLifecycleEvent(t, types.DownloadEvent{Type: types.EventRemoved, DownloadID: "removed-job"})
+	assertReplacementBackupsUnchanged(t, dir, backupSnapshot)
 }
 
 func TestCollisionReplaceIntegrityFailureRevokesAuthorizationOnce(t *testing.T) {
@@ -1427,14 +1511,21 @@ func TestCollisionReplaceIntegrityFailureRevokesAuthorizationOnce(t *testing.T) 
 	dir := t.TempDir()
 	target := filepath.Join(dir, "artifact.bin")
 	working := target + types.IncompleteSuffix
+	sentinel := filepath.Join(dir, "preexisting-sentinel.bin")
 	oldContents := []byte("old target bytes")
 	newContents := []byte("new working bytes")
+	sentinelContents := []byte("preexisting sentinel bytes must stay untouched")
 	if err := os.WriteFile(target, oldContents, 0o600); err != nil {
-		t.Fatalf("seed target: %v", err)
+		t.Fatalf("seed existing target: %v", err)
 	}
 	if err := os.WriteFile(working, newContents, 0o600); err != nil {
 		t.Fatalf("seed working artifact: %v", err)
 	}
+	if err := os.WriteFile(sentinel, sentinelContents, 0o600); err != nil {
+		t.Fatalf("seed preexisting sentinel: %v", err)
+	}
+	backupSnapshot := seedReplacementBackupFixtures(t, dir, target)
+	directorySnapshot := snapshotRegularFiles(t, dir)
 	info, err := statRegularFile(target)
 	if err != nil {
 		t.Fatalf("snapshot target: %v", err)
@@ -1476,9 +1567,8 @@ func TestCollisionReplaceIntegrityFailureRevokesAuthorizationOnce(t *testing.T) 
 	if data, readErr := os.ReadFile(working); readErr != nil || string(data) != string(newContents) {
 		t.Fatalf("working file changed after integrity revocation: %q %v", data, readErr)
 	}
-	if _, err := os.Lstat(replacementBackupPath(target, "integrity-revoke-job", auth.markerID())); !os.IsNotExist(err) {
-		t.Fatalf("integrity failure must not create a backup: %v", err)
-	}
+	assertRegularFilesUnchanged(t, dir, directorySnapshot)
+	assertReplacementBackupsUnchanged(t, dir, backupSnapshot)
 }
 
 func TestCollisionReplacePauseDoesNotRevokeAuthorization(t *testing.T) {
@@ -1768,6 +1858,7 @@ func TestCollisionReplaceRecoveryFailsClosedOnPreexistingCandidateOrManifest(t *
 		if err := os.WriteFile(manifestPath, []byte("preexisting manifest must stay"), 0o600); err != nil {
 			t.Fatalf("seed manifest: %v", err)
 		}
+		backupSnapshot := snapshotReplacementBackups(t, dir)
 		policy := types.ArtifactPolicy{OnExists: "replace", ReplacementID: auth.markerID()}
 		record := &types.DownloadRecord{ID: id, DestPath: target, Artifact: policy}
 		if err := finalizeReplacementArtifact(id, target, policy, record, nil); err == nil {
@@ -1776,9 +1867,7 @@ func TestCollisionReplaceRecoveryFailsClosedOnPreexistingCandidateOrManifest(t *
 		if data, err := os.ReadFile(manifestPath); err != nil || string(data) != "preexisting manifest must stay" {
 			t.Fatalf("preexisting manifest changed: %q %v", data, err)
 		}
-		if _, err := os.Lstat(replacementBackupPath(target, id, auth.markerID())); !os.IsNotExist(err) {
-			t.Fatalf("manifest conflict must not move the target: %v", err)
-		}
+		assertReplacementBackupsUnchanged(t, dir, backupSnapshot)
 		if data, err := os.ReadFile(target); err != nil || string(data) != "old target" {
 			t.Fatalf("target changed despite manifest conflict: %q %v", data, err)
 		}
@@ -1848,6 +1937,7 @@ func TestCollisionReplaceRecoveryManifestWriteFailurePreservesFiles(t *testing.T
 	if err := os.WriteFile(working, []byte("new working"), 0o600); err != nil {
 		t.Fatalf("seed working: %v", err)
 	}
+	backupSnapshot := seedReplacementBackupFixtures(t, dir, target)
 	auth := bindReplacementAuthorizationForTest(t, id, target)
 	policy := types.ArtifactPolicy{OnExists: "replace", ReplacementID: auth.markerID()}
 	record := &types.DownloadRecord{ID: id, DestPath: target, Artifact: policy}
@@ -1871,9 +1961,7 @@ func TestCollisionReplaceRecoveryManifestWriteFailurePreservesFiles(t *testing.T
 	if data, readErr := os.ReadFile(working); readErr != nil || string(data) != "new working" {
 		t.Fatalf("working changed after manifest failure: %q %v", data, readErr)
 	}
-	if _, readErr := os.Lstat(replacementBackupPath(target, id, auth.markerID())); !os.IsNotExist(readErr) {
-		t.Fatalf("manifest failure moved the target: %v", readErr)
-	}
+	assertReplacementBackupsUnchanged(t, dir, backupSnapshot)
 }
 
 func TestCollisionReplaceRecoveryPartialManifestWriteFailsClosed(t *testing.T) {
@@ -1884,6 +1972,7 @@ func TestCollisionReplaceRecoveryPartialManifestWriteFailsClosed(t *testing.T) {
 	const id = "manifest-partial-write-job"
 	dir := t.TempDir()
 	target, working := seedReplacementRecoveryFixture(t, dir)
+	backupSnapshot := snapshotReplacementBackups(t, dir)
 	auth := bindReplacementAuthorizationForTest(t, id, target)
 	policy := types.ArtifactPolicy{OnExists: "replace", ReplacementID: auth.markerID()}
 	record := &types.DownloadRecord{ID: id, DestPath: target, Artifact: policy}
@@ -1909,9 +1998,7 @@ func TestCollisionReplaceRecoveryPartialManifestWriteFailsClosed(t *testing.T) {
 	if data, readErr := os.ReadFile(manifestPath); readErr != nil || len(data) == 0 {
 		t.Fatalf("short-write marker bytes = %q (%v), want the partial bytes retained", data, readErr)
 	}
-	if _, err := os.Lstat(replacementBackupPath(target, id, auth.markerID())); !os.IsNotExist(err) {
-		t.Fatalf("short write must not move the target: %v", err)
-	}
+	assertReplacementBackupsUnchanged(t, dir, backupSnapshot)
 }
 
 func TestCollisionReplaceRecoveryManifestSyncFailureFailsClosed(t *testing.T) {
@@ -1922,6 +2009,7 @@ func TestCollisionReplaceRecoveryManifestSyncFailureFailsClosed(t *testing.T) {
 	const id = "manifest-sync-failure-job"
 	dir := t.TempDir()
 	target, working := seedReplacementRecoveryFixture(t, dir)
+	backupSnapshot := snapshotReplacementBackups(t, dir)
 	auth := bindReplacementAuthorizationForTest(t, id, target)
 	policy := types.ArtifactPolicy{OnExists: "replace", ReplacementID: auth.markerID()}
 	record := &types.DownloadRecord{ID: id, DestPath: target, Artifact: policy}
@@ -1938,9 +2026,7 @@ func TestCollisionReplaceRecoveryManifestSyncFailureFailsClosed(t *testing.T) {
 	if _, err := ReadReplacementRecoveryManifest(manifestPath); err != nil {
 		t.Fatalf("sync failure must retain a valid, inspectable manifest marker: %v", err)
 	}
-	if _, err := os.Lstat(replacementBackupPath(target, id, auth.markerID())); !os.IsNotExist(err) {
-		t.Fatalf("sync failure must not move the target: %v", err)
-	}
+	assertReplacementBackupsUnchanged(t, dir, backupSnapshot)
 }
 
 func TestCollisionReplaceRecoveryManifestCloseFailureFailsClosed(t *testing.T) {
@@ -1951,6 +2037,7 @@ func TestCollisionReplaceRecoveryManifestCloseFailureFailsClosed(t *testing.T) {
 	const id = "manifest-close-failure-job"
 	dir := t.TempDir()
 	target, working := seedReplacementRecoveryFixture(t, dir)
+	backupSnapshot := snapshotReplacementBackups(t, dir)
 	auth := bindReplacementAuthorizationForTest(t, id, target)
 	policy := types.ArtifactPolicy{OnExists: "replace", ReplacementID: auth.markerID()}
 	record := &types.DownloadRecord{ID: id, DestPath: target, Artifact: policy}
@@ -1970,9 +2057,7 @@ func TestCollisionReplaceRecoveryManifestCloseFailureFailsClosed(t *testing.T) {
 	if _, err := ReadReplacementRecoveryManifest(manifestPath); err != nil {
 		t.Fatalf("close failure must retain a valid, inspectable manifest marker: %v", err)
 	}
-	if _, err := os.Lstat(replacementBackupPath(target, id, auth.markerID())); !os.IsNotExist(err) {
-		t.Fatalf("close failure must not move the target: %v", err)
-	}
+	assertReplacementBackupsUnchanged(t, dir, backupSnapshot)
 }
 
 func TestCollisionReplaceRecoveryRestrictiveUmaskFailsClosed(t *testing.T) {
@@ -1986,6 +2071,7 @@ func TestCollisionReplaceRecoveryRestrictiveUmaskFailsClosed(t *testing.T) {
 	const id = "restrictive-umask-job"
 	dir := t.TempDir()
 	target, working := seedReplacementRecoveryFixture(t, dir)
+	backupSnapshot := snapshotReplacementBackups(t, dir)
 	auth := bindReplacementAuthorizationForTest(t, id, target)
 	policy := types.ArtifactPolicy{OnExists: "replace", ReplacementID: auth.markerID()}
 	record := &types.DownloadRecord{ID: id, DestPath: target, Artifact: policy}
@@ -2005,9 +2091,7 @@ func TestCollisionReplaceRecoveryRestrictiveUmaskFailsClosed(t *testing.T) {
 	if retained.Mode().Perm() != 0 {
 		t.Fatalf("retained mode-000 manifest permissions = %o, want 0", retained.Mode().Perm())
 	}
-	if _, err := os.Lstat(replacementBackupPath(target, id, auth.markerID())); !os.IsNotExist(err) {
-		t.Fatalf("mode-000 manifest failure must not move the target: %v", err)
-	}
+	assertReplacementBackupsUnchanged(t, dir, backupSnapshot)
 }
 
 func TestCollisionReplaceRecoveryManifestHasNoSensitiveData(t *testing.T) {
@@ -2123,6 +2207,7 @@ func TestCollisionReplaceRecoveryManifestReopenFailurePreservesFiles(t *testing.
 	const id = "manifest-reopen-failure-job"
 	dir := t.TempDir()
 	target, working := seedReplacementRecoveryFixture(t, dir)
+	backupSnapshot := snapshotReplacementBackups(t, dir)
 	auth := bindReplacementAuthorizationForTest(t, id, target)
 	policy := types.ArtifactPolicy{OnExists: "replace", ReplacementID: auth.markerID()}
 	record := &types.DownloadRecord{ID: id, DestPath: target, Artifact: policy}
@@ -2143,9 +2228,7 @@ func TestCollisionReplaceRecoveryManifestReopenFailurePreservesFiles(t *testing.
 		t.Fatal("a replaced valid marker must fail the exact second pre-move reopen before any move")
 	}
 	assertReplacementRecoveryFilesPreserved(t, target, working)
-	if _, err := os.Lstat(replacementBackupPath(target, id, auth.markerID())); !os.IsNotExist(err) {
-		t.Fatalf("exact marker reopen failure must not move the target: %v", err)
-	}
+	assertReplacementBackupsUnchanged(t, dir, backupSnapshot)
 }
 
 func TestCollisionReplaceRecoveryStatusReportsExistenceOnly(t *testing.T) {
@@ -2481,6 +2564,7 @@ func TestCollisionReplaceRecoveryMappingCommitFailurePreservesFiles(t *testing.T
 		const id = "mapping-commit-failure-job"
 		dir := t.TempDir()
 		target, working := seedReplacementRecoveryFixture(t, dir)
+		backupSnapshot := snapshotReplacementBackups(t, dir)
 		auth := bindReplacementAuthorizationForTest(t, id, target)
 		policy := types.ArtifactPolicy{OnExists: "replace", ReplacementID: auth.markerID()}
 		record := &types.DownloadRecord{ID: id, DestPath: target, Artifact: policy}
@@ -2495,9 +2579,7 @@ func TestCollisionReplaceRecoveryMappingCommitFailurePreservesFiles(t *testing.T
 			t.Fatal("mapping commit failure must fail closed before any move")
 		}
 		assertReplacementRecoveryFilesPreserved(t, target, working)
-		if _, err := os.Lstat(replacementBackupPath(target, id, auth.markerID())); !os.IsNotExist(err) {
-			t.Fatalf("mapping commit failure must not move the target: %v", err)
-		}
+		assertReplacementBackupsUnchanged(t, dir, backupSnapshot)
 		manifestPath := replacementRecoveryManifestPath(target, id, auth.markerID())
 		if _, err := ReadReplacementRecoveryManifest(manifestPath); err != nil {
 			t.Fatalf("mapping commit failure must retain a valid, inspectable marker: %v", err)
@@ -2571,6 +2653,7 @@ func TestCollisionReplaceRecoveryMappingFailureRetainsSubstitutedMarker(t *testi
 	)
 	dir := t.TempDir()
 	target, working := seedReplacementRecoveryFixture(t, dir)
+	backupSnapshot := snapshotReplacementBackups(t, dir)
 	auth := bindReplacementAuthorizationForTest(t, id, target)
 	policy := types.ArtifactPolicy{OnExists: "replace", ReplacementID: auth.markerID()}
 	record := &types.DownloadRecord{ID: id, DestPath: target, Artifact: policy}
@@ -2604,9 +2687,7 @@ func TestCollisionReplaceRecoveryMappingFailureRetainsSubstitutedMarker(t *testi
 		t.Fatalf("substituted marker = %q (%v), want byte-identical %q retained", got, err, distinct)
 	}
 	assertReplacementRecoveryFilesPreserved(t, target, working)
-	if _, err := os.Lstat(replacementBackupPath(target, id, auth.markerID())); !os.IsNotExist(err) {
-		t.Fatalf("substituted-marker cleanup must not move the target: %v", err)
-	}
+	assertReplacementBackupsUnchanged(t, dir, backupSnapshot)
 }
 
 func TestCollisionReplaceRecoveryManifestReadDoesNotBlockOnSubstitutedSpecialFile(t *testing.T) {
@@ -3053,6 +3134,7 @@ func TestCollisionReplaceSchedulerHashMismatchRevokesAuthorization(t *testing.T)
 	if err := os.WriteFile(target, []byte(oldContents), 0o600); err != nil {
 		t.Fatalf("seed existing target: %v", err)
 	}
+	backupSnapshot := seedReplacementBackupFixtures(t, dir, target)
 	info, err := statRegularFile(target)
 	if err != nil {
 		t.Fatalf("snapshot target: %v", err)
@@ -3116,9 +3198,7 @@ func TestCollisionReplaceSchedulerHashMismatchRevokesAuthorization(t *testing.T)
 	if data, readErr := os.ReadFile(target); readErr != nil || string(data) != oldContents {
 		t.Fatalf("hash mismatch changed the old target: %q %v", data, readErr)
 	}
-	if _, backupErr := os.Lstat(replacementBackupPath(target, id, auth.markerID())); !os.IsNotExist(backupErr) {
-		t.Fatalf("hash mismatch created a backup: %v", backupErr)
-	}
+	assertReplacementBackupsUnchanged(t, dir, backupSnapshot)
 	working := target + types.IncompleteSuffix
 	if data, readErr := os.ReadFile(working); readErr != nil || string(data) != downloaded {
 		t.Fatalf("hash mismatch did not retain the working bytes: %q %v", data, readErr)
@@ -3159,8 +3239,202 @@ func TestCollisionReplaceSchedulerHashMismatchRevokesAuthorization(t *testing.T)
 	if data, readErr := os.ReadFile(target); readErr != nil || string(data) != oldContents {
 		t.Fatalf("late completion replaced the target after integrity failure: %q %v", data, readErr)
 	}
-	if _, backupErr := os.Lstat(replacementBackupPath(target, id, auth.markerID())); !os.IsNotExist(backupErr) {
-		t.Fatalf("late completion created a backup after integrity failure: %v", backupErr)
+	assertReplacementBackupsUnchanged(t, dir, backupSnapshot)
+}
+
+// TestCollisionReplaceVerifiedWorkingBytesCanChangeBeforeLifecycleRename
+// documents a residual external-writer assumption in the integrated lifecycle.
+// The real scheduler hashes the completed .surge working path and marks the
+// completion verified before publishing EventComplete. The lifecycle consumer
+// later moves that same working pathname to the destination without re-hashing
+// it. This test uses the real scheduler and lifecycle bus with an explicit
+// barrier that holds the lifecycle consumer until after the scheduler has
+// verified the original bytes and an external writer substitutes the working
+// file. The substituted bytes are then published even though they do not match
+// the verified digest. This is not an accepted security property; it is a
+// deterministic reproduction of the remaining working-file race pending a
+// production fix. The external writer is assumed to have same-user filesystem
+// access during the verification-to-rename window.
+func TestCollisionReplaceVerifiedWorkingBytesCanChangeBeforeLifecycleRename(t *testing.T) {
+	resetReplacementAuthorizationsForTest()
+	t.Cleanup(resetReplacementAuthorizationsForTest)
+	_ = setupEventStateDB(t)
+
+	const (
+		oldContents      = "existing destination bytes must move to the backup"
+		verifiedContents = "working bytes the real scheduler hashes and verifies"
+		substituted      = "external writer bytes renamed after verification"
+	)
+
+	dir := t.TempDir()
+	target := filepath.Join(dir, "artifact.bin")
+	working := target + types.IncompleteSuffix
+	if err := os.WriteFile(target, []byte(oldContents), 0o600); err != nil {
+		t.Fatalf("seed existing target: %v", err)
+	}
+	info, err := statRegularFile(target)
+	if err != nil {
+		t.Fatalf("snapshot target: %v", err)
+	}
+	auth, err := NewReplacementAuthorization(target, info)
+	if err != nil {
+		t.Fatalf("create authorization: %v", err)
+	}
+
+	payload := []byte(verifiedContents)
+	sum := sha256.Sum256(payload)
+	expectedDigest := hex.EncodeToString(sum[:])
+
+	fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", fmt.Sprint(len(payload)))
+		if r.Method == http.MethodHead {
+			return
+		}
+		_, _ = w.Write(payload)
+	}))
+	t.Cleanup(fixture.Close)
+
+	bus := NewEventBus()
+	pool := scheduler.New(bus.InputCh, 1)
+	mgr := NewLifecycleManager(pool, bus, config.DefaultSettings())
+	lifecycleEvents, lifecycleCleanup := bus.SubscribeLifecycle()
+	observer, observerCleanup := bus.Subscribe()
+
+	// gated is the explicit lifecycle barrier. The lifecycle worker runs, but no
+	// lifecycle event reaches it until startForwarder is called below.
+	gated := make(chan types.DownloadEvent)
+	workerDone := make(chan struct{})
+	go func() {
+		defer close(workerDone)
+		mgr.StartEventWorker(gated)
+	}()
+
+	var startForwarderOnce sync.Once
+	startForwarder := func() {
+		startForwarderOnce.Do(func() {
+			go func() {
+				defer close(gated)
+				for event := range lifecycleEvents {
+					gated <- event
+				}
+			}()
+		})
+	}
+	t.Cleanup(func() {
+		startForwarder()
+		lifecycleCleanup()
+		observerCleanup()
+		busDone := make(chan struct{})
+		go func() {
+			bus.Shutdown()
+			close(busDone)
+		}()
+		select {
+		case <-busDone:
+		case <-time.After(5 * time.Second):
+			t.Log("event bus shutdown did not finish before cleanup timeout")
+		}
+		select {
+		case <-workerDone:
+		case <-time.After(5 * time.Second):
+			t.Log("lifecycle worker did not stop before cleanup timeout")
+		}
+		mgrDone := make(chan struct{})
+		go func() {
+			mgr.Shutdown()
+			close(mgrDone)
+		}()
+		select {
+		case <-mgrDone:
+		case <-time.After(5 * time.Second):
+			t.Log("lifecycle manager shutdown did not finish before cleanup timeout")
+		}
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	id, _, err := mgr.EnqueueReplacement(ctx, &DownloadRequest{
+		URL:      fixture.URL + "/artifact.bin",
+		Path:     dir,
+		Filename: "artifact.bin",
+		Artifact: types.ArtifactPolicy{ExpectedSHA256: expectedDigest},
+	}, auth)
+	if err != nil {
+		t.Fatalf("enqueue replacement: %v", err)
+	}
+
+	verifyDeadline := time.After(15 * time.Second)
+	var verifiedEvent types.DownloadEvent
+waitVerified:
+	for {
+		select {
+		case event := <-observer:
+			if event.DownloadID == id && event.Type == types.EventComplete {
+				verifiedEvent = event
+				break waitVerified
+			}
+		case <-verifyDeadline:
+			t.Fatal("timed out waiting for the real scheduler to verify and publish completion")
+		}
+	}
+	if verifiedEvent.Artifact.Verification != "verified" {
+		t.Fatalf("scheduler completion verification = %q, want verified", verifiedEvent.Artifact.Verification)
+	}
+	if verifiedEvent.Artifact.SHA256 != expectedDigest {
+		t.Fatalf("scheduler verified digest = %q, want %q", verifiedEvent.Artifact.SHA256, expectedDigest)
+	}
+
+	// The barrier still holds: the lifecycle consumer has not seen EventComplete,
+	// so the destination rename has not happened yet.
+	if data, readErr := os.ReadFile(working); readErr != nil || string(data) != verifiedContents {
+		t.Fatalf("working bytes before the lifecycle barrier = %q (%v), want verified bytes %q", data, readErr, verifiedContents)
+	}
+	if data, readErr := os.ReadFile(target); readErr != nil || string(data) != oldContents {
+		t.Fatalf("destination before the lifecycle barrier = %q (%v), want old bytes %q", data, readErr, oldContents)
+	}
+
+	// External-writer substitution after scheduler verification and before the
+	// lifecycle rename. The barrier makes this ordering deterministic.
+	if err := os.WriteFile(working, []byte(substituted), 0o600); err != nil {
+		t.Fatalf("substitute working bytes after verification: %v", err)
+	}
+
+	startForwarder()
+
+	terminalDeadline := time.After(15 * time.Second)
+	var terminal types.DownloadEvent
+waitTerminal:
+	for {
+		select {
+		case event := <-observer:
+			if event.DownloadID == id && event.Type == types.EventComplete {
+				terminal = event
+				break waitTerminal
+			}
+		case <-terminalDeadline:
+			t.Fatal("timed out waiting for lifecycle publication after the barrier was released")
+		}
+	}
+	if terminal.Type != types.EventComplete {
+		t.Fatalf("lifecycle terminal type = %v, want EventComplete", terminal.Type)
+	}
+
+	if data, readErr := os.ReadFile(target); readErr != nil || string(data) != substituted {
+		t.Fatalf("published bytes = %q (%v), want substituted bytes %q; the current lifecycle does not re-hash the working path after scheduler verification", data, readErr, substituted)
+	}
+	expectedCandidate := replacementBackupPath(target, id, auth.markerID())
+	if data, readErr := os.ReadFile(expectedCandidate); readErr != nil || string(data) != oldContents {
+		t.Fatalf("original bytes not preserved at %s: %q (%v)", expectedCandidate, data, readErr)
+	}
+	backups := snapshotReplacementBackups(t, dir)
+	if len(backups) != 1 {
+		t.Fatalf("want exactly one backup sibling for the documented race, found %v", backups)
+	}
+	if data, ok := backups[filepath.Base(expectedCandidate)]; !ok || data != oldContents {
+		t.Fatalf("exact backup candidate %s bytes = %q (present=%v), want %q", filepath.Base(expectedCandidate), data, ok, oldContents)
+	}
+	if _, err := os.Lstat(working); !os.IsNotExist(err) {
+		t.Fatalf("lifecycle rename did not consume the working path: %v", err)
 	}
 }
 
@@ -3180,6 +3454,7 @@ func TestCollisionReplaceSparseErrorEventPreservesMarker(t *testing.T) {
 	if err := os.WriteFile(target, []byte("target bytes"), 0o600); err != nil {
 		t.Fatalf("seed target: %v", err)
 	}
+	backupSnapshot := seedReplacementBackupFixtures(t, dir, target)
 	info, err := statRegularFile(target)
 	if err != nil {
 		t.Fatalf("snapshot target: %v", err)
@@ -3229,9 +3504,7 @@ func TestCollisionReplaceSparseErrorEventPreservesMarker(t *testing.T) {
 	if data, readErr := os.ReadFile(target); readErr != nil || string(data) != "target bytes" {
 		t.Fatalf("sparse integrity error changed the target: %q %v", data, readErr)
 	}
-	if _, backupErr := os.Lstat(replacementBackupPath(target, id, auth.markerID())); !os.IsNotExist(backupErr) {
-		t.Fatalf("sparse integrity error created a backup: %v", backupErr)
-	}
+	assertReplacementBackupsUnchanged(t, dir, backupSnapshot)
 }
 
 // TestCollisionReplaceSparseErrorEventPreservesDigestIntent covers the
@@ -3264,6 +3537,7 @@ func TestCollisionReplaceSparseErrorEventPreservesDigestIntent(t *testing.T) {
 	if err := os.WriteFile(working, []byte(wrongWorking), 0o600); err != nil {
 		t.Fatalf("seed working artifact: %v", err)
 	}
+	backupSnapshot := seedReplacementBackupFixtures(t, dir, target)
 	info, err := statRegularFile(target)
 	if err != nil {
 		t.Fatalf("snapshot target: %v", err)
@@ -3332,9 +3606,7 @@ func TestCollisionReplaceSparseErrorEventPreservesDigestIntent(t *testing.T) {
 	if data, readErr := os.ReadFile(working); readErr != nil || string(data) != wrongWorking {
 		t.Fatalf("mismatched late completion changed the working file: %q %v", data, readErr)
 	}
-	if _, backupErr := os.Lstat(replacementBackupPath(target, id, auth.markerID())); !os.IsNotExist(backupErr) {
-		t.Fatalf("mismatched late completion created a backup: %v", backupErr)
-	}
+	assertReplacementBackupsUnchanged(t, dir, backupSnapshot)
 }
 
 // TestCollisionReplaceSparseErrorEventSavedSnapshotPreservesDigestIntent covers
@@ -3475,6 +3747,7 @@ func TestCollisionReplaceEventErrorSerializedWithCancel(t *testing.T) {
 	if err := os.WriteFile(working, []byte("working bytes"), 0o600); err != nil {
 		t.Fatalf("seed working artifact: %v", err)
 	}
+	backupSnapshot := seedReplacementBackupFixtures(t, dir, target)
 	info, err := statRegularFile(target)
 	if err != nil {
 		t.Fatalf("snapshot target: %v", err)
@@ -3611,9 +3884,7 @@ func TestCollisionReplaceEventErrorSerializedWithCancel(t *testing.T) {
 	if data, readErr := os.ReadFile(target); readErr != nil || string(data) != oldContents {
 		t.Fatalf("error/cancel decision changed the target: %q %v", data, readErr)
 	}
-	if _, backupErr := os.Lstat(replacementBackupPath(target, id, auth.markerID())); !os.IsNotExist(backupErr) {
-		t.Fatalf("error/cancel decision created a backup: %v", backupErr)
-	}
+	assertReplacementBackupsUnchanged(t, dir, backupSnapshot)
 }
 
 // TestCollisionReplaceCancelWinsEventErrorPublicationGate covers the opposite
@@ -3641,6 +3912,7 @@ func TestCollisionReplaceCancelWinsEventErrorPublicationGate(t *testing.T) {
 	if err := os.WriteFile(working, []byte("working bytes"), 0o600); err != nil {
 		t.Fatalf("seed working artifact: %v", err)
 	}
+	backupSnapshot := seedReplacementBackupFixtures(t, dir, target)
 	info, err := statRegularFile(target)
 	if err != nil {
 		t.Fatalf("snapshot target: %v", err)
@@ -3810,9 +4082,7 @@ func TestCollisionReplaceCancelWinsEventErrorPublicationGate(t *testing.T) {
 	if data, readErr := os.ReadFile(target); readErr != nil || string(data) != oldContents {
 		t.Fatalf("cancel-first ordering changed the target: %q %v", data, readErr)
 	}
-	if _, backupErr := os.Lstat(replacementBackupPath(target, id, auth.markerID())); !os.IsNotExist(backupErr) {
-		t.Fatalf("cancel-first ordering created a backup: %v", backupErr)
-	}
+	assertReplacementBackupsUnchanged(t, dir, backupSnapshot)
 }
 
 func TestCollisionReplaceLateEventErrorAfterRemovalDoesNotResurrectRecord(t *testing.T) {
@@ -3826,6 +4096,7 @@ func TestCollisionReplaceLateEventErrorAfterRemovalDoesNotResurrectRecord(t *tes
 	if err := os.WriteFile(target, []byte("target bytes"), 0o600); err != nil {
 		t.Fatalf("seed target: %v", err)
 	}
+	backupSnapshot := seedReplacementBackupFixtures(t, dir, target)
 	info, err := statRegularFile(target)
 	if err != nil {
 		t.Fatalf("snapshot target: %v", err)
@@ -3894,6 +4165,7 @@ func TestCollisionReplaceLateEventErrorAfterRemovalDoesNotResurrectRecord(t *tes
 	if data, err := os.ReadFile(target); err != nil || string(data) != "target bytes" {
 		t.Fatalf("cancelled target changed after late error: %q %v", data, err)
 	}
+	assertReplacementBackupsUnchanged(t, dir, backupSnapshot)
 }
 
 func TestCollisionReplaceTerminalPersistenceFailureRetainsPublishedTarget(t *testing.T) {

@@ -104,6 +104,7 @@ COLLISION_TEST_NAMES=(
   "TestCollisionReplaceEnqueueCleanupFailureIsStable"
   "TestCollisionReplaceErrorEventStaysGeneric"
   "TestCollisionReplaceSchedulerHashMismatchRevokesAuthorization"
+  "TestCollisionReplaceVerifiedWorkingBytesCanChangeBeforeLifecycleRename"
   "TestCollisionReplaceSparseErrorEventPreservesMarker"
   "TestCollisionReplaceSparseErrorEventPreservesDigestIntent"
   "TestCollisionReplaceSparseErrorEventSavedSnapshotPreservesDigestIntent"

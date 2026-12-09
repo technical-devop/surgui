@@ -131,6 +131,7 @@ $CollisionTestNames = @(
   'TestCollisionReplaceEnqueueCleanupFailureIsStable',
   'TestCollisionReplaceErrorEventStaysGeneric',
   'TestCollisionReplaceSchedulerHashMismatchRevokesAuthorization',
+  'TestCollisionReplaceVerifiedWorkingBytesCanChangeBeforeLifecycleRename',
   'TestCollisionReplaceSparseErrorEventPreservesMarker',
   'TestCollisionReplaceSparseErrorEventPreservesDigestIntent',
   'TestCollisionReplaceSparseErrorEventSavedSnapshotPreservesDigestIntent',

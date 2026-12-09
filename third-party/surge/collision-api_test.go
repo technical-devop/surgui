@@ -1913,11 +1913,18 @@ func TestSurguiCollisionDecisionReplaceKeepsOriginalBackup(t *testing.T) {
 	if err := os.WriteFile(originalPath, originalBytes, 0o600); err != nil {
 		t.Fatalf("seed existing replacement destination: %v", err)
 	}
-	backupPrefix := surguiCollisionReplaceFilename + backupInfix
-	expectedBackupPath := filepath.Join(collisionDir, backupPrefix+"1")
-	if _, err := os.Stat(expectedBackupPath); !os.IsNotExist(err) {
-		t.Fatalf("fixture: replacement backup should be absent before submission: %v", err)
+	assertNoBackupSiblings := func(stage string) {
+		entries, err := os.ReadDir(collisionDir)
+		if err != nil {
+			t.Fatalf("%s: enumerate destination directory: %v", stage, err)
+		}
+		for _, entry := range entries {
+			if !entry.IsDir() && strings.Contains(entry.Name(), backupInfix) {
+				t.Fatalf("%s: unexpected backup-like sibling %s", stage, entry.Name())
+			}
+		}
 	}
+	assertNoBackupSiblings("before submission")
 
 	collisionURL := origin.URL + "/replace-collision"
 	downloadBody, err := json.Marshal(map[string]interface{}{
@@ -1983,9 +1990,7 @@ func TestSurguiCollisionDecisionReplaceKeepsOriginalBackup(t *testing.T) {
 	if !bytes.Equal(afterCollisionBytes, originalBytes) {
 		t.Fatalf("existing destination changed after replacement collision: got %q, want %q", afterCollisionBytes, originalBytes)
 	}
-	if _, err := os.Stat(expectedBackupPath); !os.IsNotExist(err) {
-		t.Fatalf("replacement backup appeared before any decision: %v", err)
-	}
+	assertNoBackupSiblings("after collision decision before replace")
 
 	// Subscribe before the decision POST can enqueue the download so a fast
 	// completion cannot race ahead of the test's event listener.
@@ -2059,37 +2064,40 @@ func TestSurguiCollisionDecisionReplaceKeepsOriginalBackup(t *testing.T) {
 		t.Fatalf("replacement destination bytes = %q, want exact origin payload %q", finalBytes, payload)
 	}
 
+	record, err := store.GetDownload(queued.ID)
+	if err != nil || record == nil {
+		t.Fatalf("load completed replacement record %q: %#v (%v)", queued.ID, record, err)
+	}
+	marker := record.Artifact.ReplacementID
+	if marker == "" {
+		marker = terminal.Artifact.ReplacementID
+	}
+	if marker == "" {
+		t.Fatalf("completed replacement record %q carries no replacement marker", queued.ID)
+	}
+	expectedBackupName := filepath.Base(surguiCollisionRecoveryCandidate(originalPath, queued.ID, marker))
+	expectedBackupPath := filepath.Join(collisionDir, expectedBackupName)
+	expectedBackupBytes, err := os.ReadFile(expectedBackupPath)
+	if err != nil {
+		t.Fatalf("read exact backup candidate %s derived from job %q and marker: %v", expectedBackupName, queued.ID, err)
+	}
+	if !bytes.Equal(expectedBackupBytes, originalBytes) {
+		t.Fatalf("exact backup candidate %s bytes = %q, want original bytes %q", expectedBackupName, expectedBackupBytes, originalBytes)
+	}
+
 	entries, err := os.ReadDir(collisionDir)
 	if err != nil {
 		t.Fatalf("enumerate replacement destination directory: %v", err)
 	}
-	backups := make([]string, 0, 1)
+	backupSiblings := make([]string, 0, 1)
 	for _, entry := range entries {
-		if entry.IsDir() {
+		if entry.IsDir() || !strings.Contains(entry.Name(), backupInfix) {
 			continue
 		}
-		name := entry.Name()
-		if !strings.HasPrefix(name, backupPrefix) {
-			continue
-		}
-		suffix := strings.TrimPrefix(name, backupPrefix)
-		if len(suffix) != 64 {
-			continue
-		}
-		if _, convErr := hex.DecodeString(suffix); convErr != nil {
-			continue
-		}
-		contents, readErr := os.ReadFile(filepath.Join(collisionDir, name))
-		if readErr != nil {
-			t.Fatalf("read replacement backup %s: %v", name, readErr)
-		}
-		if !bytes.Equal(contents, originalBytes) {
-			t.Fatalf("replacement backup %s bytes = %q, want original bytes %q", name, contents, originalBytes)
-		}
-		backups = append(backups, name)
+		backupSiblings = append(backupSiblings, entry.Name())
 	}
-	if len(backups) != 1 {
-		t.Fatalf("want exactly one hashed .surge-backup sibling containing the original bytes, found %d: %v", len(backups), backups)
+	if len(backupSiblings) != 1 || backupSiblings[0] != expectedBackupName {
+		t.Fatalf("want exactly one backup sibling %q derived from job %q and marker, found %v", expectedBackupName, queued.ID, backupSiblings)
 	}
 
 	workingPath := originalPath + types.IncompleteSuffix
