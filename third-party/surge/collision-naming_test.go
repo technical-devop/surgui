@@ -3457,6 +3457,9 @@ waitTerminal:
 	if stored.Status != "error" || stored.ErrorCode != "integrity_mismatch" {
 		t.Fatalf("stored lifecycle outcome = status %q code %q, want status error code integrity_mismatch", stored.Status, stored.ErrorCode)
 	}
+	if stored.Artifact.ReplacementID != auth.markerID() {
+		t.Fatalf("sparse error dropped the persisted replacement marker: %q", stored.Artifact.ReplacementID)
+	}
 
 	if data, readErr := os.ReadFile(target); readErr != nil || string(data) != oldContents {
 		t.Fatalf("integrity failure changed the original target: %q (%v), want %q", data, readErr, oldContents)
@@ -3473,8 +3476,8 @@ waitTerminal:
 	if _, statErr := os.Lstat(manifestPath); !os.IsNotExist(statErr) {
 		t.Fatalf("integrity failure created a recovery manifest at %s: %v", manifestPath, statErr)
 	}
-	if mapping, mapErr := store.GetReplacementRecovery(id); mapErr == nil && mapping != nil {
-		t.Fatalf("integrity failure created a recovery mapping: %#v", mapping)
+	if mapping, mapErr := store.GetReplacementRecovery(id); !errors.Is(mapErr, store.ErrReplacementRecoveryUnavailable) || mapping != nil {
+		t.Fatalf("integrity failure created a recovery mapping: %#v (%v), want errors.Is(err, store.ErrReplacementRecoveryUnavailable)", mapping, mapErr)
 	}
 	if data, readErr := os.ReadFile(sentinel); readErr != nil || string(data) != seededSentinel {
 		t.Fatalf("integrity failure changed the seeded sentinel: %q (%v), want %q", data, readErr, seededSentinel)
