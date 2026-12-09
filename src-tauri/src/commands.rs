@@ -1919,11 +1919,20 @@ struct PendingCollision {
 
 impl ConnectionState {
     fn active_snapshot(&self) -> Result<(Arc<SurgeClient>, u64), BridgeError> {
+        self.active_mode_snapshot().map(|(_, client, epoch)| (client, epoch))
+    }
+
+    /// Capture the active connection mode, client, and epoch together under the
+    /// caller's lock. `mode` is always the mode of the returned `client`, so a
+    /// caller cannot read a mode that was meant for a different connection.
+    fn active_mode_snapshot(
+        &self,
+    ) -> Result<(ActiveConnection, Arc<SurgeClient>, u64), BridgeError> {
         match self.active {
             ActiveConnection::None => Err(BridgeError::NotConnected),
             ActiveConnection::Manual => {
                 let client = self.manual.clone().ok_or(BridgeError::NotConnected)?;
-                Ok((client, self.epoch))
+                Ok((ActiveConnection::Manual, client, self.epoch))
             }
             ActiveConnection::Managed => {
                 #[cfg(test)]
@@ -1931,13 +1940,13 @@ impl ConnectionState {
                     if test.exited {
                         return Err(BridgeError::NotConnected);
                     }
-                    return Ok((Arc::clone(&test.client), self.epoch));
+                    return Ok((ActiveConnection::Managed, Arc::clone(&test.client), self.epoch));
                 }
                 let server = self.managed.as_ref().ok_or(BridgeError::NotConnected)?;
                 if server.has_exited() {
                     return Err(BridgeError::NotConnected);
                 }
-                Ok((server.client(), self.epoch))
+                Ok((ActiveConnection::Managed, server.client(), self.epoch))
             }
         }
     }
@@ -2250,6 +2259,8 @@ pub struct ConnectionManager {
     verified_list_pause: VerifiedPause,
     #[cfg(test)]
     record_intents_pause: VerifiedPause,
+    #[cfg(all(test, target_os = "linux"))]
+    add_mode_pause: VerifiedPause,
     #[cfg(test)]
     lifecycle_fence_pause: VerifiedPause,
 }
@@ -2559,6 +2570,19 @@ impl ConnectionManager {
     fn acquire_active(&self) -> Result<(Arc<SurgeClient>, u64), BridgeError> {
         let state = self.state.lock().map_err(|_| BridgeError::State)?;
         state.active_snapshot()
+    }
+
+    /// Capture the active mode, client, and epoch atomically under one lock.
+    ///
+    /// Callers that must choose a request shape by connection mode (for
+    /// example, the managed-only collision prompt) use this so a reconnect
+    /// between reading the client and reading the mode can never pair a mode
+    /// with the wrong connection.
+    fn acquire_active_with_mode(
+        &self,
+    ) -> Result<(ActiveConnection, Arc<SurgeClient>, u64), BridgeError> {
+        let state = self.state.lock().map_err(|_| BridgeError::State)?;
+        state.active_mode_snapshot()
     }
 
     /// Re-query `/list` on the active connection.
@@ -3320,14 +3344,21 @@ impl ConnectionManager {
         url: &str,
         hash: bool,
     ) -> Result<AddReceiptDto, BridgeError> {
-        let (client, epoch) = self.acquire_active()?;
+        // Capture the mode, client, and epoch under one lock. Reading the mode
+        // again after the snapshot would let a reconnect in between pair a
+        // manual/legacy request with the previous managed client, bypassing the
+        // destination collision prompt.
+        let (mode, client, epoch) = self.acquire_active_with_mode()?;
+        #[cfg(all(test, target_os = "linux"))]
+        self.add_mode_pause.wait();
         // Collision prompting is a capability of the bundled patched daemon.
-        // It is requested only on the owned managed connection so an older or
-        // unpatched manual daemon never receives an unsupported field.
-        let receipt = if self.is_active_managed() {
-            client.add_download_collision_receipt(url).await?
-        } else {
-            client.add_download_receipt(url).await?
+        // It is requested only for the mode captured with this exact client, so
+        // an older or unpatched manual daemon never receives an unsupported
+        // field and a managed client never silently falls back to a legacy add.
+        let receipt = match mode {
+            ActiveConnection::Managed => client.add_download_collision_receipt(url).await?,
+            ActiveConnection::Manual => client.add_download_receipt(url).await?,
+            ActiveConnection::None => return Err(BridgeError::NotConnected),
         };
 
         if let Some(challenge) = receipt.collision {
@@ -3341,6 +3372,13 @@ impl ConnectionManager {
                     filename: challenge.filename,
                 }),
             });
+        }
+
+        // A request that was already on the wire when the connection changed is
+        // ambiguous. Never retry it and never report the old connection's
+        // acknowledgement as a success on the replacement connection.
+        if !self.connection_mode_epoch_is_current(mode, epoch) {
+            return Err(BridgeError::Superseded);
         }
 
         // Bind the eventual intent write to the exact daemon lifecycle that
@@ -6362,6 +6400,7 @@ mod tests {
 
     struct RateTestCaptured {
         request_line: String,
+        body: String,
     }
 
     const RATE_TEST_LIST: &str = r#"[{"id":"r-001","url":"https://dl.example.test/rate.bin","filename":"rate.bin","total_size":10,"downloaded":1,"progress":10.0,"speed":0.0,"status":"downloading","eta":1}]"#;
@@ -6431,11 +6470,19 @@ mod tests {
             .and_then(|(_, value)| value.trim().parse().ok())
             .unwrap_or(0);
         let mut remaining = content_length.saturating_sub(head.len().saturating_sub(head_end));
+        let mut body_bytes = head
+            .as_bytes()
+            .get(head_end..)
+            .map(|tail| tail.to_vec())
+            .unwrap_or_default();
         let mut buffer = [0u8; 4096];
         while remaining > 0 {
             match stream.read(&mut buffer) {
                 Ok(0) | Err(_) => break,
-                Ok(count) => remaining = remaining.saturating_sub(count),
+                Ok(count) => {
+                    body_bytes.extend_from_slice(&buffer[..count]);
+                    remaining = remaining.saturating_sub(count);
+                }
             }
         }
         let request_line = head
@@ -6446,7 +6493,10 @@ mod tests {
             .unwrap_or_default()
             .trim()
             .to_string();
-        RateTestCaptured { request_line }
+        RateTestCaptured {
+            request_line,
+            body: String::from_utf8_lossy(&body_bytes).to_string(),
+        }
     }
 
     fn rate_test_settings(rate: i64) -> String {
@@ -12971,6 +13021,64 @@ mod tests {
             captured
         });
         (format!("http://{addr}"), server, started_rx, release_tx)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn add_binds_managed_mode_to_the_snapshot_client_across_a_reconnect() {
+        // The add client is captured dead against a managed daemon. A reconnect
+        // is simulated after the atomic snapshot but before the request leaves.
+        // The request must still be the managed collision opt-in on that same
+        // client; it must never be downgraded to a legacy add because the
+        // separate mode read raced the reconnect.
+        let (base, server) = rate_test_spawn_scripted(vec![
+            ("200 OK", RATE_TEST_LIST.to_string()),
+            (
+                "200 OK",
+                r#"{"status":"queued","id":"q-1","filename":"file.iso"}"#.to_string(),
+            ),
+        ]);
+        let manager = Arc::new(ConnectionManager::default());
+        let (_client, _epoch) = install_rate_test_managed(&manager, &base, 4242).await;
+
+        let (entered_rx, release_tx) = manager.add_mode_pause.arm();
+        let add = tokio::spawn({
+            let manager = Arc::clone(&manager);
+            async move {
+                manager
+                    .add_download_with_options("https://dl.example.test/file.iso", false)
+                    .await
+            }
+        });
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("add must capture mode before its request");
+
+        // Simulate a reconnect that switches to a manual connection while the
+        // captured managed client is about to be used.
+        {
+            let mut state = manager.state.lock().expect("state lock");
+            state.active = ActiveConnection::Manual;
+            state.epoch = state.epoch.wrapping_add(1);
+            state.collisions.clear();
+        }
+        release_tx.send(()).expect("release add");
+
+        let result = add.await.expect("add task");
+        manager.add_mode_pause.clear();
+        let captured = server.join().expect("server thread panicked");
+
+        assert_eq!(
+            result.expect_err("a stale add must not surface as success"),
+            BridgeError::Superseded
+        );
+        assert_eq!(captured.len(), 2);
+        assert!(captured[1].request_line.starts_with("POST /download "));
+        assert!(
+            captured[1].body.contains("\"collision_policy\":\"ask\""),
+            "the captured managed client must never receive a legacy add: {}",
+            captured[1].body
+        );
     }
 
     #[tokio::test]
