@@ -3,6 +3,7 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -2552,4 +2553,249 @@ func TestSurguiCollisionReplacementTargetSnapshotRejectsSymlinkAndWorkingOnly(t 
 	if !collisionReplacementTargetChanged(symlinkOnly) {
 		t.Fatal("unavailable symlink target was not reported as changed")
 	}
+}
+
+func surguiCollisionRecoveryManifestPath(destination, jobID, marker string) string {
+	sum := sha256.Sum256([]byte(jobID + "\x00" + marker))
+	return filepath.Join(filepath.Dir(destination), ".surge-recovery-"+hex.EncodeToString(sum[:]))
+}
+
+func seedSurguiCollisionRecoveryRecord(t *testing.T, jobID, destination, marker string) {
+	t.Helper()
+	if err := store.AddToMasterList(types.DownloadRecord{
+		ID:       jobID,
+		URL:      "https://example.invalid/surgui-recovery",
+		URLHash:  store.URLHash("https://example.invalid/surgui-recovery"),
+		DestPath: destination,
+		Filename: filepath.Base(destination),
+		Status:   "completed",
+		Artifact: types.ArtifactPolicy{OnExists: "replace", ReplacementID: marker},
+	}); err != nil {
+		t.Fatalf("seed recovery store record: %v", err)
+	}
+}
+
+func writeSurguiCollisionRecoveryManifest(t *testing.T, destination, jobID, marker string) string {
+	t.Helper()
+	manifestPath := surguiCollisionRecoveryManifestPath(destination, jobID, marker)
+	body := []byte(`{"version":1,"created_at":"` + time.Now().UTC().Format(time.RFC3339Nano) + `"}`)
+	if err := os.WriteFile(manifestPath, body, 0o600); err != nil {
+		t.Fatalf("write recovery manifest: %v", err)
+	}
+	return manifestPath
+}
+
+func getSurguiCollisionRecovery(t *testing.T, daemon *httptest.Server, authToken, method, target string) (int, []byte) {
+	t.Helper()
+	request, err := http.NewRequest(method, daemon.URL+target, nil)
+	if err != nil {
+		t.Fatalf("build %s %s request: %v", method, target, err)
+	}
+	if authToken != "" {
+		request.Header.Set("Authorization", "Bearer "+authToken)
+	}
+	response, err := daemon.Client().Do(request)
+	if err != nil {
+		t.Fatalf("%s %s: %v", method, target, err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	raw, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatalf("read %s %s response: %v", method, target, err)
+	}
+	return response.StatusCode, raw
+}
+
+func TestSurguiCollisionRecoveryLookupRejectsUnauthorized(t *testing.T) {
+	const (
+		authToken = "surgui-test-token-recovery-unauthorized-0123456789abcdef"
+		jobID     = "recovery-unauthorized-job"
+		marker    = "recovery-unauthorized-marker"
+	)
+	setup := setupSurguiCollisionAPI(t, t.TempDir())
+	dir := t.TempDir()
+	destination := filepath.Join(dir, "artifact.bin")
+	if err := os.WriteFile(destination, []byte("destination bytes"), 0o600); err != nil {
+		t.Fatalf("seed destination: %v", err)
+	}
+	seedSurguiCollisionRecoveryRecord(t, jobID, destination, marker)
+	writeSurguiCollisionRecoveryManifest(t, destination, jobID, marker)
+	daemon := httptest.NewServer(corsMiddleware(authMiddleware(authToken, limitAPIRequestBody(setup.mux))))
+	t.Cleanup(daemon.Close)
+
+	target := "/collision-recovery?id=" + jobID
+	for _, tc := range []struct {
+		name  string
+		token string
+	}{
+		{name: "missing", token: ""},
+		{name: "wrong", token: "surgui-test-token-recovery-wrong-0123456789abcdef"},
+	} {
+		code, raw := getSurguiCollisionRecovery(t, daemon, tc.token, http.MethodGet, target)
+		if code != http.StatusUnauthorized && code != http.StatusForbidden {
+			t.Fatalf("%s auth GET /collision-recovery returned %d, want 401 or 403: %s", tc.name, code, raw)
+		}
+		assertCollisionDecisionNoEcho(t, tc.name+" auth recovery", raw, dir, destination, marker, jobID)
+	}
+	if data, err := os.ReadFile(destination); err != nil || string(data) != "destination bytes" {
+		t.Fatalf("unauthorized lookup mutated the destination: %q %v", data, err)
+	}
+}
+
+func TestSurguiCollisionRecoveryLookupRejectsWrongMethod(t *testing.T) {
+	const (
+		authToken = "surgui-test-token-recovery-method-0123456789abcdef"
+		jobID     = "recovery-method-job"
+		marker    = "recovery-method-marker"
+	)
+	setup := setupSurguiCollisionAPI(t, t.TempDir())
+	dir := t.TempDir()
+	destination := filepath.Join(dir, "artifact.bin")
+	seedSurguiCollisionRecoveryRecord(t, jobID, destination, marker)
+	writeSurguiCollisionRecoveryManifest(t, destination, jobID, marker)
+	daemon := httptest.NewServer(corsMiddleware(authMiddleware(authToken, limitAPIRequestBody(setup.mux))))
+	t.Cleanup(daemon.Close)
+
+	target := "/collision-recovery?id=" + jobID
+	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodDelete} {
+		code, raw := getSurguiCollisionRecovery(t, daemon, authToken, method, target)
+		if code != http.StatusMethodNotAllowed {
+			t.Fatalf("%s /collision-recovery returned %d, want 405: %s", method, code, raw)
+		}
+		assertCollisionDecisionNoEcho(t, method+" recovery", raw, dir, destination, marker)
+	}
+}
+
+func TestSurguiCollisionRecoveryLookupReturnsBasenamesOnly(t *testing.T) {
+	const (
+		authToken = "surgui-test-token-recovery-basename-0123456789abcdef"
+		jobID     = "recovery-basename-job"
+		marker    = "recovery-basename-marker"
+	)
+	setup := setupSurguiCollisionAPI(t, t.TempDir())
+	dir := t.TempDir()
+	destination := filepath.Join(dir, "artifact.bin")
+	working := destination + types.IncompleteSuffix
+	candidateDigest := sha256.Sum256([]byte(jobID + "\x00" + marker))
+	candidate := destination + ".surge-backup-" + hex.EncodeToString(candidateDigest[:])
+	for path, contents := range map[string]string{
+		destination: "destination bytes",
+		working:     "working bytes",
+		candidate:   "candidate bytes",
+	} {
+		if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+			t.Fatalf("seed %s: %v", path, err)
+		}
+	}
+	seedSurguiCollisionRecoveryRecord(t, jobID, destination, marker)
+	writeSurguiCollisionRecoveryManifest(t, destination, jobID, marker)
+	daemon := httptest.NewServer(corsMiddleware(authMiddleware(authToken, limitAPIRequestBody(setup.mux))))
+	t.Cleanup(daemon.Close)
+
+	code, raw := getSurguiCollisionRecovery(t, daemon, authToken, http.MethodGet, "/collision-recovery?id="+jobID)
+	if code != http.StatusOK {
+		t.Fatalf("GET /collision-recovery returned %d, want 200: %s", code, raw)
+	}
+	var payload map[string]interface{}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		t.Fatalf("decode recovery response: %v: %s", err, raw)
+	}
+	if payload["status"] != "recovery_record_present" {
+		t.Fatalf("status = %v, want fixed availability marker", payload["status"])
+	}
+	if payload["ownership_verified"] != false {
+		t.Fatalf("ownership_verified = %v, want false", payload["ownership_verified"])
+	}
+	for _, key := range []string{"manifest_present", "destination_present", "working_present", "candidate_present"} {
+		if payload[key] != true {
+			t.Fatalf("%s = %v, want true", key, payload[key])
+		}
+	}
+	if payload["destination_name"] != filepath.Base(destination) ||
+		payload["working_name"] != filepath.Base(working) ||
+		payload["candidate_name"] != filepath.Base(candidate) {
+		t.Fatalf("basenames = %#v, want %q %q %q", payload, filepath.Base(destination), filepath.Base(working), filepath.Base(candidate))
+	}
+	assertCollisionDecisionNoEcho(t, "basename recovery", raw, dir, jobID, marker, destination, working, candidate)
+	if data, err := os.ReadFile(destination); err != nil || string(data) != "destination bytes" {
+		t.Fatalf("lookup mutated destination: %q %v", data, err)
+	}
+}
+
+func TestSurguiCollisionRecoveryLookupMissingOrTamperedIsGeneric(t *testing.T) {
+	const (
+		authToken = "surgui-test-token-recovery-generic-0123456789abcdef"
+		jobID     = "recovery-generic-job"
+		marker    = "recovery-generic-marker"
+	)
+	setup := setupSurguiCollisionAPI(t, t.TempDir())
+	dir := t.TempDir()
+	destination := filepath.Join(dir, "artifact.bin")
+	if err := os.WriteFile(destination, []byte("destination bytes"), 0o600); err != nil {
+		t.Fatalf("seed destination: %v", err)
+	}
+	seedSurguiCollisionRecoveryRecord(t, jobID, destination, marker)
+	manifestPath := writeSurguiCollisionRecoveryManifest(t, destination, jobID, marker)
+	daemon := httptest.NewServer(corsMiddleware(authMiddleware(authToken, limitAPIRequestBody(setup.mux))))
+	t.Cleanup(daemon.Close)
+
+	code, raw := getSurguiCollisionRecovery(t, daemon, authToken, http.MethodGet, "/collision-recovery?id=missing-recovery-job")
+	if code != http.StatusNotFound {
+		t.Fatalf("missing recovery record returned %d, want 404: %s", code, raw)
+	}
+	assertCollisionDecisionNoEcho(t, "missing recovery", raw, dir, destination, marker)
+
+	if err := os.WriteFile(manifestPath, []byte(`{"version":1,"created_at":"not-a-time","destination":"../escape"}`), 0o600); err != nil {
+		t.Fatalf("tamper manifest: %v", err)
+	}
+	code, raw = getSurguiCollisionRecovery(t, daemon, authToken, http.MethodGet, "/collision-recovery?id="+jobID)
+	if code != http.StatusNotFound {
+		t.Fatalf("tampered recovery record returned %d, want generic 404: %s", code, raw)
+	}
+	assertCollisionDecisionNoEcho(t, "tampered recovery", raw, dir, destination, marker, manifestPath)
+
+	code, raw = getSurguiCollisionRecovery(t, daemon, authToken, http.MethodGet, "/collision-recovery")
+	if code != http.StatusBadRequest {
+		t.Fatalf("missing id returned %d, want 400: %s", code, raw)
+	}
+	if data, err := os.ReadFile(destination); err != nil || string(data) != "destination bytes" {
+		t.Fatalf("lookup mutated destination: %q %v", data, err)
+	}
+}
+
+func TestSurguiCollisionRecoveryLookupAfterRestart(t *testing.T) {
+	const (
+		authToken = "surgui-test-token-recovery-restart-0123456789abcdef"
+		jobID     = "recovery-restart-job"
+		marker    = "recovery-restart-marker"
+	)
+	setup := setupSurguiCollisionAPI(t, t.TempDir())
+	dir := t.TempDir()
+	destination := filepath.Join(dir, "artifact.bin")
+	if err := os.WriteFile(destination, []byte("destination bytes"), 0o600); err != nil {
+		t.Fatalf("seed destination: %v", err)
+	}
+	seedSurguiCollisionRecoveryRecord(t, jobID, destination, marker)
+	writeSurguiCollisionRecoveryManifest(t, destination, jobID, marker)
+
+	stateDB := filepath.Join(config.GetStateDir(), "surge.db")
+	store.CloseDB()
+	store.Configure(stateDB)
+	t.Cleanup(store.CloseDB)
+
+	daemon := httptest.NewServer(corsMiddleware(authMiddleware(authToken, limitAPIRequestBody(setup.mux))))
+	t.Cleanup(daemon.Close)
+
+	code, raw := getSurguiCollisionRecovery(t, daemon, authToken, http.MethodGet, "/collision-recovery?id="+jobID)
+	if code != http.StatusOK {
+		t.Fatalf("after-restart GET /collision-recovery returned %d, want 200 from persisted store: %s", code, raw)
+	}
+	var payload map[string]interface{}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		t.Fatalf("decode after-restart recovery response: %v: %s", err, raw)
+	}
+	if payload["destination_name"] != filepath.Base(destination) || payload["manifest_present"] != true {
+		t.Fatalf("after-restart payload = %#v, want basename %q with manifest present", payload, filepath.Base(destination))
+	}
+	assertCollisionDecisionNoEcho(t, "after-restart recovery", raw, dir, jobID, marker, destination)
 }

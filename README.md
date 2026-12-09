@@ -61,27 +61,75 @@ affiliated with it. It targets the Surge v0.13.0 API. The app bundles a patched 
 ## Replacement backup recovery (local admin only)
 
 An explicitly authorized replacement keeps the original destination as a
-sibling backup. Before any file is moved, the daemon writes a private,
-no-overwrite recovery manifest in the destination directory. The manifest
-records the exact destination, the working path, and a deterministic backup
-candidate derived from the job ID and the random replacement marker; raw IDs
-never appear in file names. A pre-existing manifest or candidate, or a manifest
-write failure, fails closed before any move. The manifest is retained after
-success, cancellation, and process crashes. It is never deleted, never restored
-automatically, and the existence of a file at the candidate name is not proof
-of ownership.
+sibling backup. Before any file is moved, the daemon creates a no-overwrite
+crash marker in the destination directory (`.surge-recovery-<digest>`). The
+marker deliberately stores **no destination path, job ID, replacement marker,
+or other sensitive data**; it contains only a format version and creation time.
+The exact mapping is derived at lookup time from the persisted download record
+and the deterministic marker file name (a fixed-length SHA-256 digest, not a
+reversible path or marker). This is the privacy boundary: because the marker
+itself carries no path or marker data, a permissive platform ACL cannot disclose
+that data. On Unix the marker is also created with mode `0600` and its actual
+mode is verified; on Windows no ACL-based privacy is claimed and confidentiality
+comes from data minimization. The marker is not an authorization token and
+grants nothing by itself.
+
+The original is not moved until the daemon has (a) written the marker, (b)
+verified the exact number of bytes written, (c) synced and closed it, and (d)
+reopened it through the same production read/validation path. A pre-existing
+marker or candidate, a short write, sync/close failure, a restrictive umask
+that leaves the marker mode `000`, an oversized or escaped path, or a marker
+that fails reopen validation all fail closed **before any move**, leaving the
+original destination and the completed working file in place. A marker that
+fails its own creation validation is removed only if the daemon can still prove
+it created that exact file; existing files are never overwritten. After a
+successful move, cancellation, or process crash the marker is retained. It is
+never restored automatically and never used to overwrite or delete user data.
 
 A post-backup publish failure is reported with a generic recovery-needed
 status; raw paths, URLs, headers, and tokens are not added to public events or
 logs. Recovery is a **process-crash** aid, not a power-loss guarantee, and it
 does not claim race freedom against arbitrary external writers.
 
-The managed daemon exposes an authenticated, read-only lookup at
-`GET /collision-recovery?id=<job ID>`. It returns only a status, presence, and
-file basenames, never absolute paths, and it does not modify or restore
-anything. Local administrators who already have filesystem access can use
-`orchestrator.LookupReplacementRecoveryAt` for the recorded paths. There is no
-frontend or automatic recovery UI for this path.
+### Supported user-facing lookup
+
+The supported recovery path is the authenticated, read-only daemon route:
+
+```
+GET /collision-recovery?id=<job ID>
+Authorization: Bearer <daemon token>
+```
+
+It returns a fixed availability status, **observable existence booleans**
+(`manifest_present`, `destination_present`, `working_present`,
+`candidate_present`), and file **basenames** only. It never returns absolute
+paths or the replacement marker; basenames are the only path-derived fields.
+It never infers a phase or history from which files happen to exist, and never
+modifies, restores, or deletes anything.
+
+The route is available in the patched bundled daemon. For a manual local check,
+run the staged patched binary as a normal loopback server and use its token:
+
+```sh
+# Linux: from the directory containing the staged patched binary
+./surge-x86_64-unknown-linux-gnu server --port 1700
+./surge-x86_64-unknown-linux-gnu token   # prints the bearer token
+curl -fsS -H "Authorization: Bearer <token>" \
+  "http://127.0.0.1:1700/collision-recovery?id=<job ID>"
+```
+
+```powershell
+# Windows PowerShell
+.\surge-x86_64-pc-windows-msvc.exe server --port 1700
+.\surge-x86_64-pc-windows-msvc.exe token
+Invoke-RestMethod -Uri "http://127.0.0.1:1700/collision-recovery?id=<job ID>" `
+  -Headers @{ Authorization = "Bearer <token>" }
+```
+
+`orchestrator.LookupReplacementRecoveryAt` is an internal Go library API for
+embedders that already hold the exact destination and persisted marker. It is
+**not** a standalone command or CLI and is not required for normal recovery.
+There is no frontend or automatic recovery UI.
 
 ## Advanced: Running the daemon (Windows)
 

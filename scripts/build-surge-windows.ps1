@@ -94,7 +94,12 @@ $CollisionAPITestNames = @(
   'TestSurguiCollisionDecisionRejectsMalformedRequestWithoutConsumingToken',
   'TestSurguiCollisionDecisionRejectsUnknownActionWithoutConsumingToken',
   'TestSurguiCollisionDecisionRejectsWrongMethodWithoutConsumingToken',
-  'TestSurguiCollisionDecisionRejectsOversizeBodyWithoutConsumingToken'
+  'TestSurguiCollisionDecisionRejectsOversizeBodyWithoutConsumingToken',
+  'TestSurguiCollisionRecoveryLookupRejectsUnauthorized',
+  'TestSurguiCollisionRecoveryLookupRejectsWrongMethod',
+  'TestSurguiCollisionRecoveryLookupReturnsBasenamesOnly',
+  'TestSurguiCollisionRecoveryLookupMissingOrTamperedIsGeneric',
+  'TestSurguiCollisionRecoveryLookupAfterRestart'
 )
 $CollisionTestName = 'TestCollisionNamingBrowserSuffixPreservesExistingFile'
 $ReplacementTestName = 'TestCollisionNamingReplacePolicyPreservesOriginalAsBackup'
@@ -127,6 +132,15 @@ $CollisionTestNames = @(
   'TestCollisionReplaceRecoveryPostBackupPublishFailureRequiresRecovery',
   'TestCollisionReplaceRecoveryManifestLookupRejectsTampering',
   'TestCollisionReplaceRecoverySurvivesChildProcessCrash',
+  'TestCollisionReplaceRecoveryPartialManifestWriteFailsClosed',
+  'TestCollisionReplaceRecoveryManifestSyncFailureFailsClosed',
+  'TestCollisionReplaceRecoveryManifestCloseFailureFailsClosed',
+  'TestCollisionReplaceRecoveryRestrictiveUmaskFailsClosed',
+  'TestCollisionReplaceRecoveryManifestHasNoSensitiveData',
+  'TestCollisionReplaceRecoveryWindowsPrivacyIsDataMinimization',
+  'TestCollisionReplaceRecoveryRejectsInvalidPathsBeforeMove',
+  'TestCollisionReplaceRecoveryManifestReopenFailurePreservesFiles',
+  'TestCollisionReplaceRecoveryStatusReportsExistenceOnly',
   'TestCollisionReplacementCancelUnderEventBackpressureMakesProgress',
   'TestCollisionEnqueueUnderEventBackpressureMakesProgress'
 )

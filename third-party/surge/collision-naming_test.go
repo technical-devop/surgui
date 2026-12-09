@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1304,6 +1306,29 @@ func bindReplacementAuthorizationForTest(t *testing.T, id, target string) *Repla
 	return auth
 }
 
+func seedReplacementRecoveryFixture(t *testing.T, dir string) (string, string) {
+	t.Helper()
+	target := filepath.Join(dir, "artifact.bin")
+	working := target + types.IncompleteSuffix
+	if err := os.WriteFile(target, []byte("old target"), 0o600); err != nil {
+		t.Fatalf("seed target: %v", err)
+	}
+	if err := os.WriteFile(working, []byte("new working"), 0o600); err != nil {
+		t.Fatalf("seed working: %v", err)
+	}
+	return target, working
+}
+
+func assertReplacementRecoveryFilesPreserved(t *testing.T, target, working string) {
+	t.Helper()
+	if data, err := os.ReadFile(target); err != nil || string(data) != "old target" {
+		t.Fatalf("target changed: %q (%v), want old target preserved", data, err)
+	}
+	if data, err := os.ReadFile(working); err != nil || string(data) != "new working" {
+		t.Fatalf("working changed: %q (%v), want new working preserved", data, err)
+	}
+}
+
 func TestCollisionReplaceRecoveryManifestPersistsExactMapping(t *testing.T) {
 	resetReplacementAuthorizationsForTest()
 	t.Cleanup(resetReplacementAuthorizationsForTest)
@@ -1341,9 +1366,8 @@ func TestCollisionReplaceRecoveryManifestPersistsExactMapping(t *testing.T) {
 		t.Fatalf("read retained recovery manifest: %v", err)
 	}
 	candidate := replacementBackupPath(target, id, auth.markerID())
-	if manifest.JobID != id || manifest.ReplacementID != auth.markerID() ||
-		manifest.Destination != target || manifest.Working != working || manifest.Candidate != candidate {
-		t.Fatalf("manifest mapping = %#v, want destination %q working %q candidate %q", manifest, target, working, candidate)
+	if manifest.Version != replacementRecoveryVersion || manifest.CreatedAt.IsZero() {
+		t.Fatalf("manifest header = %#v, want version %d with a creation time", manifest, replacementRecoveryVersion)
 	}
 	if data, err := os.ReadFile(candidate); err != nil || string(data) != oldContents {
 		t.Fatalf("candidate bytes = %q (%v), want %q", data, err, oldContents)
@@ -1490,6 +1514,314 @@ func TestCollisionReplaceRecoveryManifestWriteFailurePreservesFiles(t *testing.T
 	}
 }
 
+func TestCollisionReplaceRecoveryPartialManifestWriteFailsClosed(t *testing.T) {
+	resetReplacementAuthorizationsForTest()
+	t.Cleanup(resetReplacementAuthorizationsForTest)
+
+	const id = "manifest-partial-write-job"
+	dir := t.TempDir()
+	target, working := seedReplacementRecoveryFixture(t, dir)
+	auth := bindReplacementAuthorizationForTest(t, id, target)
+	policy := types.ArtifactPolicy{OnExists: "replace", ReplacementID: auth.markerID()}
+	record := &types.DownloadRecord{ID: id, DestPath: target, Artifact: policy}
+
+	previousWrite := replacementManifestWrite
+	replacementManifestWrite = func(file *os.File, data []byte) (int, error) {
+		if len(data) == 0 {
+			return 0, nil
+		}
+		return file.Write(data[:len(data)/2])
+	}
+	t.Cleanup(func() { replacementManifestWrite = previousWrite })
+
+	if err := finalizeReplacementArtifact(id, target, policy, record, nil); err == nil {
+		t.Fatal("short manifest write must fail closed")
+	}
+	assertReplacementRecoveryFilesPreserved(t, target, working)
+	if _, err := os.Lstat(replacementRecoveryManifestPath(target, id, auth.markerID())); !os.IsNotExist(err) {
+		t.Fatalf("short write must clean up its own manifest marker: %v", err)
+	}
+	if _, err := os.Lstat(replacementBackupPath(target, id, auth.markerID())); !os.IsNotExist(err) {
+		t.Fatalf("short write must not move the target: %v", err)
+	}
+}
+
+func TestCollisionReplaceRecoveryManifestSyncFailureFailsClosed(t *testing.T) {
+	resetReplacementAuthorizationsForTest()
+	t.Cleanup(resetReplacementAuthorizationsForTest)
+
+	const id = "manifest-sync-failure-job"
+	dir := t.TempDir()
+	target, working := seedReplacementRecoveryFixture(t, dir)
+	auth := bindReplacementAuthorizationForTest(t, id, target)
+	policy := types.ArtifactPolicy{OnExists: "replace", ReplacementID: auth.markerID()}
+	record := &types.DownloadRecord{ID: id, DestPath: target, Artifact: policy}
+
+	previousSync := replacementManifestSync
+	replacementManifestSync = func(*os.File) error { return errors.New("simulated sync failure") }
+	t.Cleanup(func() { replacementManifestSync = previousSync })
+
+	if err := finalizeReplacementArtifact(id, target, policy, record, nil); err == nil {
+		t.Fatal("manifest sync failure must fail closed")
+	}
+	assertReplacementRecoveryFilesPreserved(t, target, working)
+	if _, err := os.Lstat(replacementRecoveryManifestPath(target, id, auth.markerID())); !os.IsNotExist(err) {
+		t.Fatalf("sync failure must clean up its own manifest marker: %v", err)
+	}
+	if _, err := os.Lstat(replacementBackupPath(target, id, auth.markerID())); !os.IsNotExist(err) {
+		t.Fatalf("sync failure must not move the target: %v", err)
+	}
+}
+
+func TestCollisionReplaceRecoveryManifestCloseFailureFailsClosed(t *testing.T) {
+	resetReplacementAuthorizationsForTest()
+	t.Cleanup(resetReplacementAuthorizationsForTest)
+
+	const id = "manifest-close-failure-job"
+	dir := t.TempDir()
+	target, working := seedReplacementRecoveryFixture(t, dir)
+	auth := bindReplacementAuthorizationForTest(t, id, target)
+	policy := types.ArtifactPolicy{OnExists: "replace", ReplacementID: auth.markerID()}
+	record := &types.DownloadRecord{ID: id, DestPath: target, Artifact: policy}
+
+	previousClose := replacementManifestClose
+	replacementManifestClose = func(file *os.File) error {
+		_ = file.Close()
+		return errors.New("simulated close failure")
+	}
+	t.Cleanup(func() { replacementManifestClose = previousClose })
+
+	if err := finalizeReplacementArtifact(id, target, policy, record, nil); err == nil {
+		t.Fatal("manifest close failure must fail closed")
+	}
+	assertReplacementRecoveryFilesPreserved(t, target, working)
+	if _, err := os.Lstat(replacementRecoveryManifestPath(target, id, auth.markerID())); !os.IsNotExist(err) {
+		t.Fatalf("close failure must clean up its own manifest marker: %v", err)
+	}
+	if _, err := os.Lstat(replacementBackupPath(target, id, auth.markerID())); !os.IsNotExist(err) {
+		t.Fatalf("close failure must not move the target: %v", err)
+	}
+}
+
+func TestCollisionReplaceRecoveryRestrictiveUmaskFailsClosed(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("umask is a Unix-only restriction; Windows privacy is provided by manifest data minimization")
+	}
+	resetReplacementAuthorizationsForTest()
+	t.Cleanup(resetReplacementAuthorizationsForTest)
+
+	const id = "restrictive-umask-job"
+	dir := t.TempDir()
+	target, working := seedReplacementRecoveryFixture(t, dir)
+	auth := bindReplacementAuthorizationForTest(t, id, target)
+	policy := types.ArtifactPolicy{OnExists: "replace", ReplacementID: auth.markerID()}
+	record := &types.DownloadRecord{ID: id, DestPath: target, Artifact: policy}
+
+	restoreUmask := replacementRecoverySetUmaskForTest(0o777)
+	t.Cleanup(restoreUmask)
+
+	if err := finalizeReplacementArtifact(id, target, policy, record, nil); err == nil {
+		t.Fatal("a manifest created mode 000 by a restrictive umask must fail closed before any move")
+	}
+	assertReplacementRecoveryFilesPreserved(t, target, working)
+	if _, err := os.Lstat(replacementRecoveryManifestPath(target, id, auth.markerID())); !os.IsNotExist(err) {
+		t.Fatalf("mode-000 manifest must be cleaned up: %v", err)
+	}
+	if _, err := os.Lstat(replacementBackupPath(target, id, auth.markerID())); !os.IsNotExist(err) {
+		t.Fatalf("mode-000 manifest failure must not move the target: %v", err)
+	}
+}
+
+func TestCollisionReplaceRecoveryManifestHasNoSensitiveData(t *testing.T) {
+	resetReplacementAuthorizationsForTest()
+	t.Cleanup(resetReplacementAuthorizationsForTest)
+
+	const id = "manifest-nonsensitive-job"
+	dir := t.TempDir()
+	target, working := seedReplacementRecoveryFixture(t, dir)
+	auth := bindReplacementAuthorizationForTest(t, id, target)
+	policy := types.ArtifactPolicy{OnExists: "replace", ReplacementID: auth.markerID()}
+	record := &types.DownloadRecord{ID: id, DestPath: target, Artifact: policy}
+
+	if err := finalizeReplacementArtifact(id, target, policy, record, nil); err != nil {
+		t.Fatalf("finalize replacement: %v", err)
+	}
+	manifestPath := replacementRecoveryManifestPath(target, id, auth.markerID())
+	raw, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatalf("read manifest: %v", err)
+	}
+	candidate := replacementBackupPath(target, id, auth.markerID())
+	for _, needle := range []string{target, filepath.Base(target), working, candidate, filepath.Base(candidate), id, auth.markerID()} {
+		if needle != "" && strings.Contains(string(raw), needle) {
+			t.Fatalf("manifest leaked sensitive data %q: %s", needle, raw)
+		}
+	}
+	if len(raw) > 512 {
+		t.Fatalf("manifest is unexpectedly large (%d bytes) for a non-sensitive marker", len(raw))
+	}
+	if runtime.GOOS != "windows" {
+		info, statErr := os.Stat(manifestPath)
+		if statErr != nil {
+			t.Fatalf("stat manifest: %v", statErr)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("manifest mode = %o, want 0600", info.Mode().Perm())
+		}
+	}
+}
+
+func TestCollisionReplaceRecoveryWindowsPrivacyIsDataMinimization(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows privacy boundary is only exercised on Windows; Unix mode checks run in TestCollisionReplaceRecoveryRestrictiveUmaskFailsClosed")
+	}
+	resetReplacementAuthorizationsForTest()
+	t.Cleanup(resetReplacementAuthorizationsForTest)
+
+	const id = "windows-privacy-job"
+	dir := t.TempDir()
+	target, _ := seedReplacementRecoveryFixture(t, dir)
+	auth := bindReplacementAuthorizationForTest(t, id, target)
+	policy := types.ArtifactPolicy{OnExists: "replace", ReplacementID: auth.markerID()}
+	record := &types.DownloadRecord{ID: id, DestPath: target, Artifact: policy}
+
+	if err := finalizeReplacementArtifact(id, target, policy, record, nil); err != nil {
+		t.Fatalf("finalize replacement on Windows: %v", err)
+	}
+	manifestPath := replacementRecoveryManifestPath(target, id, auth.markerID())
+	raw, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatalf("read Windows manifest: %v", err)
+	}
+	var fields map[string]interface{}
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		t.Fatalf("decode Windows manifest: %v", err)
+	}
+	if len(fields) != 2 {
+		t.Fatalf("Windows manifest fields = %v, want only version and created_at (data minimization, no ACL claim)", fields)
+	}
+	for _, key := range []string{"version", "created_at"} {
+		if _, ok := fields[key]; !ok {
+			t.Fatalf("Windows manifest missing %q: %s", key, raw)
+		}
+	}
+	for _, forbidden := range []string{"destination", "working", "candidate", "job_id", "replacement_id", target, auth.markerID()} {
+		if strings.Contains(string(raw), forbidden) {
+			t.Fatalf("Windows manifest contains sensitive field/value %q: %s", forbidden, raw)
+		}
+	}
+}
+
+func TestCollisionReplaceRecoveryRejectsInvalidPathsBeforeMove(t *testing.T) {
+	dir := t.TempDir()
+	destination := filepath.Join(dir, "artifact.bin")
+	if _, _, err := validateReplacementRecoveryPaths(destination, strings.Repeat("j", replacementRecoveryMaxJobIDBytes+1), "marker"); err == nil {
+		t.Fatal("oversized job ID must be rejected before any path is used")
+	}
+	unclean := dir + string(filepath.Separator) + "sub" + string(filepath.Separator) + ".." + string(filepath.Separator) + "artifact.bin"
+	if _, _, err := validateReplacementRecoveryPaths(unclean, "job", "marker"); err == nil {
+		t.Fatal("unclean/escaped destination must be rejected before any path is used")
+	}
+	oversized := filepath.Join(dir, strings.Repeat("a", replacementRecoveryMaxPathBytes))
+	if _, _, err := validateReplacementRecoveryPaths(oversized, "job", "marker"); err == nil {
+		t.Fatal("oversized destination path must be rejected before any path is used")
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("enumerate directory: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("path validation must not create files, found %v", entries)
+	}
+}
+
+func TestCollisionReplaceRecoveryManifestReopenFailurePreservesFiles(t *testing.T) {
+	resetReplacementAuthorizationsForTest()
+	t.Cleanup(resetReplacementAuthorizationsForTest)
+
+	const id = "manifest-reopen-failure-job"
+	dir := t.TempDir()
+	target, working := seedReplacementRecoveryFixture(t, dir)
+	auth := bindReplacementAuthorizationForTest(t, id, target)
+	policy := types.ArtifactPolicy{OnExists: "replace", ReplacementID: auth.markerID()}
+	record := &types.DownloadRecord{ID: id, DestPath: target, Artifact: policy}
+
+	previousWrite := writeReplacementRecoveryManifest
+	writeReplacementRecoveryManifest = func(path string, manifest *ReplacementRecoveryManifest) error {
+		if err := previousWrite(path, manifest); err != nil {
+			return err
+		}
+		return os.WriteFile(path, []byte(`{"version":1}`), 0o600)
+	}
+	t.Cleanup(func() { writeReplacementRecoveryManifest = previousWrite })
+
+	if err := finalizeReplacementArtifact(id, target, policy, record, nil); err == nil {
+		t.Fatal("a manifest that fails production reopen validation must fail closed before any move")
+	}
+	assertReplacementRecoveryFilesPreserved(t, target, working)
+	if _, err := os.Lstat(replacementBackupPath(target, id, auth.markerID())); !os.IsNotExist(err) {
+		t.Fatalf("reopen validation failure must not move the target: %v", err)
+	}
+}
+
+func TestCollisionReplaceRecoveryStatusReportsExistenceOnly(t *testing.T) {
+	resetReplacementAuthorizationsForTest()
+	t.Cleanup(resetReplacementAuthorizationsForTest)
+
+	const (
+		id     = "status-existence-job"
+		marker = "status-existence-marker"
+	)
+	dir := t.TempDir()
+	destination := filepath.Join(dir, "artifact.bin")
+
+	if _, _, err := createReplacementRecoveryManifest(destination, id, marker); err != nil {
+		t.Fatalf("create recovery marker: %v", err)
+	}
+	first, err := LookupReplacementRecoveryAt(destination, id, marker)
+	if err != nil {
+		t.Fatalf("initial lookup: %v", err)
+	}
+	if first.Status != replacementRecoveryStatusAvailable {
+		t.Fatalf("status = %q, want fixed availability marker %q", first.Status, replacementRecoveryStatusAvailable)
+	}
+	if !first.ManifestPresent || first.DestinationPresent || first.WorkingPresent || first.CandidatePresent {
+		t.Fatalf("initial presence = %#v, want only the manifest present", first)
+	}
+
+	candidate := replacementBackupPath(destination, id, marker)
+	if err := os.WriteFile(candidate, []byte("observable only"), 0o600); err != nil {
+		t.Fatalf("seed candidate: %v", err)
+	}
+	withCandidate, err := LookupReplacementRecoveryAt(destination, id, marker)
+	if err != nil {
+		t.Fatalf("candidate lookup: %v", err)
+	}
+	if withCandidate.Status != first.Status {
+		t.Fatalf("status changed from %q to %q merely because a candidate file exists; status must not infer phase from presence", first.Status, withCandidate.Status)
+	}
+	if !withCandidate.CandidatePresent {
+		t.Fatal("candidate presence must be reported")
+	}
+
+	if err := os.Remove(candidate); err != nil {
+		t.Fatalf("clear candidate: %v", err)
+	}
+	if err := os.WriteFile(destination, []byte("destination"), 0o600); err != nil {
+		t.Fatalf("seed destination: %v", err)
+	}
+	withDestination, err := LookupReplacementRecoveryAt(destination, id, marker)
+	if err != nil {
+		t.Fatalf("destination lookup: %v", err)
+	}
+	if withDestination.Status != first.Status {
+		t.Fatalf("status changed from %q to %q merely because a destination file exists; status must not infer phase from presence", first.Status, withDestination.Status)
+	}
+	if !withDestination.DestinationPresent || withDestination.CandidatePresent {
+		t.Fatalf("destination presence = %#v, want destination present and candidate absent", withDestination)
+	}
+}
+
 func TestCollisionReplaceRecoveryPostBackupPublishFailureRequiresRecovery(t *testing.T) {
 	resetReplacementAuthorizationsForTest()
 	t.Cleanup(resetReplacementAuthorizationsForTest)
@@ -1536,9 +1868,12 @@ func TestCollisionReplaceRecoveryPostBackupPublishFailureRequiresRecovery(t *tes
 	if data, readErr := os.ReadFile(working); readErr != nil || string(data) != "new working" {
 		t.Fatalf("working file = %q (%v), want new working", data, readErr)
 	}
-	manifest, readErr := ReadReplacementRecoveryManifest(replacementRecoveryManifestPath(target, id, auth.markerID()))
-	if readErr != nil || manifest.Candidate != candidate {
-		t.Fatalf("retained manifest mapping = %#v (%v), want candidate %q", manifest, readErr, candidate)
+	if _, readErr := ReadReplacementRecoveryManifest(replacementRecoveryManifestPath(target, id, auth.markerID())); readErr != nil {
+		t.Fatalf("retained recovery manifest must remain readable: %v", readErr)
+	}
+	lookup, lookupErr := LookupReplacementRecoveryAt(target, id, auth.markerID())
+	if lookupErr != nil || lookup.Candidate != candidate || !lookup.CandidatePresent || !lookup.WorkingPresent || lookup.DestinationPresent {
+		t.Fatalf("post-backup lookup = %#v (%v), want candidate %q present, working present, destination absent", lookup, lookupErr, candidate)
 	}
 }
 
@@ -1553,20 +1888,46 @@ func TestCollisionReplaceRecoveryManifestLookupRejectsTampering(t *testing.T) {
 		t.Fatalf("seed target: %v", err)
 	}
 	auth := bindReplacementAuthorizationForTest(t, id, target)
-	manifest := newReplacementRecoveryManifest(target, id, auth.markerID())
 	manifestPath := replacementRecoveryManifestPath(target, id, auth.markerID())
-	if err := writeReplacementRecoveryManifestFile(manifestPath, manifest); err != nil {
+	if err := writeReplacementRecoveryManifestFile(manifestPath, newReplacementRecoveryManifest()); err != nil {
 		t.Fatalf("write valid manifest: %v", err)
 	}
 	if _, err := ReadReplacementRecoveryManifest(manifestPath); err != nil {
 		t.Fatalf("read valid manifest: %v", err)
 	}
 
-	if err := os.WriteFile(manifestPath, []byte(`{"version":1,"job_id":"`+id+`","replacement_id":"`+auth.markerID()+`","destination":"../outside","working":"`+target+types.IncompleteSuffix+`","candidate":"`+manifest.Candidate+`"}`), 0o600); err != nil {
-		t.Fatalf("write traversal manifest: %v", err)
+	tampered := []string{
+		`{"version":1,"job_id":"` + id + `","replacement_id":"` + auth.markerID() + `"}`,
+		`{"version":2,"created_at":"2026-01-01T00:00:00Z"}`,
+		`{"version":1,"created_at":"2026-01-01T00:00:00Z","destination":"../outside"}`,
+		`not-json`,
+	}
+	for _, body := range tampered {
+		if err := os.WriteFile(manifestPath, []byte(body), 0o600); err != nil {
+			t.Fatalf("write tampered manifest: %v", err)
+		}
+		if _, err := ReadReplacementRecoveryManifest(manifestPath); err == nil {
+			t.Fatalf("tampered manifest must be rejected: %s", body)
+		}
+	}
+
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(manifestPath, 0o644); err != nil {
+			t.Fatalf("relax manifest permissions: %v", err)
+		}
+		if _, err := ReadReplacementRecoveryManifest(manifestPath); err == nil {
+			t.Fatal("group/other-readable manifest must be rejected on Unix")
+		}
+		if err := os.Chmod(manifestPath, 0o600); err != nil {
+			t.Fatalf("restore manifest permissions: %v", err)
+		}
+	}
+
+	if err := os.WriteFile(manifestPath, []byte(strings.Repeat("x", replacementRecoveryMaxBytes+1)), 0o600); err != nil {
+		t.Fatalf("write oversized manifest: %v", err)
 	}
 	if _, err := ReadReplacementRecoveryManifest(manifestPath); err == nil {
-		t.Fatal("path traversal in manifest metadata must be rejected")
+		t.Fatal("oversized manifest must be rejected by the reader limit")
 	}
 
 	other := filepath.Join(dir, "other-manifest")
@@ -1581,6 +1942,9 @@ func TestCollisionReplaceRecoveryManifestLookupRejectsTampering(t *testing.T) {
 	}
 	if _, err := ReadReplacementRecoveryManifest(manifestPath); err == nil {
 		t.Fatal("symlink manifest must be rejected")
+	}
+	if data, err := os.ReadFile(target); err != nil || string(data) != "target bytes" {
+		t.Fatalf("tamper checks mutated the target: %q %v", data, err)
 	}
 }
 
@@ -1603,11 +1967,13 @@ func TestCollisionReplaceRecoverySurvivesChildProcessCrash(t *testing.T) {
 		t.Fatalf("seed sentinel: %v", err)
 	}
 
+	markerFile := filepath.Join(dir, "child-marker.txt")
 	command := exec.Command(os.Args[0], "-test.run=^TestCollisionReplaceRecoveryCrashChildHelper$", "-test.timeout=30s")
 	command.Env = append(os.Environ(),
 		"SURGUI_REPLACEMENT_CRASH_HELPER=1",
 		"SURGUI_REPLACEMENT_CRASH_DIR="+dir,
 		"SURGUI_REPLACEMENT_CRASH_ID="+id,
+		"SURGUI_REPLACEMENT_CRASH_MARKER_FILE="+markerFile,
 	)
 	output, err := command.CombinedOutput()
 	if err == nil {
@@ -1619,11 +1985,19 @@ func TestCollisionReplaceRecoverySurvivesChildProcessCrash(t *testing.T) {
 	if readErr != nil {
 		t.Fatalf("read child-crash manifest: %v", readErr)
 	}
-	if manifest.JobID != id || manifest.Destination != target ||
-		manifest.Candidate != replacementBackupPath(target, id, manifest.ReplacementID) {
-		t.Fatalf("child-crash manifest mapping = %#v", manifest)
+	if manifest.Version != replacementRecoveryVersion || manifest.CreatedAt.IsZero() {
+		t.Fatalf("child-crash manifest header = %#v", manifest)
 	}
-	if data, readErr := os.ReadFile(manifest.Candidate); readErr != nil || string(data) != "old child target" {
+	markerBytes, markerErr := os.ReadFile(markerFile)
+	if markerErr != nil {
+		t.Fatalf("read child marker side channel: %v", markerErr)
+	}
+	marker := strings.TrimSpace(string(markerBytes))
+	if marker == "" {
+		t.Fatal("child marker side channel was empty")
+	}
+	candidate := replacementBackupPath(target, id, marker)
+	if data, readErr := os.ReadFile(candidate); readErr != nil || string(data) != "old child target" {
 		t.Fatalf("child-crash candidate = %q (%v), want old child target", data, readErr)
 	}
 	if data, readErr := os.ReadFile(working); readErr != nil || string(data) != "new child working" {
@@ -1635,12 +2009,19 @@ func TestCollisionReplaceRecoverySurvivesChildProcessCrash(t *testing.T) {
 	if data, readErr := os.ReadFile(sentinel); readErr != nil || string(data) != "child sentinel" {
 		t.Fatalf("child-crash sentinel changed: %q %v", data, readErr)
 	}
-	lookup, lookupErr := LookupReplacementRecoveryAt(target, id, manifest.ReplacementID)
+	lookup, lookupErr := LookupReplacementRecoveryAt(target, id, marker)
 	if lookupErr != nil {
 		t.Fatalf("child-crash explicit lookup: %v", lookupErr)
 	}
-	if lookup.Candidate != manifest.Candidate || !lookup.CandidatePresent || lookup.OwnershipVerified {
-		t.Fatalf("child-crash lookup = %#v, want exact unverified candidate %q", lookup, manifest.Candidate)
+	if lookup.Candidate != candidate || !lookup.CandidatePresent || !lookup.WorkingPresent || lookup.DestinationPresent || lookup.OwnershipVerified {
+		t.Fatalf("child-crash lookup = %#v, want exact unverified candidate %q", lookup, candidate)
+	}
+	manifestBytes, readErr := os.ReadFile(manifestPath)
+	if readErr != nil {
+		t.Fatalf("read child-crash manifest bytes: %v", readErr)
+	}
+	if strings.Contains(string(manifestBytes), marker) || strings.Contains(string(manifestBytes), target) {
+		t.Fatal("child-crash manifest must not contain the marker or an absolute path")
 	}
 }
 
@@ -1668,6 +2049,11 @@ func TestCollisionReplaceRecoveryCrashChildHelper(t *testing.T) {
 	}
 	if err := auth.bind(id); err != nil {
 		os.Exit(94)
+	}
+	if markerFile := os.Getenv("SURGUI_REPLACEMENT_CRASH_MARKER_FILE"); markerFile != "" {
+		if err := os.WriteFile(markerFile, []byte(auth.markerID()), 0o600); err != nil {
+			os.Exit(97)
+		}
 	}
 	policy := types.ArtifactPolicy{OnExists: "replace", ReplacementID: auth.markerID()}
 	record := &types.DownloadRecord{ID: id, DestPath: target, Artifact: policy}
