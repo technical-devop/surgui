@@ -1891,6 +1891,15 @@ struct TestManagedConnection {
     exited: bool,
 }
 
+/// Upper bound on locally retained collision handles for one connection.
+///
+/// A presented prompt discards its handle when the UI cannot show it, and every
+/// connection change clears the map. This cap only protects against a caller
+/// that abandons prompts without either path running (for example a crashed
+/// frontend), so an unbounded accumulation of one-use decision ids cannot
+/// outlive the daemon's own pending-decision expiry.
+const MAX_PENDING_COLLISIONS: usize = 128;
+
 #[derive(Default)]
 struct ConnectionState {
     epoch: u64,
@@ -1908,6 +1917,8 @@ struct ConnectionState {
     /// bound to the exact client and connection epoch that produced them and
     /// are cleared on every connection change. `Debug` is never derived.
     collisions: HashMap<String, PendingCollision>,
+    /// Monotonic insertion order for the bounded map above.
+    collision_seq: u64,
 }
 
 /// One daemon collision decision retained only in process memory.
@@ -1923,6 +1934,8 @@ struct PendingCollision {
     #[allow(dead_code)]
     filename: String,
     hash: bool,
+    /// Insertion order, used only to evict the oldest handle at the cap.
+    created: u64,
 }
 
 impl ConnectionState {
@@ -3239,6 +3252,18 @@ impl ConnectionManager {
             return Err(BridgeError::Superseded);
         }
         let handle = new_hash_connection_id();
+        if state.collisions.len() >= MAX_PENDING_COLLISIONS {
+            let oldest = state
+                .collisions
+                .iter()
+                .min_by_key(|(_, pending)| pending.created)
+                .map(|(key, _)| key.clone());
+            if let Some(oldest) = oldest {
+                state.collisions.remove(&oldest);
+            }
+        }
+        state.collision_seq = state.collision_seq.wrapping_add(1);
+        let created = state.collision_seq;
         state.collisions.insert(
             handle.clone(),
             PendingCollision {
@@ -3247,6 +3272,7 @@ impl ConnectionManager {
                 decision_id: challenge.decision_id.clone(),
                 filename: challenge.filename.clone(),
                 hash,
+                created,
             },
         );
         Ok(handle)
@@ -3352,6 +3378,41 @@ impl ConnectionManager {
             Err(ConnectError::InvalidResponse) => Err(BridgeError::InvalidResponse),
             Err(_) => Err(BridgeError::CollisionUnconfirmed),
         }
+    }
+
+    /// Forget one local collision handle without contacting the daemon.
+    ///
+    /// The UI calls this when it cannot safely present a prompt (for example a
+    /// fallback modal without a usable `inert`). Discarding only consumes the
+    /// local one-use handle: no decision POST is sent and nothing is queued or
+    /// replaced, so the daemon's own pending decision continues to expire on
+    /// its normal schedule. The operation is idempotent; an already consumed,
+    /// expired, or superseded handle is a no-op.
+    ///
+    /// The handle is removed only while it still matches the exact client and
+    /// epoch that created it. A stale discard for an old prompt therefore can
+    /// never remove a newer handle from the same (or a replacement) connection.
+    pub fn discard_download_collision(&self, handle: &str) -> Result<(), BridgeError> {
+        if handle.is_empty() || handle.len() > 512 || handle.chars().any(char::is_control) {
+            return Err(BridgeError::CollisionStale);
+        }
+        let mut state = self.state.lock().map_err(|_| BridgeError::State)?;
+        let Some(pending) = state.collisions.get(handle) else {
+            return Ok(());
+        };
+        let current_ok = state.active_snapshot().ok().is_some_and(|(client, epoch)| {
+            epoch == pending.epoch && Arc::ptr_eq(&client, &pending.client)
+        });
+        if !current_ok {
+            return Err(BridgeError::CollisionStale);
+        }
+        state.collisions.remove(handle);
+        Ok(())
+    }
+
+    /// Short alias for [`Self::discard_download_collision`].
+    pub fn discard_collision(&self, handle: &str) -> Result<(), BridgeError> {
+        self.discard_download_collision(handle)
     }
 
     /// Enqueue a download and, only for a confirmed accepted id, persist the
@@ -4907,6 +4968,30 @@ pub async fn resolve_download_collision(
     // decision result reports `hash_recorded: false` instead.
     let _ = state.ensure_hash_state(&app);
     state.resolve_download_collision(&handle, action).await
+}
+
+/// Forget a pending destination collision handle locally.
+///
+/// Used when the UI cannot safely present the prompt. No decision POST is sent
+/// and nothing is queued or replaced. The call is idempotent and epoch-fenced:
+/// a stale handle is either already gone (success) or does not match the
+/// current client/epoch (`CollisionStale`), and is never allowed to remove a
+/// newer handle.
+#[tauri::command]
+pub fn discard_download_collision(
+    handle: String,
+    state: tauri::State<'_, ConnectionManager>,
+) -> Result<(), BridgeError> {
+    state.discard_download_collision(&handle)
+}
+
+/// Short alias for [`discard_download_collision`].
+#[tauri::command]
+pub fn discard_collision(
+    handle: String,
+    state: tauri::State<'_, ConnectionManager>,
+) -> Result<(), BridgeError> {
+    state.discard_download_collision(&handle)
 }
 
 #[cfg(test)]
@@ -13259,6 +13344,185 @@ mod tests {
 
         let captured = server.join().expect("server thread panicked");
         assert_eq!(captured.len(), 3);
+        assert!(captured[1].request_line.starts_with("POST /download "));
+        assert!(captured[2]
+            .request_line
+            .starts_with("POST /collision-decision "));
+    }
+
+    #[tokio::test]
+    async fn collision_discard_is_local_idempotent_and_prevents_accumulation() {
+        // Three prompts the UI cannot present. Each discard must consume only
+        // its own local handle, be safe to repeat, and send nothing at all, so
+        // repeated failures cannot accumulate decision ids.
+        let (base, server) = rate_test_spawn_scripted(vec![
+            ("200 OK", RATE_TEST_LIST.to_string()),
+            ("409 Conflict", collision_test_add_body("one.iso")),
+            ("409 Conflict", collision_test_add_body("two.iso")),
+            ("409 Conflict", collision_test_add_body("three.iso")),
+        ]);
+        let manager = ConnectionManager::default();
+        let (_client, _epoch) = install_rate_test_managed(&manager, &base, 4242).await;
+
+        for _ in 0..3 {
+            let receipt = manager
+                .add_download_with_options("https://dl.example.test/file.iso", false)
+                .await
+                .expect("collision add");
+            assert_eq!(receipt.status, AddOutcome::Collision);
+            let handle = receipt.collision.expect("challenge").handle;
+            assert_eq!(
+                manager.state.lock().expect("state lock").collisions.len(),
+                1,
+                "an unsupported prompt retains exactly one handle before discard"
+            );
+            manager
+                .discard_download_collision(&handle)
+                .expect("local discard");
+            assert_eq!(
+                manager.state.lock().expect("state lock").collisions.len(),
+                0,
+                "discard consumes the local handle"
+            );
+            manager
+                .discard_download_collision(&handle)
+                .expect("discard is idempotent");
+            assert_eq!(
+                manager
+                    .resolve_download_collision(&handle, CollisionAction::Replace)
+                    .await
+                    .expect_err("a discarded handle is one-use"),
+                BridgeError::CollisionStale
+            );
+        }
+
+        let captured = server.join().expect("server thread panicked");
+        assert_eq!(
+            captured.len(),
+            4,
+            "only the connect list and three adds may reach the daemon"
+        );
+        assert!(
+            captured
+                .iter()
+                .all(|request| !request.request_line.contains("/collision-decision")),
+            "a local discard must never send a decision"
+        );
+    }
+
+    #[tokio::test]
+    async fn collision_discard_is_epoch_fenced_and_never_removes_a_newer_handle() {
+        let (base, server) = rate_test_spawn_scripted(vec![
+            ("200 OK", RATE_TEST_LIST.to_string()),
+            ("409 Conflict", collision_test_add_body("old.iso")),
+        ]);
+        let manager = ConnectionManager::default();
+        let (client, _epoch) = install_rate_test_managed(&manager, &base, 4242).await;
+        let receipt = manager
+            .add_download_with_options("https://dl.example.test/file.iso", false)
+            .await
+            .expect("collision add");
+        let old_handle = receipt.collision.expect("challenge").handle;
+
+        // Simulate a stale discard racing a newer retained handle. The old
+        // entry is deliberately left in place so the epoch fence itself, not
+        // the normal connection-change clear, must reject the discard.
+        let new_handle = {
+            let mut state = manager.state.lock().expect("state lock");
+            state.epoch = state.epoch.wrapping_add(1);
+            let new_handle = new_hash_connection_id();
+            state.collision_seq = state.collision_seq.wrapping_add(1);
+            let created = state.collision_seq;
+            state.collisions.insert(
+                new_handle.clone(),
+                PendingCollision {
+                    client: Arc::clone(&client),
+                    epoch: state.epoch,
+                    decision_id: COLLISION_TEST_ID.to_string(),
+                    filename: "new.iso".to_string(),
+                    hash: false,
+                    created,
+                },
+            );
+            new_handle
+        };
+
+        assert_eq!(
+            manager
+                .discard_download_collision(&old_handle)
+                .expect_err("an old epoch handle is stale"),
+            BridgeError::CollisionStale
+        );
+        {
+            let state = manager.state.lock().expect("state lock");
+            assert!(
+                state.collisions.contains_key(&new_handle),
+                "a stale discard must not remove a newer handle"
+            );
+            assert!(
+                state.collisions.contains_key(&old_handle),
+                "a fenced discard removes nothing"
+            );
+        }
+        manager
+            .discard_download_collision(&new_handle)
+            .expect("the current handle can be discarded");
+        assert!(!manager
+            .state
+            .lock()
+            .expect("state lock")
+            .collisions
+            .contains_key(&new_handle));
+
+        let captured = server.join().expect("server thread panicked");
+        assert_eq!(
+            captured.len(),
+            2,
+            "discard must never send a decision or an add"
+        );
+    }
+
+    #[tokio::test]
+    async fn collision_discard_does_not_change_a_normal_decision() {
+        let (base, server) = rate_test_spawn_scripted(vec![
+            ("200 OK", RATE_TEST_LIST.to_string()),
+            ("409 Conflict", collision_test_add_body("file.iso")),
+            (
+                "200 OK",
+                r#"{"status":"queued","id":"q-1","filename":"file.iso"}"#.to_string(),
+            ),
+        ]);
+        let manager = ConnectionManager::default();
+        let (_client, _epoch) = install_rate_test_managed(&manager, &base, 4242).await;
+        let receipt = manager
+            .add_download_with_options("https://dl.example.test/file.iso", false)
+            .await
+            .expect("collision add");
+        let handle = receipt.collision.expect("challenge").handle;
+
+        let decision = manager
+            .resolve_download_collision(&handle, CollisionAction::DownloadAnyway)
+            .await
+            .expect("normal decision");
+        assert_eq!(decision.status, CollisionDecisionStatus::Queued);
+        // A late local discard for the same one-use handle is a harmless no-op
+        // and cannot change or retry the already applied decision.
+        manager
+            .discard_download_collision(&handle)
+            .expect("discard after decision is idempotent");
+        assert!(manager
+            .state
+            .lock()
+            .expect("state lock")
+            .collisions
+            .is_empty());
+
+        let captured = server.join().expect("server thread panicked");
+        assert_eq!(
+            captured.len(),
+            3,
+            "a normal decision sends exactly one decision POST and is not retried"
+        );
         assert!(captured[1].request_line.starts_with("POST /download "));
         assert!(captured[2]
             .request_line
