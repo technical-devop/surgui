@@ -36,7 +36,7 @@
  	"syscall"
  	"time"
  
-@@ -19,6 +23,11 @@
+@@ -19,6 +23,16 @@
  	renameCompletedFile        = retryRename
  	copyCompletedFile          = utils.CopyFile
  	notify                     = utils.Notify
@@ -45,10 +45,15 @@
 +	// published but before the terminal record is persisted. Tests use it to hold
 +	// the exact window that Cancel must not observe.
 +	afterReplacementPublicationHook func()
++
++	// beforeReplacementErrorPersistHook runs after a replacement EventError has
++	// validated live authorization and before its error row is persisted. Tests
++	// use it to hold the exact Cancel/EventError decision window.
++	beforeReplacementErrorPersistHook func()
  )
  
  // advanceRemainingTasks keeps saved chunk boundaries aligned when pause
-@@ -218,6 +227,9 @@
+@@ -218,6 +232,9 @@
  			if m.MinChunkSize != 0 {
  				snapshot.MinChunkSize = m.MinChunkSize
  			}
@@ -58,20 +63,16 @@
  			if existing != nil {
  				if snapshot.Filename == "" {
  					snapshot.Filename = existing.Filename
-@@ -316,9 +328,43 @@
+@@ -316,10 +333,75 @@
  
  		case types.EventError:
  			existing, _ := store.GetDownload(m.DownloadID)
 +			// Build the effective policy before merging the event policy into the
-+			// existing row so a late error can never drop the persisted marker.
++			// existing row so a late error can never drop fields the persisted row
++			// already owns.
 +			replacementPolicy := m.Artifact
-+			if existing != nil {
-+				if replacementPolicy.ReplacementID == "" {
-+					replacementPolicy.ReplacementID = existing.Artifact.ReplacementID
-+				}
-+				if replacementPolicy.OnExists == "" {
-+					replacementPolicy.OnExists = existing.Artifact.OnExists
-+				}
++			if existing != nil && (isReplacementPolicy(m.Artifact) || isReplacementPolicy(existing.Artifact)) {
++				replacementPolicy = mergeReplacementPolicy(replacementPolicy, existing.Artifact)
 +			}
 +			replacement := isReplacementPolicy(replacementPolicy)
 +			// A real scheduler EventError carries the full replacement policy,
@@ -83,26 +84,62 @@
  			if existing != nil && m.Artifact != (types.ArtifactPolicy{}) {
  				existing.Artifact = m.Artifact
  			}
-+			if replacement && !replacementResumeAllowed(m.DownloadID, replacementPolicy) {
-+				// The one-use authorization is gone because Cancel/removal
-+				// revoked it, finalization claimed it, or this row was replayed
-+				// after a restart. A late scheduler error must not recreate a
-+				// cancelled row or overwrite a terminal outcome.
-+				utils.Debug("Lifecycle: Ignoring replacement error without live authorization for %s", m.DownloadID)
-+				break
-+			}
-+			if replacement && errors.Is(m.Err, types.ErrIntegrityMismatch) {
-+				// A scheduler-side digest mismatch is terminal for this
-+				// replacement: revoke the one-use authorization before persisting
-+				// the error so a later resume or completion cannot publish the
-+				// unverified artifact. Other transient errors keep the
-+				// authorization and still persist below.
-+				revokeReplacementAuthorization(m.DownloadID)
-+			}
  
++			releaseReplacementErrorGate := func() {}
++			if replacement {
++				// Serialize the authorization decision and error persistence with
++				// Cancel/removal. The scheduler closes its done channel before
++				// emitting EventError, so Cancel can run concurrently with this
++				// handler for the same job. Cancel revokes and marks the
++				// cancellation under this same gate, so an error handler that wins
++				// the gate first finishes persisting before Cancel returns; one
++				// that loses the gate observes the revocation and cannot recreate
++				// the row. The gate is released before any notification and never
++				// covers a blocking Publish.
++				unlock := lockReplacementPublication(m.DownloadID)
++				var released bool
++				releaseReplacementErrorGate = func() {
++					if !released {
++						released = true
++						unlock()
++					}
++				}
++				// Cancel may have removed the row or decided cancellation while
++				// this event was queued. Re-read under the gate so a sparse event
++				// cannot restore stale digest or marker fields either.
++				if current, _ := store.GetDownload(m.DownloadID); current != nil {
++					replacementPolicy = mergeReplacementPolicy(replacementPolicy, current.Artifact)
++					m.Artifact = replacementPolicy
++					existing = current
++					existing.Artifact = replacementPolicy
++				}
++				if replacementPublicationWasCanceled(m.DownloadID) ||
++					!replacementResumeAllowed(m.DownloadID, replacementPolicy) {
++					// The one-use authorization is gone because Cancel/removal
++					// revoked it, finalization claimed it, or this row was replayed
++					// after a restart. A late scheduler error must not recreate a
++					// cancelled row or overwrite a terminal outcome.
++					releaseReplacementErrorGate()
++					utils.Debug("Lifecycle: Ignoring replacement error without live authorization for %s", m.DownloadID)
++					break
++				}
++				if errors.Is(m.Err, types.ErrIntegrityMismatch) {
++					// A scheduler-side digest mismatch is terminal for this
++					// replacement: revoke the one-use authorization before
++					// persisting the error so a later resume or completion cannot
++					// publish the unverified artifact. Other transient errors keep
++					// the authorization and still persist below.
++					revokeReplacementAuthorization(m.DownloadID)
++				}
++				if beforeReplacementErrorPersistHook != nil {
++					beforeReplacementErrorPersistHook()
++				}
++			}
++
  			if m.State != nil {
  				// Pause-grade snapshot: persist detail state for breakpoint resume.
-@@ -379,6 +425,9 @@
+ 				stateSnapshot := m.State
+@@ -379,6 +461,9 @@
  					}
  				}
  
@@ -112,7 +149,7 @@
  				// Materialize identity into snapshot before SaveStateWithOptions —
  				// the store writes state.URL/DestPath/ID, not the function args.
  				if m.DownloadID != "" {
-@@ -410,7 +459,11 @@
+@@ -410,7 +495,11 @@
  					TimeTaken:    snapshot.Elapsed / int64(time.Millisecond),
  				}
  				if m.Err != nil {
@@ -125,7 +162,7 @@
  				}
  				if existing != nil {
  					entry.URLHash = existing.URLHash
-@@ -419,13 +472,21 @@
+@@ -419,13 +508,21 @@
  					entry.URLHash = store.URLHash(url)
  				}
  				if err := store.AddToMasterList(entry); err != nil {
@@ -149,7 +186,7 @@
  					}
  				} else {
  					utils.Debug("Lifecycle: Skipping SaveState on error for %s: destPath=%q host=%q", m.DownloadID, destPath, utils.URLHostForLog(url))
-@@ -438,7 +499,11 @@
+@@ -438,7 +535,11 @@
  				existing.Downloaded = max(existing.Downloaded, m.Downloaded)
  				existing.ErrorCode = artifactErrorCode(m.Err)
  				if m.Err != nil {
@@ -162,7 +199,7 @@
  				}
  				if m.Filename != "" {
  					existing.Filename = m.Filename
-@@ -451,7 +516,11 @@
+@@ -451,9 +552,14 @@
  					existing.URLHash = store.URLHash(m.URL)
  				}
  				if err := store.AddToMasterList(*existing); err != nil {
@@ -174,8 +211,11 @@
 +					}
  				}
  			}
++			releaseReplacementErrorGate()
  			if settings := mgr.GetSettings(); settings != nil && config.Resolve[bool](settings.General.DownloadCompleteNotification) {
-@@ -464,7 +533,9 @@
+ 				filename := m.Filename
+ 				if filename == "" && existing != nil {
+@@ -464,7 +570,9 @@
  				}
  
  				msg := "Download failed"
@@ -186,7 +226,7 @@
  					msg = m.Err.Error()
  				}
  
-@@ -472,12 +543,16 @@
+@@ -472,12 +580,16 @@
  			}
  
  		case types.EventRemoved:
@@ -205,7 +245,7 @@
  			}
  
  			// Only incomplete working files should be removed here; completed files have
-@@ -487,6 +562,12 @@
+@@ -487,6 +599,12 @@
  					utils.Debug("Lifecycle: Failed to remove incomplete file: %v", err)
  				}
  			}
@@ -218,7 +258,7 @@
  
  		case types.EventQueued:
  			// enqueueResolved already persisted this record synchronously (status="queued")
-@@ -494,7 +575,7 @@
+@@ -494,7 +612,7 @@
  			// Only write if absent to avoid regressing an already-advanced status
  			// (e.g. "downloading") when EventStarted races ahead of this event.
  			if existing, _ := store.GetDownload(m.DownloadID); existing == nil {
@@ -227,7 +267,7 @@
  					ID:           m.DownloadID,
  					URL:          m.URL,
  					URLHash:      store.URLHash(m.URL),
-@@ -522,9 +603,18 @@
+@@ -522,9 +640,18 @@
  }
  
  func (mgr *LifecycleManager) finalizeDownload(m types.DownloadEvent) *types.DownloadEvent {
@@ -246,7 +286,7 @@
  	var avgSpeed float64
  	if m.Elapsed.Seconds() > 0 {
  		avgSpeed = float64(m.Total) / m.Elapsed.Seconds()
-@@ -549,11 +639,57 @@
+@@ -549,11 +676,57 @@
  	if existing != nil && existing.Artifact != (types.ArtifactPolicy{}) {
  		policy.OnExists = existing.Artifact.OnExists
  		policy.ExpectedSHA256 = existing.Artifact.ExpectedSHA256
@@ -306,7 +346,7 @@
  		errEntry := types.DownloadRecord{Artifact: policy, ErrorCode: artifactErrorCode(err),
  			ID:           m.DownloadID,
  			URL:          url,
-@@ -574,8 +710,13 @@
+@@ -574,8 +747,13 @@
  			errEntry.MinChunkSize = existing.MinChunkSize
  		}
  		if err := store.AddToMasterList(errEntry); err != nil {
@@ -321,7 +361,7 @@
  		if filename == "" {
  			filename = m.DownloadID
  		}
-@@ -613,14 +754,33 @@
+@@ -613,14 +791,33 @@
  		}
  	})
  	if completionErr != nil {
@@ -359,7 +399,7 @@
  		}
  		return &types.DownloadEvent{
  			Type: types.EventError, DownloadID: m.DownloadID, Filename: filename,
-@@ -629,7 +789,13 @@
+@@ -629,7 +826,13 @@
  	}
  	if saved.CategoryOverride != nil && mgr.eventBus != nil {
  		event := types.DownloadEvent{Type: types.EventSystem, DownloadID: m.DownloadID, CategoryOverride: saved.CategoryOverride, DestPath: saved.DestPath}
@@ -374,7 +414,7 @@
  			event.Message = "Category move failed; file kept at original location: " + saved.CategoryMoveError
  		} else if completionErr != nil {
  			event.Message = completionErr.Error()
-@@ -674,7 +840,466 @@
+@@ -674,7 +877,490 @@
  	return ""
  }
  
@@ -443,6 +483,30 @@
 +
 +func isReplacementPolicy(policy types.ArtifactPolicy) bool {
 +	return policy.OnExists == "replace" || policy.ReplacementID != ""
++}
++
++// mergeReplacementPolicy keeps the persisted authorization intent authoritative
++// while allowing the event to report verification results. A sparse or replayed
++// EventError therefore cannot redirect the marker, weaken the original digest
++// requirement, or blank a legitimate persisted verification field.
++func mergeReplacementPolicy(event, persisted types.ArtifactPolicy) types.ArtifactPolicy {
++	merged := event
++	if persisted.ReplacementID != "" {
++		merged.ReplacementID = persisted.ReplacementID
++	}
++	if persisted.OnExists != "" {
++		merged.OnExists = persisted.OnExists
++	}
++	if persisted.ExpectedSHA256 != "" {
++		merged.ExpectedSHA256 = persisted.ExpectedSHA256
++	}
++	if merged.SHA256 == "" {
++		merged.SHA256 = persisted.SHA256
++	}
++	if merged.Verification == "" {
++		merged.Verification = persisted.Verification
++	}
++	return merged
 +}
 +
 +func sameLifecyclePath(first, second string) bool {
