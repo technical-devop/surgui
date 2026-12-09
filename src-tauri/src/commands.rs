@@ -861,7 +861,7 @@ where
 {
     let nonce = nonce_source()?;
     let number = sequence
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
             current.checked_add(1)
         })
         .map_err(|_| BridgeError::State)?;
@@ -13705,11 +13705,12 @@ mod tests {
                 .checked_add(1)
                 .expect("collision sequence");
             let created = state.collision_seq;
+            let epoch = state.epoch;
             state.collisions.insert(
                 new_handle.clone(),
                 PendingCollision {
                     client: Arc::clone(&client),
-                    epoch: state.epoch,
+                    epoch,
                     decision_id: COLLISION_TEST_ID.to_string(),
                     filename: "new.iso".to_string(),
                     hash: false,
