@@ -91,6 +91,8 @@ COLLISION_TEST_NAMES=(
   "TestCollisionReplaceCancellationCannotReturnBeforePublication"
   "TestCollisionReplaceCancelDuringPublicationPersistenceWindow"
   "TestCollisionReplaceCancelBeforeCompletionDoesNotResurrectRecord"
+  "TestCollisionReplaceLateEventErrorAfterRemovalDoesNotResurrectRecord"
+  "TestCollisionReplaceTerminalPersistenceFailureRetainsPublishedTarget"
   "TestCollisionReplaceRemovalEventRevokesAuthorizationOnce"
   "TestCollisionReplaceIntegrityFailureRevokesAuthorizationOnce"
   "TestCollisionReplacePauseDoesNotRevokeAuthorization"

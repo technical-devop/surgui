@@ -1542,6 +1542,26 @@ func TestCollisionReplaceErrorEventStaysGeneric(t *testing.T) {
 	t.Cleanup(resetReplacementAuthorizationsForTest)
 	_ = setupEventStateDB(t)
 
+	dir := t.TempDir()
+	target := filepath.Join(dir, "artifact.bin")
+	if err := os.WriteFile(target, []byte("target bytes"), 0o600); err != nil {
+		t.Fatalf("seed target: %v", err)
+	}
+	info, err := statRegularFile(target)
+	if err != nil {
+		t.Fatalf("snapshot target: %v", err)
+	}
+	auth, err := NewReplacementAuthorization(target, info)
+	if err != nil {
+		t.Fatalf("create authorization: %v", err)
+	}
+	if err := auth.beginEnqueue(); err != nil {
+		t.Fatalf("begin authorization enqueue: %v", err)
+	}
+	if err := auth.bind("generic-error-job"); err != nil {
+		t.Fatalf("bind authorization: %v", err)
+	}
+
 	settings := config.DefaultSettings()
 	settings.General.DownloadCompleteNotification.Value = true
 
@@ -1564,7 +1584,7 @@ func TestCollisionReplaceErrorEventStaysGeneric(t *testing.T) {
 		Type:       types.EventError,
 		DownloadID: "generic-error-job",
 		Filename:   "artifact.bin",
-		Artifact:   types.ArtifactPolicy{OnExists: "replace", ReplacementID: "generic-error-marker"},
+		Artifact:   types.ArtifactPolicy{OnExists: "replace", ReplacementID: auth.markerID()},
 		Err:        fmt.Errorf("category move failed for %s", rawPath),
 	}
 	close(ch)
@@ -1585,6 +1605,209 @@ func TestCollisionReplaceErrorEventStaysGeneric(t *testing.T) {
 	}
 	if strings.Contains(record.Error, rawPath) {
 		t.Fatalf("persisted replacement error leaked a path: %q", record.Error)
+	}
+}
+
+func TestCollisionReplaceLateEventErrorAfterRemovalDoesNotResurrectRecord(t *testing.T) {
+	resetReplacementAuthorizationsForTest()
+	t.Cleanup(resetReplacementAuthorizationsForTest)
+	_ = setupEventStateDB(t)
+
+	const id = "replacement-late-error-after-removal"
+	dir := t.TempDir()
+	target := filepath.Join(dir, "artifact.bin")
+	if err := os.WriteFile(target, []byte("target bytes"), 0o600); err != nil {
+		t.Fatalf("seed target: %v", err)
+	}
+	info, err := statRegularFile(target)
+	if err != nil {
+		t.Fatalf("snapshot target: %v", err)
+	}
+	auth, err := NewReplacementAuthorization(target, info)
+	if err != nil {
+		t.Fatalf("create authorization: %v", err)
+	}
+	if err := auth.beginEnqueue(); err != nil {
+		t.Fatalf("begin authorization enqueue: %v", err)
+	}
+	if err := auth.bind(id); err != nil {
+		t.Fatalf("bind authorization: %v", err)
+	}
+	policy := types.ArtifactPolicy{OnExists: "replace", ReplacementID: auth.markerID()}
+	url := "http://example.com/replacement-late-error-after-removal.bin"
+	if err := store.AddToMasterList(types.DownloadRecord{
+		Artifact: policy,
+		ID:       id,
+		URL:      url,
+		URLHash:  store.URLHash(url),
+		DestPath: target,
+		Filename: "artifact.bin",
+		Status:   "downloading",
+	}); err != nil {
+		t.Fatalf("seed master list: %v", err)
+	}
+
+	mgr := NewLifecycleManager(nil, nil, config.DefaultSettings())
+	t.Cleanup(mgr.Shutdown)
+	if err := mgr.Cancel(id); err != nil {
+		t.Fatalf("cancel replacement: %v", err)
+	}
+	if replacementResumeAllowed(id, policy) {
+		t.Fatal("Cancel must revoke the live authorization before removal")
+	}
+
+	dispatchLifecycleEvent(t, types.DownloadEvent{
+		Type:       types.EventRemoved,
+		DownloadID: id,
+		Filename:   "artifact.bin",
+		DestPath:   target,
+	})
+	if got := collisionDownloadStatus(id); got != "<deleted>" {
+		t.Fatalf("removal did not delete the cancelled replacement, status=%s", got)
+	}
+
+	// The real scheduler builds EventError after ad.done closes and may deliver
+	// it after Cancel's removal. A cancelled replacement must stay removed.
+	dispatchLifecycleEvent(t, types.DownloadEvent{
+		Type:       types.EventError,
+		DownloadID: id,
+		Filename:   "artifact.bin",
+		DestPath:   target,
+		Artifact:   policy,
+		Err:        errors.New("late scheduler error"),
+	})
+	if got := collisionDownloadStatus(id); got != "<deleted>" {
+		t.Fatalf("late EventError resurrected the cancelled replacement, status=%s", got)
+	}
+	if data, err := os.ReadFile(target); err != nil || string(data) != "target bytes" {
+		t.Fatalf("cancelled target changed after late error: %q %v", data, err)
+	}
+}
+
+func TestCollisionReplaceTerminalPersistenceFailureRetainsPublishedTarget(t *testing.T) {
+	resetReplacementAuthorizationsForTest()
+	t.Cleanup(resetReplacementAuthorizationsForTest)
+	root := setupEventStateDB(t)
+
+	const (
+		id          = "replacement-terminal-persistence-fault"
+		oldContents = "OLD target bytes must survive a terminal persistence fault"
+		newContents = "NEW published bytes must survive a terminal persistence fault"
+	)
+	dir := t.TempDir()
+	target := filepath.Join(dir, "artifact.bin")
+	working := target + types.IncompleteSuffix
+	if err := os.WriteFile(target, []byte(oldContents), 0o600); err != nil {
+		t.Fatalf("seed existing target: %v", err)
+	}
+	if err := os.WriteFile(working, []byte(newContents), 0o600); err != nil {
+		t.Fatalf("seed completed working artifact: %v", err)
+	}
+	info, err := statRegularFile(target)
+	if err != nil {
+		t.Fatalf("snapshot target: %v", err)
+	}
+	auth, err := NewReplacementAuthorization(target, info)
+	if err != nil {
+		t.Fatalf("create authorization: %v", err)
+	}
+	if err := auth.beginEnqueue(); err != nil {
+		t.Fatalf("begin authorization enqueue: %v", err)
+	}
+	if err := auth.bind(id); err != nil {
+		t.Fatalf("bind authorization: %v", err)
+	}
+	policy := types.ArtifactPolicy{OnExists: "replace", ReplacementID: auth.markerID()}
+	url := "http://example.com/replacement-terminal-persistence-fault.bin"
+	if err := store.AddToMasterList(types.DownloadRecord{
+		Artifact: policy,
+		ID:       id,
+		URL:      url,
+		URLHash:  store.URLHash(url),
+		DestPath: target,
+		Filename: "artifact.bin",
+		Status:   "downloading",
+	}); err != nil {
+		t.Fatalf("seed master list: %v", err)
+	}
+
+	// Simulate the store becoming unavailable in the window after publication
+	// but before the completed row is persisted. The existing hook runs inside
+	// the publication gate, so this fault cannot be hidden by a later writer.
+	origHook := afterReplacementPublicationHook
+	var closeOnce sync.Once
+	afterReplacementPublicationHook = func() {
+		closeOnce.Do(func() { store.CloseDB() })
+	}
+	t.Cleanup(func() { afterReplacementPublicationHook = origHook })
+
+	dispatchLifecycleEvent(t, types.DownloadEvent{
+		Type:       types.EventComplete,
+		DownloadID: id,
+		Filename:   "artifact.bin",
+		DestPath:   target,
+		Artifact:   policy,
+		Total:      int64(len(newContents)),
+		Elapsed:    time.Millisecond,
+	})
+
+	targetData, targetErr := os.ReadFile(target)
+	if targetErr != nil || string(targetData) != newContents {
+		t.Fatalf("published replacement target was lost: %q %v", targetData, targetErr)
+	}
+	backup := artifactBackupPath(target, 1)
+	backupData, backupErr := os.ReadFile(backup)
+	if backupErr != nil || string(backupData) != oldContents {
+		t.Fatalf("replacement backup was lost: %q %v", backupData, backupErr)
+	}
+	if _, err := os.Lstat(working); !os.IsNotExist(err) {
+		t.Fatalf("published replacement must consume the working file: %v", err)
+	}
+
+	// Restore the backend to observe the stale pre-publication row Cancel sees
+	// after the terminal persistence fault.
+	store.Configure(filepath.Join(root, "surge.db"))
+	if got := collisionDownloadStatus(id); got != "downloading" {
+		t.Fatalf("expected stale pre-publication row after persistence fault, status=%s", got)
+	}
+
+	mgr := NewLifecycleManager(nil, nil, config.DefaultSettings())
+	t.Cleanup(mgr.Shutdown)
+	if err := mgr.Cancel(id); err != nil {
+		t.Fatalf("cancel after persistence fault: %v", err)
+	}
+	dispatchLifecycleEvent(t, types.DownloadEvent{
+		Type:       types.EventRemoved,
+		DownloadID: id,
+		Filename:   "artifact.bin",
+		DestPath:   target,
+	})
+	if got := collisionDownloadStatus(id); got != "<deleted>" {
+		t.Fatalf("removal did not delete the cancelled replacement, status=%s", got)
+	}
+
+	targetData, targetErr = os.ReadFile(target)
+	if targetErr != nil || string(targetData) != newContents {
+		t.Fatalf("published replacement target was deleted or changed: %q %v", targetData, targetErr)
+	}
+	backupData, backupErr = os.ReadFile(backup)
+	if backupErr != nil || string(backupData) != oldContents {
+		t.Fatalf("replacement backup was deleted or changed: %q %v", backupData, backupErr)
+	}
+	if _, err := os.Lstat(working); !os.IsNotExist(err) {
+		t.Fatalf("removal recreated the published working file: %v", err)
+	}
+
+	dispatchLifecycleEvent(t, types.DownloadEvent{
+		Type:       types.EventError,
+		DownloadID: id,
+		Filename:   "artifact.bin",
+		DestPath:   target,
+		Artifact:   policy,
+		Err:        errors.New("late scheduler error after persistence fault"),
+	})
+	if got := collisionDownloadStatus(id); got != "<deleted>" {
+		t.Fatalf("late EventError resurrected the cancelled replacement, status=%s", got)
 	}
 }
 

@@ -58,16 +58,37 @@
  			if existing != nil {
  				if snapshot.Filename == "" {
  					snapshot.Filename = existing.Filename
-@@ -319,6 +331,8 @@
+@@ -316,9 +328,29 @@
+ 
+ 		case types.EventError:
+ 			existing, _ := store.GetDownload(m.DownloadID)
++			// Build the effective policy before merging the event policy into the
++			// existing row so a late error can never drop the persisted marker.
++			replacementPolicy := m.Artifact
++			if existing != nil {
++				if replacementPolicy.ReplacementID == "" {
++					replacementPolicy.ReplacementID = existing.Artifact.ReplacementID
++				}
++				if replacementPolicy.OnExists == "" {
++					replacementPolicy.OnExists = existing.Artifact.OnExists
++				}
++			}
  			if existing != nil && m.Artifact != (types.ArtifactPolicy{}) {
  				existing.Artifact = m.Artifact
  			}
-+			replacement := isReplacementPolicy(m.Artifact) ||
-+				(existing != nil && isReplacementPolicy(existing.Artifact))
++			replacement := isReplacementPolicy(replacementPolicy)
++			if replacement && !replacementResumeAllowed(m.DownloadID, replacementPolicy) {
++				// The one-use authorization is gone because Cancel/removal
++				// revoked it, finalization claimed it, or this row was replayed
++				// after a restart. A late scheduler error must not recreate a
++				// cancelled row or overwrite a terminal outcome.
++				utils.Debug("Lifecycle: Ignoring replacement error without live authorization for %s", m.DownloadID)
++				break
++			}
  
  			if m.State != nil {
  				// Pause-grade snapshot: persist detail state for breakpoint resume.
-@@ -379,6 +393,9 @@
+@@ -379,6 +411,9 @@
  					}
  				}
  
@@ -77,7 +98,7 @@
  				// Materialize identity into snapshot before SaveStateWithOptions —
  				// the store writes state.URL/DestPath/ID, not the function args.
  				if m.DownloadID != "" {
-@@ -410,7 +427,11 @@
+@@ -410,7 +445,11 @@
  					TimeTaken:    snapshot.Elapsed / int64(time.Millisecond),
  				}
  				if m.Err != nil {
@@ -90,7 +111,7 @@
  				}
  				if existing != nil {
  					entry.URLHash = existing.URLHash
-@@ -419,13 +440,21 @@
+@@ -419,13 +458,21 @@
  					entry.URLHash = store.URLHash(url)
  				}
  				if err := store.AddToMasterList(entry); err != nil {
@@ -114,7 +135,7 @@
  					}
  				} else {
  					utils.Debug("Lifecycle: Skipping SaveState on error for %s: destPath=%q host=%q", m.DownloadID, destPath, utils.URLHostForLog(url))
-@@ -438,7 +467,11 @@
+@@ -438,7 +485,11 @@
  				existing.Downloaded = max(existing.Downloaded, m.Downloaded)
  				existing.ErrorCode = artifactErrorCode(m.Err)
  				if m.Err != nil {
@@ -127,7 +148,7 @@
  				}
  				if m.Filename != "" {
  					existing.Filename = m.Filename
-@@ -451,7 +484,11 @@
+@@ -451,7 +502,11 @@
  					existing.URLHash = store.URLHash(m.URL)
  				}
  				if err := store.AddToMasterList(*existing); err != nil {
@@ -140,7 +161,7 @@
  				}
  			}
  			if settings := mgr.GetSettings(); settings != nil && config.Resolve[bool](settings.General.DownloadCompleteNotification) {
-@@ -464,7 +501,9 @@
+@@ -464,7 +519,9 @@
  				}
  
  				msg := "Download failed"
@@ -151,7 +172,7 @@
  					msg = m.Err.Error()
  				}
  
-@@ -472,12 +511,16 @@
+@@ -472,12 +529,16 @@
  			}
  
  		case types.EventRemoved:
@@ -170,7 +191,7 @@
  			}
  
  			// Only incomplete working files should be removed here; completed files have
-@@ -487,6 +530,12 @@
+@@ -487,6 +548,12 @@
  					utils.Debug("Lifecycle: Failed to remove incomplete file: %v", err)
  				}
  			}
@@ -183,7 +204,7 @@
  
  		case types.EventQueued:
  			// enqueueResolved already persisted this record synchronously (status="queued")
-@@ -494,7 +543,7 @@
+@@ -494,7 +561,7 @@
  			// Only write if absent to avoid regressing an already-advanced status
  			// (e.g. "downloading") when EventStarted races ahead of this event.
  			if existing, _ := store.GetDownload(m.DownloadID); existing == nil {
@@ -192,7 +213,7 @@
  					ID:           m.DownloadID,
  					URL:          m.URL,
  					URLHash:      store.URLHash(m.URL),
-@@ -522,9 +571,18 @@
+@@ -522,9 +589,18 @@
  }
  
  func (mgr *LifecycleManager) finalizeDownload(m types.DownloadEvent) *types.DownloadEvent {
@@ -211,7 +232,7 @@
  	var avgSpeed float64
  	if m.Elapsed.Seconds() > 0 {
  		avgSpeed = float64(m.Total) / m.Elapsed.Seconds()
-@@ -549,11 +607,57 @@
+@@ -549,11 +625,57 @@
  	if existing != nil && existing.Artifact != (types.ArtifactPolicy{}) {
  		policy.OnExists = existing.Artifact.OnExists
  		policy.ExpectedSHA256 = existing.Artifact.ExpectedSHA256
@@ -271,7 +292,7 @@
  		errEntry := types.DownloadRecord{Artifact: policy, ErrorCode: artifactErrorCode(err),
  			ID:           m.DownloadID,
  			URL:          url,
-@@ -574,8 +678,13 @@
+@@ -574,8 +696,13 @@
  			errEntry.MinChunkSize = existing.MinChunkSize
  		}
  		if err := store.AddToMasterList(errEntry); err != nil {
@@ -286,7 +307,7 @@
  		if filename == "" {
  			filename = m.DownloadID
  		}
-@@ -613,14 +722,26 @@
+@@ -613,14 +740,33 @@
  		}
  	})
  	if completionErr != nil {
@@ -298,6 +319,13 @@
 +		}
  	}
  
++	// If this read or the write above fails after a successful replacement
++	// publication, the persisted row may still describe the pre-publication
++	// state. Once the in-memory outcome is gone (for example after restart),
++	// that stale row cannot be distinguished from a never-published replacement.
++	// Fail closed on files instead of claiming a durable completion: Cancel's
++	// removal only touches the .surge working path, so the published target and
++	// its backup survive even when this terminal record cannot be persisted.
  	saved, readErr := store.GetDownload(m.DownloadID)
 +	releasePublication()
  	if readErr != nil || saved == nil || saved.Status != "completed" {
@@ -317,7 +345,7 @@
  		}
  		return &types.DownloadEvent{
  			Type: types.EventError, DownloadID: m.DownloadID, Filename: filename,
-@@ -629,7 +750,13 @@
+@@ -629,7 +775,13 @@
  	}
  	if saved.CategoryOverride != nil && mgr.eventBus != nil {
  		event := types.DownloadEvent{Type: types.EventSystem, DownloadID: m.DownloadID, CategoryOverride: saved.CategoryOverride, DestPath: saved.DestPath}
@@ -332,7 +360,7 @@
  			event.Message = "Category move failed; file kept at original location: " + saved.CategoryMoveError
  		} else if completionErr != nil {
  			event.Message = completionErr.Error()
-@@ -674,7 +801,466 @@
+@@ -674,7 +826,466 @@
  	return ""
  }
  

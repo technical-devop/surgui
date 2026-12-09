@@ -118,6 +118,8 @@ $CollisionTestNames = @(
   'TestCollisionReplaceCancellationCannotReturnBeforePublication',
   'TestCollisionReplaceCancelDuringPublicationPersistenceWindow',
   'TestCollisionReplaceCancelBeforeCompletionDoesNotResurrectRecord',
+  'TestCollisionReplaceLateEventErrorAfterRemovalDoesNotResurrectRecord',
+  'TestCollisionReplaceTerminalPersistenceFailureRetainsPublishedTarget',
   'TestCollisionReplaceRemovalEventRevokesAuthorizationOnce',
   'TestCollisionReplaceIntegrityFailureRevokesAuthorizationOnce',
   'TestCollisionReplacePauseDoesNotRevokeAuthorization',
