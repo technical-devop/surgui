@@ -13258,9 +13258,7 @@ mod tests {
     }
 
     fn collision_test_decision_body(action: &str) -> String {
-        format!(
-            r#"{{"decision_id":"{COLLISION_TEST_ID}","action":"{action}"}}"#
-        )
+        format!(r#"{{"decision_id":"{COLLISION_TEST_ID}","action":"{action}"}}"#)
     }
 
     #[test]
@@ -13307,10 +13305,8 @@ mod tests {
                 let mut local = Vec::with_capacity(64);
                 for _ in 0..64 {
                     local.push(
-                        new_collision_handle_with(&sequence, || {
-                            Ok([0x5a; COLLISION_NONCE_LEN])
-                        })
-                        .expect("concurrent handle"),
+                        new_collision_handle_with(&sequence, || Ok([0x5a; COLLISION_NONCE_LEN]))
+                            .expect("concurrent handle"),
                     );
                 }
                 handles.lock().expect("handles lock").extend(local);
@@ -14168,10 +14164,7 @@ mod tests {
             );
             let after: std::collections::HashSet<String> =
                 state.collisions.keys().cloned().collect();
-            assert_eq!(
-                after, before,
-                "all full-registry handles must be untouched"
-            );
+            assert_eq!(after, before, "all full-registry handles must be untouched");
             assert!(
                 !state.collisions.contains_key("seq-exhausted"),
                 "the rejected handle must never be retained"
