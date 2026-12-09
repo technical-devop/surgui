@@ -392,7 +392,7 @@
  			event.Message = "Category move failed; file kept at original location: " + saved.CategoryMoveError
  		} else if completionErr != nil {
  			event.Message = completionErr.Error()
-@@ -674,7 +877,565 @@ func artifactErrorCode(err error) string {
+@@ -674,7 +877,581 @@ func artifactErrorCode(err error) string {
  	return ""
  }
  
@@ -828,6 +828,22 @@
 +	if !sameLifecyclePath(existing.DestPath, path) {
 +		return errReplacementNotAuthorized
 +	}
++	// The scheduler verified the working path earlier, but this finalizer has
++	// not read those bytes. Rehash the working .surge against the authoritative
++	// persisted digest before claiming the one-use authorization and before any
++	// backup or recovery metadata, so a substitution between scheduler
++	// verification and this rename fails closed.
++	expectedDigest := existing.Artifact.ExpectedSHA256
++	if expectedDigest == "" {
++		expectedDigest = policy.ExpectedSHA256
++	}
++	if err := verifyReplacementWorkingDigest(path+types.IncompleteSuffix, expectedDigest); err != nil {
++		// Any rehash failure is terminal for this replacement. Revoke the live
++		// authorization through the existing integrity-failure path so it cannot
++		// be retried or resumed, even for open/read/path failures.
++		revokeReplacementAuthorization(id)
++		return err
++	}
 +
 +	auth, ok := claimReplacementAuthorization(id, policy, path)
 +	if !ok || auth.target == nil {
@@ -1056,7 +1072,7 @@
  	var found bool
 --- /dev/null
 +++ b/internal/orchestrator/replacement_recovery.go
-@@ -0,0 +1,576 @@
+@@ -0,0 +1,654 @@
 +package orchestrator
 +
 +import (
@@ -1075,6 +1091,84 @@
 +	"github.com/SurgeDM/Surge/internal/types"
 +	"github.com/SurgeDM/Surge/internal/utils"
 +)
++
++// Replacement working-file hash seams let deterministic tests exercise the
++// fail-closed open/read/path-change branches without touching real user files.
++// Production opens the file with the platform-specific safe helper, uses io.Copy
++// for a bounded streaming read, and does nothing after the read.
++var (
++	replacementWorkingOpen = openReplacementWorkingFile
++	replacementWorkingRead = func(dst io.Writer, src io.Reader) (int64, error) {
++		return io.Copy(dst, src)
++	}
++	replacementWorkingAfterRead = func(string) {}
++)
++
++// verifyReplacementWorkingDigest rehashes the completed working file against the
++// persisted ExpectedSHA256 before any backup, recovery metadata, or rename. It
++// streams the file once so memory stays bounded, rejects symlinks and
++// non-regular files, and fails closed on open/stat/read errors or on a pathname
++// identity/size/modtime change around the read. Errors are deliberately
++// path-free. An empty expected digest preserves the existing no-digest
++// behavior and performs no read.
++//
++// This bounds the deterministic scheduler-verification-to-finalization window.
++// It does not prevent a same-user external writer from modifying the file
++// during or after this hash, nor a pathname swap after the final identity
++// check; that residual same-user race is explicitly out of scope.
++//
++// The read is synchronous on the lifecycle worker: an in-progress hash cannot
++// be interrupted by a queued Cancel, which waits for the read to resolve before
++// it can decide the publication outcome. This bounds, but does not eliminate,
++// the same-user substitution race described above.
++func verifyReplacementWorkingDigest(workingPath, expected string) error {
++	if expected == "" {
++		return nil
++	}
++	before, err := statRegularFile(workingPath)
++	if err != nil {
++		return errReplacementWorking
++	}
++	file, err := replacementWorkingOpen(workingPath)
++	if err != nil {
++		return errReplacementWorking
++	}
++	closed := false
++	closeFile := func() error {
++		if closed {
++			return nil
++		}
++		closed = true
++		return file.Close()
++	}
++	defer func() { _ = closeFile() }()
++
++	opened, err := file.Stat()
++	if err != nil || !opened.Mode().IsRegular() || !sameFileInfo(before, opened) {
++		return errReplacementWorking
++	}
++	hasher := sha256.New()
++	if _, err := replacementWorkingRead(hasher, file); err != nil {
++		return errReplacementWorking
++	}
++	readInfo, err := file.Stat()
++	if err != nil || !readInfo.Mode().IsRegular() || !sameFileInfo(opened, readInfo) {
++		return errReplacementWorking
++	}
++	// Close before the caller can rename the working path (required on Windows).
++	if err := closeFile(); err != nil {
++		return errReplacementWorking
++	}
++	replacementWorkingAfterRead(workingPath)
++	post, err := statRegularFile(workingPath)
++	if err != nil || !sameFileInfo(opened, post) {
++		return errReplacementWorking
++	}
++	if !strings.EqualFold(hex.EncodeToString(hasher.Sum(nil)), expected) {
++		return errReplacementDigest
++	}
++	return nil
++}
 +
 +const (
 +	replacementRecoveryVersion       = 1
@@ -1720,6 +1814,83 @@
 +
 +func replacementRecoveryMakeFIFOForTest(string, uint32) error {
 +	return errors.New("FIFO construction is unavailable on Windows")
++}
+--- /dev/null
++++ b/internal/orchestrator/replacement_working_open_unix.go
+@@ -0,0 +1,34 @@
++//go:build !windows
++
++package orchestrator
++
++import (
++	"os"
++
++	"golang.org/x/sys/unix"
++)
++
++// replacementWorkingBeforeOpen is a deterministic test seam invoked immediately
++// before the no-follow, non-blocking working-file open. Production does nothing.
++var replacementWorkingBeforeOpen = func(string) {}
++
++// openReplacementWorkingFile opens the completed working file without following
++// a symbolic link and without blocking when the pathname was swapped for a FIFO
++// or other special file after the caller's regular-file check. O_NONBLOCK makes
++// a FIFO return immediately even when no writer is present; the caller then
++// rejects every non-regular opened file. This bounds the checked-stat-to-open
++// window for the working rehash. It does not claim race freedom against
++// arbitrary same-user external writers.
++func openReplacementWorkingFile(path string) (*os.File, error) {
++	replacementWorkingBeforeOpen(path)
++	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
++	if err != nil {
++		return nil, errReplacementWorking
++	}
++	file := os.NewFile(uintptr(fd), path)
++	if file == nil {
++		_ = unix.Close(fd)
++		return nil, errReplacementWorking
++	}
++	return file, nil
++}
+--- /dev/null
++++ b/internal/orchestrator/replacement_working_open_windows.go
+@@ -0,0 +1,37 @@
++//go:build windows
++
++package orchestrator
++
++import "os"
++
++// replacementWorkingBeforeOpen is a deterministic test seam invoked after the
++// regular-file Lstat and before the Windows working-file open. Production does
++// nothing.
++var replacementWorkingBeforeOpen = func(string) {}
++
++// openReplacementWorkingFile preserves the Windows behavior: reject a symlink
++// or non-regular pathname before opening, then require the opened file to be the
++// same regular file. The standard os package has no O_NOFOLLOW or O_NONBLOCK
++// equivalent here, so this path keeps the existing identity check rather than
++// weakening file safety. FIFO blocking is a Unix-specific hazard; Windows still
++// exercises the non-regular substitution regression.
++func openReplacementWorkingFile(path string) (*os.File, error) {
++	info, err := os.Lstat(path)
++	if err != nil {
++		return nil, errReplacementWorking
++	}
++	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
++		return nil, errReplacementWorking
++	}
++	replacementWorkingBeforeOpen(path)
++	file, err := os.Open(path)
++	if err != nil {
++		return nil, errReplacementWorking
++	}
++	opened, err := file.Stat()
++	if err != nil || !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
++		_ = file.Close()
++		return nil, errReplacementWorking
++	}
++	return file, nil
 +}
 --- /dev/null
 +++ b/internal/orchestrator/replacement_recovery_perms_unix.go

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -3623,6 +3624,545 @@ waitTerminal:
 	if data, readErr := os.ReadFile(candidate); readErr != nil || string(data) != oldContents {
 		t.Fatalf("stable replacement backup = %q (%v), want %q at %s", data, readErr, oldContents, candidate)
 	}
+}
+
+type replacementDigestFixture struct {
+	dir     string
+	target  string
+	working string
+	auth    *ReplacementAuthorization
+	backups replacementBackupSnapshot
+}
+
+func seedReplacementDigestFixture(t *testing.T, id, targetContents, workingContents string) replacementDigestFixture {
+	t.Helper()
+	f := replacementDigestFixture{dir: t.TempDir()}
+	f.target = filepath.Join(f.dir, "artifact.bin")
+	f.working = f.target + types.IncompleteSuffix
+	if err := os.WriteFile(f.target, []byte(targetContents), 0o600); err != nil {
+		t.Fatalf("seed replacement target: %v", err)
+	}
+	if err := os.WriteFile(f.working, []byte(workingContents), 0o600); err != nil {
+		t.Fatalf("seed replacement working file: %v", err)
+	}
+	info, err := statRegularFile(f.target)
+	if err != nil {
+		t.Fatalf("snapshot replacement target: %v", err)
+	}
+	f.auth, err = NewReplacementAuthorization(f.target, info)
+	if err != nil {
+		t.Fatalf("create replacement authorization: %v", err)
+	}
+	if err := f.auth.beginEnqueue(); err != nil {
+		t.Fatalf("begin replacement enqueue: %v", err)
+	}
+	if err := f.auth.bind(id); err != nil {
+		t.Fatalf("bind replacement authorization: %v", err)
+	}
+	f.backups = seedReplacementBackupFixtures(t, f.dir, f.target)
+	return f
+}
+
+func (f replacementDigestFixture) digestPolicy(expectedDigest string) types.ArtifactPolicy {
+	return types.ArtifactPolicy{
+		OnExists:       "replace",
+		ReplacementID:  f.auth.markerID(),
+		ExpectedSHA256: expectedDigest,
+		SHA256:         expectedDigest,
+		Verification:   "verified",
+	}
+}
+
+func (f replacementDigestFixture) assertNoReplacementMetadata(t *testing.T, id string) {
+	t.Helper()
+	candidate := replacementBackupPath(f.target, id, f.auth.markerID())
+	if _, err := os.Lstat(candidate); !os.IsNotExist(err) {
+		t.Fatalf("replacement failure created a backup candidate: %v", err)
+	}
+	manifestPath := replacementRecoveryManifestPath(f.target, id, f.auth.markerID())
+	if _, err := os.Lstat(manifestPath); !os.IsNotExist(err) {
+		t.Fatalf("replacement failure created a recovery manifest: %v", err)
+	}
+	if mapping, err := store.GetReplacementRecovery(id); err == nil && mapping != nil {
+		t.Fatalf("replacement failure created a recovery mapping: %#v", mapping)
+	}
+	assertReplacementBackupsUnchanged(t, f.dir, f.backups)
+}
+
+func replacementDigest(contents string) string {
+	sum := sha256.Sum256([]byte(contents))
+	return hex.EncodeToString(sum[:])
+}
+
+func assertReplacementFileContents(t *testing.T, path, want, label string) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil || string(data) != want {
+		t.Fatalf("%s = %q (%v), want %q", label, data, err, want)
+	}
+}
+
+// TestCollisionReplaceWorkingDigestRecheckPublishesMatchingBytes is the narrow
+// direct finalization control: the working bytes hash to the persisted digest,
+// so the replacement publishes and consumes the working path.
+func TestCollisionReplaceWorkingDigestRecheckPublishesMatchingBytes(t *testing.T) {
+	resetReplacementAuthorizationsForTest()
+	t.Cleanup(resetReplacementAuthorizationsForTest)
+	_ = setupEventStateDB(t)
+
+	const (
+		id          = "working-digest-match-job"
+		oldContents = "old target bytes stay in the backup"
+		newContents = "working bytes match the persisted digest"
+	)
+	f := seedReplacementDigestFixture(t, id, oldContents, newContents)
+	policy := f.digestPolicy(replacementDigest(newContents))
+	record := &types.DownloadRecord{ID: id, DestPath: f.target, Artifact: policy}
+
+	if err := finalizeReplacementArtifact(id, f.target, policy, record, nil); err != nil {
+		t.Fatalf("matching working digest finalization = %v, want success", err)
+	}
+	assertReplacementFileContents(t, f.target, newContents, "published target")
+	if _, err := os.Lstat(f.working); !os.IsNotExist(err) {
+		t.Fatalf("successful replacement did not consume the working path: %v", err)
+	}
+	assertReplacementFileContents(t, replacementBackupPath(f.target, id, f.auth.markerID()), oldContents, "replacement backup")
+}
+
+// TestCollisionReplaceWorkingDigestRecheckPreservesNoDigestBehavior pins that a
+// replacement without a persisted ExpectedSHA256 keeps the existing behavior:
+// no working-file rehash and no extra open is performed.
+func TestCollisionReplaceWorkingDigestRecheckPreservesNoDigestBehavior(t *testing.T) {
+	resetReplacementAuthorizationsForTest()
+	t.Cleanup(resetReplacementAuthorizationsForTest)
+	_ = setupEventStateDB(t)
+
+	const (
+		id          = "working-digest-absent-job"
+		oldContents = "old target bytes stay in the backup"
+		newContents = "working bytes without a persisted digest"
+	)
+	f := seedReplacementDigestFixture(t, id, oldContents, newContents)
+	originalOpen := replacementWorkingOpen
+	openCalls := 0
+	replacementWorkingOpen = func(name string) (*os.File, error) {
+		openCalls++
+		return os.Open(name)
+	}
+	t.Cleanup(func() { replacementWorkingOpen = originalOpen })
+
+	policy := types.ArtifactPolicy{OnExists: "replace", ReplacementID: f.auth.markerID()}
+	record := &types.DownloadRecord{ID: id, DestPath: f.target, Artifact: policy}
+	if err := finalizeReplacementArtifact(id, f.target, policy, record, nil); err != nil {
+		t.Fatalf("no-digest replacement finalization = %v, want success", err)
+	}
+	if openCalls != 0 {
+		t.Fatalf("no-digest replacement opened the working file %d times, want 0", openCalls)
+	}
+	assertReplacementFileContents(t, f.target, newContents, "published target")
+	assertReplacementFileContents(t, replacementBackupPath(f.target, id, f.auth.markerID()), oldContents, "replacement backup")
+}
+
+// TestCollisionReplaceWorkingDigestRecheckFailsClosedOnMismatchWithoutReplay
+// exercises the production rehash directly: substituted working bytes that do
+// not match the persisted digest must fail closed, leave the target and working
+// file untouched, create no backup or recovery metadata, and prevent replay.
+func TestCollisionReplaceWorkingDigestRecheckFailsClosedOnMismatchWithoutReplay(t *testing.T) {
+	resetReplacementAuthorizationsForTest()
+	t.Cleanup(resetReplacementAuthorizationsForTest)
+	_ = setupEventStateDB(t)
+
+	const (
+		id                  = "working-digest-mismatch-job"
+		oldContents         = "old target bytes must remain unchanged"
+		expectedContents    = "bytes the persisted digest was computed over"
+		substitutedContents = "substituted working bytes must be retained"
+	)
+	f := seedReplacementDigestFixture(t, id, oldContents, substitutedContents)
+	policy := f.digestPolicy(replacementDigest(expectedContents))
+	record := &types.DownloadRecord{ID: id, DestPath: f.target, Artifact: policy}
+
+	err := finalizeReplacementArtifact(id, f.target, policy, record, nil)
+	if !errors.Is(err, errReplacementDigest) || !errors.Is(err, types.ErrIntegrityMismatch) {
+		t.Fatalf("working digest mismatch = %v, want errReplacementDigest wrapping ErrIntegrityMismatch", err)
+	}
+	if strings.Contains(err.Error(), f.target) {
+		t.Fatalf("working digest mismatch leaked a path: %q", err)
+	}
+	assertReplacementFileContents(t, f.target, oldContents, "target after digest mismatch")
+	assertReplacementFileContents(t, f.working, substitutedContents, "working file after digest mismatch")
+	f.assertNoReplacementMetadata(t, id)
+	if replacementResumeAllowed(id, policy) {
+		t.Fatal("working digest mismatch must revoke the live authorization")
+	}
+	if _, ok := claimReplacementAuthorization(id, policy, f.target); ok {
+		t.Fatal("working digest mismatch must not leave a claimable authorization")
+	}
+	if err := finalizeReplacementArtifact(id, f.target, policy, record, nil); err == nil {
+		t.Fatal("replay after a working digest mismatch must not publish")
+	}
+	assertReplacementFileContents(t, f.target, oldContents, "target after digest mismatch replay")
+	assertReplacementFileContents(t, f.working, substitutedContents, "working file after digest mismatch replay")
+}
+
+func TestCollisionReplaceWorkingDigestRecheckFailsClosedOnOpenError(t *testing.T) {
+	resetReplacementAuthorizationsForTest()
+	t.Cleanup(resetReplacementAuthorizationsForTest)
+	_ = setupEventStateDB(t)
+
+	const (
+		id          = "working-digest-open-job"
+		oldContents = "old target bytes must remain unchanged"
+		newContents = "working bytes that match the persisted digest"
+	)
+	f := seedReplacementDigestFixture(t, id, oldContents, newContents)
+	originalOpen := replacementWorkingOpen
+	replacementWorkingOpen = func(string) (*os.File, error) {
+		return nil, errors.New("injected open failure")
+	}
+	t.Cleanup(func() { replacementWorkingOpen = originalOpen })
+
+	policy := f.digestPolicy(replacementDigest(newContents))
+	record := &types.DownloadRecord{ID: id, DestPath: f.target, Artifact: policy}
+	err := finalizeReplacementArtifact(id, f.target, policy, record, nil)
+	if !errors.Is(err, errReplacementWorking) {
+		t.Fatalf("working open failure = %v, want errReplacementWorking", err)
+	}
+	if errors.Is(err, types.ErrIntegrityMismatch) {
+		t.Fatal("working open failure must not be reported as an integrity mismatch")
+	}
+	if strings.Contains(err.Error(), f.target) {
+		t.Fatalf("working open failure leaked a path: %q", err)
+	}
+	assertReplacementFileContents(t, f.target, oldContents, "target after open failure")
+	assertReplacementFileContents(t, f.working, newContents, "working file after open failure")
+	f.assertNoReplacementMetadata(t, id)
+	if replacementResumeAllowed(id, policy) {
+		t.Fatal("working open failure must revoke the live authorization")
+	}
+}
+
+func TestCollisionReplaceWorkingDigestRecheckFailsClosedOnReadError(t *testing.T) {
+	resetReplacementAuthorizationsForTest()
+	t.Cleanup(resetReplacementAuthorizationsForTest)
+	_ = setupEventStateDB(t)
+
+	const (
+		id          = "working-digest-read-job"
+		oldContents = "old target bytes must remain unchanged"
+		newContents = "working bytes that match the persisted digest"
+	)
+	f := seedReplacementDigestFixture(t, id, oldContents, newContents)
+	originalRead := replacementWorkingRead
+	replacementWorkingRead = func(io.Writer, io.Reader) (int64, error) {
+		return 0, errors.New("injected read failure")
+	}
+	t.Cleanup(func() { replacementWorkingRead = originalRead })
+
+	policy := f.digestPolicy(replacementDigest(newContents))
+	record := &types.DownloadRecord{ID: id, DestPath: f.target, Artifact: policy}
+	err := finalizeReplacementArtifact(id, f.target, policy, record, nil)
+	if !errors.Is(err, errReplacementWorking) {
+		t.Fatalf("working read failure = %v, want errReplacementWorking", err)
+	}
+	if strings.Contains(err.Error(), f.target) {
+		t.Fatalf("working read failure leaked a path: %q", err)
+	}
+	assertReplacementFileContents(t, f.target, oldContents, "target after read failure")
+	assertReplacementFileContents(t, f.working, newContents, "working file after read failure")
+	f.assertNoReplacementMetadata(t, id)
+	if replacementResumeAllowed(id, policy) {
+		t.Fatal("working read failure must revoke the live authorization")
+	}
+}
+
+func TestCollisionReplaceWorkingDigestRecheckFailsClosedOnPathChange(t *testing.T) {
+	resetReplacementAuthorizationsForTest()
+	t.Cleanup(resetReplacementAuthorizationsForTest)
+	_ = setupEventStateDB(t)
+
+	const (
+		id          = "working-digest-path-job"
+		oldContents = "old target bytes must remain unchanged"
+		newContents = "working bytes that match the persisted digest"
+	)
+	f := seedReplacementDigestFixture(t, id, oldContents, newContents)
+	originalAfterRead := replacementWorkingAfterRead
+	replacementWorkingAfterRead = func(path string) {
+		swapped := path + ".swapped"
+		if err := os.WriteFile(swapped, []byte("pathname swapped after the read"), 0o600); err != nil {
+			t.Fatalf("seed pathname swap: %v", err)
+		}
+		if err := os.Rename(swapped, path); err != nil {
+			t.Fatalf("swap working pathname after read: %v", err)
+		}
+	}
+	t.Cleanup(func() { replacementWorkingAfterRead = originalAfterRead })
+
+	policy := f.digestPolicy(replacementDigest(newContents))
+	record := &types.DownloadRecord{ID: id, DestPath: f.target, Artifact: policy}
+	err := finalizeReplacementArtifact(id, f.target, policy, record, nil)
+	if !errors.Is(err, errReplacementWorking) {
+		t.Fatalf("working path change = %v, want errReplacementWorking", err)
+	}
+	if strings.Contains(err.Error(), f.target) {
+		t.Fatalf("working path change leaked a path: %q", err)
+	}
+	assertReplacementFileContents(t, f.target, oldContents, "target after path change")
+	f.assertNoReplacementMetadata(t, id)
+	if replacementResumeAllowed(id, policy) {
+		t.Fatal("working path change must revoke the live authorization")
+	}
+}
+
+// TestCollisionReplaceWorkingDigestRecheckDoesNotBlockOnSubstitutedSpecialFile
+// swaps the working file for a special file in the checked-stat-to-open window.
+// The directory case runs on every platform; the FIFO case is Unix-only because
+// a blocking read-open is a Unix hazard. On Unix the no-follow, non-blocking
+// working open must return immediately and the opened non-regular file must be
+// rejected. Substituted paths are retained untouched.
+func TestCollisionReplaceWorkingDigestRecheckDoesNotBlockOnSubstitutedSpecialFile(t *testing.T) {
+	run := func(t *testing.T, id string, substitute func(path string) error) replacementDigestFixture {
+		t.Helper()
+		resetReplacementAuthorizationsForTest()
+		t.Cleanup(resetReplacementAuthorizationsForTest)
+		_ = setupEventStateDB(t)
+
+		const (
+			oldContents = "old target bytes must remain unchanged"
+			newContents = "working bytes that match the persisted digest"
+		)
+		f := seedReplacementDigestFixture(t, id, oldContents, newContents)
+		previousOpen := replacementWorkingBeforeOpen
+		replaced := false
+		var hookErr error
+		replacementWorkingBeforeOpen = func(path string) {
+			if path != f.working || replaced {
+				return
+			}
+			replaced = true
+			if hookErr = os.Remove(path); hookErr != nil {
+				return
+			}
+			hookErr = substitute(path)
+		}
+		t.Cleanup(func() { replacementWorkingBeforeOpen = previousOpen })
+
+		policy := f.digestPolicy(replacementDigest(newContents))
+		record := &types.DownloadRecord{ID: id, DestPath: f.target, Artifact: policy}
+		done := make(chan error, 1)
+		go func() { done <- finalizeReplacementArtifact(id, f.target, policy, record, nil) }()
+		select {
+		case err := <-done:
+			if !errors.Is(err, errReplacementWorking) {
+				t.Fatalf("substituted working file = %v, want errReplacementWorking", err)
+			}
+			if strings.Contains(err.Error(), f.target) {
+				t.Fatalf("substituted working file leaked a path: %q", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("working digest recheck blocked on a substituted special file")
+		}
+		if !replaced {
+			t.Fatal("working open seam did not run")
+		}
+		if hookErr != nil {
+			t.Fatalf("substitute working path before open: %v", hookErr)
+		}
+		assertReplacementFileContents(t, f.target, oldContents, "target after special-file substitution")
+		f.assertNoReplacementMetadata(t, id)
+		if replacementResumeAllowed(id, policy) {
+			t.Fatal("working special-file substitution must revoke the live authorization")
+		}
+		return f
+	}
+
+	t.Run("directory substitution is bounded", func(t *testing.T) {
+		f := run(t, "working-digest-directory-substitution-job", func(path string) error {
+			return os.Mkdir(path, 0o700)
+		})
+		if info, err := os.Lstat(f.working); err != nil || !info.IsDir() {
+			t.Fatalf("substituted working directory = %v (%v), want it retained untouched", info, err)
+		}
+	})
+
+	t.Run("FIFO substitution is bounded on Unix", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("FIFO is a Unix-specific blocking hazard; the directory substitution case covers Windows")
+		}
+		f := run(t, "working-digest-fifo-substitution-job", func(path string) error {
+			return replacementRecoveryMakeFIFOForTest(path, 0o600)
+		})
+		if info, err := os.Lstat(f.working); err != nil || info.Mode()&os.ModeNamedPipe == 0 {
+			t.Fatalf("substituted working FIFO = %v (%v), want it retained untouched", info, err)
+		}
+	})
+}
+
+func TestCollisionReplaceWorkingDigestRecheckHonorsCancellation(t *testing.T) {
+	resetReplacementAuthorizationsForTest()
+	t.Cleanup(resetReplacementAuthorizationsForTest)
+	_ = setupEventStateDB(t)
+
+	const (
+		id          = "working-digest-cancel-job"
+		oldContents = "old target bytes must remain unchanged"
+		newContents = "working bytes that match the persisted digest"
+	)
+	f := seedReplacementDigestFixture(t, id, oldContents, newContents)
+	originalOpen := replacementWorkingOpen
+	openCalls := 0
+	replacementWorkingOpen = func(name string) (*os.File, error) {
+		openCalls++
+		return os.Open(name)
+	}
+	t.Cleanup(func() { replacementWorkingOpen = originalOpen })
+
+	markReplacementPublicationCanceled(id)
+	t.Cleanup(func() { clearReplacementPublicationCanceled(id) })
+
+	policy := f.digestPolicy(replacementDigest(newContents))
+	record := &types.DownloadRecord{ID: id, DestPath: f.target, Artifact: policy}
+	err := finalizeReplacementArtifact(id, f.target, policy, record, nil)
+	if !errors.Is(err, errReplacementNotAuthorized) {
+		t.Fatalf("canceled working recheck = %v, want errReplacementNotAuthorized", err)
+	}
+	if openCalls != 0 {
+		t.Fatalf("canceled replacement opened the working file %d times, want 0", openCalls)
+	}
+	assertReplacementFileContents(t, f.target, oldContents, "target after cancellation")
+	assertReplacementFileContents(t, f.working, newContents, "working file after cancellation")
+	f.assertNoReplacementMetadata(t, id)
+}
+
+// TestCollisionReplaceCancelDuringSlowWorkingHashIsBounded pins the synchronous
+// lifecycle behavior: the working rehash runs on the event worker and cannot be
+// interrupted. A Cancel that arrives while the read is in progress waits on the
+// existing per-ID publication gate (not a new global lock) until the read
+// resolves, then observes the committed publication outcome. Cancellation
+// therefore blocks processing and cannot preempt an in-flight hash.
+func TestCollisionReplaceCancelDuringSlowWorkingHashIsBounded(t *testing.T) {
+	resetReplacementAuthorizationsForTest()
+	t.Cleanup(resetReplacementAuthorizationsForTest)
+	_ = setupEventStateDB(t)
+
+	const (
+		id          = "working-digest-cancel-during-hash-job"
+		oldContents = "OLD target bytes must survive"
+		newContents = "NEW published bytes must survive cancellation during hash"
+	)
+	f := seedReplacementDigestFixture(t, id, oldContents, newContents)
+	policy := f.digestPolicy(replacementDigest(newContents))
+	url := "http://example.com/replacement-cancel-during-slow-hash.bin"
+	if err := store.AddToMasterList(types.DownloadRecord{
+		Artifact: policy,
+		ID:       id,
+		URL:      url,
+		URLHash:  store.URLHash(url),
+		DestPath: f.target,
+		Filename: "artifact.bin",
+		Status:   "downloading",
+	}); err != nil {
+		t.Fatalf("seed master list: %v", err)
+	}
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var startedOnce sync.Once
+	var releaseOnce sync.Once
+	releaseHash := func() { releaseOnce.Do(func() { close(release) }) }
+	originalRead := replacementWorkingRead
+	replacementWorkingRead = func(dst io.Writer, src io.Reader) (int64, error) {
+		startedOnce.Do(func() { close(started) })
+		<-release
+		return originalRead(dst, src)
+	}
+
+	bus := NewEventBus()
+	core, _ := bus.SubscribeLifecycle()
+	mgr := NewLifecycleManager(nil, bus, config.DefaultSettings())
+	workerDone := make(chan struct{})
+	go func() {
+		defer close(workerDone)
+		mgr.StartEventWorker(core)
+	}()
+	t.Cleanup(func() {
+		releaseHash()
+		bus.Shutdown()
+		select {
+		case <-workerDone:
+		case <-time.After(5 * time.Second):
+		}
+		replacementWorkingRead = originalRead
+		mgr.Shutdown()
+	})
+
+	if err := bus.Publish(types.DownloadEvent{
+		Type:       types.EventComplete,
+		DownloadID: id,
+		Filename:   "artifact.bin",
+		DestPath:   f.target,
+		Artifact:   policy,
+		Total:      int64(len(newContents)),
+		Elapsed:    time.Millisecond,
+	}); err != nil {
+		t.Fatalf("queue replacement completion: %v", err)
+	}
+
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("finalization never reached the working hash")
+	}
+
+	cancelDone := make(chan error, 1)
+	go func() { cancelDone <- mgr.Cancel(id) }()
+
+	// Cancel holds the download lock then waits on the per-ID publication gate
+	// that finalization holds across the synchronous hash. It must not return
+	// before the read resolves.
+	deadline := time.Now().Add(5 * time.Second)
+	users := 0
+	for time.Now().Before(deadline) {
+		users = collisionReplacementPublicationUsers(id)
+		if users >= 2 {
+			break
+		}
+		select {
+		case cancelErr := <-cancelDone:
+			t.Fatalf("Cancel returned before the slow working hash resolved: %v", cancelErr)
+		default:
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if users < 2 {
+		t.Fatalf("Cancel never waited on the replacement publication gate (users=%d)", users)
+	}
+
+	releaseHash()
+
+	var cancelErr error
+	select {
+	case cancelErr = <-cancelDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Cancel did not finish after the slow working hash resolved")
+	}
+	if cancelErr != nil {
+		t.Fatalf("Cancel after the slow working hash returned an error: %v", cancelErr)
+	}
+
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && collisionDownloadStatus(id) != "<deleted>" {
+		time.Sleep(time.Millisecond)
+	}
+	if got := collisionDownloadStatus(id); got != "<deleted>" {
+		t.Fatalf("cancel did not remove the completed replacement record, status=%s", got)
+	}
+	assertReplacementFileContents(t, f.target, newContents, "published target after slow-hash cancellation")
+	if _, err := os.Lstat(f.working); !os.IsNotExist(err) {
+		t.Fatalf("successful replacement did not consume the working path: %v", err)
+	}
+	assertReplacementFileContents(t, replacementBackupPath(f.target, id, f.auth.markerID()), oldContents, "replacement backup")
 }
 
 // TestCollisionReplaceSparseErrorEventPreservesMarker is defensive: the real
