@@ -1606,6 +1606,210 @@ func TestCollisionReplaceErrorEventStaysGeneric(t *testing.T) {
 	if strings.Contains(record.Error, rawPath) {
 		t.Fatalf("persisted replacement error leaked a path: %q", record.Error)
 	}
+	if !replacementResumeAllowed("generic-error-job", types.ArtifactPolicy{OnExists: "replace", ReplacementID: auth.markerID()}) {
+		t.Fatal("non-integrity replacement error must not revoke the live authorization")
+	}
+}
+
+// TestCollisionReplaceSchedulerHashMismatchRevokesAuthorization drives the real
+// scheduler and event bus through an origin-side digest mismatch. The scheduler
+// emits EventError before completion, so the lifecycle handler must persist the
+// terminal integrity error and revoke the one-use authorization without moving
+// files. A later resume or completion event must not publish the unverified
+// working bytes.
+func TestCollisionReplaceSchedulerHashMismatchRevokesAuthorization(t *testing.T) {
+	resetReplacementAuthorizationsForTest()
+	t.Cleanup(resetReplacementAuthorizationsForTest)
+	_ = setupEventStateDB(t)
+
+	const (
+		oldContents = "existing target bytes must survive a scheduler integrity mismatch"
+		downloaded  = "downloaded bytes whose digest deliberately does not match"
+	)
+	dir := t.TempDir()
+	target := filepath.Join(dir, "artifact.bin")
+	if err := os.WriteFile(target, []byte(oldContents), 0o600); err != nil {
+		t.Fatalf("seed existing target: %v", err)
+	}
+	info, err := statRegularFile(target)
+	if err != nil {
+		t.Fatalf("snapshot target: %v", err)
+	}
+	auth, err := NewReplacementAuthorization(target, info)
+	if err != nil {
+		t.Fatalf("create authorization: %v", err)
+	}
+
+	payload := []byte(downloaded)
+	fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", fmt.Sprint(len(payload)))
+		if r.Method == http.MethodHead {
+			return
+		}
+		_, _ = w.Write(payload)
+	}))
+	t.Cleanup(fixture.Close)
+
+	bus := NewEventBus()
+	pool := scheduler.New(bus.InputCh, 1)
+	mgr := NewLifecycleManager(pool, bus, config.DefaultSettings())
+	core, _ := bus.SubscribeLifecycle()
+	workerDone := make(chan struct{})
+	go func() {
+		defer close(workerDone)
+		mgr.StartEventWorker(core)
+	}()
+	t.Cleanup(func() {
+		mgr.Shutdown()
+		select {
+		case <-workerDone:
+		case <-time.After(5 * time.Second):
+			t.Log("lifecycle worker did not stop before cleanup timeout")
+		}
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	id, _, err := mgr.EnqueueReplacement(ctx, &DownloadRequest{
+		URL:      fixture.URL + "/artifact.bin",
+		Path:     dir,
+		Filename: "artifact.bin",
+		Artifact: types.ArtifactPolicy{ExpectedSHA256: strings.Repeat("0", 64)},
+	}, auth)
+	if err != nil {
+		t.Fatalf("enqueue replacement: %v", err)
+	}
+
+	record := waitForStatusError(t, id)
+	if record.ErrorCode != "integrity_mismatch" {
+		t.Fatalf("terminal integrity error code = %q, want integrity_mismatch", record.ErrorCode)
+	}
+	if record.Error != errReplacementFailed.Error() {
+		t.Fatalf("terminal integrity error = %q, want %q", record.Error, errReplacementFailed.Error())
+	}
+	if record.Artifact.ReplacementID != auth.markerID() {
+		t.Fatalf("terminal error dropped the replacement marker: %q", record.Artifact.ReplacementID)
+	}
+
+	if data, readErr := os.ReadFile(target); readErr != nil || string(data) != oldContents {
+		t.Fatalf("hash mismatch changed the old target: %q %v", data, readErr)
+	}
+	if _, backupErr := os.Lstat(artifactBackupPath(target, 1)); !os.IsNotExist(backupErr) {
+		t.Fatalf("hash mismatch created a backup: %v", backupErr)
+	}
+	working := target + types.IncompleteSuffix
+	if data, readErr := os.ReadFile(working); readErr != nil || string(data) != downloaded {
+		t.Fatalf("hash mismatch did not retain the working bytes: %q %v", data, readErr)
+	}
+
+	policy := types.ArtifactPolicy{OnExists: "replace", ReplacementID: auth.markerID(), ExpectedSHA256: record.Artifact.ExpectedSHA256}
+	if replacementResumeAllowed(id, policy) {
+		t.Fatal("scheduler hash mismatch must revoke the live authorization")
+	}
+	if _, ok := claimReplacementAuthorization(id, policy, target); ok {
+		t.Fatal("integrity-failed authorization must not be claimable")
+	}
+	if err := mgr.Resume(id); !errors.Is(err, errReplacementNotAuthorized) {
+		t.Fatalf("resume after integrity failure = %v, want errors.Is(err, errReplacementNotAuthorized)", err)
+	}
+
+	// Let this late completion pass the digest gate so only the revoked
+	// authorization can stop it from replacing the old target.
+	if record.Artifact.SHA256 == "" {
+		t.Fatal("scheduler integrity error did not carry the computed digest")
+	}
+	lateCompletion := record.Artifact
+	lateCompletion.ExpectedSHA256 = lateCompletion.SHA256
+	lateCompletion.Verification = "verified"
+	record.Artifact = lateCompletion
+	if err := store.AddToMasterList(*record); err != nil {
+		t.Fatalf("prepare late completion record: %v", err)
+	}
+	dispatchLifecycleEvent(t, types.DownloadEvent{
+		Type:       types.EventComplete,
+		DownloadID: id,
+		Filename:   "artifact.bin",
+		DestPath:   target,
+		Artifact:   lateCompletion,
+		Total:      int64(len(payload)),
+		Elapsed:    time.Millisecond,
+	})
+	if data, readErr := os.ReadFile(target); readErr != nil || string(data) != oldContents {
+		t.Fatalf("late completion replaced the target after integrity failure: %q %v", data, readErr)
+	}
+	if _, backupErr := os.Lstat(artifactBackupPath(target, 1)); !os.IsNotExist(backupErr) {
+		t.Fatalf("late completion created a backup after integrity failure: %v", backupErr)
+	}
+}
+
+// TestCollisionReplaceSparseErrorEventPreservesMarker is defensive: the real
+// scheduler carries the full marker on EventError, but a sparse effective
+// replacement artifact must not drop a marker the persisted row already owns.
+// It also confirms that an integrity failure still persists the terminal error
+// and revokes the live authorization.
+func TestCollisionReplaceSparseErrorEventPreservesMarker(t *testing.T) {
+	resetReplacementAuthorizationsForTest()
+	t.Cleanup(resetReplacementAuthorizationsForTest)
+	_ = setupEventStateDB(t)
+
+	const id = "replacement-sparse-error-marker"
+	dir := t.TempDir()
+	target := filepath.Join(dir, "artifact.bin")
+	if err := os.WriteFile(target, []byte("target bytes"), 0o600); err != nil {
+		t.Fatalf("seed target: %v", err)
+	}
+	info, err := statRegularFile(target)
+	if err != nil {
+		t.Fatalf("snapshot target: %v", err)
+	}
+	auth, err := NewReplacementAuthorization(target, info)
+	if err != nil {
+		t.Fatalf("create authorization: %v", err)
+	}
+	if err := auth.beginEnqueue(); err != nil {
+		t.Fatalf("begin authorization enqueue: %v", err)
+	}
+	if err := auth.bind(id); err != nil {
+		t.Fatalf("bind authorization: %v", err)
+	}
+	policy := types.ArtifactPolicy{OnExists: "replace", ReplacementID: auth.markerID()}
+	url := "http://example.com/replacement-sparse-error-marker.bin"
+	if err := store.AddToMasterList(types.DownloadRecord{
+		Artifact: policy,
+		ID:       id,
+		URL:      url,
+		URLHash:  store.URLHash(url),
+		DestPath: target,
+		Filename: "artifact.bin",
+		Status:   "downloading",
+	}); err != nil {
+		t.Fatalf("seed master list: %v", err)
+	}
+
+	dispatchLifecycleEvent(t, types.DownloadEvent{
+		Type:       types.EventError,
+		DownloadID: id,
+		Filename:   "artifact.bin",
+		DestPath:   target,
+		Artifact:   types.ArtifactPolicy{OnExists: "replace"},
+		Err:        fmt.Errorf("digest mismatch: %w", types.ErrIntegrityMismatch),
+	})
+	record := waitForStatusError(t, id)
+	if record.Artifact.ReplacementID != auth.markerID() {
+		t.Fatalf("sparse error dropped the persisted replacement marker: %q", record.Artifact.ReplacementID)
+	}
+	if record.ErrorCode != "integrity_mismatch" {
+		t.Fatalf("sparse integrity error code = %q, want integrity_mismatch", record.ErrorCode)
+	}
+	if replacementResumeAllowed(id, policy) {
+		t.Fatal("sparse integrity error must revoke the live authorization")
+	}
+	if data, readErr := os.ReadFile(target); readErr != nil || string(data) != "target bytes" {
+		t.Fatalf("sparse integrity error changed the target: %q %v", data, readErr)
+	}
+	if _, backupErr := os.Lstat(artifactBackupPath(target, 1)); !os.IsNotExist(backupErr) {
+		t.Fatalf("sparse integrity error created a backup: %v", backupErr)
+	}
 }
 
 func TestCollisionReplaceLateEventErrorAfterRemovalDoesNotResurrectRecord(t *testing.T) {
@@ -1667,7 +1871,12 @@ func TestCollisionReplaceLateEventErrorAfterRemovalDoesNotResurrectRecord(t *tes
 	}
 
 	// The real scheduler builds EventError after ad.done closes and may deliver
-	// it after Cancel's removal. A cancelled replacement must stay removed.
+	// it after Cancel's removal. This test injects that late event directly:
+	// the scheduler's direct progress send and lifecycle's removal Publish have
+	// no deterministic barrier, so the exact EventError-after-EventRemoved
+	// interleaving is not forced here. The live scheduler path is covered by
+	// TestCollisionReplaceSchedulerHashMismatchRevokesAuthorization; this test
+	// pins the lifecycle behavior once that ordering occurs.
 	dispatchLifecycleEvent(t, types.DownloadEvent{
 		Type:       types.EventError,
 		DownloadID: id,
