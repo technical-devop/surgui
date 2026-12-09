@@ -592,6 +592,133 @@ describe("NativeQueueController destination collisions", () => {
       if (batch) void batch.catch(() => {});
     }
   });
+
+  it("routes a no-hash single add through the collision-capable route", async () => {
+    const row = {
+      id: "q-nohash",
+      name: "one.iso",
+      status: "queued",
+      bytesDone: 0,
+      bytesTotal: 10,
+      speedBps: 0,
+      addedAt: 5,
+    };
+    const { invoke, calls } = makeInvoke((command, args) => {
+      if (command === "start_managed_surge") return [];
+      if (command === "add_download_with_options") {
+        assert.equal(args.hash, false, "a no-hash add must still send the options route");
+        return collisionReceipt("nohash-handle", "one.iso");
+      }
+      if (command === "resolve_download_collision") {
+        assert.equal(args.handle, "nohash-handle");
+        assert.equal(args.action, "download_anyway");
+        return { status: "queued", id: "q-nohash", filename: "one.iso" };
+      }
+      if (command === "list_downloads") return [row];
+      if (command === "add_download") {
+        throw new Error("the legacy add route must never be used");
+      }
+      throw new Error(`unexpected command: ${command}`);
+    });
+    const c = new NativeQueueController(invoke, () => {}, 60_000);
+    let pendingAdd = null;
+    try {
+      assert.equal(await c.startManaged(), true);
+      pendingAdd = c.add(URL_ONE);
+      await waitFor(() => c.state.collision?.phase === "pending", "no-hash collision prompt");
+      assert.equal(c.state.collision.filename, "one.iso");
+      assert.equal(c.resolveCollision("download_anyway"), true);
+
+      assert.equal(await withTimeout(pendingAdd, "no-hash add"), true);
+      pendingAdd = null;
+      assert.equal(c.state.collision, null);
+      assert.equal(
+        calls.filter((call) => call.command === "add_download").length,
+        0,
+        "the no-hash controller add must not bypass the collision prompt",
+      );
+      assert.equal(
+        calls.filter((call) => call.command === "add_download_with_options").length,
+        1,
+      );
+    } finally {
+      c.dispose();
+      if (pendingAdd) void pendingAdd.catch(() => {});
+    }
+  });
+
+  it("fails a pending no-hash prompt closed when the UI cannot present it", async () => {
+    const { invoke, calls } = makeInvoke((command) => {
+      if (command === "start_managed_surge") return [];
+      if (command === "add_download_with_options") return collisionReceipt("unsupported-1", "one.iso");
+      if (command === "list_downloads") return [];
+      throw new Error(`unexpected command: ${command}`);
+    });
+    const c = new NativeQueueController(invoke, () => {}, 60_000);
+    let pendingAdd = null;
+    try {
+      assert.equal(await c.startManaged(), true);
+      pendingAdd = c.add(URL_ONE);
+      await waitFor(() => c.state.collision?.phase === "pending", "collision prompt");
+
+      const message = "The page behind the prompt cannot be isolated from focus.";
+      assert.equal(c.failCollision(message), true);
+      // The waiter was claimed: no decision can be made or sent twice, and the
+      // prompt is gone rather than left half-open.
+      assert.equal(c.failCollision(message), false);
+      assert.equal(c.resolveCollision("cancel"), false);
+      assert.equal(c.state.collision, null);
+      assert.equal(c.state.error, message, "a single add surfaces the useful error");
+      assert.equal(c.dismissCollision(), undefined);
+
+      assert.equal(
+        await withTimeout(pendingAdd, "fail-closed no-hash add"),
+        false,
+        "the add must settle instead of hanging",
+      );
+      pendingAdd = null;
+      assert.equal(
+        calls.filter((call) => call.command === "resolve_download_collision").length,
+        0,
+        "failing closed must not send a decision",
+      );
+    } finally {
+      c.dispose();
+      if (pendingAdd) void pendingAdd.catch(() => {});
+    }
+  });
+
+  it("fails a pending batch link closed with the useful error on the row", async () => {
+    const { invoke, calls } = makeInvoke((command) => {
+      if (command === "start_managed_surge") return [];
+      if (command === "add_download_with_options") return collisionReceipt("unsupported-2", "one.iso");
+      if (command === "list_downloads") return [];
+      throw new Error(`unexpected command: ${command}`);
+    });
+    const c = new NativeQueueController(invoke, () => {}, 60_000);
+    let batch = null;
+    try {
+      assert.equal(await c.startManaged(), true);
+      batch = c.addBatch(URL_ONE, false);
+      await waitFor(() => c.state.collision?.phase === "pending", "batch collision prompt");
+
+      const message = "The page behind the prompt cannot be isolated from focus.";
+      assert.equal(c.failCollision(message), true);
+      const result = await withTimeout(batch, "fail-closed batch link");
+      batch = null;
+
+      assert.equal(result.results[0].status, "failed");
+      assert.equal(result.results[0].message, message);
+      assert.equal(c.state.collision, null);
+      assert.equal(
+        calls.filter((call) => call.command === "resolve_download_collision").length,
+        0,
+      );
+    } finally {
+      c.dispose();
+      if (batch) void batch.catch(() => {});
+    }
+  });
 });
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -603,9 +730,21 @@ describe("collision dialog wiring", () => {
     assert.match(app, /const collisionPrompt = \$derived\(snapshot\.collision \?\? null\);/);
     assert.match(app, /<CollisionDialog[\s\S]*prompt=\{collisionPrompt\}/);
     assert.match(app, /onchoose=\{handleCollisionChoose\}/);
+    assert.match(app, /onunsupported=\{handleCollisionUnsupported\}/);
     assert.match(app, /ondismiss=\{handleCollisionDismiss\}/);
     assert.match(app, /controller\?\.resolveCollision\(action\);/);
+    assert.match(app, /controller\?\.failCollision\(message\);/);
     assert.match(app, /controller\?\.dismissCollision\(\);/);
+  });
+
+  it("the fallback fails closed instead of presenting choices without inert", () => {
+    const dialog = fs.readFileSync(path.join(here, "..", "CollisionDialog.svelte"), "utf8");
+    assert.match(dialog, /inertDialogBackgroundResult/);
+    assert.match(dialog, /if \(!result\.complete\)/);
+    assert.match(dialog, /onunsupported\(COLLISION_FALLBACK_UNSUPPORTED_MESSAGE\)/);
+    assert.match(dialog, /fallbackUnsupported = true/);
+    assert.match(dialog, /restoreDialogBackground\(result\.inerted\)/);
+    assert.match(dialog, /if \(open && fallbackUnsupported\) return;/);
   });
 
   it("the dialog is a labelled native modal with one-use, disabled and error states", () => {

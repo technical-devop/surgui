@@ -1,8 +1,9 @@
 <script lang="ts">
   import type { CollisionAction, CollisionPromptState } from "./queue/native-controller";
+  import { COLLISION_FALLBACK_UNSUPPORTED_MESSAGE } from "./queue/native-controller";
   import { onDestroy } from "svelte";
   import {
-    inertDialogBackground,
+    inertDialogBackgroundResult,
     restoreDialogBackground,
     trapFocusIndex,
   } from "./dialog-focus";
@@ -10,10 +11,12 @@
   let {
     prompt,
     onchoose,
+    onunsupported,
     ondismiss,
   }: {
     prompt: CollisionPromptState | null;
     onchoose: (action: CollisionAction) => void;
+    onunsupported: (message: string) => void;
     ondismiss: () => void;
   } = $props();
 
@@ -26,6 +29,10 @@
   // modality (no background clicks, focus, or screen-reader traversal) with
   // manual focus containment and Escape.
   let fallbackActive = $state(false);
+  // Set when fallback modality cannot be guaranteed (for example the WebView
+  // has no usable `inert`). The prompt is then failed closed once and this
+  // flag prevents retrying a broken showModal/fallback loop.
+  let fallbackUnsupported = $state(false);
   let inertedBackground: HTMLElement[] = [];
   let returnFocus: HTMLElement | null = null;
 
@@ -48,7 +55,9 @@
   function applyBackgroundInert() {
     // Re-apply from a clean slate so a re-open never leaks a previous list.
     clearBackgroundInert();
-    inertedBackground = inertDialogBackground(modalRoot);
+    const result = inertDialogBackgroundResult(modalRoot);
+    inertedBackground = result.inerted;
+    return result;
   }
 
   // Unmounting mid-fallback must not leave the page behind permanently inert.
@@ -57,6 +66,7 @@
   $effect(() => {
     const el = dialogEl;
     if (!el) return;
+    if (open && fallbackUnsupported) return;
     if (open && !el.open) {
       if (typeof document !== "undefined") {
         const active = document.activeElement;
@@ -68,12 +78,25 @@
         fallbackActive = false;
       } catch {
         // showModal() is unavailable (or this environment cannot run a modal).
+        // A fallback is only safe if every part of the page behind the dialog
+        // can be made inert. If `inert` is missing or does not reflect (old
+        // WebViews), presenting interactive choices would leave the background
+        // focusable, so fail closed instead of opening a broken modal.
+        const result = applyBackgroundInert();
+        if (!result.complete) {
+          restoreDialogBackground(result.inerted);
+          inertedBackground = [];
+          fallbackActive = false;
+          fallbackUnsupported = true;
+          if (el.hasAttribute("open")) el.removeAttribute("open");
+          onunsupported(COLLISION_FALLBACK_UNSUPPORTED_MESSAGE);
+          return;
+        }
         // Keep the prompt usable without ever leaving the page interactive:
-        // render the dialog as a fixed overlay with a backdrop and mark every
-        // background sibling inert until it closes.
+        // render the dialog as a fixed overlay with a backdrop over the now
+        // inert background.
         fallbackActive = true;
         el.setAttribute("open", "");
-        applyBackgroundInert();
       }
     } else if (!open) {
       if (el.open) {
@@ -89,6 +112,7 @@
       }
       clearBackgroundInert();
       fallbackActive = false;
+      fallbackUnsupported = false;
       const target = returnFocus;
       returnFocus = null;
       if (target && target.isConnected) target.focus();
@@ -295,8 +319,9 @@
    * theme: existing silver-on-black workbench (tokens.css, dark only)
    * states: default · hover · focus-visible · active · disabled · loading · error
    * a11y: native modal dialog, labelled/described, Esc = Cancel, safe initial
-   * focus. If showModal() is unavailable the fallback is still truly modal:
-   * explicit backdrop, `inert` background, trapped focus, and restored focus.
+   * focus. If showModal() is unavailable the fallback is only used when every
+   * background sibling can be made inert and the value reflects; otherwise the
+   * prompt fails closed so an unisolated page can never reach a live decision.
    */
   .collision-layer {
     /* A scrim is the one value the shared tokens do not carry; keep it local

@@ -261,6 +261,10 @@ pub enum BridgeError {
     /// add was rejected before admission and nothing was queued; it is never
     /// retried as a legacy add because that would drop collision protection.
     CollisionApprovalUnsupported,
+    /// The legacy add route cannot present the managed destination collision
+    /// prompt. The add was rejected before any request was sent and nothing was
+    /// queued; managed add routes that can present a prompt must be used.
+    CollisionPromptRequired,
     /// The collision decision may have reached the daemon but could not be
     /// confirmed. The decision was consumed locally and is never retried.
     CollisionUnconfirmed,
@@ -296,6 +300,7 @@ impl fmt::Debug for BridgeError {
             Self::LocationLaunchFailed => "LocationLaunchFailed",
             Self::CollisionStale => "CollisionStale",
             Self::CollisionApprovalUnsupported => "CollisionApprovalUnsupported",
+            Self::CollisionPromptRequired => "CollisionPromptRequired",
             Self::CollisionUnconfirmed => "CollisionUnconfirmed",
         };
         f.write_str(code)
@@ -333,6 +338,9 @@ impl fmt::Display for BridgeError {
             Self::CollisionStale => "collision decision is stale or already used",
             Self::CollisionApprovalUnsupported => {
                 "interactive approval and collision protection cannot be combined; nothing was queued"
+            }
+            Self::CollisionPromptRequired => {
+                "the legacy add route cannot show the destination collision prompt; nothing was queued"
             }
             Self::CollisionUnconfirmed => "collision decision could not be confirmed",
         };
@@ -2892,23 +2900,35 @@ impl ConnectionManager {
         result.map_err(BridgeError::from)
     }
 
-    /// Enqueue a download on the active connection.
+    /// Enqueue a download on the active connection through the legacy route.
     ///
-    /// Mirrors [`Self::control_download`]: the client and epoch are cloned/
-    /// taken under the lock, the network round trip runs without it, and the
-    /// epoch is re-checked after a successful POST so a superseding
-    /// `connect`/`disconnect` cannot let a stale acknowledgment surface as
-    /// success. The cached queue snapshot is never mutated here; this only
-    /// forwards the request and reports Surge's sanitized outcome.
+    /// This route cannot surface the managed daemon's destination collision
+    /// prompt, so it is only valid for an explicitly manual connection. The
+    /// mode, client, and epoch are captured together under one lock; a managed
+    /// (or disconnected) snapshot fails closed before any request is sent
+    /// instead of silently falling back to the legacy, overwrite-prone managed
+    /// add. Manual external clients retain the previous legacy behavior.
+    ///
+    /// Mirrors [`Self::control_download`]: the network round trip runs without
+    /// the lock, and the epoch is re-checked after a successful POST so a
+    /// superseding `connect`/`disconnect` cannot let a stale acknowledgment
+    /// surface as success. The cached queue snapshot is never mutated here.
     pub async fn add_download(&self, url: &str) -> Result<AddOutcome, BridgeError> {
-        let (client, epoch) = self.acquire_active()?;
+        let (mode, client, epoch) = self.acquire_active_with_mode()?;
+        #[cfg(all(test, target_os = "linux"))]
+        self.add_mode_pause.wait();
+        match mode {
+            // The legacy IPC contract has no way to present the collision
+            // prompt, so a managed add must fail closed rather than overwrite.
+            ActiveConnection::Managed => return Err(BridgeError::CollisionPromptRequired),
+            ActiveConnection::Manual => {}
+            ActiveConnection::None => return Err(BridgeError::NotConnected),
+        }
         let outcome = client.add_download(url).await?;
 
-        let state = self.state.lock().map_err(|_| BridgeError::State)?;
-        if state.epoch != epoch {
+        if !self.connection_mode_epoch_is_current(mode, epoch) {
             return Err(BridgeError::Superseded);
         }
-        drop(state);
         Ok(outcome)
     }
 
@@ -4741,13 +4761,18 @@ pub async fn bulk_control(
     state.bulk_control(action).await
 }
 
-/// Enqueue a download on the active connection.
+/// Enqueue a download on the active connection through the legacy route.
 ///
 /// The URL is validated locally by the client before any network request; only
 /// the sanitized [`AddOutcome`] crosses back to the frontend, and no response
 /// field (`id`, `filename`, `status`, `message`) is projected. A stale
 /// connection epoch surfaces as [`BridgeError::Superseded`] rather than a
 /// stale success.
+///
+/// This route cannot present the managed destination collision prompt, so it
+/// fails closed with [`BridgeError::CollisionPromptRequired`] on a managed
+/// connection instead of silently using the legacy managed add. Manual
+/// connections keep the legacy behavior deliberately.
 #[tauri::command]
 pub async fn add_download(
     url: String,
@@ -13078,6 +13103,110 @@ mod tests {
             captured[1].body.contains("\"collision_policy\":\"ask\""),
             "the captured managed client must never receive a legacy add: {}",
             captured[1].body
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn legacy_add_fails_closed_on_a_managed_connection_without_sending() {
+        // The legacy add IPC cannot present the managed collision prompt. It
+        // must reject the request before any POST instead of silently using
+        // the overwrite-prone managed legacy route.
+        let (base, server) = rate_test_spawn_scripted(vec![("200 OK", RATE_TEST_LIST.to_string())]);
+        let manager = ConnectionManager::default();
+        let (_client, _epoch) = install_rate_test_managed(&manager, &base, 4242).await;
+
+        let result = manager
+            .add_download("https://dl.example.test/file.iso")
+            .await;
+        let captured = server.join().expect("server thread panicked");
+
+        assert_eq!(result, Err(BridgeError::CollisionPromptRequired));
+        assert_eq!(
+            captured.len(),
+            1,
+            "a managed legacy add must fail closed before any POST"
+        );
+        assert!(captured[0].request_line.starts_with("GET /list "));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn legacy_add_remains_explicitly_available_for_a_manual_connection() {
+        // Manual external legacy compatibility is intentional: the same IPC
+        // still performs the released non-collision add for a manual daemon.
+        let (base, server) = rate_test_spawn_scripted(vec![
+            ("200 OK", RATE_TEST_LIST.to_string()),
+            (
+                "200 OK",
+                r#"{"status":"queued","id":"q-manual","filename":"file.iso"}"#.to_string(),
+            ),
+        ]);
+        let client = Arc::new(
+            SurgeClient::connect(&base, "manual-token")
+                .await
+                .expect("manual loopback client"),
+        );
+        let manager = ConnectionManager::default();
+        {
+            let mut state = manager.state.lock().expect("state lock");
+            state.epoch = state.epoch.wrapping_add(1);
+            state.manual = Some(Arc::clone(&client));
+            state.active = ActiveConnection::Manual;
+        }
+
+        let outcome = manager
+            .add_download("https://dl.example.test/file.iso")
+            .await
+            .expect("manual legacy add");
+        let captured = server.join().expect("server thread panicked");
+
+        assert_eq!(outcome, AddOutcome::Queued);
+        assert_eq!(captured.len(), 2);
+        assert!(captured[1].request_line.starts_with("POST /download "));
+        assert!(
+            !captured[1].body.contains("collision_policy"),
+            "a manual legacy add must not receive the managed collision opt-in: {}",
+            captured[1].body
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn legacy_add_binds_managed_mode_to_the_snapshot_across_a_reconnect() {
+        // The mode is captured in the same snapshot as the client. A reconnect
+        // to manual after the snapshot must not let the captured managed client
+        // receive a legacy add; the request fails closed on the captured mode.
+        let (base, server) = rate_test_spawn_scripted(vec![("200 OK", RATE_TEST_LIST.to_string())]);
+        let manager = Arc::new(ConnectionManager::default());
+        let (_client, _epoch) = install_rate_test_managed(&manager, &base, 4242).await;
+
+        let (entered_rx, release_tx) = manager.add_mode_pause.arm();
+        let add = tokio::spawn({
+            let manager = Arc::clone(&manager);
+            async move { manager.add_download("https://dl.example.test/file.iso").await }
+        });
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("add must capture mode before its request");
+
+        {
+            let mut state = manager.state.lock().expect("state lock");
+            state.active = ActiveConnection::Manual;
+            state.epoch = state.epoch.wrapping_add(1);
+            state.collisions.clear();
+        }
+        release_tx.send(()).expect("release add");
+
+        let result = add.await.expect("add task");
+        manager.add_mode_pause.clear();
+        let captured = server.join().expect("server thread panicked");
+
+        assert_eq!(result, Err(BridgeError::CollisionPromptRequired));
+        assert_eq!(
+            captured.len(),
+            1,
+            "the captured managed snapshot must never receive a legacy POST"
         );
     }
 
