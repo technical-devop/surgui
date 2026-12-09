@@ -132,12 +132,20 @@ basenames are the only path-derived fields. It never infers a phase or history
 from which files happen to exist, and never modifies, restores, or deletes
 anything.
 
-On Unix the marker and the durable mapping are reopened with no-follow,
-non-blocking primitives, so a path substituted with a FIFO after validation
-cannot block the lookup; the opened descriptor must still be a regular file.
-This bounds that specific validation-to-open window and does not claim race
-freedom against arbitrary external writers. Windows keeps its existing pre-open
-symlink/non-regular rejection plus the same-file check.
+On Unix the marker and the durable mapping are opened with no-follow,
+non-blocking primitives, so a path substituted with a FIFO at the pre-open seam
+cannot block the read; the opened descriptor must still be a regular file. The
+pinned regressions create a valid regular marker/mapping and swap it at that
+seam (the equivalent pre-open seam on Unix, where no `Lstat` precedes the safe
+open; after the regular-file `Lstat` and before `os.Open` on Windows), then
+assert a bounded rejection with the substituted path retained. The Unix
+regressions use a FIFO; Windows exercises the same marker seam with a directory
+and skips FIFO construction, and has no mapping substitution case. A separate
+mapping case opens a FIFO substituted before any validation; that is a
+pre-existing-FIFO rejection check, not evidence about the former
+`Lstat`-to-open window. This bounds only that specific seam and does not claim
+race freedom against arbitrary external writers. Windows keeps its existing
+pre-open symlink/non-regular rejection plus the same-file check.
 
 The route is available in the patched bundled daemon. For a manual local check,
 run the staged patched binary as a normal loopback server and use its token:
@@ -579,13 +587,22 @@ the daemon's own configuration as the source of truth.
   during hashing, cancellation, and identity/descriptor stability. The Windows
   link tests explicitly skip only when the test account lacks symlink/junction
   creation privilege.
-- Pinned Surge recovery tests cover marker and mapping retention on every error
-  path, a deterministic cleanup-point marker substitution (the substituted file
-  must survive byte-identical), ambiguous read-back inspectability without
-  automatic retry or authorization, and a bounded non-regular/FIFO read
-  substitution regression. The FIFO case runs on Unix; Windows keeps the
-  non-regular substitution case and its pre-open symlink rejection. Both build
-  scripts register and zero-match-guard the same test names.
+- Pinned Surge recovery tests cover marker retention for a short/partial write,
+  sync failure, close failure, restrictive mode-`000` umask, reopen-validation
+  failure, and a deterministic cleanup-point substitution (the substituted file
+  must survive byte-identical). Mapping retention and inspectability are covered
+  only when the orchestrator's `putReplacementRecovery`/`getReplacementRecovery`
+  boundary returns a commit or read-back error, including no automatic retry and
+  no ownership claim. Failures inside the store's own create-only mapping
+  write/sync/close/stat/read-back are not injected, so those retention paths are
+  implemented but untested. The bounded substitution regression swaps a valid
+  regular marker or mapping at the pre-open seam and asserts a bounded,
+  non-clobbering rejection: on Unix that seam is immediately before the
+  no-follow, non-blocking open (there is no preceding `Lstat`), and Windows
+  exercises the marker seam after its regular-file `Lstat` with a directory
+  substitute while skipping FIFO construction. A separate mapping case only
+  proves pre-existing-FIFO rejection, not the former `Lstat`-to-open window.
+  Both build scripts register and zero-match-guard the same top-level test names.
 - Windows CI: the manual workflow above (`.github/workflows/windows-build.yml`)
   runs those same frontend and Rust checks on `windows-latest` and then builds
   the NSIS setup EXE, uploaded as a 7-day artifact. A green run covers checks

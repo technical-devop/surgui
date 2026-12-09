@@ -2378,6 +2378,9 @@ func TestCollisionReplaceRecoveryManifestReadDoesNotBlockOnSubstitutedSpecialFil
 		}
 		t.Cleanup(func() { replacementRecoveryBeforeOpen = previousOpen })
 		boundedRead(t, manifestPath)
+		if !replaced {
+			t.Fatal("marker open seam did not run")
+		}
 		if hookErr != nil {
 			t.Fatalf("substitute directory before open: %v", hookErr)
 		}
@@ -2406,6 +2409,9 @@ func TestCollisionReplaceRecoveryManifestReadDoesNotBlockOnSubstitutedSpecialFil
 		}
 		t.Cleanup(func() { replacementRecoveryBeforeOpen = previousOpen })
 		boundedRead(t, manifestPath)
+		if !replaced {
+			t.Fatal("marker open seam did not run")
+		}
 		if hookErr != nil {
 			t.Fatalf("create FIFO before open: %v", hookErr)
 		}
@@ -2414,7 +2420,10 @@ func TestCollisionReplaceRecoveryManifestReadDoesNotBlockOnSubstitutedSpecialFil
 		}
 	})
 
-	t.Run("durable mapping FIFO substitution is bounded on Unix", func(t *testing.T) {
+	// This swaps the path before GetReplacementRecovery performs any
+	// validation, so it proves pre-existing-FIFO rejection, not the former
+	// Lstat-to-open window.
+	t.Run("pre-existing durable mapping FIFO is rejected and retained on Unix", func(t *testing.T) {
 		if runtime.GOOS == "windows" {
 			t.Skip("FIFO is a Unix-specific blocking hazard; the mapping reader keeps its Windows identity checks")
 		}
@@ -2465,6 +2474,81 @@ func TestCollisionReplaceRecoveryManifestReadDoesNotBlockOnSubstitutedSpecialFil
 			}
 		case <-time.After(2 * time.Second):
 			t.Fatal("durable mapping read blocked on a substituted FIFO")
+		}
+		if info, err := os.Lstat(mappingPath); err != nil || info.Mode()&os.ModeNamedPipe == 0 {
+			t.Fatalf("substituted mapping FIFO = %v (%v), want it retained untouched", info, err)
+		}
+	})
+
+	// This swaps a valid regular mapping for a FIFO at the equivalent pre-open
+	// seam (on Windows the seam is after the regular-file Lstat; Unix has no
+	// Lstat and uses the no-follow, non-blocking open directly). It proves the
+	// open selects the substituted path and rejects it without blocking.
+	t.Run("durable mapping FIFO substitution at the open seam is bounded on Unix", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("FIFO is a Unix-specific blocking hazard; there is no post-Lstat mapping substitution case on Windows")
+		}
+		_ = setupEventStateDB(t)
+		dir := t.TempDir()
+		const jobID = "special-file-store-seam-job"
+		destination := filepath.Join(dir, "artifact.bin")
+		if err := store.PutReplacementRecovery(&store.ReplacementRecoveryRecord{
+			Version:     replacementRecoveryVersion,
+			JobID:       jobID,
+			Destination: destination,
+			Working:     destination + types.IncompleteSuffix,
+			Candidate:   replacementBackupPath(destination, jobID, "store-seam-marker"),
+			Manifest:    replacementRecoveryManifestPath(destination, jobID, "store-seam-marker"),
+			CreatedAt:   time.Now().UTC(),
+		}); err != nil {
+			t.Fatalf("seed durable mapping: %v", err)
+		}
+		entries, err := os.ReadDir(filepath.Join(store.StateDirectory(), "replacements"))
+		if err != nil {
+			t.Fatalf("enumerate durable mappings: %v", err)
+		}
+		mappingPath := ""
+		for _, entry := range entries {
+			if strings.HasSuffix(entry.Name(), ".gob") {
+				mappingPath = filepath.Join(store.StateDirectory(), "replacements", entry.Name())
+				break
+			}
+		}
+		if mappingPath == "" {
+			t.Fatal("durable mapping file not found")
+		}
+		previousOpen := store.ReplacementRecoveryBeforeOpenForTest
+		replaced := false
+		var hookErr error
+		store.ReplacementRecoveryBeforeOpenForTest = func(path string) {
+			if path != mappingPath || replaced {
+				return
+			}
+			replaced = true
+			if hookErr = os.Remove(path); hookErr != nil {
+				return
+			}
+			hookErr = replacementRecoveryMakeFIFOForTest(path, 0o600)
+		}
+		t.Cleanup(func() { store.ReplacementRecoveryBeforeOpenForTest = previousOpen })
+		done := make(chan error, 1)
+		go func() {
+			_, err := store.GetReplacementRecovery(jobID)
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatal("durable mapping read must reject a FIFO substituted at the open seam")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("durable mapping read blocked on a FIFO substituted at the open seam")
+		}
+		if !replaced {
+			t.Fatal("durable mapping open seam did not run")
+		}
+		if hookErr != nil {
+			t.Fatalf("substitute durable mapping at open seam: %v", hookErr)
 		}
 		if info, err := os.Lstat(mappingPath); err != nil || info.Mode()&os.ModeNamedPipe == 0 {
 			t.Fatalf("substituted mapping FIFO = %v (%v), want it retained untouched", info, err)
