@@ -3248,30 +3248,31 @@ func TestCollisionReplaceSchedulerHashMismatchRevokesAuthorization(t *testing.T)
 	assertReplacementBackupsUnchanged(t, dir, backupSnapshot)
 }
 
-// TestCollisionReplaceVerifiedWorkingBytesCanChangeBeforeLifecycleRename
-// documents a residual external-writer assumption in the integrated lifecycle.
-// The real scheduler hashes the completed .surge working path and marks the
-// completion verified before publishing EventComplete. The lifecycle consumer
-// later moves that same working pathname to the destination without re-hashing
-// it. This test reads the reliable lifecycle stream directly because ordinary
-// observers intentionally never receive the raw scheduler EventComplete. It
-// holds that exact event until after the scheduler has verified the original
-// bytes and an external writer substitutes the working file, then feeds the
-// event to the production lifecycle worker. The substituted bytes are then
-// published even though they do not match the verified digest. This is not an
-// accepted security property; it is a deterministic reproduction of the
-// remaining working-file race pending a production fix. The external writer is
-// assumed to have same-user filesystem access during the verification-to-rename
-// window.
-func TestCollisionReplaceVerifiedWorkingBytesCanChangeBeforeLifecycleRename(t *testing.T) {
+// TestCollisionReplaceFailsClosedWhenWorkingBytesChangeBeforeLifecycleRename
+// pins the fail-closed contract for a working file substituted after the real
+// scheduler has verified it. The scheduler hashes the completed .surge working
+// path and marks the completion verified before publishing EventComplete. The
+// lifecycle consumer must not trust that earlier verification for a pathname it
+// has not read atomically: it must re-check the working bytes before any backup,
+// recovery manifest, mapping, or rename. This test reads the reliable lifecycle
+// stream directly because ordinary observers intentionally never receive the raw
+// scheduler EventComplete. It holds that exact event until after the scheduler
+// has verified the original bytes and an external writer substitutes the working
+// file, then feeds the event to the production lifecycle worker. The required
+// outcome is a terminal integrity failure that leaves the original target, the
+// substituted working bytes, and every seeded file untouched, with no new
+// backup or recovery metadata. The external writer is assumed to have same-user
+// filesystem access during the verification-to-rename window.
+func TestCollisionReplaceFailsClosedWhenWorkingBytesChangeBeforeLifecycleRename(t *testing.T) {
 	resetReplacementAuthorizationsForTest()
 	t.Cleanup(resetReplacementAuthorizationsForTest)
 	_ = setupEventStateDB(t)
 
 	const (
-		oldContents      = "existing destination bytes must move to the backup"
+		oldContents      = "existing destination bytes must remain unchanged"
 		verifiedContents = "working bytes the real scheduler hashes and verifies"
 		substituted      = "external writer bytes renamed after verification"
+		seededSentinel   = "unrelated seeded bytes must remain unchanged"
 	)
 
 	dir := t.TempDir()
@@ -3287,6 +3288,11 @@ func TestCollisionReplaceVerifiedWorkingBytesCanChangeBeforeLifecycleRename(t *t
 	auth, err := NewReplacementAuthorization(target, info)
 	if err != nil {
 		t.Fatalf("create authorization: %v", err)
+	}
+	backupSnapshot := seedReplacementBackupFixtures(t, dir, target)
+	sentinel := filepath.Join(dir, "seeded-sentinel.bin")
+	if err := os.WriteFile(sentinel, []byte(seededSentinel), 0o600); err != nil {
+		t.Fatalf("seed sentinel: %v", err)
 	}
 
 	payload := []byte(verifiedContents)
@@ -3423,35 +3429,196 @@ waitVerified:
 waitTerminal:
 	for {
 		select {
-		case event := <-observer:
-			if event.DownloadID == id && event.Type == types.EventComplete {
+		case event, ok := <-observer:
+			if !ok {
+				t.Fatal("observer stream closed before a terminal lifecycle event")
+			}
+			if event.DownloadID == id && (event.Type == types.EventComplete || event.Type == types.EventError) {
 				terminal = event
 				break waitTerminal
 			}
 		case <-terminalDeadline:
-			t.Fatal("timed out waiting for lifecycle publication after the barrier was released")
+			t.Fatal("timed out waiting for a terminal lifecycle event after the barrier was released")
+		}
+	}
+
+	// Intended RED assertion: the current lifecycle publishes EventComplete for
+	// the substituted bytes. A fail-closed lifecycle must instead report an
+	// integrity error before it touches the destination or recovery metadata.
+	if terminal.Type != types.EventError || !errors.Is(terminal.Err, types.ErrIntegrityMismatch) {
+		published, _ := os.ReadFile(target)
+		t.Fatalf("lifecycle terminal = %v (err=%v), want EventError wrapping types.ErrIntegrityMismatch; destination bytes after publication = %q", terminal.Type, terminal.Err, published)
+	}
+
+	stored, err := store.GetDownload(id)
+	if err != nil || stored == nil {
+		t.Fatalf("load stored lifecycle record: %v %v", stored, err)
+	}
+	if stored.Status != "error" || stored.ErrorCode != "integrity_mismatch" {
+		t.Fatalf("stored lifecycle outcome = status %q code %q, want status error code integrity_mismatch", stored.Status, stored.ErrorCode)
+	}
+
+	if data, readErr := os.ReadFile(target); readErr != nil || string(data) != oldContents {
+		t.Fatalf("integrity failure changed the original target: %q (%v), want %q", data, readErr, oldContents)
+	}
+	if data, readErr := os.ReadFile(working); readErr != nil || string(data) != substituted {
+		t.Fatalf("integrity failure did not retain the substituted working bytes: %q (%v), want %q", data, readErr, substituted)
+	}
+	assertReplacementBackupsUnchanged(t, dir, backupSnapshot)
+	candidate := replacementBackupPath(target, id, auth.markerID())
+	if _, statErr := os.Lstat(candidate); !os.IsNotExist(statErr) {
+		t.Fatalf("integrity failure created a replacement backup at %s: %v", candidate, statErr)
+	}
+	manifestPath := replacementRecoveryManifestPath(target, id, auth.markerID())
+	if _, statErr := os.Lstat(manifestPath); !os.IsNotExist(statErr) {
+		t.Fatalf("integrity failure created a recovery manifest at %s: %v", manifestPath, statErr)
+	}
+	if mapping, mapErr := store.GetReplacementRecovery(id); mapErr == nil && mapping != nil {
+		t.Fatalf("integrity failure created a recovery mapping: %#v", mapping)
+	}
+	if data, readErr := os.ReadFile(sentinel); readErr != nil || string(data) != seededSentinel {
+		t.Fatalf("integrity failure changed the seeded sentinel: %q (%v), want %q", data, readErr, seededSentinel)
+	}
+
+	livePolicy := types.ArtifactPolicy{OnExists: "replace", ReplacementID: auth.markerID(), ExpectedSHA256: expectedDigest}
+	if replacementResumeAllowed(id, livePolicy) {
+		t.Fatal("integrity failure after working-file substitution must revoke the live authorization")
+	}
+}
+
+// TestCollisionReplaceStableWorkingBytesMatchingDigestPublishes is the positive
+// control for TestCollisionReplaceFailsClosedWhenWorkingBytesChangeBeforeLifecycleRename.
+// It drives the real scheduler and lifecycle without a substitution barrier: the
+// working file stays byte-identical to the verified payload, so the replacement
+// must publish successfully.
+func TestCollisionReplaceStableWorkingBytesMatchingDigestPublishes(t *testing.T) {
+	resetReplacementAuthorizationsForTest()
+	t.Cleanup(resetReplacementAuthorizationsForTest)
+	_ = setupEventStateDB(t)
+
+	const (
+		oldContents = "existing destination bytes must move to the backup"
+		newContents = "stable working bytes the real scheduler verifies and publishes"
+	)
+
+	dir := t.TempDir()
+	target := filepath.Join(dir, "artifact.bin")
+	working := target + types.IncompleteSuffix
+	if err := os.WriteFile(target, []byte(oldContents), 0o600); err != nil {
+		t.Fatalf("seed existing target: %v", err)
+	}
+	info, err := statRegularFile(target)
+	if err != nil {
+		t.Fatalf("snapshot target: %v", err)
+	}
+	auth, err := NewReplacementAuthorization(target, info)
+	if err != nil {
+		t.Fatalf("create authorization: %v", err)
+	}
+
+	payload := []byte(newContents)
+	sum := sha256.Sum256(payload)
+	expectedDigest := hex.EncodeToString(sum[:])
+
+	fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", fmt.Sprint(len(payload)))
+		if r.Method == http.MethodHead {
+			return
+		}
+		_, _ = w.Write(payload)
+	}))
+	t.Cleanup(fixture.Close)
+
+	bus := NewEventBus()
+	pool := scheduler.New(bus.InputCh, 1)
+	mgr := NewLifecycleManager(pool, bus, config.DefaultSettings())
+	core, lifecycleCleanup := bus.SubscribeLifecycle()
+	observer, observerCleanup := bus.Subscribe()
+
+	workerDone := make(chan struct{})
+	go func() {
+		defer close(workerDone)
+		mgr.StartEventWorker(core)
+	}()
+	t.Cleanup(func() {
+		lifecycleCleanup()
+		observerCleanup()
+		busDone := make(chan struct{})
+		go func() {
+			bus.Shutdown()
+			close(busDone)
+		}()
+		select {
+		case <-busDone:
+		case <-time.After(5 * time.Second):
+			t.Log("event bus shutdown did not finish before cleanup timeout")
+		}
+		select {
+		case <-workerDone:
+		case <-time.After(5 * time.Second):
+			t.Log("lifecycle worker did not stop before cleanup timeout")
+		}
+		mgrDone := make(chan struct{})
+		go func() {
+			mgr.Shutdown()
+			close(mgrDone)
+		}()
+		select {
+		case <-mgrDone:
+		case <-time.After(5 * time.Second):
+			t.Log("lifecycle manager shutdown did not finish before cleanup timeout")
+		}
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	id, _, err := mgr.EnqueueReplacement(ctx, &DownloadRequest{
+		URL:      fixture.URL + "/artifact.bin",
+		Path:     dir,
+		Filename: "artifact.bin",
+		Artifact: types.ArtifactPolicy{ExpectedSHA256: expectedDigest},
+	}, auth)
+	if err != nil {
+		t.Fatalf("enqueue replacement: %v", err)
+	}
+
+	terminalDeadline := time.After(15 * time.Second)
+	var terminal types.DownloadEvent
+waitTerminal:
+	for {
+		select {
+		case event, ok := <-observer:
+			if !ok {
+				t.Fatal("observer stream closed before a terminal lifecycle event")
+			}
+			if event.DownloadID == id && (event.Type == types.EventComplete || event.Type == types.EventError) {
+				terminal = event
+				break waitTerminal
+			}
+		case <-terminalDeadline:
+			t.Fatal("timed out waiting for the stable-working-file replacement lifecycle")
 		}
 	}
 	if terminal.Type != types.EventComplete {
-		t.Fatalf("lifecycle terminal type = %v, want EventComplete", terminal.Type)
+		t.Fatalf("stable matching-digest replacement terminal = %v (err=%v), want EventComplete", terminal.Type, terminal.Err)
 	}
 
-	if data, readErr := os.ReadFile(target); readErr != nil || string(data) != substituted {
-		t.Fatalf("published bytes = %q (%v), want substituted bytes %q; the current lifecycle does not re-hash the working path after scheduler verification", data, readErr, substituted)
+	record, err := store.GetDownload(id)
+	if err != nil || record == nil {
+		t.Fatalf("load completed replacement record: %v %v", record, err)
 	}
-	expectedCandidate := replacementBackupPath(target, id, auth.markerID())
-	if data, readErr := os.ReadFile(expectedCandidate); readErr != nil || string(data) != oldContents {
-		t.Fatalf("original bytes not preserved at %s: %q (%v)", expectedCandidate, data, readErr)
+	if record.Status != "completed" {
+		t.Fatalf("stable matching-digest replacement status = %q, want completed", record.Status)
 	}
-	backups := snapshotReplacementBackups(t, dir)
-	if len(backups) != 1 {
-		t.Fatalf("want exactly one backup sibling for the documented race, found %v", backups)
+	if data, readErr := os.ReadFile(target); readErr != nil || string(data) != newContents {
+		t.Fatalf("stable working file publication = %q (%v), want %q", data, readErr, newContents)
 	}
-	if data, ok := backups[filepath.Base(expectedCandidate)]; !ok || data != oldContents {
-		t.Fatalf("exact backup candidate %s bytes = %q (present=%v), want %q", filepath.Base(expectedCandidate), data, ok, oldContents)
+	if _, statErr := os.Lstat(working); !os.IsNotExist(statErr) {
+		t.Fatalf("stable replacement did not consume the working path: %v", statErr)
 	}
-	if _, err := os.Lstat(working); !os.IsNotExist(err) {
-		t.Fatalf("lifecycle rename did not consume the working path: %v", err)
+	candidate := replacementBackupPath(target, id, auth.markerID())
+	if data, readErr := os.ReadFile(candidate); readErr != nil || string(data) != oldContents {
+		t.Fatalf("stable replacement backup = %q (%v), want %q at %s", data, readErr, oldContents, candidate)
 	}
 }
 
