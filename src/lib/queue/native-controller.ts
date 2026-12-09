@@ -3369,9 +3369,9 @@ export class NativeQueueController {
    * ever be sent, a second call cannot settle it twice, and the interrupted add
    * resolves instead of hanging. The prompt is cleared; `message` is surfaced
    * through the add result so the failure is visible and actionable. No daemon
-   * decision is sent; the unused one-use handle is abandoned here and dropped
-   * by the backend on the next connection change, so nothing can be queued or
-   * replaced.
+   * decision is sent; the unused one-use handle is discarded locally without
+   * blocking the UI, so nothing can be queued or replaced and the backend does
+   * not retain it until the next connection change.
    */
   failCollision(message: string): boolean {
     if (this.disposed) return false;
@@ -3384,6 +3384,7 @@ export class NativeQueueController {
       this.emit();
       return false;
     }
+    const handle = prompt.handle;
     this.collisionWait = null;
     this.collisionPromptId = null;
     this.state.collision = null;
@@ -3395,7 +3396,23 @@ export class NativeQueueController {
     }
     this.emit();
     wait.resolve({ failed: message });
+    this.discardCollisionHandle(handle);
     return true;
+  }
+
+  /**
+   * Best-effort local discard of a handle the UI could not present. This never
+   * sends a daemon decision and never touches a newer prompt: it carries only
+   * the captured one-use handle, and the backend additionally fences the
+   * discard by connection epoch. Failures are ignored because a connection
+   * change also drops retained handles.
+   */
+  private discardCollisionHandle(handle: string): void {
+    try {
+      void this.invoke("discard_download_collision", { handle }).catch(() => {});
+    } catch {
+      // Local cleanup is best-effort and must never delay the failure path.
+    }
   }
 
   /** Close a terminal collision error notice. Never retries the decision. */

@@ -103,6 +103,11 @@ describe("NativeQueueController destination collisions", () => {
       assert.equal(resolves.length, 1);
       assert.ok(!JSON.stringify(resolves[0].args).includes(TEST_TOKEN));
       assert.ok(!JSON.stringify(resolves[0].args).includes(TEST_ENDPOINT));
+      assert.equal(
+        calls.filter((call) => call.command === "discard_download_collision").length,
+        0,
+        "a normal decision must not discard its own handle",
+      );
     } finally {
       c.dispose();
       if (batch) await batch.catch(() => {});
@@ -682,9 +687,79 @@ describe("NativeQueueController destination collisions", () => {
         0,
         "failing closed must not send a decision",
       );
+      const discards = calls.filter(
+        (call) => call.command === "discard_download_collision",
+      );
+      assert.equal(discards.length, 1, "the unsupported handle is discarded once");
+      assert.deepEqual(discards[0].args, { handle: "unsupported-1" });
     } finally {
       c.dispose();
       if (pendingAdd) void pendingAdd.catch(() => {});
+    }
+  });
+
+  it("discards every repeated unsupported prompt without accumulating handles", async () => {
+    let promptCount = 0;
+    const { invoke, calls } = makeInvoke((command) => {
+      if (command === "start_managed_surge") return [];
+      if (command === "add_download_with_options") {
+        promptCount += 1;
+        return collisionReceipt(
+          `unsupported-repeat-${promptCount}`,
+          `file-${promptCount}.iso`,
+        );
+      }
+      if (command === "discard_download_collision") return undefined;
+      if (command === "list_downloads") return [];
+      throw new Error(`unexpected command: ${command}`);
+    });
+    const c = new NativeQueueController(invoke, () => {}, 60_000);
+    try {
+      assert.equal(await c.startManaged(), true);
+      for (let i = 1; i <= 4; i += 1) {
+        const pendingAdd = c.add(URL_ONE);
+        await waitFor(
+          () => c.state.collision?.phase === "pending",
+          `unsupported prompt ${i}`,
+        );
+        assert.equal(c.state.collision.handle, `unsupported-repeat-${i}`);
+        assert.equal(c.failCollision("unsupported"), true);
+        assert.equal(await withTimeout(pendingAdd, `failed add ${i}`), false);
+        await waitFor(
+          () =>
+            calls.filter(
+              (call) => call.command === "discard_download_collision",
+            ).length === i,
+          `discard ${i}`,
+        );
+        assert.equal(c.state.collision, null);
+      }
+
+      const discards = calls.filter(
+        (call) => call.command === "discard_download_collision",
+      );
+      assert.deepEqual(
+        discards.map((call) => call.args.handle),
+        [
+          "unsupported-repeat-1",
+          "unsupported-repeat-2",
+          "unsupported-repeat-3",
+          "unsupported-repeat-4",
+        ],
+        "each failed prompt must discard exactly its own handle",
+      );
+      assert.equal(
+        calls.filter((call) => call.command === "resolve_download_collision").length,
+        0,
+        "repeated unsupported prompts must never send a decision",
+      );
+      assert.equal(
+        calls.filter((call) => call.command === "add_download").length,
+        0,
+        "no alternate add route may queue the abandoned filename",
+      );
+    } finally {
+      c.dispose();
     }
   });
 

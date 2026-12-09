@@ -3436,7 +3436,7 @@ async fn collision_add_posts_ask_policy_and_returns_opaque_challenge() {
         .expect("collision receipt");
     assert_eq!(receipt.outcome, AddOutcome::Collision);
     assert!(receipt.id.is_none());
-    let challenge = receipt.collision.expect("collision challenge");
+    let challenge = receipt.collision.as_ref().expect("collision challenge");
     assert_eq!(challenge.decision_id, COLLISION_ID);
     assert_eq!(challenge.filename, "file.iso");
     let debug = format!("{:?}", receipt);
