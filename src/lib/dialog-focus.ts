@@ -26,27 +26,78 @@ export function trapFocusIndex(
  * that were already inert are left alone, and the returned list contains only
  * the elements this call changed so they can be restored exactly.
  *
+ * `complete` is false when the environment cannot guarantee that isolation:
+ * the `inert` property may be missing entirely on old WebViews, or setting it
+ * may not reflect back. A caller that requires real modality must then fail
+ * closed (see {@link inertDialogBackground}) instead of presenting choices over
+ * a still-interactive page.
+ *
  * A real `showModal()` dialog does not need this: the UA puts it in the top
  * layer and makes the rest of the document inert for us.
  */
-export function inertDialogBackground(root: HTMLElement | null): HTMLElement[] {
-  if (!root) return [];
+export interface InertResult {
+  inerted: HTMLElement[];
+  complete: boolean;
+}
+
+export function inertDialogBackgroundResult(
+  root: HTMLElement | null,
+): InertResult {
   const inerted: HTMLElement[] = [];
+  if (!root) return { inerted, complete: true };
+  const htmlElement =
+    typeof HTMLElement !== "undefined" ? HTMLElement : null;
+  let complete = true;
   let node: HTMLElement | null = root;
   while (node && node.parentElement) {
     const parent: HTMLElement = node.parentElement;
     for (const sibling of Array.from(parent.children)) {
       if (sibling === node) continue;
       const candidate = sibling as HTMLElement;
-      // `inert` is only defined on HTML elements; skip SVG and other nodes.
-      if (typeof candidate.inert === "boolean" && !candidate.inert) {
-        candidate.inert = true;
+      // `inert` is only defined on HTML elements; leave SVG/other namespaces
+      // alone rather than treating them as an unsupported environment.
+      if (htmlElement && !(candidate instanceof htmlElement)) continue;
+      // Missing `inert` is exactly the old-WebView case this fallback cannot
+      // paper over: the background would stay interactive and focusable.
+      if (!("inert" in candidate)) {
+        complete = false;
+        continue;
+      }
+      if (typeof candidate.inert !== "boolean") {
+        complete = false;
+        continue;
+      }
+      if (!candidate.inert) {
+        try {
+          candidate.inert = true;
+        } catch {
+          complete = false;
+          continue;
+        }
+        // Verify the property actually reflects; a non-reflective shim cannot
+        // prove the background is isolated.
+        if (candidate.inert !== true) {
+          complete = false;
+          try {
+            candidate.inert = false;
+          } catch {
+            // Nothing further to restore.
+          }
+          continue;
+        }
         inerted.push(candidate);
+      } else if (candidate.inert !== true) {
+        complete = false;
       }
     }
     node = parent;
   }
-  return inerted;
+  return { inerted, complete };
+}
+
+/** Array-only compatibility wrapper for callers that do not need the check. */
+export function inertDialogBackground(root: HTMLElement | null): HTMLElement[] {
+  return inertDialogBackgroundResult(root).inerted;
 }
 
 /** Undo exactly what {@link inertDialogBackground} changed. */

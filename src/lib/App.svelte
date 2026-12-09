@@ -1023,6 +1023,11 @@
     controller?.dismissCollision();
   }
 
+  function handleCollisionUnsupported(message: string) {
+    if (!isTauri) return;
+    controller?.failCollision(message);
+  }
+
   async function handleAdd(event: SubmitEvent) {
     event.preventDefault();
     if (!isTauri || !controller) return;
@@ -1584,6 +1589,7 @@
     <CollisionDialog
       prompt={collisionPrompt}
       onchoose={handleCollisionChoose}
+      onunsupported={handleCollisionUnsupported}
       ondismiss={handleCollisionDismiss}
     />
   {/if}
