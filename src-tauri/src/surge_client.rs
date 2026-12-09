@@ -697,9 +697,7 @@ fn valid_collision_decision_id(value: &str) -> bool {
 /// A collision filename is display-only. It must be non-empty, bounded, and
 /// free of control characters so it cannot break the UI or logs.
 fn valid_collision_filename(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= MAX_DOWNLOAD_DIR_LEN
-        && !value.chars().any(char::is_control)
+    !value.is_empty() && value.len() <= MAX_DOWNLOAD_DIR_LEN && !value.chars().any(char::is_control)
 }
 
 /// A collision decision POST is committed by the daemon on receipt. Any
@@ -720,9 +718,7 @@ fn map_collision_send_error(_err: reqwest::Error) -> ConnectError {
 /// filename resolution could then be overwritten at finalization.
 fn collision_policy_needs_approval(message: &[u8]) -> bool {
     const MARKER: &[u8] = b"collision_policy is not supported with interactive approval";
-    message
-        .windows(MARKER.len())
-        .any(|window| window == MARKER)
+    message.windows(MARKER.len()).any(|window| window == MARKER)
 }
 
 /// Parse a Surge rate string with the pinned `utils.ParseRateLimit` `float64`
@@ -1755,8 +1751,9 @@ impl SurgeClient {
                         .id
                         .filter(|id| !id.trim().is_empty())
                         .ok_or(ConnectError::CollisionUnconfirmed)?;
-                    let filename =
-                        parsed.filename.filter(|value| valid_collision_filename(value.as_str()));
+                    let filename = parsed
+                        .filename
+                        .filter(|value| valid_collision_filename(value.as_str()));
                     Ok(CollisionResolution::Queued {
                         id: Some(id),
                         filename,

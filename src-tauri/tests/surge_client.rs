@@ -3267,7 +3267,10 @@ fn spawn_connect_then_add_then_decision(
     add_body: String,
     decision_status: &'static str,
     decision_body: String,
-) -> (String, JoinHandle<(Captured, CapturedDownload, CapturedDownload)>) {
+) -> (
+    String,
+    JoinHandle<(Captured, CapturedDownload, CapturedDownload)>,
+) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback test server");
     let addr = listener.local_addr().expect("local addr");
     let server = thread::spawn(move || {
@@ -3386,7 +3389,10 @@ async fn collision_ask_501_with_interactive_approval_fails_closed_without_retry(
     );
     let ask: serde_json::Value =
         serde_json::from_str(&posts[0].body).expect("ask body must be JSON");
-    assert_eq!(ask.get("collision_policy").and_then(|v| v.as_str()), Some("ask"));
+    assert_eq!(
+        ask.get("collision_policy").and_then(|v| v.as_str()),
+        Some("ask")
+    );
     assert!(posts[0].request_line.starts_with("POST /download "));
 }
 
@@ -3405,7 +3411,11 @@ async fn collision_ask_unrelated_501_is_not_retried() {
     assert_eq!(err, ConnectError::InvalidResponse);
 
     let (_, posts) = server.join().expect("server thread panicked");
-    assert_eq!(posts.len(), 1, "an unrelated 501 must never trigger a retry");
+    assert_eq!(
+        posts.len(),
+        1,
+        "an unrelated 501 must never trigger a retry"
+    );
 }
 
 #[tokio::test]
@@ -3440,8 +3450,14 @@ async fn collision_add_posts_ask_policy_and_returns_opaque_challenge() {
     let body: serde_json::Value =
         serde_json::from_str(&second.body).expect("add request body must be JSON");
     assert_eq!(body.get("url").and_then(|v| v.as_str()), Some(URL));
-    assert_eq!(body.get("collision_policy").and_then(|v| v.as_str()), Some("ask"));
-    assert_eq!(body.get("skip_approval"), Some(&serde_json::Value::Bool(false)));
+    assert_eq!(
+        body.get("collision_policy").and_then(|v| v.as_str()),
+        Some("ask")
+    );
+    assert_eq!(
+        body.get("skip_approval"),
+        Some(&serde_json::Value::Bool(false))
+    );
 }
 
 #[tokio::test]
@@ -3507,15 +3523,24 @@ async fn collision_decision_posts_exact_contract_and_maps_queued() {
     );
     let body: serde_json::Value =
         serde_json::from_str(&decision.body).expect("decision body must be JSON");
-    assert_eq!(body.get("decision_id").and_then(|v| v.as_str()), Some(COLLISION_ID));
-    assert_eq!(body.get("action").and_then(|v| v.as_str()), Some("download_anyway"));
+    assert_eq!(
+        body.get("decision_id").and_then(|v| v.as_str()),
+        Some(COLLISION_ID)
+    );
+    assert_eq!(
+        body.get("action").and_then(|v| v.as_str()),
+        Some("download_anyway")
+    );
     assert_eq!(decision.authorization.as_deref(), Some("Bearer test-token"));
 }
 
 fn collision_client_flow(
     decision_status: &'static str,
     decision_body: String,
-) -> (String, JoinHandle<(Captured, CapturedDownload, CapturedDownload)>) {
+) -> (
+    String,
+    JoinHandle<(Captured, CapturedDownload, CapturedDownload)>,
+) {
     let add_body =
         format!(r#"{{"status":"collision","decision_id":"{COLLISION_ID}","filename":"file.iso"}}"#);
     spawn_connect_then_add_then_decision("409 Conflict", add_body, decision_status, decision_body)
