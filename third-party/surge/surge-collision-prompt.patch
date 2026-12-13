@@ -118,8 +118,8 @@
  	return true
  }
  
-+// downloadEnqueueTimeout bounds a browser handoff so the extension receives a
-+// definitive response before its own deadline. Callers without the extension
++// downloadEnqueueTimeout bounds cancellable probe and queue admission steps but
++// cannot guarantee the whole enqueue response by the extension deadline. Callers without the extension
 +// marker keep the existing unbounded enqueue behavior.
 +func downloadEnqueueTimeout(r *http.Request) time.Duration {
 +	if r.Header.Get("X-Requested-With") == "SurgeExtension" {
