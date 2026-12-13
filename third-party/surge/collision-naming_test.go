@@ -1,6 +1,7 @@
 package orchestrator
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -14,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -119,6 +121,138 @@ func TestCollisionNamingBrowserSuffixPreservesExistingFile(t *testing.T) {
 
 			if got != tc.want {
 				t.Fatalf("GetUniqueFilename(%q) = %q, want %q; existing files must stay in place and collisions need a browser style \" (n)\" suffix", input, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestCollisionAskInferredFilenameWhenProbeFails covers the v0.13.1 probe
+// failure fallback: when the request has no explicit filename, the resolved
+// name still comes from the URL. A collision must report that exact
+// destination and leave no working reservation or modified destination.
+func TestCollisionAskInferredFilenameWhenProbeFails(t *testing.T) {
+	const filename = "probe-failure-report.pdf"
+	original := "existing destination must remain unchanged"
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, filename), []byte(original), 0o600); err != nil {
+		t.Fatalf("seed destination: %v", err)
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "probe unavailable", http.StatusInternalServerError)
+	}))
+	t.Cleanup(server.Close)
+	url := server.URL + "/" + filename
+
+	mgr := NewLifecycleManager(nil, nil, config.DefaultSettings())
+	_, _, err := mgr.enqueueNew(context.Background(), &DownloadRequest{
+		URL:             url,
+		Path:            dir,
+		CollisionPolicy: "ask",
+	}, "")
+
+	var collision *DestinationCollisionError
+	if !errors.As(err, &collision) {
+		t.Fatalf("enqueueNew error = %v, want *DestinationCollisionError", err)
+	}
+	if collision.Directory != dir || collision.Filename != filename {
+		t.Fatalf("collision destination = %q/%q, want %q/%q", collision.Directory, collision.Filename, dir, filename)
+	}
+
+	data, readErr := os.ReadFile(filepath.Join(dir, filename))
+	if readErr != nil || string(data) != original {
+		t.Fatalf("existing destination changed: %q %v", data, readErr)
+	}
+	entries, readDirErr := os.ReadDir(dir)
+	if readDirErr != nil {
+		t.Fatalf("enumerate destination: %v", readDirErr)
+	}
+	if len(entries) != 1 || entries[0].Name() != filename {
+		t.Fatalf("collision enqueue left unexpected entries: %#v", entries)
+	}
+}
+
+// TestCollisionAskLenientContentDispositionFilenameNoOverwrite exercises the
+// v0.13.1 lenient Content-Disposition fallback through the real probe. A
+// header the strict MIME parser rejects still resolves a server filename; when
+// that destination already exists, collision_policy=ask must report that exact
+// name and leave the existing file untouched. The second subtest covers the
+// existing filename-inference fallback when the malformed header yields no
+// usable name: the URL-derived name must collide without overwriting either.
+func TestCollisionAskLenientContentDispositionFilenameNoOverwrite(t *testing.T) {
+	const (
+		lenientFilename = "quarterly report.pdf"
+		inferredName    = "inferred report.bin"
+		urlFilename     = "ignored-url-name.bin"
+	)
+
+	cases := []struct {
+		name        string
+		disposition string
+		urlName     string
+		want        string
+	}{
+		{
+			name:        "lenient malformed disposition wins over url path",
+			disposition: "attachment; filename=" + lenientFilename,
+			urlName:     urlFilename,
+			want:        lenientFilename,
+		},
+		{
+			name:        "malformed disposition without filename falls back to url inference",
+			disposition: `attachment; filename=; size=123`,
+			urlName:     "inferred%20report.bin",
+			want:        inferredName,
+		},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			original := []byte("existing destination must remain byte-for-byte unchanged")
+			dir := t.TempDir()
+			target := filepath.Join(dir, tc.want)
+			if err := os.WriteFile(target, original, 0o600); err != nil {
+				t.Fatalf("seed existing destination: %v", err)
+			}
+
+			payload := []byte("origin bytes replaced!")
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/octet-stream")
+				w.Header().Set("Content-Disposition", tc.disposition)
+				w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(payload)
+			}))
+			t.Cleanup(server.Close)
+			downloadURL := server.URL + "/" + tc.urlName
+
+			mgr := NewLifecycleManager(nil, nil, config.DefaultSettings())
+			_, _, err := mgr.enqueueNew(context.Background(), &DownloadRequest{
+				URL:             downloadURL,
+				Path:            dir,
+				CollisionPolicy: "ask",
+			}, "")
+
+			var collision *DestinationCollisionError
+			if !errors.As(err, &collision) {
+				t.Fatalf("enqueueNew error = %v, want *DestinationCollisionError", err)
+			}
+			if collision.Directory != dir || collision.Filename != tc.want {
+				t.Fatalf("collision destination = %q/%q, want %q/%q", collision.Directory, collision.Filename, dir, tc.want)
+			}
+
+			data, readErr := os.ReadFile(target)
+			if readErr != nil || !bytes.Equal(data, original) {
+				t.Fatalf("existing destination changed: %q %v", data, readErr)
+			}
+			entries, readDirErr := os.ReadDir(dir)
+			if readDirErr != nil {
+				t.Fatalf("enumerate destination: %v", readDirErr)
+			}
+			if len(entries) != 1 || entries[0].Name() != tc.want {
+				t.Fatalf("collision enqueue left unexpected entries: %#v", entries)
 			}
 		})
 	}

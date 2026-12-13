@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Build pinned Surge v0.13.0 for Linux x64 with the loopback-only bind patch,
+# Build pinned Surge v0.13.1 for Linux x64 with the loopback-only bind patch,
 # then stage it as a Tauri resource.
 #
 # Groundwork only: fetch + verify + patch + compile + bundle. No runtime
@@ -46,6 +46,9 @@ OUT="$REPO_ROOT/src-tauri/resources/surge-x86_64-unknown-linux-gnu"
 UPSTREAM_LICENSE_NAME="LICENSE"
 COLLISION_TEST="$REPO_ROOT/third-party/surge/collision-naming_test.go"
 COLLISION_API_TEST="$REPO_ROOT/third-party/surge/collision-api_test.go"
+SCHEDULER_TEST_NAMES=(
+  "TestUniqueFilePath_Preservation"
+)
 COLLISION_API_TEST_NAMES=(
   "TestSurguiCollisionAskRealDestination"
   "TestSurguiCollisionAskDoesNotOverwriteLateDestination"
@@ -57,6 +60,9 @@ COLLISION_API_TEST_NAMES=(
   "TestSurguiCollisionDecisionStoreRejectsPutAfterShutdown"
   "TestSurguiCollisionDecisionStoreConcurrentShutdownAndPut"
   "TestSurguiCollisionDecisionCancelIsSingleUse"
+  "TestSurguiCollisionDecisionExtensionTimeoutPreservedInScope"
+  "TestSurguiCollisionDecisionDownloadAnywayExtensionTimeout"
+  "TestSurguiCollisionDecisionReplaceExtensionTimeout"
   "TestSurguiCollisionDecisionDownloadAnywayCreatesNumberedFile"
   "TestSurguiCollisionDecisionDownloadAnywayStillNumbersIfOriginalDisappears"
   "TestSurguiCollisionDecisionDownloadAnywayDoesNotOverwriteLateNumberedDestination"
@@ -79,6 +85,8 @@ REPLACEMENT_TEST_NAME="TestCollisionNamingReplacePolicyPreservesOriginalAsBackup
 COLLISION_TEST_NAMES=(
   "$COLLISION_TEST_NAME"
   "$REPLACEMENT_TEST_NAME"
+  "TestCollisionAskInferredFilenameWhenProbeFails"
+  "TestCollisionAskLenientContentDispositionFilenameNoOverwrite"
   "TestCollisionReplaceSkipsPreexistingBackupNames"
   "TestCollisionReplaceRejectsNonRegularFiles"
   "TestCollisionReplaceRetainsBackupAndWorkingOnPublishFailure"
@@ -182,10 +190,11 @@ RUN_GOMODCACHE="$RUN_DIR/gomodcache"
 RUN_GOPATH="$RUN_DIR/gopath"
 COLLISION_TEST_LOG="$RUN_DIR/collision-naming-test.log"
 COLLISION_API_TEST_LOG="$RUN_DIR/collision-api-test.log"
+SCHEDULER_TEST_LOG="$RUN_DIR/scheduler-filename-test.log"
 
 # Never overwrite preexisting data: every per-run path must be absent
 # (mktemp guarantees a fresh $RUN_DIR, so presence means a bug or collision).
-for p in "$ARCHIVE" "$SRC_PARENT" "$SRC_DIR" "$COLLISION_TEST_DEST" "$COLLISION_API_TEST_DEST" "$RUN_TMP" "$RUN_GOTMP" "$RUN_GOCACHE" "$RUN_GOMODCACHE" "$RUN_GOPATH" "$COLLISION_TEST_LOG" "$COLLISION_API_TEST_LOG"; do
+for p in "$ARCHIVE" "$SRC_PARENT" "$SRC_DIR" "$COLLISION_TEST_DEST" "$COLLISION_API_TEST_DEST" "$RUN_TMP" "$RUN_GOTMP" "$RUN_GOCACHE" "$RUN_GOMODCACHE" "$RUN_GOPATH" "$COLLISION_TEST_LOG" "$COLLISION_API_TEST_LOG" "$SCHEDULER_TEST_LOG"; do
   case "$p" in
     "$RUN_DIR"/*) ;;
     *) echo "ERROR: per-run path escaped confinement: $p" >&2; exit 1 ;;
@@ -525,6 +534,46 @@ for name in "${COLLISION_API_TEST_NAMES[@]}"; do
 done
 if [ "$COLLISION_API_TEST_STATUS" -ne 0 ]; then
   echo "ERROR: collision API go test failed with exit code ${COLLISION_API_TEST_STATUS}." >&2
+  exit 1
+fi
+
+echo "Verifying scheduler filename resolution test is present..."
+SCHEDULER_FILENAME_TEST="$SRC_DIR/internal/scheduler/filename_test.go"
+if [ ! -f "$SCHEDULER_FILENAME_TEST" ]; then
+  echo "ERROR: scheduler filename test source missing: $SCHEDULER_FILENAME_TEST" >&2
+  exit 1
+fi
+SCHEDULER_RUN_PATTERN=""
+for name in "${SCHEDULER_TEST_NAMES[@]}"; do
+  if ! grep -Fq "func ${name}(t *testing.T)" "$SCHEDULER_FILENAME_TEST"; then
+    echo "ERROR: scheduler filename test lacks expected test: $name" >&2
+    exit 1
+  fi
+  if [ -z "$SCHEDULER_RUN_PATTERN" ]; then
+    SCHEDULER_RUN_PATTERN="$name"
+  else
+    SCHEDULER_RUN_PATTERN="${SCHEDULER_RUN_PATTERN}|${name}"
+  fi
+done
+
+echo "Running scheduler filename resolution regression tests (fail closed)..."
+SCHEDULER_TEST_STATUS=0
+(
+  cd "$SRC_DIR"
+  CGO_ENABLED=0 GOTOOLCHAIN=local GOMAXPROCS=2 GOMEMLIMIT=2GiB GOFLAGS=-trimpath \
+    TMPDIR="$RUN_TMP" TMP="$RUN_TMP" TEMP="$RUN_TMP" GOTMPDIR="$RUN_GOTMP" \
+    GOCACHE="$RUN_GOCACHE" GOMODCACHE="$RUN_GOMODCACHE" GOPATH="$RUN_GOPATH" \
+    go test -p 1 ./internal/scheduler -run "^(${SCHEDULER_RUN_PATTERN})$" -count=1 -v
+) >"$SCHEDULER_TEST_LOG" 2>&1 || SCHEDULER_TEST_STATUS=$?
+cat -- "$SCHEDULER_TEST_LOG"
+for name in "${SCHEDULER_TEST_NAMES[@]}"; do
+  if ! grep -Fq "=== RUN   ${name}" "$SCHEDULER_TEST_LOG"; then
+    echo "ERROR: go test did not run expected scheduler filename test: $name (zero-match guard)." >&2
+    exit 1
+  fi
+done
+if [ "$SCHEDULER_TEST_STATUS" -ne 0 ]; then
+  echo "ERROR: scheduler filename go test failed with exit code ${SCHEDULER_TEST_STATUS}." >&2
   exit 1
 fi
 

@@ -1,4 +1,4 @@
-# Build pinned Surge v0.13.0 for Windows x64 with the loopback-only bind patch,
+# Build pinned Surge v0.13.1 for Windows x64 with the loopback-only bind patch,
 # then stage it as a Tauri resource.
 #
 # Groundwork only: fetch + verify + patch + compile + bundle. No runtime
@@ -73,6 +73,9 @@ $PromptPatch = Join-Path $RepoRoot 'third-party\surge\surge-collision-prompt.pat
 $DiagnosticTest = Join-Path $RepoRoot 'third-party\surge\windows-startup-diagnostic_test.go'
 $CollisionTest = Join-Path $RepoRoot 'third-party\surge\collision-naming_test.go'
 $CollisionAPITest = Join-Path $RepoRoot 'third-party\surge\collision-api_test.go'
+$SchedulerTestNames = @(
+  'TestUniqueFilePath_Preservation'
+)
 $CollisionAPITestNames = @(
   'TestSurguiCollisionAskRealDestination',
   'TestSurguiCollisionAskDoesNotOverwriteLateDestination',
@@ -84,6 +87,9 @@ $CollisionAPITestNames = @(
   'TestSurguiCollisionDecisionStoreRejectsPutAfterShutdown',
   'TestSurguiCollisionDecisionStoreConcurrentShutdownAndPut',
   'TestSurguiCollisionDecisionCancelIsSingleUse',
+  'TestSurguiCollisionDecisionExtensionTimeoutPreservedInScope',
+  'TestSurguiCollisionDecisionDownloadAnywayExtensionTimeout',
+  'TestSurguiCollisionDecisionReplaceExtensionTimeout',
   'TestSurguiCollisionDecisionDownloadAnywayCreatesNumberedFile',
   'TestSurguiCollisionDecisionDownloadAnywayStillNumbersIfOriginalDisappears',
   'TestSurguiCollisionDecisionDownloadAnywayDoesNotOverwriteLateNumberedDestination',
@@ -106,6 +112,8 @@ $ReplacementTestName = 'TestCollisionNamingReplacePolicyPreservesOriginalAsBacku
 $CollisionTestNames = @(
   $CollisionTestName,
   $ReplacementTestName,
+  'TestCollisionAskInferredFilenameWhenProbeFails',
+  'TestCollisionAskLenientContentDispositionFilenameNoOverwrite',
   'TestCollisionReplaceSkipsPreexistingBackupNames',
   'TestCollisionReplaceRejectsNonRegularFiles',
   'TestCollisionReplaceRetainsBackupAndWorkingOnPublishFailure',
@@ -227,6 +235,7 @@ $GoModCache = Join-Path $RunDir 'gomodcache'
 $GoPathDir = Join-Path $RunDir 'gopath'
 $CollisionTestLog = Join-Path $RunDir 'collision-naming-test.log'
 $CollisionAPITestLog = Join-Path $RunDir 'collision-api-test.log'
+$SchedulerTestLog = Join-Path $RunDir 'scheduler-filename-test.log'
 $DiagnosticTestDest = Join-Path $SrcDir 'cmd\windows-startup-diagnostic_test.go'
 $DiagnosticState = Join-Path $RunDir 'diagnostic-state'
 $DiagAppData = Join-Path $DiagnosticState 'appdata'
@@ -251,7 +260,7 @@ $RunPrefix = $RunDir + [System.IO.Path]::DirectorySeparatorChar
 
 # Never overwrite preexisting data: every per-run path must be absent
 # (a fresh GUID dir guarantees this; presence means a bug or collision).
-foreach ($p in @($Archive, $SrcParent, $SrcDir, $CollisionTestDest, $CollisionAPITestDest, $SandboxTmp, $GoTmp, $GoCache, $GoModCache, $GoPathDir, $CollisionTestLog, $CollisionAPITestLog, $DiagnosticTestDest, $DiagnosticState, $DiagAppData, $DiagLocalAppData, $DiagUserProfile, $DiagHome, $DiagTemp, $DiagXdgConfig, $DiagXdgState, $DiagXdgData, $DiagXdgCache, $DiagXdgRuntime, $DiagXdgConfigDirs, $DiagXdgDataDirs, $DiagnosticMarkerFile, $DiagnosticPreflightFile, $DiagnosticPreflightErrnoFile)) {
+foreach ($p in @($Archive, $SrcParent, $SrcDir, $CollisionTestDest, $CollisionAPITestDest, $SandboxTmp, $GoTmp, $GoCache, $GoModCache, $GoPathDir, $CollisionTestLog, $CollisionAPITestLog, $SchedulerTestLog, $DiagnosticTestDest, $DiagnosticState, $DiagAppData, $DiagLocalAppData, $DiagUserProfile, $DiagHome, $DiagTemp, $DiagXdgConfig, $DiagXdgState, $DiagXdgData, $DiagXdgCache, $DiagXdgRuntime, $DiagXdgConfigDirs, $DiagXdgDataDirs, $DiagnosticMarkerFile, $DiagnosticPreflightFile, $DiagnosticPreflightErrnoFile)) {
   if (-not $p.StartsWith($RunPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
     throw "Per-run path escaped confinement: $p. Refusing to build."
   }
@@ -658,6 +667,51 @@ try {
   }
 } finally {
   if ($CollisionAPITestHadPriorRoot) { $env:SURGUI_COLLISION_TEST_SYSTEM_ROOT = $CollisionAPITestPriorRoot } else { Remove-Item env:SURGUI_COLLISION_TEST_SYSTEM_ROOT -ErrorAction SilentlyContinue }
+}
+
+Write-Host 'Verifying scheduler filename resolution test is present...'
+$SchedulerFilenameTest = Join-Path $SrcDir 'internal\scheduler\filename_test.go'
+if (-not (Test-Path -LiteralPath $SchedulerFilenameTest -PathType Leaf)) {
+  throw "Scheduler filename test source missing: $SchedulerFilenameTest. Refusing to build."
+}
+$SchedulerRunPattern = ''
+foreach ($name in $SchedulerTestNames) {
+  if (-not (Select-String -LiteralPath $SchedulerFilenameTest -Pattern ('func ' + $name + '\(t \*testing\.T\)') -Quiet)) {
+    throw "Scheduler filename test lacks expected test: $name. Refusing to build."
+  }
+  if ($SchedulerRunPattern -eq '') {
+    $SchedulerRunPattern = $name
+  } else {
+    $SchedulerRunPattern = $SchedulerRunPattern + '|' + $name
+  }
+}
+
+Write-Host 'Running scheduler filename resolution regression tests (fail closed)...'
+Push-Location $SrcDir
+try {
+  $env:CGO_ENABLED = '0'
+  $env:GOTOOLCHAIN = 'local'
+  $env:GOMAXPROCS = '2'
+  $env:GOMEMLIMIT = '2GiB'
+  $env:GOFLAGS = '-trimpath'
+  $env:TMPDIR = $SandboxTmp
+  $env:TMP = $SandboxTmp
+  $env:TEMP = $SandboxTmp
+  $env:GOTMPDIR = $GoTmp
+  $env:GOCACHE = $GoCache
+  $env:GOMODCACHE = $GoModCache
+  $env:GOPATH = $GoPathDir
+  & go test -p 1 ./internal/scheduler -run "^($SchedulerRunPattern)$" -count=1 -v | Tee-Object -FilePath $SchedulerTestLog
+  $SchedulerTestExit = $LASTEXITCODE
+  $SchedulerTestOutput = Get-Content -LiteralPath $SchedulerTestLog
+  foreach ($name in $SchedulerTestNames) {
+    if (-not ($SchedulerTestOutput | Select-String -SimpleMatch ('=== RUN   ' + $name) -Quiet)) {
+      throw "scheduler filename go test did not run expected test: $name (zero-match guard). Refusing to build."
+    }
+  }
+  if ($SchedulerTestExit -ne 0) { throw "scheduler filename go test failed with exit code $SchedulerTestExit" }
+} finally {
+  Pop-Location
 }
 
 # ---------------------------------------------------------------------------

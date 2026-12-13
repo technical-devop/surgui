@@ -3,7 +3,7 @@
 Unofficial desktop GUI for Surge, the download daemon. Built with Tauri + Svelte.
 
 This is a **third-party controller**, not part of the Surge upstream project and not
-affiliated with it. It targets the Surge v0.13.0 API. The app bundles a patched Surge v0.13.0 daemon for Windows x64 and Linux x64. It starts the daemon automatically on 127.0.0.1:1700 over TLS and stops its owned daemon on disconnect or exit. If the port is occupied, startup fails rather than using an unrelated listener.
+affiliated with it. It targets the Surge v0.13.1 API. The app bundles a patched Surge v0.13.1 daemon for Windows x64 and Linux x64. It starts the daemon automatically on 127.0.0.1:1700 over TLS and stops its owned daemon on disconnect or exit. If the port is occupied, startup fails rather than using an unrelated listener.
 
 ## Scope
 
@@ -175,7 +175,7 @@ required for normal recovery. There is no frontend or automatic recovery UI.
 ## Advanced: Running the daemon (Windows)
 
 Surge runs as a separate server process. Download `surge.exe` for Windows from the
-[Surge v0.13.0 release](https://github.com/SurgeDM/Surge/releases/tag/v0.13.0),
+[Surge v0.13.1 release](https://github.com/SurgeDM/Surge/releases/tag/v0.13.1),
 then extract it to a folder.
 
 A minimal local setup uses two PowerShell windows, both opened in that extracted
@@ -205,7 +205,7 @@ Then in the app:
 
 ### Network exposure
 
-Upstream Surge v0.13.0 still defaults its server to all interfaces
+Upstream Surge v0.13.1 still defaults its server to all interfaces
 (`0.0.0.0`), not loopback-only. Set `network.bind_host = '127.0.0.1'` in the
 Surge settings before starting a manually installed daemon. If you do not, block
 inbound port 1700 in Windows Firewall (or your equivalent), or put the daemon
@@ -216,8 +216,8 @@ the daemon.
 ## Advanced: Running the daemon (Linux)
 
 The same Surge release ships Linux binaries. Download
-`Surge_0.13.0_linux_amd64.tar.gz` (or `Surge_0.13.0_linux_arm64.tar.gz`) from the
-[Surge v0.13.0 release](https://github.com/SurgeDM/Surge/releases/tag/v0.13.0),
+`Surge_0.13.1_linux_amd64.tar.gz` (or `Surge_0.13.1_linux_arm64.tar.gz`) from the
+[Surge v0.13.1 release](https://github.com/SurgeDM/Surge/releases/tag/v0.13.1),
 then extract it to a folder.
 
 A minimal local setup uses two terminals, both opened in that extracted Surge
@@ -379,7 +379,7 @@ are never hashed. A single bounded background worker makes an authenticated
 `GET /list` and requires exactly one row with the bound id. It hashes only when
 the daemon record is `completed`, its phase is not `verifying` or `finalizing`,
 and it is not `moving`, `file_missing`, or `processing`. If a post-download hook
-applies to the download (using the same released v0.13.0 category selection as
+applies to the download (using the same released v0.13.1 category selection as
 the daemon), the hook must also have finished (`processed`). Completed rows that
 are still finalizing remain waiting. The daemon-provided destination is never
 accepted from the UI.

@@ -1157,6 +1157,321 @@ func TestSurguiCollisionDecisionCancelIsSingleUse(t *testing.T) {
 	assertNoQueuedDownload("collision decision cancel and replay")
 }
 
+func postSurguiCollisionAskDownloadWithExtension(t *testing.T, mux *http.ServeMux, rawURL, destination string, extension bool) (int, []byte) {
+	t.Helper()
+	body, err := json.Marshal(map[string]interface{}{
+		"url":                    rawURL,
+		"path":                   destination,
+		"collision_policy":       "ask",
+		"skip_duplicate_warning": true,
+		"skip_approval":          true,
+	})
+	if err != nil {
+		t.Fatalf("marshal extension collision request: %v", err)
+	}
+	request := httptest.NewRequest(http.MethodPost, "/download", bytes.NewReader(body))
+	request.Header.Set("Content-Type", "application/json")
+	if extension {
+		request.Header.Set("X-Requested-With", "SurgeExtension")
+	}
+	recorder := httptest.NewRecorder()
+	mux.ServeHTTP(recorder, request)
+	return recorder.Code, recorder.Body.Bytes()
+}
+
+func decodeSurguiCollisionPrompt(t *testing.T, raw []byte) (string, string) {
+	t.Helper()
+	var collision struct {
+		Status     string `json:"status"`
+		DecisionID string `json:"decision_id"`
+		Filename   string `json:"filename"`
+	}
+	if err := json.Unmarshal(raw, &collision); err != nil {
+		t.Fatalf("decode collision response %q: %v", raw, err)
+	}
+	if collision.Status != "collision" {
+		t.Fatalf("collision response status = %q, want %q: %s", collision.Status, "collision", raw)
+	}
+	if strings.TrimSpace(collision.DecisionID) == "" {
+		t.Fatalf("collision response decision_id is empty: %s", raw)
+	}
+	return collision.DecisionID, collision.Filename
+}
+
+func deletePendingCollisionDecisionForTest(t *testing.T, token string) {
+	t.Helper()
+	collisionDecisions.mu.Lock()
+	delete(collisionDecisions.decisions, token)
+	collisionDecisions.mu.Unlock()
+}
+
+func pendingCollisionDecisionTimeout(t *testing.T, token string) time.Duration {
+	t.Helper()
+	collisionDecisions.mu.Lock()
+	defer collisionDecisions.mu.Unlock()
+	decision, ok := collisionDecisions.decisions[token]
+	if !ok {
+		t.Fatalf("pending collision decision %q not found", token)
+	}
+	return decision.enqueueTimeout
+}
+
+func setPendingCollisionDecisionTimeout(t *testing.T, token string, timeout time.Duration) {
+	t.Helper()
+	collisionDecisions.mu.Lock()
+	defer collisionDecisions.mu.Unlock()
+	decision, ok := collisionDecisions.decisions[token]
+	if !ok {
+		t.Fatalf("pending collision decision %q not found", token)
+	}
+	decision.enqueueTimeout = timeout
+}
+
+func postCollisionDecisionForTestWithAction(t *testing.T, daemon *httptest.Server, decisionID, action string) (int, []byte) {
+	t.Helper()
+	body, err := json.Marshal(map[string]string{
+		"decision_id": decisionID,
+		"action":      action,
+	})
+	if err != nil {
+		t.Fatalf("marshal collision decision request: %v", err)
+	}
+	return postCollisionDecisionForTest(t, daemon, "", http.MethodPost, body)
+}
+
+func assertSurguiCollisionTimeoutNoSideEffects(t *testing.T, pool *scheduler.Scheduler, dir, filename, rawURL string, original []byte) {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(dir, filename))
+	if err != nil || !bytes.Equal(data, original) {
+		t.Fatalf("destination changed after a timed-out replay: %q %v", data, err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("enumerate destination after a timed-out replay: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Name() != filename {
+		t.Fatalf("timed-out replay left unexpected entries: %#v", entries)
+	}
+	for _, record := range pool.GetAll() {
+		if record.URL == rawURL || record.DestPath == filepath.Join(dir, filename) {
+			t.Fatalf("timed-out replay queued a download: %#v", record)
+		}
+	}
+	master, err := store.LoadMasterList()
+	if err != nil {
+		t.Fatalf("load master list after a timed-out replay: %v", err)
+	}
+	for _, record := range master.Downloads {
+		if record.URL == rawURL || record.DestPath == filepath.Join(dir, filename) {
+			t.Fatalf("timed-out replay persisted a download: %#v", record)
+		}
+	}
+}
+
+// TestSurguiCollisionDecisionExtensionTimeoutPreservedInScope proves that the
+// browser handoff timeout is captured per pending decision: an extension
+// request retains the bounded handoff timeout, while a plain request keeps the
+// existing zero (unbounded) timeout. The decisions are created through the real
+// /download handler.
+func TestSurguiCollisionDecisionExtensionTimeoutPreservedInScope(t *testing.T) {
+	const filename = "surgui-collision-timeout-scope.bin"
+
+	setup := setupSurguiCollisionAPI(t, t.TempDir())
+	mux := setup.mux
+
+	payload := []byte("scope origin payload")
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload)
+	}))
+	t.Cleanup(origin.Close)
+
+	seed := func() string {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, filename), []byte("existing scope destination"), 0o600); err != nil {
+			t.Fatalf("seed collision destination: %v", err)
+		}
+		return dir
+	}
+
+	extensionDir := seed()
+	extensionCode, extensionRaw := postSurguiCollisionAskDownloadWithExtension(t, mux, origin.URL+"/extension-scope", extensionDir, true)
+	if extensionCode != http.StatusConflict {
+		t.Fatalf("extension collision returned %d, want 409: %s", extensionCode, extensionRaw)
+	}
+	extensionID, extensionName := decodeSurguiCollisionPrompt(t, extensionRaw)
+	t.Cleanup(func() { deletePendingCollisionDecisionForTest(t, extensionID) })
+	if extensionName != filename {
+		t.Fatalf("extension collision filename = %q, want %q", extensionName, filename)
+	}
+	if got := pendingCollisionDecisionTimeout(t, extensionID); got != browserHandoffTimeout {
+		t.Fatalf("extension decision timeout = %v, want %v", got, browserHandoffTimeout)
+	}
+
+	plainDir := seed()
+	plainCode, plainRaw := postSurguiCollisionAskDownloadWithExtension(t, mux, origin.URL+"/plain-scope", plainDir, false)
+	if plainCode != http.StatusConflict {
+		t.Fatalf("plain collision returned %d, want 409: %s", plainCode, plainRaw)
+	}
+	plainID, plainName := decodeSurguiCollisionPrompt(t, plainRaw)
+	t.Cleanup(func() { deletePendingCollisionDecisionForTest(t, plainID) })
+	if plainName != filename {
+		t.Fatalf("plain collision filename = %q, want %q", plainName, filename)
+	}
+	if got := pendingCollisionDecisionTimeout(t, plainID); got != 0 {
+		t.Fatalf("non-extension decision timeout = %v, want 0", got)
+	}
+}
+
+// TestSurguiCollisionDecisionDownloadAnywayExtensionTimeout proves that a
+// replay retains the decision's bounded handoff timeout: a slow probe maps to
+// 504, the decision stays single-use, and no job or working file is created.
+func TestSurguiCollisionDecisionDownloadAnywayExtensionTimeout(t *testing.T) {
+	const filename = "surgui-collision-timeout-download-anyway.bin"
+
+	setup := setupSurguiCollisionAPI(t, t.TempDir())
+	mux := setup.mux
+	daemon := httptest.NewServer(mux)
+	t.Cleanup(daemon.Close)
+
+	var slow atomic.Bool
+	payload := []byte("download_anyway origin payload")
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if slow.Load() {
+			select {
+			case <-r.Context().Done():
+			case <-time.After(5 * time.Second):
+			}
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload)
+	}))
+	t.Cleanup(origin.Close)
+
+	dir := t.TempDir()
+	original := []byte("existing download_anyway destination survives the timeout")
+	if err := os.WriteFile(filepath.Join(dir, filename), original, 0o600); err != nil {
+		t.Fatalf("seed existing download_anyway destination: %v", err)
+	}
+
+	collisionURL := origin.URL + "/download-anyway-timeout"
+	code, raw := postSurguiCollisionAskDownloadWithExtension(t, mux, collisionURL, dir, true)
+	if code != http.StatusConflict {
+		t.Fatalf("POST /download download_anyway timeout collision returned %d, want 409: %s", code, raw)
+	}
+	decisionID, resolvedName := decodeSurguiCollisionPrompt(t, raw)
+	t.Cleanup(func() { deletePendingCollisionDecisionForTest(t, decisionID) })
+	if resolvedName != filename {
+		t.Fatalf("collision filename = %q, want %q", resolvedName, filename)
+	}
+	if got := pendingCollisionDecisionTimeout(t, decisionID); got != browserHandoffTimeout {
+		t.Fatalf("download_anyway decision timeout = %v, want %v", got, browserHandoffTimeout)
+	}
+
+	setPendingCollisionDecisionTimeout(t, decisionID, 75*time.Millisecond)
+	slow.Store(true)
+	started := time.Now()
+	decisionCode, decisionRaw := postCollisionDecisionForTestWithAction(t, daemon, decisionID, "download_anyway")
+	elapsed := time.Since(started)
+	if decisionCode != http.StatusGatewayTimeout {
+		t.Fatalf("timed-out download_anyway replay returned %d, want 504: %s", decisionCode, decisionRaw)
+	}
+	if elapsed > 5*time.Second {
+		t.Fatalf("download_anyway replay timeout took %v, want a bounded response", elapsed)
+	}
+	if collisionDecisionPending(decisionID) {
+		t.Fatalf("timed-out download_anyway decision %q remained pending", decisionID)
+	}
+	assertCollisionDecisionNoEcho(t, "timed-out download_anyway", decisionRaw, decisionID, collisionURL)
+	assertSurguiCollisionTimeoutNoSideEffects(t, setup.pool, dir, filename, collisionURL, original)
+
+	replayCode, replayRaw := postCollisionDecisionForTestWithAction(t, daemon, decisionID, "download_anyway")
+	if replayCode != http.StatusNotFound && replayCode != http.StatusGone {
+		t.Fatalf("replayed timed-out download_anyway returned %d, want 404 or 410: %s", replayCode, replayRaw)
+	}
+	assertCollisionDecisionNoEcho(t, "replayed timed-out download_anyway", replayRaw, decisionID, collisionURL)
+}
+
+// TestSurguiCollisionDecisionReplaceExtensionTimeout proves the same bounded
+// timeout on the replace replay path, including that a timed-out replacement
+// leaves the original target and directory untouched.
+func TestSurguiCollisionDecisionReplaceExtensionTimeout(t *testing.T) {
+	const filename = "surgui-collision-timeout-replace.bin"
+
+	setup := setupSurguiCollisionAPI(t, t.TempDir())
+	mux := setup.mux
+	daemon := httptest.NewServer(mux)
+	t.Cleanup(daemon.Close)
+
+	var slow atomic.Bool
+	payload := []byte("replace origin payload")
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if slow.Load() {
+			select {
+			case <-r.Context().Done():
+			case <-time.After(5 * time.Second):
+			}
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload)
+	}))
+	t.Cleanup(origin.Close)
+
+	dir := t.TempDir()
+	original := []byte("existing replace destination survives the timeout")
+	if err := os.WriteFile(filepath.Join(dir, filename), original, 0o600); err != nil {
+		t.Fatalf("seed existing replace destination: %v", err)
+	}
+
+	collisionURL := origin.URL + "/replace-timeout"
+	code, raw := postSurguiCollisionAskDownloadWithExtension(t, mux, collisionURL, dir, true)
+	if code != http.StatusConflict {
+		t.Fatalf("POST /download replace timeout collision returned %d, want 409: %s", code, raw)
+	}
+	decisionID, resolvedName := decodeSurguiCollisionPrompt(t, raw)
+	t.Cleanup(func() { deletePendingCollisionDecisionForTest(t, decisionID) })
+	if resolvedName != filename {
+		t.Fatalf("collision filename = %q, want %q", resolvedName, filename)
+	}
+	if got := pendingCollisionDecisionTimeout(t, decisionID); got != browserHandoffTimeout {
+		t.Fatalf("replace decision timeout = %v, want %v", got, browserHandoffTimeout)
+	}
+
+	setPendingCollisionDecisionTimeout(t, decisionID, 75*time.Millisecond)
+	slow.Store(true)
+	started := time.Now()
+	decisionCode, decisionRaw := postCollisionDecisionForTestWithAction(t, daemon, decisionID, "replace")
+	elapsed := time.Since(started)
+	if decisionCode != http.StatusGatewayTimeout {
+		t.Fatalf("timed-out replace replay returned %d, want 504: %s", decisionCode, decisionRaw)
+	}
+	if elapsed > 5*time.Second {
+		t.Fatalf("replace replay timeout took %v, want a bounded response", elapsed)
+	}
+	if collisionDecisionPending(decisionID) {
+		t.Fatalf("timed-out replace decision %q remained pending", decisionID)
+	}
+	assertCollisionDecisionNoEcho(t, "timed-out replace", decisionRaw, decisionID, collisionURL)
+	assertSurguiCollisionTimeoutNoSideEffects(t, setup.pool, dir, filename, collisionURL, original)
+
+	replayCode, replayRaw := postCollisionDecisionForTestWithAction(t, daemon, decisionID, "replace")
+	if replayCode != http.StatusNotFound && replayCode != http.StatusGone {
+		t.Fatalf("replayed timed-out replace returned %d, want 404 or 410: %s", replayCode, replayRaw)
+	}
+	assertCollisionDecisionNoEcho(t, "replayed timed-out replace", replayRaw, decisionID, collisionURL)
+}
+
 func seedPendingCollisionDecisionForTest(t *testing.T) string {
 	t.Helper()
 	token, err := collisionDecisions.put(&pendingCollisionDecision{

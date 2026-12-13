@@ -8,13 +8,13 @@ download.
 ## Pin
 
 - Upstream: `https://github.com/SurgeDM/Surge`
-- Pinned tag: contents of `SURGE_VERSION` (`v0.13.0`)
+- Pinned tag: contents of `SURGE_VERSION` (`v0.13.1`)
 - Tag commit (audit reference): contents of `SURGE_COMMIT`
-  (`a560cd207c235ed800a367c5019dc9f3b8bbabc5`)
+  (`5310d31571147e034d2af3d0be6aea7cd2935064`)
 - Source archive (CI fetches this exact URL, never `git clone`):
-  `https://codeload.github.com/SurgeDM/Surge/tar.gz/refs/tags/v0.13.0`
+  `https://codeload.github.com/SurgeDM/Surge/tar.gz/refs/tags/v0.13.1`
 - Archive SHA-256 (contents of `SURGE_SHA256`):
-  `9e45f2004171578658e1d31524128966727b3a4c5fec8a1f9b1677648643e022`
+  `94e7dba82edd832bdcf3811ccf9d78a4c8f6fdb1a600f96bf2598d70c1bb348e`
 
 The codeload tarball carries no git metadata, so CI cannot re-derive the
 commit hash from the archive. CI pins the **content hash** above instead,

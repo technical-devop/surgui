@@ -15,7 +15,7 @@
  		if err := service.Pause(id); err != nil {
 --- a/cmd/root_downloads.go
 +++ b/cmd/root_downloads.go
-@@ -30,6 +30,7 @@
+@@ -35,6 +35,7 @@
  	Mirrors              []string             `json:"mirrors,omitempty"`
  	SkipApproval         bool                 `json:"skip_approval,omitempty"`          // Extension validated request, skip TUI prompt
  	SkipDuplicateWarning bool                 `json:"skip_duplicate_warning,omitempty"` // Client opted out of duplicate warnings
@@ -23,7 +23,7 @@
  	Headers              map[string]string    `json:"headers,omitempty"`                // Custom HTTP headers from browser (cookies, auth, etc.)
  	IsExplicitCategory   bool                 `json:"is_explicit_category,omitempty"`
  	Workers              int                  `json:"workers,omitempty"`        // Per-task worker count override (bypasses √size heuristic when >0)
-@@ -37,9 +38,10 @@
+@@ -42,9 +43,10 @@
  }
  
  type BatchDownloadRequest struct {
@@ -37,7 +37,7 @@
  }
  
  const maxBatchDownloads = 1000
-@@ -109,12 +111,35 @@
+@@ -114,12 +116,35 @@
  		return
  	}
  
@@ -54,7 +54,7 @@
  	if err != nil {
 +		var collision *orchestrator.DestinationCollisionError
 +		if errors.As(err, &collision) {
-+			decisionID, decisionErr := createPendingCollisionDecision(resolved, collision.Directory, collision.Filename)
++			decisionID, decisionErr := createPendingCollisionDecision(resolved, collision.Directory, collision.Filename, downloadEnqueueTimeout(r))
 +			if decisionErr != nil {
 +				http.Error(w, "Unable to create collision decision", http.StatusInternalServerError)
 +				return
@@ -73,7 +73,7 @@
  		recordPreflightDownloadError(resolved.urlForAdd, resolved.outPath, err)
  		publishSystemLog(fmt.Sprintf("Error adding download from %s: %v", utils.URLHostForLog(resolved.urlForAdd), err))
  		status := http.StatusInternalServerError
-@@ -186,6 +211,10 @@
+@@ -195,6 +220,10 @@
  }
  
  func validateDownloadRequest(req DownloadRequest) (DownloadRequest, error) {
@@ -84,7 +84,7 @@
  	if err := req.Artifact.Validate(); err != nil {
  		return DownloadRequest{}, err
  	}
-@@ -224,6 +253,7 @@
+@@ -233,6 +262,7 @@
  		Mirrors:              req.Mirrors,
  		SkipApproval:         req.SkipApproval,
  		SkipDuplicateWarning: req.SkipDuplicateWarning,
@@ -92,7 +92,7 @@
  		Headers:              req.Headers,
  		IsExplicitCategory:   req.IsExplicitCategory,
  		Workers:              req.Workers,
-@@ -260,6 +290,10 @@
+@@ -269,6 +299,10 @@
  		http.Error(w, fmt.Sprintf("batch exceeds %d downloads", maxBatchDownloads), http.StatusRequestEntityTooLarge)
  		return
  	}
@@ -103,7 +103,7 @@
  
  	settings := getSettings()
  	sharedPath := utils.EnsureAbsPath(resolveOutputDir(req.Path, false, defaultOutputDir, settings))
-@@ -275,6 +309,10 @@
+@@ -284,6 +318,10 @@
  			http.Error(w, err.Error(), http.StatusBadRequest)
  			return
  		}
@@ -114,9 +114,20 @@
  		if !req.SkipApproval && validated.Artifact != (types.ArtifactPolicy{}) {
  			http.Error(w, "Interactive approval does not support artifact policies", http.StatusConflict)
  			return
-@@ -500,17 +538,35 @@
+@@ -508,18 +546,46 @@
+ 	return true
  }
  
++// downloadEnqueueTimeout bounds a browser handoff so the extension receives a
++// definitive response before its own deadline. Callers without the extension
++// marker keep the existing unbounded enqueue behavior.
++func downloadEnqueueTimeout(r *http.Request) time.Duration {
++	if r.Header.Get("X-Requested-With") == "SurgeExtension" {
++		return browserHandoffTimeout
++	}
++	return 0
++}
++
  func shouldRequireDownloadApproval(resolved *resolvedDownloadRequest) bool {
 -	return config.Resolve[bool](resolved.settings.Extension.ExtensionPrompt) ||
 -		(config.Resolve[bool](resolved.settings.General.WarnOnDuplicate) && resolved.isDuplicate && !resolved.request.SkipDuplicateWarning)
@@ -153,7 +164,7 @@
  	reqID := r.URL.Query().Get("id")
  
  	if lifecycle != nil {
-@@ -522,6 +578,7 @@
+@@ -531,12 +597,11 @@
  			Headers:            req.Headers,
  			IsExplicitCategory: req.IsExplicitCategory,
  			SkipApproval:       req.SkipApproval,
@@ -161,6 +172,13 @@
  			Workers:            req.Workers,
  			MinChunkSize:       req.MinChunkSize,
  		}
+-		if r.Header.Get("X-Requested-With") == "SurgeExtension" {
+-			dlReq.EnqueueTimeout = browserHandoffTimeout
+-		}
++		dlReq.EnqueueTimeout = downloadEnqueueTimeout(r)
+ 		// Use the application-level enqueue context instead of r.Context().
+ 		// The HTTP request context is cancelled when the handler returns or
+ 		// the client disconnects, which races against the server probe that
 --- a/cmd/shutdown.go
 +++ b/cmd/shutdown.go
 @@ -52,7 +52,7 @@
@@ -174,7 +192,7 @@
  func executeGlobalShutdown(reason string) error {
 --- a/internal/orchestrator/manager.go
 +++ b/internal/orchestrator/manager.go
-@@ -220,8 +220,26 @@
+@@ -220,9 +220,27 @@
  	Headers            map[string]string
  	IsExplicitCategory bool
  	SkipApproval       bool
@@ -182,6 +200,7 @@
 +	ForceSuffix        bool
  	Workers            int
  	MinChunkSize       int64
+ 	EnqueueTimeout     time.Duration
 +
 +	replacementAuth *ReplacementAuthorization
 +}
@@ -201,7 +220,7 @@
  }
  
  // Enqueue probes and reserves a stable destination before dispatching to the queue layer.
-@@ -244,13 +262,87 @@
+@@ -245,13 +263,87 @@
  	return mgr.enqueueResolved(ctx, req, requestID)
  }
  
@@ -291,7 +310,7 @@
  	if req.URL == "" {
  		return "", "", types.ErrURLRequired
  	}
-@@ -302,6 +394,7 @@
+@@ -303,6 +395,7 @@
  	writeString(req.URL)
  	writeString(req.Filename)
  	writeString(req.Path)
@@ -299,13 +318,16 @@
  	writeString(req.Artifact.OnExists)
  	writeString(req.Artifact.ExpectedSHA256)
  	fmt.Fprintf(&key, "%d:", len(req.Mirrors))
-@@ -320,13 +413,18 @@
+@@ -321,7 +414,7 @@
  		writeString(req.Headers[name])
  	}
  
--	fmt.Fprintf(&key, "%t:%t:%d:%d", req.IsExplicitCategory, req.SkipApproval, req.Workers, req.MinChunkSize)
-+	fmt.Fprintf(&key, "%t:%t:%t:%d:%d", req.IsExplicitCategory, req.SkipApproval, req.ForceSuffix, req.Workers, req.MinChunkSize)
+-	fmt.Fprintf(&key, "%t:%t:%d:%d:%d", req.IsExplicitCategory, req.SkipApproval, req.Workers, req.MinChunkSize, req.EnqueueTimeout)
++	fmt.Fprintf(&key, "%t:%t:%t:%d:%d:%d", req.IsExplicitCategory, req.SkipApproval, req.ForceSuffix, req.Workers, req.MinChunkSize, req.EnqueueTimeout)
  	return key.String()
+ }
+ 
+@@ -339,8 +432,13 @@
  }
  
  func (mgr *LifecycleManager) enqueueNew(ctx context.Context, req *DownloadRequest, requestID string) (string, string, error) {
@@ -321,7 +343,7 @@
  	}
  	req.Artifact = req.Artifact.Normalized()
  	settings := mgr.GetSettings()
-@@ -372,13 +470,18 @@
+@@ -402,13 +500,18 @@
  	}
  
  	isNameActive := mgr.buildIsNameActive()
@@ -341,7 +363,7 @@
  			req.URL,
  			req.Filename,
  			req.Path,
-@@ -386,9 +489,13 @@
+@@ -416,9 +519,13 @@
  			settings,
  			probeResult,
  			isNameActive,
@@ -356,7 +378,7 @@
  			return "", "", fmt.Errorf("failed to resolve destination: %w", err)
  		}
  
-@@ -411,7 +518,10 @@
+@@ -441,7 +548,10 @@
  		// pick a different name instead of truncating this in-flight download.
  		if err := reserveWorkingFile(finalPath, finalFilename); err != nil {
  			if errors.Is(err, os.ErrExist) {
@@ -368,7 +390,7 @@
  					return "", "", types.ErrDestinationExists
  				}
  				continue
-@@ -439,6 +549,15 @@
+@@ -469,6 +579,15 @@
  			Workers:      req.Workers,
  			MinChunkSize: req.MinChunkSize,
  		}
@@ -384,7 +406,7 @@
  		// A removal of this download must follow its queued publication. This
  		// lock is per ID: event backpressure never holds the scheduler lock or
  		// prevents operations on other downloads. All paths below return.
-@@ -463,6 +582,9 @@
+@@ -493,6 +612,9 @@
  				Workers:      queuedEvent.Workers,
  				MinChunkSize: queuedEvent.MinChunkSize,
  			}); err != nil {
@@ -394,7 +416,7 @@
  				utils.Debug("Lifecycle: Failed to persist queued download synchronously: %v", err)
  			}
  			if len(cfg.Headers) > 0 {
-@@ -481,7 +603,18 @@
+@@ -511,7 +633,18 @@
  					Headers:      maps.Clone(cfg.Headers),
  				}
  				if err := store.SaveStateWithOptions(cfg.URL, queuedEvent.DestPath, snapshot, store.SaveStateOptions{SkipFileHash: true}); err != nil {
@@ -414,7 +436,7 @@
  						utils.Debug("Lifecycle: Failed to roll back queued download after header persistence failure: %v", rollbackErr)
  					}
  					return fmt.Errorf("persist queued download headers: %w", err)
-@@ -490,6 +623,9 @@
+@@ -520,6 +653,9 @@
  			return nil
  		})
  		if err != nil {
@@ -426,16 +448,18 @@
  		}
 --- /dev/null
 +++ b/cmd/collision_prompt.go
-@@ -0,0 +1,528 @@
+@@ -0,0 +1,558 @@
 +package cmd
 +
 +import (
++	"context"
 +	"crypto/rand"
 +	"encoding/base64"
 +	"encoding/json"
 +	"errors"
 +	"fmt"
 +	"io"
++	"net"
 +	"net/http"
 +	"os"
 +	"path/filepath"
@@ -478,6 +502,7 @@
 +	isExplicitCategory bool
 +	workers            int
 +	minChunkSize       int64
++	enqueueTimeout     time.Duration
 +	replacementTarget  os.FileInfo
 +}
 +
@@ -552,7 +577,20 @@
 +	store.mu.Unlock()
 +}
 +
-+func createPendingCollisionDecision(resolved *resolvedDownloadRequest, directory, filename string) (string, error) {
++// boundedCollisionEnqueueTimeout keeps a retained browser-handoff timeout
++// within the extension's own deadline. Non-extension decisions retain the
++// existing zero (unbounded) behavior.
++func boundedCollisionEnqueueTimeout(timeout time.Duration) time.Duration {
++	if timeout <= 0 {
++		return 0
++	}
++	if timeout > browserHandoffTimeout {
++		return browserHandoffTimeout
++	}
++	return timeout
++}
++
++func createPendingCollisionDecision(resolved *resolvedDownloadRequest, directory, filename string, enqueueTimeout time.Duration) (string, error) {
 +	headers := make(map[string]string, len(resolved.request.Headers))
 +	for name, value := range resolved.request.Headers {
 +		headers[name] = value
@@ -567,6 +605,7 @@
 +		isExplicitCategory: resolved.request.IsExplicitCategory,
 +		workers:            resolved.request.Workers,
 +		minChunkSize:       resolved.request.MinChunkSize,
++		enqueueTimeout:     boundedCollisionEnqueueTimeout(enqueueTimeout),
 +		replacementTarget:  captureCollisionReplacementTarget(directory, filename, resolved.isActive),
 +	}
 +	return collisionDecisions.put(decision)
@@ -734,6 +773,25 @@
 +	return action == collisionDecisionActionCancel || action == collisionDecisionActionDownloadAnyway || action == collisionDecisionActionReplace
 +}
 +
++// collisionDecisionEnqueueStatus maps a replay enqueue failure to a stable HTTP
++// status without exposing the retained URL, headers, path, or raw error. A
++// bounded browser-handoff timeout is reported as 504 like the initial /download
++// path, an unsupported replay target stays 501, and everything else is a
++// generic 500.
++func collisionDecisionEnqueueStatus(err error) int {
++	var networkErr net.Error
++	switch {
++	case errors.Is(err, errCollisionPolicyUnsupported):
++		return http.StatusNotImplemented
++	case errors.As(err, &networkErr) && networkErr.Timeout():
++		return http.StatusGatewayTimeout
++	case errors.Is(err, context.DeadlineExceeded):
++		return http.StatusGatewayTimeout
++	default:
++		return http.StatusInternalServerError
++	}
++}
++
 +func handleCollisionDecision(w http.ResponseWriter, r *http.Request, service downloadservice.DownloadService) {
 +	r.Body = http.MaxBytesReader(w, r.Body, collisionDecisionRequestMaxBytes)
 +	decoder := json.NewDecoder(r.Body)
@@ -776,12 +834,8 @@
 +		}
 +		id, filename, err := enqueueCollisionReplacement(service, decision)
 +		if err != nil {
-+			status := http.StatusInternalServerError
-+			if errors.Is(err, errCollisionPolicyUnsupported) {
-+				status = http.StatusNotImplemented
-+			}
 +			// Never echo the retained URL, headers, token, path, or raw error.
-+			http.Error(w, "Unable to enqueue collision replacement", status)
++			http.Error(w, "Unable to enqueue collision replacement", collisionDecisionEnqueueStatus(err))
 +			return
 +		}
 +		writeJSONResponse(w, http.StatusOK, map[string]interface{}{
@@ -794,12 +848,8 @@
 +
 +	id, filename, err := enqueueCollisionDownload(service, decision)
 +	if err != nil {
-+		status := http.StatusInternalServerError
-+		if errors.Is(err, errCollisionPolicyUnsupported) {
-+			status = http.StatusNotImplemented
-+		}
 +		// Never echo the retained URL, headers, token, path, or raw error.
-+		http.Error(w, "Unable to enqueue collision download", status)
++		http.Error(w, "Unable to enqueue collision download", collisionDecisionEnqueueStatus(err))
 +		return
 +	}
 +	writeJSONResponse(w, http.StatusOK, map[string]interface{}{
@@ -845,6 +895,7 @@
 +		ForceSuffix:        true,
 +		Workers:            decision.workers,
 +		MinChunkSize:       decision.minChunkSize,
++		EnqueueTimeout:     decision.enqueueTimeout,
 +	}
 +	return lifecycle.Enqueue(currentEnqueueContext(), request)
 +}
@@ -882,6 +933,7 @@
 +		SkipApproval:       true,
 +		Workers:            decision.workers,
 +		MinChunkSize:       decision.minChunkSize,
++		EnqueueTimeout:     decision.enqueueTimeout,
 +	}
 +	return lifecycle.EnqueueReplacement(currentEnqueueContext(), request, auth)
 +}
