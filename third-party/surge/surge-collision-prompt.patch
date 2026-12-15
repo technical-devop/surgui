@@ -1179,7 +1179,16 @@
 +}
 --- a/internal/orchestrator/duplicate.go
 +++ b/internal/orchestrator/duplicate.go
-@@ -48,11 +48,30 @@
+@@ -3,7 +3,8 @@
+ import (
+ 	"strings"
+ 
+ 	"github.com/SurgeDM/Surge/internal/progress"
++	"github.com/SurgeDM/Surge/internal/scheduler"
+ 	"github.com/SurgeDM/Surge/internal/store"
+ 	"github.com/SurgeDM/Surge/internal/types"
+ )
+@@ -48,11 +49,30 @@
  	// Check persisted completed/paused/queued entries in DB.
 -	if exists, err := store.CheckDownloadExists(normalizedInputURL); err == nil && exists {
 -		return &DuplicateResult{
@@ -1195,7 +1204,7 @@
 +			if download.URL != normalizedInputURL {
 +				continue
 +			}
-+			if download.Status == "downloading" {
++			if download.Status == "downloading" && scheduler.IsFinalizingID(download.ID) {
 +				return &DuplicateResult{
 +					Exists:   true,
 +					IsActive: true,
@@ -1228,7 +1237,7 @@
  	mu             sync.RWMutex
  	wg             sync.WaitGroup // We use this to wait for all active downloads to pause before exiting the program
  	maxDownloads   int
-@@ -318,35 +318,52 @@
+@@ -318,35 +318,96 @@
  	p.mu.Lock()
  	defer p.mu.Unlock()
  	if p.finalizing == nil {
@@ -1251,6 +1260,9 @@
 +	if owner != nil {
 +		finalizingURL = owner.config.URL
 +	}
++	if _, exists := p.finalizing[id]; !exists {
++		markFinalizingID(id)
++	}
 +	p.finalizing[id] = finalizingURL
  	return true, nil
  }
@@ -1258,7 +1270,11 @@
  func (p *Scheduler) FinishFinalization(id string) {
  	p.mu.Lock()
  	defer p.mu.Unlock()
- 	delete(p.finalizing, id)
+-	delete(p.finalizing, id)
++	if _, pending := p.finalizing[id]; pending {
++		delete(p.finalizing, id)
++		unmarkFinalizingID(id)
++	}
  }
  
  func (p *Scheduler) IsFinalizing(id string) bool {
@@ -1268,6 +1284,44 @@
  	return pending
  }
  
++var (
++	finalizingIDsMu sync.RWMutex
++	finalizingIDs   = make(map[string]int)
++)
++
++func markFinalizingID(id string) {
++	if id == "" {
++		return
++	}
++	finalizingIDsMu.Lock()
++	finalizingIDs[id]++
++	finalizingIDsMu.Unlock()
++}
++
++func unmarkFinalizingID(id string) {
++	if id == "" {
++		return
++	}
++	finalizingIDsMu.Lock()
++	if remaining := finalizingIDs[id] - 1; remaining > 0 {
++		finalizingIDs[id] = remaining
++	} else {
++		delete(finalizingIDs, id)
++	}
++	finalizingIDsMu.Unlock()
++}
++
++// IsFinalizingID reports whether a tracked scheduler is settling this ID
++// between transfer completion and lifecycle finalization.
++func IsFinalizingID(id string) bool {
++	if id == "" {
++		return false
++	}
++	finalizingIDsMu.RLock()
++	defer finalizingIDsMu.RUnlock()
++	return finalizingIDs[id] > 0
++}
++
 +// FinalizingURLs returns the URLs of transfers awaiting lifecycle settlement.
 +func (p *Scheduler) FinalizingURLs() []string {
 +	p.mu.RLock()
