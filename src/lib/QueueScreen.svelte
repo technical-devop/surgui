@@ -30,11 +30,15 @@
     hashIntentWarningOverflow = 0,
     onDismissHashIntentWarning = undefined,
     onDismissHashIntentWarningOverflow = undefined,
-    hashes = [],
-    hashesLoading = false,
-    hashError = null,
-    onRefreshHashes = undefined,
-  }: {
+      hashes = [],
+      hashesLoading = false,
+      hashError = null,
+      onRefreshHashes = undefined,
+      previewCheckedIds = undefined,
+      previewDeleteOpen = undefined,
+      onPreviewBulk = undefined,
+      onPreviewDeleteClose = undefined,
+    }: {
     items: QueueItem[];
     mode: "offline" | "sample" | "native";
     controllingId?: string | null;
