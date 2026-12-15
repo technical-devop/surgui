@@ -182,6 +182,72 @@ describe("connection generation behavior: same phase with overlapping ids still 
       controller.dispose();
     }
   });
+
+  it("projects the real epoch into public state and snapshots across manual disconnect/reconnect", async () => {
+    const row = {
+      id: "q-1",
+      name: "one.iso",
+      status: "queued",
+      bytesDone: 0,
+      bytesTotal: 10,
+      speedBps: 0,
+      addedAt: 1,
+    };
+    const seen = [];
+    const invoke = async (command) => {
+      if (command === "connect_surge") return [{ ...row }];
+      if (command === "disconnect_surge") return null;
+      return null;
+    };
+    const controller = new NativeQueueController(invoke, (snapshot) => seen.push(snapshot), 60_000);
+    try {
+      assert.equal(controller.state.connectionSeq, controller.connectionEpoch(), "initial public state matches epoch");
+      await controller.connect("http://127.0.0.1:9", "test-token");
+      const first = seen[seen.length - 1];
+      assert.equal(first.phase, "connected");
+      assert.equal(first.connectionSeq, controller.connectionEpoch(), "connect snapshot matches epoch, not phase");
+      assert.equal(
+        controller.state.connectionSeq,
+        controller.connectionEpoch(),
+        "connect public state matches epoch",
+      );
+      const firstEpoch = controller.connectionEpoch();
+      const firstSeq = first.connectionSeq;
+
+      await controller.disconnect();
+      const offline = seen[seen.length - 1];
+      assert.equal(offline.phase, "offline");
+      assert.equal(offline.connectionSeq, controller.connectionEpoch(), "disconnect snapshot matches epoch");
+      assert.equal(
+        controller.state.connectionSeq,
+        controller.connectionEpoch(),
+        "disconnect public state matches epoch",
+      );
+      assert.ok(controller.connectionEpoch() !== firstEpoch, "manual disconnect advances the epoch");
+
+      await controller.connect("http://127.0.0.1:9", "test-token");
+      const last = seen[seen.length - 1];
+      assert.equal(last.phase, "connected", "phase repeats after manual reconnect; phase is not the epoch");
+      assert.deepEqual(
+        last.items.map((item) => item.id),
+        ["q-1"],
+        "repeated ids across the same-phase reconnect",
+      );
+      assert.equal(last.connectionSeq, controller.connectionEpoch(), "reconnect snapshot matches epoch");
+      assert.equal(
+        controller.state.connectionSeq,
+        controller.connectionEpoch(),
+        "reconnect public state matches epoch",
+      );
+      assert.ok(last.connectionSeq !== firstSeq, "same phase with repeated ids still carries a new generation");
+      assert.ok(
+        last.connectionSeq !== offline.connectionSeq,
+        "reconnect generation differs from the offline generation",
+      );
+    } finally {
+      controller.dispose();
+    }
+  });
 });
 
 describe("QueueScreen source guards: selection bar is presentation-only and disabled", () => {
@@ -200,6 +266,21 @@ describe("QueueScreen source guards: selection bar is presentation-only and disa
     assert.ok(!selectBar.includes("bulk-bar"), "extraction must not leak into the daemon-wide bulk bar");
     const disabledButtons = selectBar.match(/disabled=\{true\}/g) ?? [];
     assert.ok(disabledButtons.length >= 3, `all three bulk buttons must be disabled={true} (found ${disabledButtons.length})`);
+    // Each labeled control must be independently disabled: co-locate
+    // disabled={true} with its own unavailable aria-label inside one
+    // <button> opening tag, scoped to the select-bar extraction only.
+    const pauseButton = selectBar.match(
+      /<button[^>]*disabled=\{true\}[^>]*Pause \$\{checkedCount\} selected downloads \(unavailable/,
+    );
+    assert.ok(pauseButton, "Pause selected button must be individually disabled={true} with unavailable label");
+    const stopButton = selectBar.match(
+      /<button[^>]*disabled=\{true\}[^>]*Stop \$\{checkedCount\} selected downloads \(unavailable/,
+    );
+    assert.ok(stopButton, "Stop selected button must be individually disabled={true} with unavailable label");
+    const removeButton = selectBar.match(
+      /<button[^>]*disabled=\{true\}[^>]*Remove \$\{checkedCount\} selected downloads \(unavailable/,
+    );
+    assert.ok(removeButton, "Remove selected button must be individually disabled={true} with unavailable label");
     assert.ok(selectBar.includes("Bulk actions unavailable"), "missing unavailable wording");
     assert.ok(selectBar.includes('aria-describedby="select-actions-unavailable"'), "buttons must reference the reason");
     assert.ok(selectBar.includes('id="select-actions-unavailable"'), "reason note must have a stable id");

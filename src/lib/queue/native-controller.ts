@@ -131,11 +131,11 @@ export interface NativeState {
   phase: NativePhase;
   /**
    * UI-only connection generation for selection clearing. Mirrors the
-   * controller connection epoch (`connectionEpoch()`) in every emitted
-   * snapshot. Not the Rust backend epoch and never a daemon identifier;
-   * no sensitive data. Bumps on every connect/managed-start/disconnect so
-   * same-phase reconnects with overlapping item ids still clear stale UI
-   * selection.
+   * controller connection epoch (`connectionEpoch()`) in public state and
+   * every emitted snapshot. Not the Rust backend epoch and never a daemon
+   * identifier; no sensitive data. Bumps on every connect/managed-start/
+   * disconnect so same-phase reconnects with overlapping ids still clear
+   * stale UI selection.
    */
   connectionSeq?: number;
   items: QueueItem[];
@@ -1198,9 +1198,12 @@ export class NativeQueueController {
 
   private emit(): void {
     if (this.disposed) return;
+    // Project the real connection epoch into public state so direct
+    // `state.connectionSeq` reads never go stale; snapshots below clone it.
+    this.state.connectionSeq = this.epoch;
     this.onChange({
       phase: this.state.phase,
-      connectionSeq: this.epoch,
+      connectionSeq: this.state.connectionSeq,
       items: this.state.items.map((i) => ({ ...i })),
       error: this.state.error,
       refreshing: this.state.refreshing,
@@ -2708,6 +2711,7 @@ export class NativeQueueController {
   async connect(endpoint: string, token: string): Promise<void> {
     if (this.disposed) return;
     this.epoch += 1;
+    this.state.connectionSeq = this.epoch;
     this.captureAbandonedBatch();
     this.cancelPendingCollision();
     const epoch = this.epoch;
@@ -2865,6 +2869,7 @@ export class NativeQueueController {
     if (this.disposed) return false;
     if (this.managedEpoch === this.epoch) return false;
     this.epoch += 1;
+    this.state.connectionSeq = this.epoch;
     this.captureAbandonedBatch();
     this.cancelPendingCollision();
     const epoch = this.epoch;
@@ -4707,6 +4712,7 @@ export class NativeQueueController {
 
   async disconnect(): Promise<void> {
     this.epoch += 1;
+    this.state.connectionSeq = this.epoch;
     this.captureAbandonedBatch();
     this.cancelPendingCollision();
     this.clearStreamState();
@@ -4762,6 +4768,7 @@ export class NativeQueueController {
   dispose(): void {
     if (this.disposed) return;
     this.epoch += 1;
+    this.state.connectionSeq = this.epoch;
     this.disposed = true;
     this.cancelPendingCollision();
     this.hashDefaultStore.listeners.delete(this.hashDefaultStoreListener);
