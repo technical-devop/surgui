@@ -104,6 +104,9 @@ impl fmt::Debug for QueueItemDto {
 #[derive(Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QueueSnapshotDto {
+    /// Rust connection epoch (`ConnectionState.epoch`) that produced this
+    /// snapshot. This is the backend fence, not the frontend progress-stream
+    /// `subscription` counter.
     pub epoch: u64,
     pub stream_seq: u64,
     pub items: Vec<QueueItemDto>,
@@ -1947,6 +1950,36 @@ struct TestManagedConnection {
 /// outlive the daemon's own pending-decision expiry.
 const MAX_PENDING_COLLISIONS: usize = 128;
 
+/// Binding from an authoritative queue snapshot's backend epoch to the exact
+/// active connection that produced it.
+///
+/// This is only a connection-epoch fence. It does not make download ids stable
+/// across connections, and it cannot cancel a request already sent through the
+/// captured client. A switch after capture may still send to the old daemon;
+/// callers must revalidate the epoch after a successful reply and must preserve
+/// ambiguous transport/response failures instead of claiming nothing happened.
+#[allow(dead_code)]
+struct QueueSnapshotBinding {
+    mode: ActiveConnection,
+    #[allow(dead_code)]
+    client: Arc<SurgeClient>,
+    epoch: u64,
+}
+
+impl fmt::Debug for QueueSnapshotBinding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mode = match self.mode {
+            ActiveConnection::None => "None",
+            ActiveConnection::Manual => "Manual",
+            ActiveConnection::Managed => "Managed",
+        };
+        f.debug_struct("QueueSnapshotBinding")
+            .field("mode", &mode)
+            .field("epoch", &self.epoch)
+            .finish()
+    }
+}
+
 #[derive(Default)]
 struct ConnectionState {
     epoch: u64,
@@ -2022,6 +2055,26 @@ impl ConnectionState {
                 Ok((ActiveConnection::Managed, server.client(), self.epoch))
             }
         }
+    }
+
+    /// Validate a backend snapshot epoch and capture the exact active
+    /// connection (mode plus client) under the caller's state lock.
+    ///
+    /// The epoch check runs before active-connection lookup so a snapshot from
+    /// a superseded connection fails closed as `Superseded` even if the
+    /// replacement is disconnected. Manual and managed connections both flow
+    /// through `active_mode_snapshot`; no endpoint or token is returned or
+    /// logged outside the captured client.
+    #[allow(dead_code)]
+    fn bind_snapshot_epoch(
+        &self,
+        snapshot_epoch: u64,
+    ) -> Result<QueueSnapshotBinding, BridgeError> {
+        if self.epoch != snapshot_epoch {
+            return Err(BridgeError::Superseded);
+        }
+        let (mode, client, epoch) = self.active_mode_snapshot()?;
+        Ok(QueueSnapshotBinding { mode, client, epoch })
     }
 
     fn managed_rate_snapshot(&self) -> Result<ManagedRateSnapshot, BridgeError> {
@@ -2661,6 +2714,23 @@ impl ConnectionManager {
     ) -> Result<(ActiveConnection, Arc<SurgeClient>, u64), BridgeError> {
         let state = self.state.lock().map_err(|_| BridgeError::State)?;
         state.active_mode_snapshot()
+    }
+
+    /// Validate a queue snapshot's backend epoch and atomically capture the
+    /// matching active client under the connection-state lock.
+    ///
+    /// `snapshot_epoch` must be [`QueueSnapshotDto::epoch`] (the Rust
+    /// connection epoch), never the frontend progress-stream subscription
+    /// counter. The returned binding contains no endpoint or token text; it
+    /// only fences the snapshot to the connection epoch that produced it and
+    /// does not promise stable record identity or cancellation after capture.
+    #[allow(dead_code)]
+    fn bind_queue_snapshot(
+        &self,
+        snapshot_epoch: u64,
+    ) -> Result<QueueSnapshotBinding, BridgeError> {
+        let state = self.state.lock().map_err(|_| BridgeError::State)?;
+        state.bind_snapshot_epoch(snapshot_epoch)
     }
 
     /// Re-query `/list` on the active connection.
@@ -14402,5 +14472,272 @@ mod tests {
         assert_eq!(captured.len(), 5);
         manager.hashes.cancel_current();
         remove_all_best_effort(&root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stale_manual_snapshot_binding_rejects_before_post() {
+        let (base_a, server_a) = rate_test_spawn_scripted(vec![
+            ("200 OK", RATE_TEST_LIST.to_string()),
+            ("200 OK", RATE_TEST_LIST.to_string()),
+        ]);
+        let (base_b, server_b, watch_tx) =
+            rate_test_spawn_scripted_watching(vec![("200 OK", RATE_TEST_LIST.to_string())]);
+
+        let manager = ConnectionManager::default();
+        manager
+            .connect(&base_a, "test-token")
+            .await
+            .expect("connect listener A");
+        let snapshot_a = manager
+            .list_downloads_snapshot()
+            .await
+            .expect("snapshot on listener A");
+        let binding_a = manager
+            .bind_queue_snapshot(snapshot_a.epoch)
+            .expect("current manual snapshot binds");
+        assert!(matches!(binding_a.mode, ActiveConnection::Manual));
+        assert_eq!(binding_a.epoch, snapshot_a.epoch);
+        {
+            let state = manager.state.lock().expect("state lock");
+            let active = state.manual.as_ref().expect("manual client retained");
+            assert!(
+                Arc::ptr_eq(&binding_a.client, active),
+                "binding must capture the exact active client"
+            );
+        }
+
+        manager
+            .connect(&base_b, "test-token")
+            .await
+            .expect("reconnect listener B");
+        assert_eq!(
+            manager
+                .bind_queue_snapshot(snapshot_a.epoch)
+                .expect_err("stale snapshot must fail closed"),
+            BridgeError::Superseded
+        );
+        watch_tx.send(()).expect("start bounded listener B watch");
+
+        let captured_b = server_b.join().expect("listener B thread");
+        assert_eq!(
+            captured_b.len(),
+            1,
+            "listener B must see only its reconnect /list, never a stale POST"
+        );
+        assert_eq!(rate_test_path(&captured_b[0]), "/list");
+        let captured_a = server_a.join().expect("listener A thread");
+        assert_eq!(
+            captured_a.len(),
+            2,
+            "listener A saw only connect and snapshot /list"
+        );
+        assert!(captured_a
+            .iter()
+            .all(|request| request.request_line.starts_with("GET /list ")));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn managed_snapshot_cannot_bind_or_dispatch_to_reconnected_listener() {
+        let (base_a, server_a) = rate_test_spawn_scripted(vec![
+            ("200 OK", RATE_TEST_LIST.to_string()),
+            ("200 OK", RATE_TEST_LIST.to_string()),
+        ]);
+        let (base_b, server_b, watch_tx) =
+            rate_test_spawn_scripted_watching(vec![("200 OK", RATE_TEST_LIST.to_string())]);
+
+        let manager = ConnectionManager::default();
+        let (client_a, _epoch_a) = install_rate_test_managed(&manager, &base_a, 41_001).await;
+        let snapshot_a = manager
+            .list_downloads_snapshot()
+            .await
+            .expect("snapshot on managed listener A");
+        let binding_a = manager
+            .bind_queue_snapshot(snapshot_a.epoch)
+            .expect("current managed snapshot binds");
+        assert!(matches!(binding_a.mode, ActiveConnection::Managed));
+        assert!(
+            Arc::ptr_eq(&binding_a.client, &client_a),
+            "binding must capture the exact managed client Arc"
+        );
+
+        manager.disconnect();
+        let (_client_b, _epoch_b) = install_rate_test_managed(&manager, &base_b, 41_002).await;
+        assert_eq!(
+            manager
+                .bind_queue_snapshot(snapshot_a.epoch)
+                .expect_err("old managed snapshot must fail closed"),
+            BridgeError::Superseded
+        );
+        watch_tx.send(()).expect("start bounded listener B watch");
+
+        let captured_b = server_b.join().expect("listener B thread");
+        assert_eq!(
+            captured_b.len(),
+            1,
+            "replacement listener B must see only its client /list, never a POST"
+        );
+        assert_eq!(rate_test_path(&captured_b[0]), "/list");
+        let captured_a = server_a.join().expect("listener A thread");
+        assert_eq!(captured_a.len(), 2);
+        assert!(captured_a
+            .iter()
+            .all(|request| request.request_line.starts_with("GET /list ")));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn switch_after_snapshot_capture_still_sends_to_old_listener_a() {
+        let (base_a, server_a) = rate_test_spawn_scripted(vec![
+            ("200 OK", RATE_TEST_LIST.to_string()),
+            ("200 OK", RATE_TEST_LIST.to_string()),
+            (
+                "200 OK",
+                r#"{"status":"pause_requested","id":"old-a"}"#.to_string(),
+            ),
+        ]);
+        let (base_b, server_b, watch_tx) =
+            rate_test_spawn_scripted_watching(vec![("200 OK", RATE_TEST_LIST.to_string())]);
+
+        let manager = ConnectionManager::default();
+        manager
+            .connect(&base_a, "test-token")
+            .await
+            .expect("connect listener A");
+        let snapshot_a = manager
+            .list_downloads_snapshot()
+            .await
+            .expect("snapshot on listener A");
+        let binding = manager
+            .bind_queue_snapshot(snapshot_a.epoch)
+            .expect("capture listener A binding");
+
+        manager
+            .connect(&base_b, "test-token")
+            .await
+            .expect("switch to listener B");
+        assert_eq!(
+            binding
+                .client
+                .control_download(ControlAction::Pause, "old-a")
+                .await,
+            Ok(()),
+            "the captured old client is not cancelled by the switch"
+        );
+        assert_eq!(
+            manager
+                .bind_queue_snapshot(binding.epoch)
+                .expect_err("post-switch revalidation must fail"),
+            BridgeError::Superseded,
+            "a successful old-daemon reply must not classify as current on B"
+        );
+        watch_tx.send(()).expect("start bounded listener B watch");
+
+        let captured_a = server_a.join().expect("listener A thread");
+        assert_eq!(captured_a.len(), 3);
+        assert_eq!(rate_test_path(&captured_a[2]), "/pause?id=old-a");
+        let captured_b = server_b.join().expect("listener B thread");
+        assert_eq!(
+            captured_b.len(),
+            1,
+            "listener B must not receive the old captured client's POST"
+        );
+        assert_eq!(rate_test_path(&captured_b[0]), "/list");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn switch_after_capture_preserves_ambiguous_old_listener_failure() {
+        let (base_a, server_a) = rate_test_spawn_scripted(vec![
+            ("200 OK", RATE_TEST_LIST.to_string()),
+            ("200 OK", RATE_TEST_LIST.to_string()),
+            ("DROP", String::new()),
+        ]);
+        let (base_b, server_b, watch_tx) =
+            rate_test_spawn_scripted_watching(vec![("200 OK", RATE_TEST_LIST.to_string())]);
+
+        let manager = ConnectionManager::default();
+        manager
+            .connect(&base_a, "test-token")
+            .await
+            .expect("connect listener A");
+        let snapshot_a = manager
+            .list_downloads_snapshot()
+            .await
+            .expect("snapshot on listener A");
+        let binding = manager
+            .bind_queue_snapshot(snapshot_a.epoch)
+            .expect("capture listener A binding");
+
+        manager
+            .connect(&base_b, "test-token")
+            .await
+            .expect("switch to listener B");
+        let error = binding
+            .client
+            .control_download(ControlAction::Pause, "ambiguous-old-a")
+            .await
+            .expect_err("closed reply is an ambiguous transport failure");
+        assert_eq!(error, ConnectError::Network);
+        assert_eq!(
+            BridgeError::from(error),
+            BridgeError::Network,
+            "a failure from the old daemon must stay ambiguous, not become Superseded"
+        );
+        assert_eq!(
+            manager
+                .bind_queue_snapshot(binding.epoch)
+                .expect_err("binding is stale after switch"),
+            BridgeError::Superseded
+        );
+        watch_tx.send(()).expect("start bounded listener B watch");
+
+        let captured_a = server_a.join().expect("listener A thread");
+        assert_eq!(captured_a.len(), 3);
+        assert_eq!(rate_test_path(&captured_a[2]), "/pause?id=ambiguous-old-a");
+        let captured_b = server_b.join().expect("listener B thread");
+        assert_eq!(captured_b.len(), 1);
+        assert_eq!(rate_test_path(&captured_b[0]), "/list");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn snapshot_binding_uses_backend_epoch_not_frontend_subscription_counter() {
+        let (base, server) = rate_test_spawn_scripted(vec![
+            ("200 OK", RATE_TEST_LIST.to_string()),
+            ("200 OK", RATE_TEST_LIST.to_string()),
+        ]);
+        let manager = ConnectionManager::default();
+        manager
+            .connect(&base, "test-token")
+            .await
+            .expect("connect listener");
+        let snapshot = manager
+            .list_downloads_snapshot()
+            .await
+            .expect("snapshot");
+        let backend_epoch = manager.state.lock().expect("state lock").epoch;
+        assert_eq!(
+            snapshot.epoch, backend_epoch,
+            "QueueSnapshotDto.epoch must be the Rust connection epoch"
+        );
+        let binding = manager
+            .bind_queue_snapshot(snapshot.epoch)
+            .expect("backend snapshot epoch binds");
+        assert_eq!(binding.epoch, backend_epoch);
+        let debug = format!("{binding:?}");
+        assert!(!debug.contains("test-token"), "binding Debug leaked token");
+        assert!(!debug.contains(&base), "binding Debug leaked endpoint");
+
+        let frontend_subscription_epoch = snapshot.epoch.wrapping_add(1);
+        assert_eq!(
+            manager
+                .bind_queue_snapshot(frontend_subscription_epoch)
+                .expect_err("frontend subscription epoch is not a backend epoch"),
+            BridgeError::Superseded
+        );
+
+        let captured = server.join().expect("server thread");
+        assert_eq!(captured.len(), 2);
+        assert!(captured
+            .iter()
+            .all(|request| request.request_line.starts_with("GET /list ")));
+        manager.disconnect();
     }
 }
