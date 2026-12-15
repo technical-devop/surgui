@@ -4,6 +4,7 @@
   import { STATUS_ORDER } from "./queue/types";
   import { findDownloadHash, hashCopyValue, hashDisplayForRow, isHashComplete } from "./queue/hashes";
   import type { DownloadHash } from "./queue/hashes";
+  import DeleteProofDialog from "./DeleteProofDialog.svelte";
   import { untrack } from "svelte";
   import logoUrl from "../assets/surge-logo.webp";
 
@@ -59,6 +60,10 @@
     hashesLoading?: boolean;
     hashError?: string | null;
     onRefreshHashes?: () => void;
+    previewCheckedIds?: string[] | null;
+    previewDeleteOpen?: boolean;
+    onPreviewBulk?: (action: "pause" | "stop" | "delete", ids: string[]) => void;
+    onPreviewDeleteClose?: () => void;
   } = $props();
 
   let copiedKind = $state<"md5" | "sha256" | null>(null);
@@ -100,6 +105,26 @@
   let statusFilter = $state<StatusFilter>("all");
   let selectedId = $state<string | null>(rows.length > 0 ? rows[0].id : null);
   let pendingRemoveId = $state<string | null>(null);
+
+  // Preview-only multiselect (distinct from detail selection `selectedId`).
+  // Checkbox = bulk intent; row button = inspect details. Real backend stays
+  // ungated: bulk buttons call onPreviewBulk only when wired, else disabled.
+  let checked = $state<Set<string>>(new Set(previewCheckedIds ?? []));
+  let deleteOpen = $state(previewDeleteOpen === true);
+
+  $effect(() => {
+    const ids = previewCheckedIds;
+    untrack(() => {
+      if (ids !== undefined && ids !== null) checked = new Set(ids);
+    });
+  });
+
+  $effect(() => {
+    const open = previewDeleteOpen;
+    untrack(() => {
+      if (open !== undefined) deleteOpen = open === true;
+    });
+  });
 
   // Sync from items only: track `items`, write rows/selection untracked so
   // local row actions (pause/remove/select) never retrigger this effect.
@@ -167,6 +192,35 @@
   // One shared exclusion for row and bulk actions: exactly one action from
   // either surface may be in flight at a time.
   const controlsBusy = $derived((controllingId !== null && controllingId !== undefined) || bulkBusy);
+
+  // Multiselect derivations: visible-row scope only, honest count, no guess.
+  const checkedVisible = $derived(filtered.filter((r) => checked.has(r.id)));
+  const checkedVisibleIds = $derived(checkedVisible.map((r) => r.id));
+  const checkedCount = $derived(checkedVisible.length);
+  const allVisibleChecked = $derived(filtered.length > 0 && filtered.every((r) => checked.has(r.id)));
+  const previewBulkWired = $derived(typeof onPreviewBulk === "function");
+
+  function toggleCheck(id: string, next: boolean) {
+    const nextSet = new Set(checked);
+    if (next) nextSet.add(id);
+    else nextSet.delete(id);
+    checked = nextSet;
+  }
+
+  function toggleSelectAll(next: boolean) {
+    const nextSet = new Set(checked);
+    if (next) {
+      for (const r of filtered) nextSet.add(r.id);
+    } else {
+      for (const r of filtered) nextSet.delete(r.id);
+    }
+    checked = nextSet;
+  }
+
+  function closeDelete() {
+    deleteOpen = false;
+    onPreviewDeleteClose?.();
+  }
 
   function setStatus(id: string, status: QueueItem["status"]) {
     rows = rows.map((r) => (r.id === id ? { ...r, status, speedBps: status === "active" ? r.speedBps : 0 } : r));
@@ -273,6 +327,61 @@
         </button>
       {/each}
     </div>
+  </section>
+
+  <section class="select-bar" aria-label="Multi-select downloads">
+    <label class="select-all" for="queue-select-all">
+      <input
+        id="queue-select-all"
+        class="select-box"
+        type="checkbox"
+        checked={allVisibleChecked}
+        disabled={filtered.length === 0}
+        aria-label={allVisibleChecked ? "Deselect all filtered downloads" : "Select all filtered downloads"}
+        onchange={(event) => toggleSelectAll(event.currentTarget.checked)}
+      />
+      <span class="select-all-text">Select all</span>
+    </label>
+    <span class="select-count" role="status" aria-live="polite">
+      {checkedCount} selected
+    </span>
+    <div class="select-actions" role="group" aria-label="Apply to the selected downloads">
+      <button
+        type="button"
+        class="btn btn-select"
+        disabled={checkedCount === 0 || !previewBulkWired}
+        title={!previewBulkWired ? "Preview only — no backend wired" : undefined}
+        aria-label={`Pause ${checkedCount} selected downloads`}
+        onclick={() => onPreviewBulk?.("pause", checkedVisibleIds)}
+      >
+        Pause
+      </button>
+      <button
+        type="button"
+        class="btn btn-select"
+        disabled={checkedCount === 0 || !previewBulkWired}
+        title={!previewBulkWired ? "Preview only — no backend wired" : undefined}
+        aria-label={`Stop ${checkedCount} selected downloads`}
+        onclick={() => onPreviewBulk?.("stop", checkedVisibleIds)}
+      >
+        Stop
+      </button>
+      <button
+        type="button"
+        class="btn btn-select btn-danger"
+        disabled={checkedCount === 0}
+        aria-label={`Delete ${checkedCount} selected downloads`}
+        onclick={() => {
+          if (checkedCount === 0) return;
+          deleteOpen = true;
+        }}
+      >
+        Delete
+      </button>
+    </div>
+    {#if !previewBulkWired}
+      <p class="select-note" role="note">Preview only — Pause and Stop stay disabled until the real backend exists. Delete opens the proof dialog.</p>
+    {/if}
   </section>
 
   {#if mode === "native"}
@@ -443,7 +552,14 @@
           {#each filtered as item (item.id)}
             {@const ratio = progressRatio(item)}
             {@const pct = Math.round(ratio * 100)}
-            <li class="row" data-status={item.status} data-selected={selectedId === item.id}>
+            <li class="row" data-status={item.status} data-selected={selectedId === item.id} data-checked={checked.has(item.id)}>
+              <input
+                type="checkbox"
+                class="row-check"
+                checked={checked.has(item.id)}
+                aria-label={`Select ${item.name} for bulk action`}
+                onchange={(event) => toggleCheck(item.id, event.currentTarget.checked)}
+              />
               <button
                 type="button"
                 class="row-main"
@@ -740,7 +856,17 @@
     <span>{groups.active.length} active</span>
     <span aria-hidden="true">·</span>
     <span>{formatSpeed(activeSpeed)} overall</span>
+    {#if checkedCount > 0}
+      <span aria-hidden="true">·</span>
+      <span>{checkedCount} selected</span>
+    {/if}
   </footer>
+
+  <DeleteProofDialog
+    open={deleteOpen}
+    targets={checkedVisible.map((r) => ({ id: r.id, name: r.name }))}
+    onClose={closeDelete}
+  />
 </div>
 
 <style>
@@ -989,6 +1115,68 @@
     color: var(--color-accent-ink);
     background: var(--color-ink);
     border-color: var(--color-ink);
+  }
+
+  /* ---- Multi-select bar (preview proof: selection scope, text labels only) ---- */
+  .select-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-xs) var(--space-sm);
+    border: 1px solid var(--color-rule);
+    background: var(--color-paper-2);
+    padding: var(--space-xs) var(--space-sm);
+    min-width: 0;
+  }
+  .select-all {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-2xs);
+    min-height: var(--control-h);
+    cursor: pointer;
+    min-width: 0;
+  }
+  .select-box {
+    width: 1.125rem;
+    height: 1.125rem;
+    flex: none;
+    accent-color: var(--color-accent);
+    cursor: pointer;
+  }
+  .select-all-text {
+    font-family: var(--font-mono);
+    font-size: var(--text-xs);
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--color-ink);
+    white-space: nowrap;
+  }
+  .select-count {
+    font-family: var(--font-mono);
+    font-size: var(--text-xs);
+    font-variant-numeric: tabular-nums;
+    letter-spacing: 0.04em;
+    color: var(--color-muted);
+    white-space: nowrap;
+  }
+  .select-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2xs);
+    margin-left: auto;
+    min-width: 0;
+  }
+  .btn-select {
+    min-height: 2.25rem;
+  }
+  .select-note {
+    flex: 1 1 100%;
+    margin: 0;
+    font-family: var(--font-mono);
+    font-size: var(--text-xs);
+    color: var(--color-neutral);
+    overflow-wrap: anywhere;
+    min-width: 0;
   }
 
   /* ---- Bulk actions (daemon-wide, not filtered) ---- */
@@ -1252,23 +1440,24 @@
     right: 16%;
   }
 
-  /* ---- Rows ---- */
+  /* ---- Rows (compact proof density: noticeably shorter, same tokens) ---- */
   .rows {
     list-style: none;
     margin: 0;
     padding: 0;
     display: flex;
     flex-direction: column;
-    gap: var(--space-2xs);
+    gap: 2px;
   }
 
   .row {
     display: flex;
-    flex-direction: column;
-    gap: var(--space-2xs);
+    flex-direction: row;
+    align-items: flex-start;
+    gap: var(--space-xs);
     border: 1px solid transparent;
     border-radius: 0;
-    padding: var(--space-xs) var(--space-sm);
+    padding: var(--space-2xs) var(--space-sm);
     min-width: 0;
   }
 
@@ -1277,13 +1466,34 @@
     background: var(--color-accent-wash);
   }
 
+  /* Bulk-checked rows stay visually distinct from detail-selected rows:
+     checked = dashed rule + checkbox state; selected = accent wash. */
+  .row[data-checked="true"] {
+    border-color: var(--color-rule-2);
+    border-style: dashed;
+  }
+  .row[data-selected="true"][data-checked="true"] {
+    border-style: solid;
+    border-color: var(--color-accent);
+  }
+
+  .row-check {
+    width: 1.125rem;
+    height: 1.125rem;
+    flex: none;
+    margin-top: 0.2rem;
+    accent-color: var(--color-accent);
+    cursor: pointer;
+  }
+
   .row-main {
     display: flex;
+    flex: 1 1 auto;
     flex-direction: column;
-    gap: var(--space-xs);
+    gap: 2px;
     background: none;
     border: 0;
-    padding: var(--space-2xs);
+    padding: 0;
     text-align: start;
     font: inherit;
     color: var(--color-ink);
@@ -1411,7 +1621,7 @@
 
   .progress {
     display: block;
-    height: 0.375rem;
+    height: 0.25rem;
     border-radius: 0;
     background-color: var(--color-paper-3);
     background-image: repeating-linear-gradient(
@@ -1446,9 +1656,10 @@
   .row-meta {
     display: flex;
     flex-wrap: wrap;
-    gap: var(--space-xs);
+    gap: var(--space-2xs) var(--space-xs);
     font-family: var(--font-mono);
     font-size: var(--text-xs);
+    line-height: 1.35;
     font-variant-numeric: tabular-nums;
     color: var(--color-neutral);
   }

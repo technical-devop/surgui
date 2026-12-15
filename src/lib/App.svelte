@@ -1,8 +1,9 @@
 <script lang="ts">
   import QueueScreen from "./QueueScreen.svelte";
   import CollisionDialog from "./CollisionDialog.svelte";
-  import { SAMPLE_ITEMS } from "./sampleData";
-  import type { BulkAction, QueueItem } from "./queue/types";
+  import BackupSettingsProof from "./BackupSettingsProof.svelte";
+  import { PROOF_ITEMS, PROOF_STATES, proofStateFromSearch, type ProofState } from "./proofFixtures";
+  import type { BulkAction } from "./queue/types";
   import { NativeQueueController } from "./queue/native-controller";
   import { projectBatchRecovery } from "./queue/native-controller";
   import type { BatchRecoveryView, CollisionAction, NativeState } from "./queue/native-controller";
@@ -39,7 +40,26 @@
     typeof window !== "undefined" &&
     ("__TAURI__" in window || "__TAURI_INTERNALS__" in window);
 
-  const sampleItems: QueueItem[] = SAMPLE_ITEMS;
+  // Preview-only proof harness (browser only, no Tauri). Deep-linkable via
+  // ?proof=queue | queue-selected | delete-dialog | settings so every changed
+  // state stays captureable for the visual review. Synthetic fixtures only.
+  let proofState = $state<ProofState>(
+    typeof window !== "undefined" ? proofStateFromSearch(window.location.search) : "queue",
+  );
+  function selectProof(next: ProofState) {
+    proofState = next;
+    if (typeof window !== "undefined") {
+      const url = new URL(window.location.href);
+      url.searchParams.set("proof", next);
+      window.history.replaceState(null, "", url.toString());
+    }
+  }
+  const proofCheckedIds = $derived(
+    proofState === "queue-selected" || proofState === "delete-dialog"
+      ? [PROOF_ITEMS[1].id, PROOF_ITEMS[2].id, PROOF_ITEMS[3].id]
+      : [],
+  );
+  const proofDeleteOpen = $derived(proofState === "delete-dialog");
 
   // Native (Tauri-only) connection state. The bearer token lives only in the
   // password input and is cleared immediately on submit; it is passed straight
@@ -1087,7 +1107,40 @@
 
 <main class="app">
   {#if !isTauri}
-    <QueueScreen items={sampleItems} mode="sample" />
+    <div class="proof-shell">
+      <p class="proof-banner" role="note">
+        <strong>Visual proof only — mock fixtures, no backend.</strong>
+        Synthetic rows for visual review. Dangerous actions stay disabled or callback-gated.
+      </p>
+      <nav class="proof-nav" aria-label="Proof states">
+        {#each PROOF_STATES as s (s.id)}
+          <button
+            type="button"
+            class="proof-tab"
+            aria-pressed={proofState === s.id}
+            onclick={() => selectProof(s.id)}
+          >
+            {s.label}
+          </button>
+        {/each}
+      </nav>
+      <p class="proof-route" role="note">Deep link: ?proof={proofState} — every state stays captureable.</p>
+      {#if proofState === "settings"}
+        <div class="proof-settings-wrap" id="proof-settings">
+          <BackupSettingsProof idPrefix="proof" disabled={true} />
+        </div>
+      {:else}
+        <QueueScreen
+          items={PROOF_ITEMS}
+          mode="sample"
+          previewCheckedIds={proofCheckedIds}
+          previewDeleteOpen={proofDeleteOpen}
+          onPreviewDeleteClose={() => {
+            if (proofState === "delete-dialog") selectProof("queue-selected");
+          }}
+        />
+      {/if}
+    </div>
   {:else}
     <header class="topbar">
       <span class="starfield" aria-hidden="true"></span>
@@ -1579,6 +1632,9 @@
         {:else if downloadDirSavedLabel}
           <p class="add-feedback" role="status">{downloadDirSavedLabel}</p>
         {/if}
+      </section>
+      <section class="add-panel" aria-label="Delete and backups">
+        <BackupSettingsProof idPrefix="native" disabled={true} />
       </section>
       {#if !isConnected}
         <section class="add-panel" aria-label="Settings unavailable offline">
@@ -2196,6 +2252,70 @@
     .conn-badge {
       margin-left: 0;
     }
+  }
+
+  /* Proof harness (browser only): token-bound, no new theme, no fake chrome. */
+  .proof-shell {
+    max-width: 72rem;
+    margin-inline: auto;
+    padding: var(--space-md);
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-sm);
+    min-width: 0;
+  }
+  .proof-banner {
+    margin: 0;
+    font-size: var(--text-sm);
+    line-height: 1.5;
+    color: var(--color-ink);
+    border: 1px solid var(--color-rule-2);
+    background: var(--color-paper-2);
+    padding: var(--space-sm) var(--space-md);
+    overflow-wrap: anywhere;
+  }
+  .proof-banner strong {
+    color: var(--color-ink);
+  }
+  .proof-nav {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2xs);
+    min-width: 0;
+  }
+  .proof-tab {
+    min-height: var(--control-h);
+    display: inline-flex;
+    align-items: center;
+    font-family: var(--font-mono);
+    font-size: var(--text-xs);
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--color-muted);
+    background: transparent;
+    border: 1px solid var(--color-rule-2);
+    border-radius: 0;
+    padding: 0 var(--space-sm);
+    white-space: nowrap;
+    cursor: pointer;
+  }
+  .proof-tab[aria-pressed="true"] {
+    color: var(--color-accent-ink);
+    background: var(--color-ink);
+    border-color: var(--color-ink);
+  }
+  .proof-route {
+    margin: 0;
+    font-family: var(--font-mono);
+    font-size: var(--text-xs);
+    color: var(--color-neutral);
+    overflow-wrap: anywhere;
+  }
+  .proof-settings-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-md);
+    min-width: 0;
   }
 
   @media (prefers-reduced-motion: reduce) {
