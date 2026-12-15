@@ -9,21 +9,26 @@
 //                      (http://127.0.0.1[:port][/...] or http://localhost...).
 //                      Default: http://127.0.0.1:1420
 //   PROOF_TARGETS_JSON Optional JSON array of targets:
-//                      [{ "name": "queue", "path": "/", "waitFor": "ul.rows" }]
+//                      [{ "name": "queue", "path": "/?proof=queue", "waitFor": "ul.rows" }]
 //                      Each target requires `name` and `waitFor` (CSS selector).
-//                      `path` is appended to PREVIEW_URL (default "/").
-//                      Empty/unset uses safe synthetic-fixture defaults below.
+//                      `path` is appended to PREVIEW_URL (default "/?proof=...").
+//                      Empty/unset uses proof-state defaults below
+//                      (queue, queue-selected, delete-dialog, settings).
 //   PROOF_VIEWPORTS_JSON Optional JSON array of viewports:
 //                      [{ "label": "desktop-1280x800", "width": 1280, "height": 800 }]
-//                      Default covers 1280x800, 900x650, and 375x812.
+//                      Default covers 1280x800, 900x650, 375x812, and 320x812.
 //   PROOF_OUT_DIR      Output directory. Default: visual-proof-out
 //   PROOF_TIMEOUT_MS   waitForSelector timeout per target. Default: 10000
 //
 // Output (only these two kinds):
-//   <name>-<viewport-label>.png   Actual browser pixels (viewport screenshot).
+//   <name>-<viewport-label>.png   Actual browser pixels (full-page screenshot,
+//                                  so tall content such as the settings area is
+//                                  never clipped; viewport size is retained in
+//                                  the paired JSON report).
 //   <name>-<viewport-label>.json  Accessibility/geometry report:
 //                                  viewport, url, selector, boundingBox,
-//                                  probed regions, page title, timestamp.
+//                                  probed regions, document/content widths,
+//                                  console errors, page title, timestamp.
 //
 // Safety: safe synthetic fixture mode only — the browser (non-Tauri) build
 // renders SAMPLE DATA with no daemon connection, no token, no persistence.
@@ -36,18 +41,32 @@ import path from "node:path";
 
 const DEFAULT_PREVIEW_URL = "http://127.0.0.1:1420";
 
-// Safe fixture defaults: selectors observed in src/lib/QueueScreen.svelte
-// (browser sample mode). The separate worker's queue/dialog/settings screens
-// override these via PROOF_TARGETS_JSON — never by editing this file per run.
+// Proof-state defaults: deep-linkable ?proof= states from src/lib/App.svelte
+// (browser sample mode). Overridable per run via PROOF_TARGETS_JSON.
 const DEFAULT_TARGETS = [
-  { name: "queue", path: "/", waitFor: "ul.rows" },
-  { name: "queue-detail", path: "/", waitFor: "section.detail-pane" },
+  { name: "queue", path: "/?proof=queue", waitFor: "ul.rows" },
+  {
+    name: "queue-selected",
+    path: "/?proof=queue-selected",
+    waitFor: "section.select-bar",
+  },
+  {
+    name: "delete-dialog",
+    path: "/?proof=delete-dialog",
+    waitFor: '[role="dialog"]',
+  },
+  {
+    name: "settings",
+    path: "/?proof=settings",
+    waitFor: "section.backup-panel",
+  },
 ];
 
 const DEFAULT_VIEWPORTS = [
   { label: "desktop-1280x800", width: 1280, height: 800 },
   { label: "narrow-900x650", width: 900, height: 650 },
   { label: "mobile-375x812", width: 375, height: 812 },
+  { label: "mobile-320x812", width: 320, height: 812 },
 ];
 
 // Optional probes for the geometry report. Absent regions record null —
@@ -55,6 +74,9 @@ const DEFAULT_VIEWPORTS = [
 const PROBE_SELECTORS = {
   toolbar: "section.toolbar",
   rows: "ul.rows",
+  selectBar: "section.select-bar",
+  dialog: '[role="dialog"]',
+  backupPanel: "section.backup-panel",
   detail: "section.detail-pane",
   statusbar: "footer.statusbar",
   search: "#queue-search",
@@ -181,9 +203,22 @@ async function captureOne(browser, viewport, target) {
     viewport: { width: viewport.width, height: viewport.height },
   });
   const page = await context.newPage();
+  // Fail loudly on app runtime errors — never swallow them silently.
+  let pageError = null;
+  page.on("pageerror", (error) => {
+    pageError = error;
+  });
+  const consoleErrors = [];
+  page.on("console", (message) => {
+    if (message.type() === "error") {
+      const text = message.text();
+      consoleErrors.push(text);
+      console.error(`visual-proof: console.error at ${url}: ${text}`);
+    }
+  });
   try {
     await page.goto(url, { waitUntil: "domcontentloaded", timeout: timeoutMs });
-    // Hard requirement: the actual app UI state must be present.
+    // Hard requirement: the actual app UI state must be present and visible.
     // Missing selector => throw => fail the run, never synthesize pixels.
     await page
       .waitForSelector(target.waitFor, { timeout: timeoutMs, state: "visible" })
@@ -192,12 +227,40 @@ async function captureOne(browser, viewport, target) {
           `required selector ${JSON.stringify(target.waitFor)} not visible at ${url} within ${timeoutMs}ms`,
         );
       });
+    if (pageError) {
+      throw new Error(
+        `pageerror before capture at ${url}: ${pageError.message ?? pageError}`,
+      );
+    }
+    // Ensure the target (e.g. the full settings area) is scrolled into view
+    // so it is not clipped in viewport-gated layouts.
+    await page.$eval(target.waitFor, (el) => {
+      if (el && typeof el.scrollIntoView === "function") {
+        el.scrollIntoView({ block: "nearest", inline: "nearest" });
+      }
+    }).catch(() => {});
     const primary = await probeGeometry(page, target.waitFor);
     if (primary === null) {
       throw new Error(
         `required selector ${JSON.stringify(target.waitFor)} has no geometry at ${url}`,
       );
     }
+    // Responsive geometry: measure, never mask. Overflow is reported, not
+    // hidden (no CSS overrides here) so the JSON shows the true widths.
+    const widths = await page
+      .evaluate(() => {
+        const doc = document.documentElement;
+        return {
+          viewportWidth: window.innerWidth,
+          viewportHeight: window.innerHeight,
+          documentClientWidth: doc ? doc.clientWidth : null,
+          documentScrollWidth: doc ? doc.scrollWidth : null,
+          bodyScrollWidth: document.body ? document.body.scrollWidth : null,
+          documentScrollHeight: doc ? doc.scrollHeight : null,
+          bodyScrollHeight: document.body ? document.body.scrollHeight : null,
+        };
+      })
+      .catch(() => null);
     const probes = {};
     for (const [key, selector] of Object.entries(PROBE_SELECTORS)) {
       probes[key] = { selector, boundingBox: await probeGeometry(page, selector) };
@@ -208,19 +271,39 @@ async function captureOne(browser, viewport, target) {
     } catch {
       accessibility = null;
     }
+    if (pageError) {
+      throw new Error(
+        `pageerror at ${url}: ${pageError.message ?? pageError}`,
+      );
+    }
     const pngName = `${target.name}-${viewport.label}.png`;
     const jsonName = `${target.name}-${viewport.label}.json`;
-    // Actual browser pixels only — no synthetic or placeholder images.
-    await page.screenshot({ path: path.join(outDir, pngName), fullPage: false });
+    // Full-page pixels so all content (including the complete settings area)
+    // is visible; the actual viewport size stays in the JSON metadata.
+    await page.screenshot({ path: path.join(outDir, pngName), fullPage: true });
     const report = {
       tool: "queue-visual-proof",
       name: target.name,
       label: viewport.label,
       viewport: { width: viewport.width, height: viewport.height },
+      fullPage: true,
       url,
       selector: target.waitFor,
       boundingBox: primary,
       probes,
+      widths,
+      responsive: widths
+        ? {
+            documentScrollWidth: widths.documentScrollWidth,
+            viewportWidth: widths.viewportWidth,
+            noHorizontalOverflow:
+              widths.documentScrollWidth !== null &&
+              widths.viewportWidth !== null
+                ? widths.documentScrollWidth <= widths.viewportWidth
+                : null,
+          }
+        : null,
+      consoleErrors,
       pageTitle: await page.title().catch(() => ""),
       accessibilitySnapshot: accessibility,
       capturedAt: new Date().toISOString(),
@@ -232,7 +315,9 @@ async function captureOne(browser, viewport, target) {
     console.log(
       `visual-proof: captured ${pngName} + ${jsonName} ` +
         `viewport=${viewport.width}x${viewport.height} url=${url} ` +
-        `selector=${target.waitFor}`,
+        `selector=${target.waitFor} ` +
+        `docScrollW=${widths ? widths.documentScrollWidth : "n/a"} ` +
+        `winW=${widths ? widths.viewportWidth : "n/a"}`,
     );
   } finally {
     await context.close();
