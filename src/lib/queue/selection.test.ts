@@ -128,7 +128,14 @@ describe("QueueScreen source guards: separate checked vs detail selection", () =
 
   it("exposes a UI-only selection generation in snapshots (not a backend epoch)", () => {
     assert.ok(controllerSrc.includes("connectionSeq"), "snapshot must carry the UI-only connection generation");
-    assert.ok(controllerSrc.includes("connectionSeq: this.epoch"), "generation must mirror the controller epoch on emit");
+    assert.ok(
+      controllerSrc.includes("this.state.connectionSeq = this.epoch"),
+      "generation must mirror the controller epoch on emit",
+    );
+    assert.ok(
+      controllerSrc.includes("connectionSeq: this.state.connectionSeq"),
+      "emit must publish the mirrored generation from state",
+    );
     assert.ok(
       controllerSrc.includes("Not the Rust backend epoch") ||
         controllerSrc.includes("not the Rust backend epoch"),
