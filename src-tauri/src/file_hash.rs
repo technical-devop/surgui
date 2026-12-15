@@ -558,6 +558,124 @@ mod windows {
         hash_with_hook(path, expected_size, cancel, hook)
     }
 
+    #[cfg(test)]
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(super) struct DiagnosticSnapshot {
+        pub(super) identity: FileIdentity,
+        pub(super) raw_volume: u32,
+        pub(super) raw_index_high: u32,
+        pub(super) raw_index_low: u32,
+        pub(super) raw_size_high: u32,
+        pub(super) raw_size_low: u32,
+        pub(super) raw_info_attributes: u32,
+        pub(super) raw_info_creation_ticks: u64,
+        pub(super) raw_info_access_ticks: u64,
+        pub(super) raw_info_write_ticks: u64,
+        pub(super) raw_basic_attributes: u32,
+        pub(super) raw_basic_creation_ticks: i64,
+        pub(super) raw_basic_access_ticks: i64,
+        pub(super) raw_basic_write_ticks: i64,
+        pub(super) raw_basic_change_ticks: i64,
+    }
+
+    #[cfg(test)]
+    pub(super) struct DiagnosticPin {
+        opened: OpenedFile,
+    }
+
+    #[cfg(test)]
+    impl DiagnosticPin {
+        pub(super) fn open(path: &Path) -> Result<Self, FileHashError> {
+            Ok(Self {
+                opened: OpenedFile::open(path)?,
+            })
+        }
+
+        pub(super) fn snapshot(&self) -> Result<DiagnosticSnapshot, FileHashError> {
+            diagnostic_snapshot(self.opened.file.raw())
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn diagnostic_reopened(path: &Path) -> Result<DiagnosticSnapshot, FileHashError> {
+        let opened = OpenedFile::open(path)?;
+        diagnostic_snapshot(opened.file.raw())
+    }
+
+    #[cfg(test)]
+    fn diagnostic_snapshot(handle: HANDLE) -> Result<DiagnosticSnapshot, FileHashError> {
+        let info = query_info(handle)?;
+        let basic = query_basic_info(handle)?;
+        let identity = identity_from_info(handle, &info)?;
+        let raw_info_creation_ticks = ((info.ftCreationTime.dwHighDateTime as u64) << 32)
+            | info.ftCreationTime.dwLowDateTime as u64;
+        let raw_info_access_ticks = ((info.ftLastAccessTime.dwHighDateTime as u64) << 32)
+            | info.ftLastAccessTime.dwLowDateTime as u64;
+        let raw_info_write_ticks = ((info.ftLastWriteTime.dwHighDateTime as u64) << 32)
+            | info.ftLastWriteTime.dwLowDateTime as u64;
+        Ok(DiagnosticSnapshot {
+            identity,
+            raw_volume: info.dwVolumeSerialNumber,
+            raw_index_high: info.nFileIndexHigh,
+            raw_index_low: info.nFileIndexLow,
+            raw_size_high: info.nFileSizeHigh,
+            raw_size_low: info.nFileSizeLow,
+            raw_info_attributes: info.dwFileAttributes,
+            raw_info_creation_ticks,
+            raw_info_access_ticks,
+            raw_info_write_ticks,
+            raw_basic_attributes: basic.FileAttributes,
+            raw_basic_creation_ticks: basic.CreationTime,
+            raw_basic_access_ticks: basic.LastAccessTime,
+            raw_basic_write_ticks: basic.LastWriteTime,
+            raw_basic_change_ticks: basic.ChangeTime,
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn diagnostic_volume_filesystem(path: &Path) -> String {
+        use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW;
+
+        let drive = match parse_local_path(path) {
+            Ok((drive, _)) => drive,
+            Err(_) => return "unavailable".to_string(),
+        };
+        let root = [drive as u16, ':' as u16, '\\' as u16, 0];
+        let mut filesystem = [0u16; 64];
+        // SAFETY: `root` is NUL-terminated and `filesystem` is writable for its
+        // full length; all other output pointers are null.
+        let ok = unsafe {
+            GetVolumeInformationW(
+                root.as_ptr(),
+                null_mut(),
+                0,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                filesystem.as_mut_ptr(),
+                filesystem.len() as u32,
+            )
+        };
+        if ok == 0 {
+            return "unavailable".to_string();
+        }
+        let len = filesystem
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(filesystem.len());
+        let name = String::from_utf16_lossy(&filesystem[..len]);
+        let sanitized: String = name
+            .chars()
+            .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
+            .take(32)
+            .collect();
+        if sanitized.is_empty() {
+            "unknown".to_string()
+        } else {
+            sanitized
+        }
+    }
+
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     struct ObjectIdentity {
         volume: u64,
@@ -1228,6 +1346,76 @@ mod tests {
     }
 
     #[cfg(windows)]
+    const WINDOWS_HASH_DIAG_ATTEMPTS: usize = 30;
+    #[cfg(windows)]
+    const WINDOWS_HASH_DIAG_SIZE: usize = 1_048_576;
+    #[cfg(windows)]
+    const WINDOWS_HASH_DIAG_OFFSET: usize = 1234;
+
+    #[cfg(windows)]
+    fn windows_hash_diag_report_snapshot(
+        run: usize,
+        case: &str,
+        stage: &str,
+        snapshot: &super::windows::DiagnosticSnapshot,
+    ) {
+        let identity = &snapshot.identity;
+        eprintln!(
+            "WINDOWS_HASH_DIAG run={} case={} stage={} dev={} ino={} size={} mtime={}.{:09} ctime={}.{:09} raw_volume={} raw_index_hi={} raw_index_lo={} raw_size_hi={} raw_size_lo={} raw_info_attrs={} raw_info_creation={} raw_info_access={} raw_info_write={} raw_basic_attrs={} raw_basic_creation={} raw_basic_access={} raw_basic_write={} raw_basic_change={}",
+            run,
+            case,
+            stage,
+            identity.dev,
+            identity.ino,
+            identity.size,
+            identity.mtime_sec,
+            identity.mtime_nsec,
+            identity.ctime_sec,
+            identity.ctime_nsec,
+            snapshot.raw_volume,
+            snapshot.raw_index_high,
+            snapshot.raw_index_low,
+            snapshot.raw_size_high,
+            snapshot.raw_size_low,
+            snapshot.raw_info_attributes,
+            snapshot.raw_info_creation_ticks,
+            snapshot.raw_info_access_ticks,
+            snapshot.raw_info_write_ticks,
+            snapshot.raw_basic_attributes,
+            snapshot.raw_basic_creation_ticks,
+            snapshot.raw_basic_access_ticks,
+            snapshot.raw_basic_write_ticks,
+            snapshot.raw_basic_change_ticks,
+        );
+    }
+
+    #[cfg(windows)]
+    fn windows_hash_diag_result_label(result: &Result<FileDigests, FileHashError>) -> &'static str {
+        match result {
+            Ok(_) => "Ok",
+            Err(FileHashError::InvalidPath) => "Err(InvalidPath)",
+            Err(FileHashError::UnsupportedPlatform) => "Err(UnsupportedPlatform)",
+            Err(FileHashError::NonLocal) => "Err(NonLocal)",
+            Err(FileHashError::Symlink) => "Err(Symlink)",
+            Err(FileHashError::Missing) => "Err(Missing)",
+            Err(FileHashError::NotRegular) => "Err(NotRegular)",
+            Err(FileHashError::Changed) => "Err(Changed)",
+            Err(FileHashError::Io) => "Err(Io)",
+        }
+    }
+
+    #[cfg(windows)]
+    fn windows_hash_diag_result_ok_classification(result_ok: bool, equal: bool) -> &'static str {
+        if !result_ok {
+            "not_ok"
+        } else if equal {
+            "equal"
+        } else {
+            "unequal"
+        }
+    }
+
+    #[cfg(windows)]
     fn windows_link_error_is_privilege(error: &std::io::Error) -> bool {
         matches!(error.raw_os_error(), Some(5) | Some(1314))
             || error.kind() == std::io::ErrorKind::PermissionDenied
@@ -1763,6 +1951,466 @@ mod tests {
             },
         );
         assert_eq!(result, Err(FileHashError::Changed));
+        remove_all_best_effort(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "Windows hash mutation diagnostic; run explicitly with --ignored"]
+    fn windows_hash_mutation_diagnostic() {
+        eprintln!(
+            "WINDOWS_HASH_DIAG meta=start attempts_per_case={} size={} offset={} timestamp_controlled_variant=omitted reason=no_reliable_unprivileged_change_time_restore_without_altering_original_hook_behavior",
+            WINDOWS_HASH_DIAG_ATTEMPTS, WINDOWS_HASH_DIAG_SIZE, WINDOWS_HASH_DIAG_OFFSET
+        );
+        let root = temp_dir("windows-hash-diag");
+        let filesystem = super::windows::diagnostic_volume_filesystem(&root);
+        eprintln!("WINDOWS_HASH_DIAG meta=volume filesystem={filesystem}");
+        let data = vec![b'a'; WINDOWS_HASH_DIAG_SIZE];
+
+        let mut mutation_passed = 0usize;
+        let mut mutation_failed = 0usize;
+        let mut mutation_result_ok = 0usize;
+        let mut mutation_ok_identity_pin_equal = 0usize;
+        let mut mutation_ok_identity_pin_unequal = 0usize;
+        let mut mutation_ok_identity_reopen_equal = 0usize;
+        let mut mutation_ok_identity_reopen_unequal = 0usize;
+        let mut mutation_ok_raw_pin_equal = 0usize;
+        let mut mutation_ok_raw_pin_unequal = 0usize;
+        let mut mutation_ok_raw_reopen_equal = 0usize;
+        let mut mutation_ok_raw_reopen_unequal = 0usize;
+
+        for run in 1..=WINDOWS_HASH_DIAG_ATTEMPTS {
+            let dir = root.join(format!("mutation-{run:02}"));
+            std::fs::create_dir_all(&dir).expect("create mutation diagnostic dir");
+            let file = dir.join("live.bin");
+            std::fs::write(&file, &data).expect("write mutation diagnostic fixture");
+            let pin = super::windows::DiagnosticPin::open(&file)
+                .expect("open mutation diagnostic pin");
+            let before = pin.snapshot().expect("snapshot mutation before hook");
+            let mut changed_byte_before = None;
+            let mut after_hook_pin = None;
+            let mut after_hook_reopen = None;
+            let result = hash_file_with_hook(
+                &file.to_string_lossy(),
+                Some(data.len() as u64),
+                &cancel(),
+                |path| {
+                    let mut changed =
+                        std::fs::read(path).expect("read mutation diagnostic fixture");
+                    changed_byte_before = Some(changed[WINDOWS_HASH_DIAG_OFFSET]);
+                    changed[WINDOWS_HASH_DIAG_OFFSET] = b'b';
+                    std::fs::write(path, changed).expect("write mutation diagnostic fixture");
+                    after_hook_pin =
+                        Some(pin.snapshot().expect("snapshot mutation after hook pin"));
+                    after_hook_reopen = Some(
+                        super::windows::diagnostic_reopened(path)
+                            .expect("snapshot mutation after hook reopened"),
+                    );
+                },
+            );
+            let after_hash_pin = pin.snapshot().expect("snapshot mutation after hash pin");
+            let after_hash_reopen = super::windows::diagnostic_reopened(&file)
+                .expect("snapshot mutation after hash reopened");
+            let readback = std::fs::read(&file).expect("read mutation diagnostic readback");
+            let changed_byte_after = readback.get(WINDOWS_HASH_DIAG_OFFSET).copied();
+            let readback_size = readback.len();
+            let after_hook_pin = after_hook_pin.expect("mutation hook pinned snapshot");
+            let after_hook_reopen = after_hook_reopen.expect("mutation hook reopened snapshot");
+            windows_hash_diag_report_snapshot(run, "mutation", "before_pinned", &before);
+            windows_hash_diag_report_snapshot(
+                run,
+                "mutation",
+                "after_hook_pinned",
+                &after_hook_pin,
+            );
+            windows_hash_diag_report_snapshot(
+                run,
+                "mutation",
+                "after_hook_reopened",
+                &after_hook_reopen,
+            );
+            windows_hash_diag_report_snapshot(
+                run,
+                "mutation",
+                "after_hash_pinned",
+                &after_hash_pin,
+            );
+            windows_hash_diag_report_snapshot(
+                run,
+                "mutation",
+                "after_hash_reopened",
+                &after_hash_reopen,
+            );
+            let result_ok = result.is_ok();
+            let passed = matches!(&result, Err(FileHashError::Changed));
+            if passed {
+                mutation_passed += 1;
+            } else {
+                mutation_failed += 1;
+            }
+            let identity_pin_equal = before.identity == after_hook_pin.identity;
+            let identity_reopen_equal = before.identity == after_hook_reopen.identity;
+            let raw_pin_equal = before == after_hook_pin;
+            let raw_reopen_equal = before == after_hook_reopen;
+            if result_ok {
+                mutation_result_ok += 1;
+                if identity_pin_equal {
+                    mutation_ok_identity_pin_equal += 1;
+                } else {
+                    mutation_ok_identity_pin_unequal += 1;
+                }
+                if identity_reopen_equal {
+                    mutation_ok_identity_reopen_equal += 1;
+                } else {
+                    mutation_ok_identity_reopen_unequal += 1;
+                }
+                if raw_pin_equal {
+                    mutation_ok_raw_pin_equal += 1;
+                } else {
+                    mutation_ok_raw_pin_unequal += 1;
+                }
+                if raw_reopen_equal {
+                    mutation_ok_raw_reopen_equal += 1;
+                } else {
+                    mutation_ok_raw_reopen_unequal += 1;
+                }
+            }
+            eprintln!(
+                "WINDOWS_HASH_DIAG run={} case=mutation result={} expected=Err(Changed) passed={} result_size={:?} fixture_size={} size_before={} size_after_hook_pinned={} size_after_hook_reopened={} change_offset={} changed_byte_before={:?} changed_byte_written={} changed_byte_after={:?} result_ok_metadata_identity_pinned={} result_ok_metadata_identity_reopened={} result_ok_metadata_raw_pinned={} result_ok_metadata_raw_reopened={} metadata_identity_before_eq_after_hook_pinned={} metadata_identity_before_eq_after_hook_reopened={} metadata_raw_before_eq_after_hook_pinned={} metadata_raw_before_eq_after_hook_reopened={}",
+                run,
+                windows_hash_diag_result_label(&result),
+                passed,
+                result.as_ref().ok().map(|digests| digests.size),
+                WINDOWS_HASH_DIAG_SIZE,
+                before.identity.size,
+                after_hook_pin.identity.size,
+                after_hook_reopen.identity.size,
+                WINDOWS_HASH_DIAG_OFFSET,
+                changed_byte_before,
+                b'b',
+                changed_byte_after,
+                windows_hash_diag_result_ok_classification(result_ok, identity_pin_equal),
+                windows_hash_diag_result_ok_classification(result_ok, identity_reopen_equal),
+                windows_hash_diag_result_ok_classification(result_ok, raw_pin_equal),
+                windows_hash_diag_result_ok_classification(result_ok, raw_reopen_equal),
+                identity_pin_equal,
+                identity_reopen_equal,
+                raw_pin_equal,
+                raw_reopen_equal,
+            );
+            eprintln!(
+                "WINDOWS_HASH_DIAG run={} case=mutation readback_size={}",
+                run, readback_size
+            );
+        }
+
+        let mut replacement_passed = 0usize;
+        let mut replacement_failed = 0usize;
+        let mut replacement_result_ok = 0usize;
+        let mut replacement_ok_identity_pin_equal = 0usize;
+        let mut replacement_ok_identity_pin_unequal = 0usize;
+        let mut replacement_ok_identity_reopen_equal = 0usize;
+        let mut replacement_ok_identity_reopen_unequal = 0usize;
+        let mut replacement_ok_raw_pin_equal = 0usize;
+        let mut replacement_ok_raw_pin_unequal = 0usize;
+        let mut replacement_ok_raw_reopen_equal = 0usize;
+        let mut replacement_ok_raw_reopen_unequal = 0usize;
+
+        for run in 1..=WINDOWS_HASH_DIAG_ATTEMPTS {
+            let dir = root.join(format!("replacement-{run:02}"));
+            std::fs::create_dir_all(&dir).expect("create replacement diagnostic dir");
+            let file = dir.join("live.bin");
+            let replacement = dir.join("replacement.bin");
+            std::fs::write(&file, &data).expect("write replacement diagnostic fixture");
+            std::fs::write(&replacement, vec![b'c'; WINDOWS_HASH_DIAG_SIZE])
+                .expect("write replacement diagnostic replacement");
+            let pin = super::windows::DiagnosticPin::open(&file)
+                .expect("open replacement diagnostic pin");
+            let before = pin.snapshot().expect("snapshot replacement before hook");
+            let mut after_hook_pin = None;
+            let mut after_hook_reopen = None;
+            let result = hash_file_with_hook(
+                &file.to_string_lossy(),
+                Some(data.len() as u64),
+                &cancel(),
+                |path| {
+                    std::fs::rename(&replacement, path).expect("replace diagnostic path");
+                    after_hook_pin =
+                        Some(pin.snapshot().expect("snapshot replacement after hook pin"));
+                    after_hook_reopen = Some(
+                        super::windows::diagnostic_reopened(path)
+                            .expect("snapshot replacement after hook reopened"),
+                    );
+                },
+            );
+            let after_hash_pin = pin.snapshot().expect("snapshot replacement after hash pin");
+            let after_hash_reopen = super::windows::diagnostic_reopened(&file)
+                .expect("snapshot replacement after hash reopened");
+            let readback = std::fs::read(&file).expect("read replacement diagnostic readback");
+            let replacement_byte_after = readback.first().copied();
+            let readback_size = readback.len();
+            let after_hook_pin = after_hook_pin.expect("replacement hook pinned snapshot");
+            let after_hook_reopen =
+                after_hook_reopen.expect("replacement hook reopened snapshot");
+            windows_hash_diag_report_snapshot(run, "replacement", "before_pinned", &before);
+            windows_hash_diag_report_snapshot(
+                run,
+                "replacement",
+                "after_hook_pinned",
+                &after_hook_pin,
+            );
+            windows_hash_diag_report_snapshot(
+                run,
+                "replacement",
+                "after_hook_reopened",
+                &after_hook_reopen,
+            );
+            windows_hash_diag_report_snapshot(
+                run,
+                "replacement",
+                "after_hash_pinned",
+                &after_hash_pin,
+            );
+            windows_hash_diag_report_snapshot(
+                run,
+                "replacement",
+                "after_hash_reopened",
+                &after_hash_reopen,
+            );
+            let result_ok = result.is_ok();
+            let passed = matches!(&result, Err(FileHashError::Changed));
+            if passed {
+                replacement_passed += 1;
+            } else {
+                replacement_failed += 1;
+            }
+            let identity_pin_equal = before.identity == after_hook_pin.identity;
+            let identity_reopen_equal = before.identity == after_hook_reopen.identity;
+            let raw_pin_equal = before == after_hook_pin;
+            let raw_reopen_equal = before == after_hook_reopen;
+            if result_ok {
+                replacement_result_ok += 1;
+                if identity_pin_equal {
+                    replacement_ok_identity_pin_equal += 1;
+                } else {
+                    replacement_ok_identity_pin_unequal += 1;
+                }
+                if identity_reopen_equal {
+                    replacement_ok_identity_reopen_equal += 1;
+                } else {
+                    replacement_ok_identity_reopen_unequal += 1;
+                }
+                if raw_pin_equal {
+                    replacement_ok_raw_pin_equal += 1;
+                } else {
+                    replacement_ok_raw_pin_unequal += 1;
+                }
+                if raw_reopen_equal {
+                    replacement_ok_raw_reopen_equal += 1;
+                } else {
+                    replacement_ok_raw_reopen_unequal += 1;
+                }
+            }
+            eprintln!(
+                "WINDOWS_HASH_DIAG run={} case=replacement result={} expected=Err(Changed) passed={} result_size={:?} fixture_size={} size_before={} size_after_hook_pinned={} size_after_hook_reopened={} change_offset={} original_byte={} replacement_byte_written={} replacement_byte_after={:?} result_ok_metadata_identity_pinned={} result_ok_metadata_identity_reopened={} result_ok_metadata_raw_pinned={} result_ok_metadata_raw_reopened={} metadata_identity_before_eq_after_hook_pinned={} metadata_identity_before_eq_after_hook_reopened={} metadata_raw_before_eq_after_hook_pinned={} metadata_raw_before_eq_after_hook_reopened={}",
+                run,
+                windows_hash_diag_result_label(&result),
+                passed,
+                result.as_ref().ok().map(|digests| digests.size),
+                WINDOWS_HASH_DIAG_SIZE,
+                before.identity.size,
+                after_hook_pin.identity.size,
+                after_hook_reopen.identity.size,
+                0,
+                b'a',
+                b'c',
+                replacement_byte_after,
+                windows_hash_diag_result_ok_classification(result_ok, identity_pin_equal),
+                windows_hash_diag_result_ok_classification(result_ok, identity_reopen_equal),
+                windows_hash_diag_result_ok_classification(result_ok, raw_pin_equal),
+                windows_hash_diag_result_ok_classification(result_ok, raw_reopen_equal),
+                identity_pin_equal,
+                identity_reopen_equal,
+                raw_pin_equal,
+                raw_reopen_equal,
+            );
+            eprintln!(
+                "WINDOWS_HASH_DIAG run={} case=replacement readback_size={}",
+                run, readback_size
+            );
+        }
+
+        let mut control_passed = 0usize;
+        let mut control_failed = 0usize;
+        let mut control_result_ok = 0usize;
+        let mut control_result_not_ok = 0usize;
+        let mut control_identity_pin_equal = 0usize;
+        let mut control_identity_pin_unequal = 0usize;
+        let mut control_identity_reopen_equal = 0usize;
+        let mut control_identity_reopen_unequal = 0usize;
+        let mut control_raw_pin_equal = 0usize;
+        let mut control_raw_pin_unequal = 0usize;
+        let mut control_raw_reopen_equal = 0usize;
+        let mut control_raw_reopen_unequal = 0usize;
+
+        for run in 1..=WINDOWS_HASH_DIAG_ATTEMPTS {
+            let dir = root.join(format!("control-{run:02}"));
+            std::fs::create_dir_all(&dir).expect("create control diagnostic dir");
+            let file = dir.join("live.bin");
+            std::fs::write(&file, &data).expect("write control diagnostic fixture");
+            let pin =
+                super::windows::DiagnosticPin::open(&file).expect("open control diagnostic pin");
+            let before = pin.snapshot().expect("snapshot control before hook");
+            let mut after_hook_pin = None;
+            let mut after_hook_reopen = None;
+            let result = hash_file_with_hook(
+                &file.to_string_lossy(),
+                Some(data.len() as u64),
+                &cancel(),
+                |path| {
+                    after_hook_pin =
+                        Some(pin.snapshot().expect("snapshot control after hook pin"));
+                    after_hook_reopen = Some(
+                        super::windows::diagnostic_reopened(path)
+                            .expect("snapshot control after hook reopened"),
+                    );
+                },
+            );
+            let after_hash_pin = pin.snapshot().expect("snapshot control after hash pin");
+            let after_hash_reopen = super::windows::diagnostic_reopened(&file)
+                .expect("snapshot control after hash reopened");
+            let readback = std::fs::read(&file).expect("read control diagnostic readback");
+            let control_byte_after = readback.first().copied();
+            let readback_size = readback.len();
+            let after_hook_pin = after_hook_pin.expect("control hook pinned snapshot");
+            let after_hook_reopen = after_hook_reopen.expect("control hook reopened snapshot");
+            windows_hash_diag_report_snapshot(run, "control", "before_pinned", &before);
+            windows_hash_diag_report_snapshot(run, "control", "after_hook_pinned", &after_hook_pin);
+            windows_hash_diag_report_snapshot(
+                run,
+                "control",
+                "after_hook_reopened",
+                &after_hook_reopen,
+            );
+            windows_hash_diag_report_snapshot(run, "control", "after_hash_pinned", &after_hash_pin);
+            windows_hash_diag_report_snapshot(
+                run,
+                "control",
+                "after_hash_reopened",
+                &after_hash_reopen,
+            );
+            let result_ok = result.is_ok();
+            if result_ok {
+                control_passed += 1;
+                control_result_ok += 1;
+            } else {
+                control_failed += 1;
+                control_result_not_ok += 1;
+            }
+            let identity_pin_equal = before.identity == after_hook_pin.identity;
+            let identity_reopen_equal = before.identity == after_hook_reopen.identity;
+            let raw_pin_equal = before == after_hook_pin;
+            let raw_reopen_equal = before == after_hook_reopen;
+            let identity_hash_pin_equal = before.identity == after_hash_pin.identity;
+            let identity_hash_reopen_equal = before.identity == after_hash_reopen.identity;
+            if identity_pin_equal {
+                control_identity_pin_equal += 1;
+            } else {
+                control_identity_pin_unequal += 1;
+            }
+            if identity_reopen_equal {
+                control_identity_reopen_equal += 1;
+            } else {
+                control_identity_reopen_unequal += 1;
+            }
+            if raw_pin_equal {
+                control_raw_pin_equal += 1;
+            } else {
+                control_raw_pin_unequal += 1;
+            }
+            if raw_reopen_equal {
+                control_raw_reopen_equal += 1;
+            } else {
+                control_raw_reopen_unequal += 1;
+            }
+            eprintln!(
+                "WINDOWS_HASH_DIAG run={} case=control result={} expected=Ok passed={} result_size={:?} fixture_size={} size_before={} control_byte_before={} control_byte_after={:?} result_ok_metadata_identity_pinned={} result_ok_metadata_identity_reopened={} result_ok_metadata_raw_pinned={} result_ok_metadata_raw_reopened={} metadata_identity_before_eq_after_hook_pinned={} metadata_identity_before_eq_after_hook_reopened={} metadata_identity_before_eq_after_hash_pinned={} metadata_identity_before_eq_after_hash_reopened={} metadata_raw_before_eq_after_hook_pinned={} metadata_raw_before_eq_after_hook_reopened={}",
+                run,
+                windows_hash_diag_result_label(&result),
+                result_ok,
+                result.as_ref().ok().map(|digests| digests.size),
+                WINDOWS_HASH_DIAG_SIZE,
+                before.identity.size,
+                b'a',
+                control_byte_after,
+                windows_hash_diag_result_ok_classification(result_ok, identity_pin_equal),
+                windows_hash_diag_result_ok_classification(result_ok, identity_reopen_equal),
+                windows_hash_diag_result_ok_classification(result_ok, raw_pin_equal),
+                windows_hash_diag_result_ok_classification(result_ok, raw_reopen_equal),
+                identity_pin_equal,
+                identity_reopen_equal,
+                identity_hash_pin_equal,
+                identity_hash_reopen_equal,
+                raw_pin_equal,
+                raw_reopen_equal,
+            );
+            eprintln!(
+                "WINDOWS_HASH_DIAG run={} case=control readback_size={}",
+                run, readback_size
+            );
+        }
+
+        eprintln!(
+            "WINDOWS_HASH_DIAG_SUMMARY case=mutation attempts={} passed={} failed={} result_ok={} result_ok_metadata_identity_pinned_equal={} result_ok_metadata_identity_pinned_unequal={} result_ok_metadata_identity_reopened_equal={} result_ok_metadata_identity_reopened_unequal={} result_ok_metadata_raw_pinned_equal={} result_ok_metadata_raw_pinned_unequal={} result_ok_metadata_raw_reopened_equal={} result_ok_metadata_raw_reopened_unequal={}",
+            WINDOWS_HASH_DIAG_ATTEMPTS,
+            mutation_passed,
+            mutation_failed,
+            mutation_result_ok,
+            mutation_ok_identity_pin_equal,
+            mutation_ok_identity_pin_unequal,
+            mutation_ok_identity_reopen_equal,
+            mutation_ok_identity_reopen_unequal,
+            mutation_ok_raw_pin_equal,
+            mutation_ok_raw_pin_unequal,
+            mutation_ok_raw_reopen_equal,
+            mutation_ok_raw_reopen_unequal,
+        );
+        eprintln!(
+            "WINDOWS_HASH_DIAG_SUMMARY case=replacement attempts={} passed={} failed={} result_ok={} result_ok_metadata_identity_pinned_equal={} result_ok_metadata_identity_pinned_unequal={} result_ok_metadata_identity_reopened_equal={} result_ok_metadata_identity_reopened_unequal={} result_ok_metadata_raw_pinned_equal={} result_ok_metadata_raw_pinned_unequal={} result_ok_metadata_raw_reopened_equal={} result_ok_metadata_raw_reopened_unequal={}",
+            WINDOWS_HASH_DIAG_ATTEMPTS,
+            replacement_passed,
+            replacement_failed,
+            replacement_result_ok,
+            replacement_ok_identity_pin_equal,
+            replacement_ok_identity_pin_unequal,
+            replacement_ok_identity_reopen_equal,
+            replacement_ok_identity_reopen_unequal,
+            replacement_ok_raw_pin_equal,
+            replacement_ok_raw_pin_unequal,
+            replacement_ok_raw_reopen_equal,
+            replacement_ok_raw_reopen_unequal,
+        );
+        eprintln!(
+            "WINDOWS_HASH_DIAG_SUMMARY case=control attempts={} passed={} failed={} result_ok={} result_not_ok={} metadata_identity_pinned_equal={} metadata_identity_pinned_unequal={} metadata_identity_reopened_equal={} metadata_identity_reopened_unequal={} metadata_raw_pinned_equal={} metadata_raw_pinned_unequal={} metadata_raw_reopened_equal={} metadata_raw_reopened_unequal={}",
+            WINDOWS_HASH_DIAG_ATTEMPTS,
+            control_passed,
+            control_failed,
+            control_result_ok,
+            control_result_not_ok,
+            control_identity_pin_equal,
+            control_identity_pin_unequal,
+            control_identity_reopen_equal,
+            control_identity_reopen_unequal,
+            control_raw_pin_equal,
+            control_raw_pin_unequal,
+            control_raw_reopen_equal,
+            control_raw_reopen_unequal,
+        );
+        eprintln!(
+            "WINDOWS_HASH_DIAG_SUMMARY case=all attempts={} timestamp_controlled_variant=omitted filesystem={}",
+            WINDOWS_HASH_DIAG_ATTEMPTS * 3,
+            filesystem
+        );
         remove_all_best_effort(&root);
     }
 
