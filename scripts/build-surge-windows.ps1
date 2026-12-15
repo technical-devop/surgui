@@ -19,6 +19,14 @@
 # - Post-apply content assertions verify the managed section is really
 #   present (TLS-only, env-configured, no token persistence) and the managed
 #   tests are present; then the relevant Go tests run. Any failure aborts.
+# - Each required conditional record removal test runs in its own bounded
+#   `go test` OS process (exact anchored -run name, -count=1, -timeout) with a
+#   separate captured log. If a test times out or leaves a background
+#   goroutine/worker running, that child process exit terminates it and it
+#   cannot share global store state with the next test. All per-test outcomes
+#   are checked and aggregated (exit, exact PASS, no SKIP, no zero-match) and
+#   any failure aborts the build. Conditional test files/logs stay inside the
+#   disposable per-run staging directory; no host-local files are written.
 # - A separate Windows startup diagnostic test runs after those tests. It is
 #   nonfatal evidence only: stdout/stderr are discarded without buffering and
 #   one allowlisted startup CI_DIAG marker plus one allowlisted preflight
@@ -43,6 +51,15 @@
 #   directory is the final Tauri resource binary at $Out below.
 # - Upstream MIT notice is verified byte-for-byte against the committed copy.
 $ErrorActionPreference = 'Stop'
+# Native commands must not throw on nonzero exit: per-case aggregation relies
+# on explicit $LASTEXITCODE checks after each native invocation (curl, tar,
+# git, go, gofmt). When supported (pwsh), disable the native-error-action
+# preference so intentional nonzero results do not become terminating errors.
+# Stderr remains captured (2>&1 / *> log) and $LASTEXITCODE is read on the
+# next line; unexpected errors still fail closed via explicit exit-code throws.
+if (Test-Path variable:PSNativeCommandUseErrorActionPreference) {
+  $PSNativeCommandUseErrorActionPreference = $false
+}
 
 # Startup diagnostic opt-in: the probe is gated only by the explicit opt-in
 # SURGUI_CI_STARTUP_DIAGNOSTIC=1 AND GITHUB_ACTIONS=true, both required, and
@@ -73,6 +90,7 @@ $PromptPatch = Join-Path $RepoRoot 'third-party\surge\surge-collision-prompt.pat
 $DiagnosticTest = Join-Path $RepoRoot 'third-party\surge\windows-startup-diagnostic_test.go'
 $CollisionTest = Join-Path $RepoRoot 'third-party\surge\collision-naming_test.go'
 $CollisionAPITest = Join-Path $RepoRoot 'third-party\surge\collision-api_test.go'
+$ConditionalRemoveTest = Join-Path $RepoRoot 'third-party\surge\conditional-remove-api_test.go'
 $SchedulerTestNames = @(
   'TestUniqueFilePath_Preservation'
 )
@@ -112,6 +130,16 @@ $CollisionAPITestNames = @(
   'TestSurguiCollisionRecoveryLookupMissingOrTamperedIsGeneric',
   'TestSurguiCollisionRecoveryLookupAfterRestart',
   'TestSurguiCollisionDecisionReplayActiveDuplicateBlocked'
+)
+$ConditionalRemoveTestNames = @(
+  'TestSurguiConditionalRemoveSnapshotContractAndAuth',
+  'TestSurguiConditionalRemoveCapabilityAdvertised',
+  'TestSurguiConditionalRemoveAcknowledgedRecordOnly',
+  'TestSurguiConditionalRemoveStaleTokenAfterIDReplacement',
+  'TestSurguiConditionalRemoveUnsupportedStatusesFailClosed',
+  'TestSurguiConditionalRemoveBusyCompletedFailsClosed',
+  'TestSurguiConditionalRemoveValidationLengthsAndRedaction',
+  'TestSurguiConditionalRemoveExistingDeleteRemains'
 )
 $CollisionTestName = 'TestCollisionNamingBrowserSuffixPreservesExistingFile'
 $ReplacementTestName = 'TestCollisionNamingReplacePolicyPreservesOriginalAsBackup'
@@ -238,6 +266,7 @@ $SrcParent = Join-Path $RunDir 'src'
 $SrcDir = Join-Path $SrcParent ('Surge-' + $Version.TrimStart('v'))
 $CollisionTestDest = Join-Path $SrcDir 'internal\orchestrator\collision-naming_test.go'
 $CollisionAPITestDest = Join-Path $SrcDir 'cmd\collision-api_test.go'
+$ConditionalRemoveTestDest = Join-Path $SrcDir 'cmd\conditional-remove-api_test.go'
 $SandboxTmp = Join-Path $RunDir 'sandbox-tmp'
 $GoTmp = Join-Path $RunDir 'gotmp'
 $GoCache = Join-Path $RunDir 'gocache'
@@ -245,6 +274,10 @@ $GoModCache = Join-Path $RunDir 'gomodcache'
 $GoPathDir = Join-Path $RunDir 'gopath'
 $CollisionTestLog = Join-Path $RunDir 'collision-naming-test.log'
 $CollisionAPITestLog = Join-Path $RunDir 'collision-api-test.log'
+$ConditionalRemoveTestLogDir = Join-Path $RunDir 'conditional-remove-api-test-logs'
+$ConditionalRemoveCompileLog = Join-Path $ConditionalRemoveTestLogDir 'compile.log'
+$ConditionalRemoveTestBin = Join-Path $RunDir 'conditional-remove-api.test.exe'
+$ConditionalRemoveTestTimeout = '120s'
 $SchedulerTestLog = Join-Path $RunDir 'scheduler-filename-test.log'
 $DiagnosticTestDest = Join-Path $SrcDir 'cmd\windows-startup-diagnostic_test.go'
 $DiagnosticState = Join-Path $RunDir 'diagnostic-state'
@@ -270,7 +303,7 @@ $RunPrefix = $RunDir + [System.IO.Path]::DirectorySeparatorChar
 
 # Never overwrite preexisting data: every per-run path must be absent
 # (a fresh GUID dir guarantees this; presence means a bug or collision).
-foreach ($p in @($Archive, $SrcParent, $SrcDir, $CollisionTestDest, $CollisionAPITestDest, $SandboxTmp, $GoTmp, $GoCache, $GoModCache, $GoPathDir, $CollisionTestLog, $CollisionAPITestLog, $SchedulerTestLog, $DiagnosticTestDest, $DiagnosticState, $DiagAppData, $DiagLocalAppData, $DiagUserProfile, $DiagHome, $DiagTemp, $DiagXdgConfig, $DiagXdgState, $DiagXdgData, $DiagXdgCache, $DiagXdgRuntime, $DiagXdgConfigDirs, $DiagXdgDataDirs, $DiagnosticMarkerFile, $DiagnosticPreflightFile, $DiagnosticPreflightErrnoFile)) {
+foreach ($p in @($Archive, $SrcParent, $SrcDir, $CollisionTestDest, $CollisionAPITestDest, $ConditionalRemoveTestDest, $SandboxTmp, $GoTmp, $GoCache, $GoModCache, $GoPathDir, $CollisionTestLog, $CollisionAPITestLog, $ConditionalRemoveTestLogDir, $ConditionalRemoveCompileLog, $ConditionalRemoveTestBin, $SchedulerTestLog, $DiagnosticTestDest, $DiagnosticState, $DiagAppData, $DiagLocalAppData, $DiagUserProfile, $DiagHome, $DiagTemp, $DiagXdgConfig, $DiagXdgState, $DiagXdgData, $DiagXdgCache, $DiagXdgRuntime, $DiagXdgConfigDirs, $DiagXdgDataDirs, $DiagnosticMarkerFile, $DiagnosticPreflightFile, $DiagnosticPreflightErrnoFile)) {
   if (-not $p.StartsWith($RunPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
     throw "Per-run path escaped confinement: $p. Refusing to build."
   }
@@ -285,6 +318,7 @@ New-Item -ItemType Directory -Path $GoTmp | Out-Null
 New-Item -ItemType Directory -Path $GoCache | Out-Null
 New-Item -ItemType Directory -Path $GoModCache | Out-Null
 New-Item -ItemType Directory -Path $GoPathDir | Out-Null
+New-Item -ItemType Directory -Path $ConditionalRemoveTestLogDir | Out-Null
 # Diagnostic-only setup: created only when the opt-in gate is open.
 if ($DiagnosticEnabled) {
   New-Item -ItemType Directory -Path $DiagnosticState | Out-Null
@@ -601,9 +635,11 @@ try {
   $env:GOCACHE = $GoCache
   $env:GOMODCACHE = $GoModCache
   $env:GOPATH = $GoPathDir
-  & go test -p 1 ./internal/orchestrator -run "^($CollisionRunPattern)$" -count=1 -v | Tee-Object -FilePath $CollisionTestLog
+  $CollisionTestArgs = @('test', '-p', '1', './internal/orchestrator', '-run', ("^($CollisionRunPattern)$"), '-count=1', '-v')
+  & go @CollisionTestArgs *> $CollisionTestLog
   $CollisionTestExit = $LASTEXITCODE
-  $CollisionTestOutput = Get-Content -LiteralPath $CollisionTestLog
+  $CollisionTestOutput = @(Get-Content -LiteralPath $CollisionTestLog)
+  $CollisionTestOutput
   foreach ($name in $CollisionTestNames) {
     if (-not ($CollisionTestOutput | Select-String -SimpleMatch ('=== RUN   ' + $name) -Quiet)) {
       throw "collision naming go test did not run expected test: $name (zero-match guard). Refusing to build."
@@ -663,9 +699,11 @@ try {
     $env:GOCACHE = $GoCache
     $env:GOMODCACHE = $GoModCache
     $env:GOPATH = $GoPathDir
-    & go test -p 1 ./cmd -run "^($CollisionAPIRunPattern)$" -count=1 -v | Tee-Object -FilePath $CollisionAPITestLog
+    $CollisionAPITestArgs = @('test', '-p', '1', './cmd', '-run', ("^($CollisionAPIRunPattern)$"), '-count=1', '-v')
+    & go @CollisionAPITestArgs *> $CollisionAPITestLog
     $CollisionAPITestExit = $LASTEXITCODE
-    $CollisionAPITestOutput = Get-Content -LiteralPath $CollisionAPITestLog
+    $CollisionAPITestOutput = @(Get-Content -LiteralPath $CollisionAPITestLog)
+    $CollisionAPITestOutput
     foreach ($name in $CollisionAPITestNames) {
       if (-not ($CollisionAPITestOutput | Select-String -SimpleMatch ('=== RUN   ' + $name) -Quiet)) {
         throw "collision API go test did not run expected test: $name (zero-match guard). Refusing to build."
@@ -677,6 +715,125 @@ try {
   }
 } finally {
   if ($CollisionAPITestHadPriorRoot) { $env:SURGUI_COLLISION_TEST_SYSTEM_ROOT = $CollisionAPITestPriorRoot } else { Remove-Item env:SURGUI_COLLISION_TEST_SYSTEM_ROOT -ErrorAction SilentlyContinue }
+}
+
+Write-Host 'Copying conditional record removal API test into staged cmd (no overwrite)...'
+if (-not (Test-Path -LiteralPath $ConditionalRemoveTest -PathType Leaf)) {
+  throw "Conditional record removal API test source missing: $ConditionalRemoveTest. Refusing to build."
+}
+if (-not $ConditionalRemoveTestDest.StartsWith($RunPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+  throw 'Conditional record removal API test destination escaped per-run confinement. Refusing to build.'
+}
+if (Test-Path -LiteralPath $ConditionalRemoveTestDest) {
+  throw "Refusing to overwrite staged conditional record removal API test: $ConditionalRemoveTestDest. Refusing to build."
+}
+Copy-Item -LiteralPath $ConditionalRemoveTest -Destination $ConditionalRemoveTestDest -ErrorAction Stop
+$ConditionalRemoveSourceHash = (Get-FileHash -LiteralPath $ConditionalRemoveTest -Algorithm SHA256).Hash
+$ConditionalRemoveDestHash = (Get-FileHash -LiteralPath $ConditionalRemoveTestDest -Algorithm SHA256).Hash
+if ($ConditionalRemoveSourceHash -ne $ConditionalRemoveDestHash) {
+  throw "Staged conditional record removal API test differs from source: $ConditionalRemoveTestDest. Refusing to build."
+}
+foreach ($name in $ConditionalRemoveTestNames) {
+  if ($name -notmatch '^[A-Za-z_][A-Za-z0-9_]*$') {
+    throw "Unsafe conditional record removal test name: $name. Refusing to build."
+  }
+  if (-not (Select-String -LiteralPath $ConditionalRemoveTestDest -Pattern ('func ' + $name + '\(t \*testing\.T\)') -Quiet)) {
+    throw "Staged conditional record removal API test lacks expected test: $name. Refusing to build."
+  }
+}
+
+Write-Host 'Compiling conditional record removal API test package (fail closed)...'
+# No bounded in-script timeout is applied here: there is no safe in-script way
+# to time out `go test -c` without unsafe process termination (risk of orphaned
+# compiler/linker children or torn GOCACHE). Compilation is therefore bounded by
+# the GitHub job timeout; per-case `go test -timeout` bounds below cover test
+# execution once the binary exists.
+Push-Location $SrcDir
+try {
+  $env:CGO_ENABLED = '0'
+  $env:GOTOOLCHAIN = 'local'
+  $env:GOMAXPROCS = '2'
+  $env:GOMEMLIMIT = '2GiB'
+  $env:GOFLAGS = '-trimpath'
+  $env:TMPDIR = $SandboxTmp
+  $env:TMP = $SandboxTmp
+  $env:TEMP = $SandboxTmp
+  $env:GOTMPDIR = $GoTmp
+  $env:GOCACHE = $GoCache
+  $env:GOMODCACHE = $GoModCache
+  $env:GOPATH = $GoPathDir
+  $ConditionalRemoveCompileArgs = @('test', '-p', '1', '-c', '-o', $ConditionalRemoveTestBin, './cmd')
+  & go @ConditionalRemoveCompileArgs *> $ConditionalRemoveCompileLog
+  $ConditionalRemoveCompileExit = $LASTEXITCODE
+} finally {
+  Pop-Location
+}
+if (Test-Path -LiteralPath $ConditionalRemoveCompileLog) {
+  Get-Content -LiteralPath $ConditionalRemoveCompileLog
+}
+if ($ConditionalRemoveCompileExit -ne 0) {
+  throw "conditional record removal API test compile failed with exit code $ConditionalRemoveCompileExit. Refusing to build."
+}
+
+Write-Host 'Running conditional record removal API regression tests (isolated process per exact test, fail closed)...'
+$ConditionalRemoveTestFailures = 0
+$ConditionalRemoveFailedNames = @()
+foreach ($name in $ConditionalRemoveTestNames) {
+  if ($name -notmatch '^[A-Za-z_][A-Za-z0-9_]*$') {
+    throw "Unsafe conditional record removal test name: $name. Refusing to build."
+  }
+  $ConditionalRemoveCaseLog = Join-Path $ConditionalRemoveTestLogDir ($name + '.log')
+  if (-not $ConditionalRemoveCaseLog.StartsWith($RunPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw 'Conditional test log path escaped per-run confinement. Refusing to build.'
+  }
+  if (Test-Path -LiteralPath $ConditionalRemoveCaseLog) {
+    throw "Refusing to overwrite preexisting conditional test log: $ConditionalRemoveCaseLog. Refusing to build."
+  }
+  Write-Host "Running conditional record removal test in isolated OS process: $name"
+  $ConditionalRemoveTestExit = 0
+  Push-Location $SrcDir
+  try {
+    $env:CGO_ENABLED = '0'
+    $env:GOTOOLCHAIN = 'local'
+    $env:GOMAXPROCS = '2'
+    $env:GOMEMLIMIT = '2GiB'
+    $env:GOFLAGS = '-trimpath'
+    $env:TMPDIR = $SandboxTmp
+    $env:TMP = $SandboxTmp
+    $env:TEMP = $SandboxTmp
+    $env:GOTMPDIR = $GoTmp
+    $env:GOCACHE = $GoCache
+    $env:GOMODCACHE = $GoModCache
+    $env:GOPATH = $GoPathDir
+    $ConditionalRemoveTestArgs = @('test', '-p', '1', './cmd', '-run', ('^' + $name + '$'), '-count=1', '-timeout=' + $ConditionalRemoveTestTimeout, '-v')
+    & go @ConditionalRemoveTestArgs *> $ConditionalRemoveCaseLog
+    $ConditionalRemoveTestExit = $LASTEXITCODE
+  } finally {
+    Pop-Location
+  }
+  $ConditionalRemoveTestOutput = @()
+  if (Test-Path -LiteralPath $ConditionalRemoveCaseLog) {
+    $ConditionalRemoveTestOutput = @(Get-Content -LiteralPath $ConditionalRemoveCaseLog)
+    $ConditionalRemoveTestOutput
+  }
+  $ConditionalRemoveRunLine = '=== RUN   ' + $name
+  $ConditionalRemovePassPrefix = '--- PASS: ' + $name + ' '
+  $ConditionalRemoveSkipFound = @($ConditionalRemoveTestOutput | Where-Object { $_ -match '^[ \t]*--- SKIP:' }).Count -gt 0
+  $ConditionalRemoveRunFound = @($ConditionalRemoveTestOutput | Where-Object { $_.TrimEnd() -ceq $ConditionalRemoveRunLine }).Count -gt 0
+  $ConditionalRemovePassFound = @($ConditionalRemoveTestOutput | Where-Object { $_.TrimEnd().StartsWith($ConditionalRemovePassPrefix, [System.StringComparison]::Ordinal) }).Count -gt 0
+  $ConditionalRemoveProblems = @()
+  if ($ConditionalRemoveTestExit -ne 0) { $ConditionalRemoveProblems += ('go test exited with code ' + $ConditionalRemoveTestExit) }
+  if ($ConditionalRemoveSkipFound) { $ConditionalRemoveProblems += 'log contains SKIP' }
+  if (-not $ConditionalRemoveRunFound) { $ConditionalRemoveProblems += 'did not run expected test (no match)' }
+  if (-not $ConditionalRemovePassFound) { $ConditionalRemoveProblems += 'did not report exact top-level PASS' }
+  if ($ConditionalRemoveProblems.Count -ne 0) {
+    Write-Host ("ERROR: conditional record removal test " + $name + " failed checks: " + ($ConditionalRemoveProblems -join '; ') + ".")
+    $ConditionalRemoveTestFailures += 1
+    $ConditionalRemoveFailedNames += $name
+  }
+}
+if ($ConditionalRemoveTestFailures -ne 0) {
+  throw ("conditional record removal API tests failed (" + $ConditionalRemoveTestFailures + "/" + $ConditionalRemoveTestNames.Count + "): " + ($ConditionalRemoveFailedNames -join ', ') + ". Refusing to build.")
 }
 
 Write-Host 'Verifying scheduler filename resolution test is present...'
@@ -711,9 +868,11 @@ try {
   $env:GOCACHE = $GoCache
   $env:GOMODCACHE = $GoModCache
   $env:GOPATH = $GoPathDir
-  & go test -p 1 ./internal/scheduler -run "^($SchedulerRunPattern)$" -count=1 -v | Tee-Object -FilePath $SchedulerTestLog
+  $SchedulerTestArgs = @('test', '-p', '1', './internal/scheduler', '-run', ("^($SchedulerRunPattern)$"), '-count=1', '-v')
+  & go @SchedulerTestArgs *> $SchedulerTestLog
   $SchedulerTestExit = $LASTEXITCODE
-  $SchedulerTestOutput = Get-Content -LiteralPath $SchedulerTestLog
+  $SchedulerTestOutput = @(Get-Content -LiteralPath $SchedulerTestLog)
+  $SchedulerTestOutput
   foreach ($name in $SchedulerTestNames) {
     if (-not ($SchedulerTestOutput | Select-String -SimpleMatch ('=== RUN   ' + $name) -Quiet)) {
       throw "scheduler filename go test did not run expected test: $name (zero-match guard). Refusing to build."

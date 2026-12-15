@@ -21,6 +21,14 @@
 # - Post-apply content assertions verify the managed section is really
 #   present (TLS-only, env-configured, no token persistence) and the managed
 #   tests are present; then the relevant Go tests run. Any failure aborts.
+# - Each required conditional record removal test runs in its own bounded
+#   `go test` OS process (exact anchored -run name, -count=1, -timeout) with a
+#   separate captured log. If a test times out or leaves a background
+#   goroutine/worker running, that child process exit terminates it and it
+#   cannot share global store state with the next test. All per-test outcomes
+#   are checked and aggregated (exit, exact PASS, no SKIP, no zero-match) and
+#   any failure aborts the build. Conditional test files/logs stay inside the
+#   disposable per-run staging directory; no host-local files are written.
 # - All temporary files stay inside a unique, exclusively created per-run
 #   directory under ./.surge-stage/ (gitignored), e.g.
 #   ./.surge-stage/run-XXXXXX/. The script never deletes or overwrites any
@@ -46,6 +54,7 @@ OUT="$REPO_ROOT/src-tauri/resources/surge-x86_64-unknown-linux-gnu"
 UPSTREAM_LICENSE_NAME="LICENSE"
 COLLISION_TEST="$REPO_ROOT/third-party/surge/collision-naming_test.go"
 COLLISION_API_TEST="$REPO_ROOT/third-party/surge/collision-api_test.go"
+CONDITIONAL_REMOVE_TEST="$REPO_ROOT/third-party/surge/conditional-remove-api_test.go"
 SCHEDULER_TEST_NAMES=(
   "TestUniqueFilePath_Preservation"
 )
@@ -85,6 +94,16 @@ COLLISION_API_TEST_NAMES=(
   "TestSurguiCollisionRecoveryLookupMissingOrTamperedIsGeneric"
   "TestSurguiCollisionRecoveryLookupAfterRestart"
   "TestSurguiCollisionDecisionReplayActiveDuplicateBlocked"
+)
+CONDITIONAL_REMOVE_TEST_NAMES=(
+  "TestSurguiConditionalRemoveSnapshotContractAndAuth"
+  "TestSurguiConditionalRemoveCapabilityAdvertised"
+  "TestSurguiConditionalRemoveAcknowledgedRecordOnly"
+  "TestSurguiConditionalRemoveStaleTokenAfterIDReplacement"
+  "TestSurguiConditionalRemoveUnsupportedStatusesFailClosed"
+  "TestSurguiConditionalRemoveBusyCompletedFailsClosed"
+  "TestSurguiConditionalRemoveValidationLengthsAndRedaction"
+  "TestSurguiConditionalRemoveExistingDeleteRemains"
 )
 COLLISION_TEST_NAME="TestCollisionNamingBrowserSuffixPreservesExistingFile"
 REPLACEMENT_TEST_NAME="TestCollisionNamingReplacePolicyPreservesOriginalAsBackup"
@@ -193,6 +212,7 @@ SRC_PARENT="$RUN_DIR/src"
 SRC_DIR="$SRC_PARENT/Surge-${VERSION#v}"
 COLLISION_TEST_DEST="$SRC_DIR/internal/orchestrator/collision-naming_test.go"
 COLLISION_API_TEST_DEST="$SRC_DIR/cmd/collision-api_test.go"
+CONDITIONAL_REMOVE_TEST_DEST="$SRC_DIR/cmd/conditional-remove-api_test.go"
 RUN_TMP="$RUN_DIR/sandbox-tmp"
 RUN_GOTMP="$RUN_DIR/gotmp"
 RUN_GOCACHE="$RUN_DIR/gocache"
@@ -200,11 +220,15 @@ RUN_GOMODCACHE="$RUN_DIR/gomodcache"
 RUN_GOPATH="$RUN_DIR/gopath"
 COLLISION_TEST_LOG="$RUN_DIR/collision-naming-test.log"
 COLLISION_API_TEST_LOG="$RUN_DIR/collision-api-test.log"
+CONDITIONAL_REMOVE_LOG_DIR="$RUN_DIR/conditional-remove-api-test-logs"
+CONDITIONAL_REMOVE_COMPILE_LOG="$CONDITIONAL_REMOVE_LOG_DIR/compile.log"
+CONDITIONAL_REMOVE_TEST_BIN="$RUN_DIR/conditional-remove-api.test"
+CONDITIONAL_REMOVE_TEST_TIMEOUT="120s"
 SCHEDULER_TEST_LOG="$RUN_DIR/scheduler-filename-test.log"
 
 # Never overwrite preexisting data: every per-run path must be absent
 # (mktemp guarantees a fresh $RUN_DIR, so presence means a bug or collision).
-for p in "$ARCHIVE" "$SRC_PARENT" "$SRC_DIR" "$COLLISION_TEST_DEST" "$COLLISION_API_TEST_DEST" "$RUN_TMP" "$RUN_GOTMP" "$RUN_GOCACHE" "$RUN_GOMODCACHE" "$RUN_GOPATH" "$COLLISION_TEST_LOG" "$COLLISION_API_TEST_LOG" "$SCHEDULER_TEST_LOG"; do
+for p in "$ARCHIVE" "$SRC_PARENT" "$SRC_DIR" "$COLLISION_TEST_DEST" "$COLLISION_API_TEST_DEST" "$CONDITIONAL_REMOVE_TEST_DEST" "$RUN_TMP" "$RUN_GOTMP" "$RUN_GOCACHE" "$RUN_GOMODCACHE" "$RUN_GOPATH" "$COLLISION_TEST_LOG" "$COLLISION_API_TEST_LOG" "$CONDITIONAL_REMOVE_LOG_DIR" "$CONDITIONAL_REMOVE_COMPILE_LOG" "$CONDITIONAL_REMOVE_TEST_BIN" "$SCHEDULER_TEST_LOG"; do
   case "$p" in
     "$RUN_DIR"/*) ;;
     *) echo "ERROR: per-run path escaped confinement: $p" >&2; exit 1 ;;
@@ -215,7 +239,7 @@ for p in "$ARCHIVE" "$SRC_PARENT" "$SRC_DIR" "$COLLISION_TEST_DEST" "$COLLISION_
   fi
 done
 
-mkdir -p "$SRC_PARENT" "$RUN_TMP" "$RUN_GOTMP" "$RUN_GOCACHE" "$RUN_GOMODCACHE" "$RUN_GOPATH"
+mkdir -p "$SRC_PARENT" "$RUN_TMP" "$RUN_GOTMP" "$RUN_GOCACHE" "$RUN_GOMODCACHE" "$RUN_GOPATH" "$CONDITIONAL_REMOVE_LOG_DIR"
 # Confine child-process temp (curl/tar/sha256sum) to the per-run dir.
 export TMPDIR="$RUN_TMP" TMP="$RUN_TMP" TEMP="$RUN_TMP" GOTMPDIR="$RUN_GOTMP"
 # Confine Go caches to the per-run dir so no host default cache is touched.
@@ -544,6 +568,97 @@ for name in "${COLLISION_API_TEST_NAMES[@]}"; do
 done
 if [ "$COLLISION_API_TEST_STATUS" -ne 0 ]; then
   echo "ERROR: collision API go test failed with exit code ${COLLISION_API_TEST_STATUS}." >&2
+  exit 1
+fi
+
+echo "Copying conditional record removal API test into staged cmd (no overwrite)..."
+if [ ! -f "$CONDITIONAL_REMOVE_TEST" ]; then
+  echo "ERROR: conditional record removal API test source missing: $CONDITIONAL_REMOVE_TEST" >&2
+  exit 1
+fi
+if [ -e "$CONDITIONAL_REMOVE_TEST_DEST" ]; then
+  echo "ERROR: refusing to overwrite staged conditional record removal API test: $CONDITIONAL_REMOVE_TEST_DEST" >&2
+  exit 1
+fi
+cp -- "$CONDITIONAL_REMOVE_TEST" "$CONDITIONAL_REMOVE_TEST_DEST"
+if ! cmp -s "$CONDITIONAL_REMOVE_TEST" "$CONDITIONAL_REMOVE_TEST_DEST"; then
+  echo "ERROR: staged conditional record removal API test differs from source: $CONDITIONAL_REMOVE_TEST_DEST" >&2
+  exit 1
+fi
+for name in "${CONDITIONAL_REMOVE_TEST_NAMES[@]}"; do
+  if [[ ! "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+    echo "ERROR: unsafe conditional record removal test name: $name" >&2
+    exit 1
+  fi
+  if ! grep -Fq "func ${name}(t *testing.T)" "$CONDITIONAL_REMOVE_TEST_DEST"; then
+    echo "ERROR: staged conditional record removal API test lacks expected test: $name" >&2
+    exit 1
+  fi
+done
+
+echo "Compiling conditional record removal API test package (fail closed)..."
+CONDITIONAL_REMOVE_COMPILE_STATUS=0
+(
+  cd "$SRC_DIR"
+  CGO_ENABLED=0 GOTOOLCHAIN=local GOMAXPROCS=2 GOMEMLIMIT=2GiB GOFLAGS=-trimpath \
+    TMPDIR="$RUN_TMP" TMP="$RUN_TMP" TEMP="$RUN_TMP" GOTMPDIR="$RUN_GOTMP" \
+    GOCACHE="$RUN_GOCACHE" GOMODCACHE="$RUN_GOMODCACHE" GOPATH="$RUN_GOPATH" \
+    go test -p 1 -c -o "$CONDITIONAL_REMOVE_TEST_BIN" ./cmd
+) >"$CONDITIONAL_REMOVE_COMPILE_LOG" 2>&1 || CONDITIONAL_REMOVE_COMPILE_STATUS=$?
+cat -- "$CONDITIONAL_REMOVE_COMPILE_LOG"
+if [ "$CONDITIONAL_REMOVE_COMPILE_STATUS" -ne 0 ]; then
+  echo "ERROR: conditional record removal API test compile failed with exit code ${CONDITIONAL_REMOVE_COMPILE_STATUS}." >&2
+  exit 1
+fi
+
+echo "Running conditional record removal API regression tests (isolated process per exact test, fail closed)..."
+CONDITIONAL_REMOVE_TEST_FAILURES=0
+CONDITIONAL_REMOVE_FAILED_NAMES=()
+for name in "${CONDITIONAL_REMOVE_TEST_NAMES[@]}"; do
+  if [[ ! "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+    echo "ERROR: unsafe conditional record removal test name: $name" >&2
+    exit 1
+  fi
+  conditional_log="$CONDITIONAL_REMOVE_LOG_DIR/${name}.log"
+  case "$conditional_log" in
+    "$RUN_DIR"/*) ;;
+    *) echo "ERROR: conditional test log path escaped per-run confinement: $conditional_log" >&2; exit 1 ;;
+  esac
+  if [ -e "$conditional_log" ]; then
+    echo "ERROR: refusing to overwrite preexisting conditional test log: $conditional_log" >&2
+    exit 1
+  fi
+  echo "Running conditional record removal test in isolated OS process: ${name}"
+  conditional_status=0
+  (
+    cd "$SRC_DIR"
+    CGO_ENABLED=0 GOTOOLCHAIN=local GOMAXPROCS=2 GOMEMLIMIT=2GiB GOFLAGS=-trimpath \
+      TMPDIR="$RUN_TMP" TMP="$RUN_TMP" TEMP="$RUN_TMP" GOTMPDIR="$RUN_GOTMP" \
+      GOCACHE="$RUN_GOCACHE" GOMODCACHE="$RUN_GOMODCACHE" GOPATH="$RUN_GOPATH" \
+      go test -p 1 ./cmd -run "^${name}$" -count=1 -timeout="${CONDITIONAL_REMOVE_TEST_TIMEOUT}" -v
+  ) >"$conditional_log" 2>&1 || conditional_status=$?
+  cat -- "$conditional_log"
+  conditional_problems=()
+  if [ "$conditional_status" -ne 0 ]; then
+    conditional_problems+=("go test exited with code ${conditional_status}")
+  fi
+  if grep -Eq '^[[:space:]]*--- SKIP:' "$conditional_log"; then
+    conditional_problems+=("log contains SKIP")
+  fi
+  if ! grep -Fxq -- "=== RUN   ${name}" "$conditional_log"; then
+    conditional_problems+=("did not run expected test (no match)")
+  fi
+  if ! grep -Eq "^--- PASS: ${name} " "$conditional_log"; then
+    conditional_problems+=("did not report exact top-level PASS")
+  fi
+  if [ "${#conditional_problems[@]}" -ne 0 ]; then
+    echo "ERROR: conditional record removal test ${name} failed checks: ${conditional_problems[*]}." >&2
+    CONDITIONAL_REMOVE_TEST_FAILURES=$((CONDITIONAL_REMOVE_TEST_FAILURES + 1))
+    CONDITIONAL_REMOVE_FAILED_NAMES+=("$name")
+  fi
+done
+if [ "$CONDITIONAL_REMOVE_TEST_FAILURES" -ne 0 ]; then
+  echo "ERROR: conditional record removal API tests failed (${CONDITIONAL_REMOVE_TEST_FAILURES}/${#CONDITIONAL_REMOVE_TEST_NAMES[@]}): ${CONDITIONAL_REMOVE_FAILED_NAMES[*]}. Refusing to build." >&2
   exit 1
 fi
 
