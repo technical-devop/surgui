@@ -109,7 +109,8 @@ $CollisionAPITestNames = @(
   'TestSurguiCollisionRecoveryLookupRejectsWrongMethod',
   'TestSurguiCollisionRecoveryLookupReturnsBasenamesOnly',
   'TestSurguiCollisionRecoveryLookupMissingOrTamperedIsGeneric',
-  'TestSurguiCollisionRecoveryLookupAfterRestart'
+  'TestSurguiCollisionRecoveryLookupAfterRestart',
+  'TestSurguiCollisionDecisionReplayActiveDuplicateBlocked'
 )
 $CollisionTestName = 'TestCollisionNamingBrowserSuffixPreservesExistingFile'
 $ReplacementTestName = 'TestCollisionNamingReplacePolicyPreservesOriginalAsBackup'
@@ -181,7 +182,9 @@ $CollisionTestNames = @(
   'TestCollisionReplaceRecoveryMappingFailureRetainsSubstitutedMarker',
   'TestCollisionReplaceRecoveryManifestReadDoesNotBlockOnSubstitutedSpecialFile',
   'TestCollisionReplacementCancelUnderEventBackpressureMakesProgress',
-  'TestCollisionEnqueueUnderEventBackpressureMakesProgress'
+  'TestCollisionEnqueueUnderEventBackpressureMakesProgress',
+  'TestCollisionMixedPolicyConcurrentSameURLAdmissionBlocked',
+  'TestCollisionAskFinalizingSameURLAdmissionBlocked'
 )
 $Out = Join-Path $RepoRoot 'src-tauri\resources\surge-x86_64-pc-windows-msvc.exe'
 $CommittedLicense = Join-Path $RepoRoot 'src-tauri\resources\Surge-LICENSE'

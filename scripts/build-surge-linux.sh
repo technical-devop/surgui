@@ -83,6 +83,7 @@ COLLISION_API_TEST_NAMES=(
   "TestSurguiCollisionRecoveryLookupReturnsBasenamesOnly"
   "TestSurguiCollisionRecoveryLookupMissingOrTamperedIsGeneric"
   "TestSurguiCollisionRecoveryLookupAfterRestart"
+  "TestSurguiCollisionDecisionReplayActiveDuplicateBlocked"
 )
 COLLISION_TEST_NAME="TestCollisionNamingBrowserSuffixPreservesExistingFile"
 REPLACEMENT_TEST_NAME="TestCollisionNamingReplacePolicyPreservesOriginalAsBackup"
@@ -155,6 +156,8 @@ COLLISION_TEST_NAMES=(
   "TestCollisionReplaceRecoveryManifestReadDoesNotBlockOnSubstitutedSpecialFile"
   "TestCollisionReplacementCancelUnderEventBackpressureMakesProgress"
   "TestCollisionEnqueueUnderEventBackpressureMakesProgress"
+  "TestCollisionMixedPolicyConcurrentSameURLAdmissionBlocked"
+  "TestCollisionAskFinalizingSameURLAdmissionBlocked"
 )
 
 echo "Surge pinned build: version=${VERSION}"

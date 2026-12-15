@@ -5752,3 +5752,360 @@ func TestCollisionAskConcurrentSameURLAdmissionBlocked(t *testing.T) {
 		t.Fatalf("master list after concurrent admission = %#v, want only first.bin", master.Downloads)
 	}
 }
+
+// TestCollisionMixedPolicyConcurrentSameURLAdmissionBlocked holds a
+// collision_policy=ask request inside its admission slot before pool handoff,
+// then issues a legacy same-URL request. The legacy enqueue must not bypass the
+// held admission and admit a second active/queued download for the same URL.
+func TestCollisionMixedPolicyConcurrentSameURLAdmissionBlocked(t *testing.T) {
+	root := setupEventStateDB(t)
+	payload := []byte("concurrent mixed policy admission payload")
+
+	releaseOrigin := make(chan struct{})
+	var releaseOriginOnce sync.Once
+	releaseOriginDownload := func() { releaseOriginOnce.Do(func() { close(releaseOrigin) }) }
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Disposition", `attachment; filename="mixed-policy.bin"`)
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		if r.Method == http.MethodHead || r.Header.Get("Range") != "" {
+			if r.Method != http.MethodHead {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(payload)
+			}
+			return
+		}
+		<-releaseOrigin
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload)
+	}))
+	requestURL := origin.URL + "/same-resource"
+
+	progressCh := make(chan types.DownloadEvent, 32)
+	pool := scheduler.New(progressCh, 1)
+	mgr := NewLifecycleManager(pool, nil, config.DefaultSettings())
+
+	t.Cleanup(mgr.Shutdown)
+	t.Cleanup(origin.Close)
+	t.Cleanup(releaseOriginDownload)
+
+	admissionStarted := make(chan struct{})
+	releaseAdmission := make(chan struct{})
+	var releaseAdmissionOnce sync.Once
+	releaseAdmissionBarrier := func() { releaseAdmissionOnce.Do(func() { close(releaseAdmission) }) }
+	t.Cleanup(releaseAdmissionBarrier)
+	var hookCalls atomic.Int32
+	mgr.inflightStartHook = func() {
+		if hookCalls.Add(1) == 1 {
+			close(admissionStarted)
+			<-releaseAdmission
+		}
+	}
+
+	type enqueueResult struct {
+		id       string
+		filename string
+		err      error
+	}
+	enqueue := func(policy, filename string) enqueueResult {
+		id, finalFilename, err := mgr.Enqueue(context.Background(), &DownloadRequest{
+			URL:             requestURL,
+			Filename:        filename,
+			Path:            root,
+			CollisionPolicy: policy,
+		})
+		return enqueueResult{id: id, filename: finalFilename, err: err}
+	}
+
+	firstDone := make(chan enqueueResult, 1)
+	go func() { firstDone <- enqueue("ask", "ask-first.bin") }()
+	select {
+	case <-admissionStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("collision request did not reach the held admission barrier")
+	}
+
+	secondDone := make(chan enqueueResult, 1)
+	go func() { secondDone <- enqueue("", "legacy-second.bin") }()
+
+	var second enqueueResult
+	select {
+	case second = <-secondDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("mixed-policy same-URL enqueue did not return while admission was held")
+	}
+	releaseAdmissionBarrier()
+
+	var first enqueueResult
+	select {
+	case first = <-firstDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("held collision request did not finish after releasing admission")
+	}
+
+	if first.err != nil || first.id == "" || first.filename != "ask-first.bin" {
+		t.Errorf("first collision request = %#v, want queued ask-first.bin", first)
+	}
+	if !errors.Is(second.err, types.ErrAlreadyActive) {
+		t.Errorf("second legacy same-URL request = %#v, want errors.Is(err, types.ErrAlreadyActive)", second)
+	}
+	if second.id != "" || second.filename != "" {
+		t.Errorf("rejected legacy same-URL request returned id=%q filename=%q, want empty", second.id, second.filename)
+	}
+
+	var sameURLPool []types.DownloadRecord
+	for _, record := range pool.GetAll() {
+		if strings.TrimRight(record.URL, "/") == strings.TrimRight(requestURL, "/") {
+			sameURLPool = append(sameURLPool, record)
+		}
+	}
+	if len(sameURLPool) != 1 || sameURLPool[0].ID != first.id {
+		t.Errorf("mixed-policy concurrent same-URL admission left %d pool record(s) %#v, want only first id %q",
+			len(sameURLPool), sameURLPool, first.id)
+	}
+
+	master, err := store.LoadMasterList()
+	if err != nil {
+		t.Fatalf("load master list: %v", err)
+	}
+	var sameURLMaster []types.DownloadRecord
+	for _, record := range master.Downloads {
+		if strings.TrimRight(record.URL, "/") == strings.TrimRight(requestURL, "/") {
+			sameURLMaster = append(sameURLMaster, record)
+		}
+	}
+	if len(sameURLMaster) != 1 || sameURLMaster[0].ID != first.id {
+		t.Errorf("mixed-policy concurrent same-URL admission left %d master record(s) %#v, want only first id %q",
+			len(sameURLMaster), sameURLMaster, first.id)
+	}
+
+	secondPath := filepath.Join(root, "legacy-second.bin")
+	if _, err := os.Stat(secondPath + types.IncompleteSuffix); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("second legacy same-URL request left a working reservation %s: %v", secondPath+types.IncompleteSuffix, err)
+	}
+	if _, err := os.Stat(secondPath); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("second legacy same-URL request created a destination %s: %v", secondPath, err)
+	}
+}
+
+// TestCollisionAskFinalizingSameURLAdmissionBlocked holds the lifecycle
+// finalization of a completed same-URL download after the scheduler has marked
+// Done and removed its pool record but before the completed record is
+// published. A second collision_policy=ask request for that URL must not be
+// admitted/queued during that finalization window.
+func TestCollisionAskFinalizingSameURLAdmissionBlocked(t *testing.T) {
+	root := setupEventStateDB(t)
+	const (
+		firstFilename  = "finalizing-first.bin"
+		secondFilename = "finalizing-second.bin"
+	)
+	payload := []byte("finalizing same URL admission payload")
+
+	var actualTransfers atomic.Int32
+	releaseSecond := make(chan struct{})
+	var releaseSecondOnce sync.Once
+	releaseSecondTransfer := func() { releaseSecondOnce.Do(func() { close(releaseSecond) }) }
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Disposition", `attachment; filename="`+firstFilename+`"`)
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		if r.Method == http.MethodHead || r.Header.Get("Range") != "" {
+			if r.Method != http.MethodHead {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(payload)
+			}
+			return
+		}
+		if actualTransfers.Add(1) == 1 {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(payload)
+			return
+		}
+		select {
+		case <-releaseSecond:
+		case <-r.Context().Done():
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload)
+	}))
+	t.Cleanup(func() {
+		releaseSecondTransfer()
+		closeSurguiCollisionTestServer(t, origin)
+	})
+	requestURL := origin.URL + "/finalizing-same-url"
+
+	bus := NewEventBus()
+	core, cleanupCore := bus.SubscribeLifecycle()
+	pool := scheduler.New(bus.InputCh, 1)
+	settings := config.DefaultSettings()
+	mgr := NewLifecycleManager(pool, bus, settings)
+	workerDone := make(chan struct{})
+	go func() {
+		defer close(workerDone)
+		mgr.StartEventWorker(core)
+	}()
+
+	previousRename := renameArtifactNoReplace
+	renameEntered := make(chan struct{})
+	releaseRenameCh := make(chan struct{})
+	var renameEnteredOnce sync.Once
+	var releaseRenameOnce sync.Once
+	releaseRename := func() { releaseRenameOnce.Do(func() { close(releaseRenameCh) }) }
+	renameArtifactNoReplace = func(from, to string) error {
+		if filepath.Base(to) == firstFilename {
+			renameEnteredOnce.Do(func() { close(renameEntered) })
+			<-releaseRenameCh
+		}
+		return previousRename(from, to)
+	}
+	t.Cleanup(func() {
+		releaseRename()
+		releaseSecondTransfer()
+		cleanupCore()
+		select {
+		case <-workerDone:
+		case <-time.After(5 * time.Second):
+			t.Log("lifecycle worker did not stop before cleanup timeout")
+		}
+		mgr.Shutdown()
+		bus.Shutdown()
+		renameArtifactNoReplace = previousRename
+	})
+
+	firstCtx, cancelFirst := context.WithTimeout(context.Background(), 10*time.Second)
+	firstID, firstResolved, err := mgr.Enqueue(firstCtx, &DownloadRequest{
+		URL:             requestURL,
+		Filename:        firstFilename,
+		Path:            root,
+		CollisionPolicy: "ask",
+	})
+	cancelFirst()
+	if err != nil {
+		t.Fatalf("enqueue first finalizing download: %v", err)
+	}
+	if firstID == "" || firstResolved != firstFilename {
+		t.Fatalf("first finalizing download = id %q filename %q, want non-empty id and %q", firstID, firstResolved, firstFilename)
+	}
+
+	select {
+	case <-renameEntered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("finalizing download did not reach the lifecycle publication barrier")
+	}
+
+	windowDeadline := time.Now().Add(5 * time.Second)
+	for {
+		active := pool.GetAll()
+		if len(active) == 0 && pool.IsFinalizing(firstID) {
+			break
+		}
+		if !time.Now().Before(windowDeadline) {
+			t.Fatalf("scheduler did not reach Done/removed pool window while finalization held: pool=%#v finalizing=%v status=%s",
+				active, pool.IsFinalizing(firstID), collisionDownloadStatus(firstID))
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	finalPath := filepath.Join(root, firstFilename)
+	workingPath := finalPath + types.IncompleteSuffix
+	if got := collisionDownloadStatus(firstID); got == "completed" {
+		t.Fatalf("lifecycle published completed before finalization barrier released: status=%s", got)
+	}
+	if _, err := os.Stat(finalPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("final destination exists before publication at barrier: %v", err)
+	}
+	if _, err := os.Stat(workingPath); err != nil {
+		t.Fatalf("working file missing at finalization barrier: %v", err)
+	}
+
+	activeSnapshot := func() map[string]*types.DownloadRecord {
+		active := make(map[string]*types.DownloadRecord)
+		for _, cfg := range pool.GetAll() {
+			c := cfg
+			active[c.ID] = &c
+		}
+		return active
+	}
+	dup := CheckForDuplicate(requestURL, activeSnapshot)
+	if dup == nil || !dup.IsActive {
+		t.Errorf("finalizing same-URL download was not reported active by early CheckForDuplicate: result=%#v pool=%#v finalizing=%v status=%s",
+			dup, pool.GetAll(), pool.IsFinalizing(firstID), collisionDownloadStatus(firstID))
+	}
+
+	type finalizingEnqueueResult struct {
+		id       string
+		filename string
+		err      error
+	}
+	secondDone := make(chan finalizingEnqueueResult, 1)
+	go func() {
+		secondCtx, cancelSecond := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancelSecond()
+		id, filename, err := mgr.Enqueue(secondCtx, &DownloadRequest{
+			URL:             requestURL,
+			Filename:        secondFilename,
+			Path:            root,
+			CollisionPolicy: "ask",
+		})
+		secondDone <- finalizingEnqueueResult{id: id, filename: filename, err: err}
+	}()
+	var second finalizingEnqueueResult
+	select {
+	case second = <-secondDone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("second same-URL enqueue did not return while first was finalizing")
+	}
+	if !errors.Is(second.err, types.ErrAlreadyActive) {
+		t.Errorf("second same-URL collision enqueue while first finalizing = %#v, want errors.Is(err, types.ErrAlreadyActive)", second)
+	}
+	if second.id != "" || second.filename != "" {
+		t.Errorf("rejected finalizing same-URL enqueue returned id=%q filename=%q, want empty", second.id, second.filename)
+	}
+
+	for _, record := range pool.GetAll() {
+		if strings.TrimRight(record.URL, "/") == strings.TrimRight(requestURL, "/") && record.ID != firstID {
+			t.Errorf("second same-URL download was admitted while first finalizing: %#v", record)
+		}
+	}
+	master, err := store.LoadMasterList()
+	if err != nil {
+		t.Fatalf("load master list during finalization: %v", err)
+	}
+	for _, record := range master.Downloads {
+		if strings.TrimRight(record.URL, "/") == strings.TrimRight(requestURL, "/") && record.ID != firstID {
+			t.Errorf("second same-URL master record was created while first finalizing: %#v", record)
+		}
+	}
+	secondPath := filepath.Join(root, secondFilename)
+	if _, err := os.Stat(secondPath + types.IncompleteSuffix); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("second same-URL enqueue left working reservation %s: %v", secondPath+types.IncompleteSuffix, err)
+	}
+	if _, err := os.Stat(secondPath); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("second same-URL enqueue created destination %s: %v", secondPath, err)
+	}
+
+	releaseRename()
+	completedDeadline := time.Now().Add(10 * time.Second)
+	for collisionDownloadStatus(firstID) != "completed" {
+		if !time.Now().Before(completedDeadline) {
+			t.Fatalf("first download did not complete after releasing finalization barrier: status=%s", collisionDownloadStatus(firstID))
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	completed, err := store.GetDownload(firstID)
+	if err != nil || completed == nil || completed.URL != requestURL || completed.Status != "completed" {
+		t.Errorf("completed first record = %#v (err=%v), want completed URL %q", completed, err, requestURL)
+	}
+	finalBytes, err := os.ReadFile(finalPath)
+	if err != nil || !bytes.Equal(finalBytes, payload) {
+		t.Errorf("completed first destination bytes = %q (err=%v), want %q", finalBytes, err, payload)
+	}
+	if _, err := os.Stat(workingPath); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("completed first download left working file %s: %v", workingPath, err)
+	}
+	dupCompleted := CheckForDuplicate(requestURL, activeSnapshot)
+	if dupCompleted == nil || !dupCompleted.Exists || dupCompleted.IsActive {
+		t.Errorf("completed history was not retained after finalization: %#v (status=%s)", dupCompleted, collisionDownloadStatus(firstID))
+	}
+}

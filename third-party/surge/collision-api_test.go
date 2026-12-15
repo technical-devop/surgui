@@ -3965,3 +3965,171 @@ func TestSurguiCollisionActiveDuplicateBlocked(t *testing.T) {
 		})
 	}
 }
+
+// TestSurguiCollisionDecisionReplayActiveDuplicateBlocked covers a pending
+// collision decision whose URL has since become active through another
+// request. The download_anyway replay must not admit a second same-URL
+// download just because it does not carry collision_policy=ask.
+func TestSurguiCollisionDecisionReplayActiveDuplicateBlocked(t *testing.T) {
+	const (
+		authToken      = "surgui-test-token-replay-active-duplicate-0123456789abcdef"
+		filename       = "surgui-replay-active-duplicate.bin"
+		numbered       = "surgui-replay-active-duplicate (1).bin"
+		activeFilename = "surgui-replay-active-existing.bin"
+	)
+	setup := setupSurguiCollisionAPI(t, t.TempDir())
+	previousProgram := serverProgram
+	serverProgram = nil
+	t.Cleanup(func() { serverProgram = previousProgram })
+
+	daemon := httptest.NewServer(corsMiddleware(authMiddleware(authToken, limitAPIRequestBody(setup.mux))))
+	t.Cleanup(func() { closeSurguiCollisionTestServer(t, daemon) })
+	client := daemon.Client()
+
+	postDownload := func(fields map[string]interface{}) (int, []byte) {
+		t.Helper()
+		body, err := json.Marshal(fields)
+		if err != nil {
+			t.Fatalf("marshal download request: %v", err)
+		}
+		request, err := http.NewRequest(http.MethodPost, daemon.URL+"/download", bytes.NewReader(body))
+		if err != nil {
+			t.Fatalf("build download request: %v", err)
+		}
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Authorization", "Bearer "+authToken)
+		response, err := client.Do(request)
+		if err != nil {
+			t.Fatalf("POST /download: %v", err)
+		}
+		raw, err := io.ReadAll(response.Body)
+		_ = response.Body.Close()
+		if err != nil {
+			t.Fatalf("read download response: %v", err)
+		}
+		return response.StatusCode, raw
+	}
+
+	payload := []byte("replay active duplicate origin payload held at the transfer barrier")
+	origin := newSurguiCollisionHeldOrigin(t, filename, payload)
+	collisionURL := origin.server.URL + "/replay-active-duplicate"
+
+	collisionDir := t.TempDir()
+	originalBytes := []byte("existing destination bytes must remain unchanged during replay")
+	originalPath := filepath.Join(collisionDir, filename)
+	if err := os.WriteFile(originalPath, originalBytes, 0o600); err != nil {
+		t.Fatalf("seed collision destination: %v", err)
+	}
+
+	promptCode, promptRaw := postDownload(map[string]interface{}{
+		"url":                    collisionURL,
+		"path":                   collisionDir,
+		"filename":               filename,
+		"collision_policy":       "ask",
+		"skip_duplicate_warning": true,
+		"skip_approval":          false,
+	})
+	if promptCode != http.StatusConflict {
+		t.Fatalf("POST /download collision prompt returned %d, want 409: %s", promptCode, promptRaw)
+	}
+	decisionID, resolvedName := decodeSurguiCollisionPrompt(t, promptRaw)
+	t.Cleanup(func() { deletePendingCollisionDecisionForTest(t, decisionID) })
+	if resolvedName != filename {
+		t.Fatalf("collision prompt filename = %q, want %q: %s", resolvedName, filename, promptRaw)
+	}
+	if !collisionDecisionPending(decisionID) {
+		t.Fatalf("collision decision %q was not pending after the prompt", decisionID)
+	}
+
+	activeDir := t.TempDir()
+	activeCode, activeRaw := postDownload(map[string]interface{}{
+		"url":                    collisionURL,
+		"path":                   activeDir,
+		"filename":               activeFilename,
+		"skip_duplicate_warning": true,
+		"skip_approval":          false,
+	})
+	if activeCode != http.StatusOK {
+		t.Fatalf("active same-URL download returned %d, want 200: %s", activeCode, activeRaw)
+	}
+	var active struct {
+		Status   string `json:"status"`
+		ID       string `json:"id"`
+		Filename string `json:"filename"`
+	}
+	if err := json.Unmarshal(activeRaw, &active); err != nil {
+		t.Fatalf("decode active download response %q: %v", activeRaw, err)
+	}
+	if active.Status != "queued" || strings.TrimSpace(active.ID) == "" || active.Filename != activeFilename {
+		t.Fatalf("active download response = %#v, want queued %q", active, activeFilename)
+	}
+	select {
+	case <-origin.started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for the active same-URL transfer to reach the held barrier")
+	}
+	activeWorkingPath := filepath.Join(activeDir, activeFilename) + types.IncompleteSuffix
+	waitSurguiCollisionWorkingPrefix(t, activeWorkingPath, origin.prefix)
+	waitSurguiCollisionDownloadStatus(t, active.ID, "downloading")
+
+	beforePool := setup.pool.GetAll()
+	if len(beforePool) != 1 || beforePool[0].ID != active.ID ||
+		strings.TrimRight(beforePool[0].URL, "/") != strings.TrimRight(collisionURL, "/") {
+		t.Fatalf("pool before collision replay = %#v, want only active %q", beforePool, active.ID)
+	}
+
+	decisionBody, err := json.Marshal(map[string]string{
+		"decision_id": decisionID,
+		"action":      "download_anyway",
+	})
+	if err != nil {
+		t.Fatalf("marshal download_anyway decision request: %v", err)
+	}
+	decisionCode, decisionRaw := postCollisionDecisionForTest(t, daemon, authToken, http.MethodPost, decisionBody)
+	if decisionCode == http.StatusOK {
+		var queued struct {
+			Status string `json:"status"`
+		}
+		if json.Unmarshal(decisionRaw, &queued) == nil && queued.Status == "queued" {
+			t.Errorf("collision decision replay reported queued while the same URL was already active: %s", decisionRaw)
+		}
+	}
+
+	var sameURLPool []types.DownloadRecord
+	for _, record := range setup.pool.GetAll() {
+		if strings.TrimRight(record.URL, "/") == strings.TrimRight(collisionURL, "/") {
+			sameURLPool = append(sameURLPool, record)
+		}
+	}
+	if len(sameURLPool) != 1 || sameURLPool[0].ID != active.ID {
+		t.Errorf("collision decision replay while same URL active produced %d same-URL pool record(s) %#v, want only active %q; decision response %d %s",
+			len(sameURLPool), sameURLPool, active.ID, decisionCode, decisionRaw)
+	}
+
+	master, err := store.LoadMasterList()
+	if err != nil {
+		t.Fatalf("load master list after collision replay: %v", err)
+	}
+	var sameURLMaster []types.DownloadRecord
+	for _, record := range master.Downloads {
+		if strings.TrimRight(record.URL, "/") == strings.TrimRight(collisionURL, "/") {
+			sameURLMaster = append(sameURLMaster, record)
+		}
+	}
+	if len(sameURLMaster) != 1 || sameURLMaster[0].ID != active.ID {
+		t.Errorf("collision decision replay while same URL active produced %d same-URL master record(s) %#v, want only active %q; decision response %d %s",
+			len(sameURLMaster), sameURLMaster, active.ID, decisionCode, decisionRaw)
+	}
+
+	numberedPath := filepath.Join(collisionDir, numbered)
+	if _, err := os.Stat(numberedPath + types.IncompleteSuffix); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("collision decision replay created numbered working reservation %s: %v", numberedPath+types.IncompleteSuffix, err)
+	}
+	if _, err := os.Stat(numberedPath); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("collision decision replay created numbered destination %s: %v", numberedPath, err)
+	}
+	afterOriginal, err := os.ReadFile(originalPath)
+	if err != nil || !bytes.Equal(afterOriginal, originalBytes) {
+		t.Errorf("original collision destination changed after replay: got %q (err=%v), want %q", afterOriginal, err, originalBytes)
+	}
+}
