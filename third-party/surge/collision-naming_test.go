@@ -5623,3 +5623,132 @@ func TestCollisionEnqueueUnderEventBackpressureMakesProgress(t *testing.T) {
 		t.Fatalf("enqueue returned an error after making progress: %v", enqueueErr)
 	}
 }
+
+// TestCollisionAskConcurrentSameURLAdmissionBlocked pins the atomic admission
+// boundary for two simultaneous same-URL collision requests. The barrier holds
+// the first request inside the inflight admission window before probe or
+// destination reservation; the second must be rejected as an active duplicate
+// instead of being coalesced or falling through to a destination collision.
+func TestCollisionAskConcurrentSameURLAdmissionBlocked(t *testing.T) {
+	root := setupEventStateDB(t)
+	payload := []byte("concurrent active admission payload")
+
+	releaseOrigin := make(chan struct{})
+	var releaseOriginOnce sync.Once
+	releaseOriginDownload := func() { releaseOriginOnce.Do(func() { close(releaseOrigin) }) }
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Disposition", `attachment; filename="concurrent-admission.bin"`)
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		if r.Method == http.MethodHead || r.Header.Get("Range") != "" {
+			if r.Method != http.MethodHead {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(payload)
+			}
+			return
+		}
+		<-releaseOrigin
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload)
+	}))
+	requestURL := origin.URL + "/same-resource"
+
+	progressCh := make(chan types.DownloadEvent, 32)
+	pool := scheduler.New(progressCh, 1)
+	mgr := NewLifecycleManager(pool, nil, config.DefaultSettings())
+
+	t.Cleanup(mgr.Shutdown)
+	t.Cleanup(origin.Close)
+	t.Cleanup(releaseOriginDownload)
+
+	started := make(chan struct{}, 2)
+	releaseAdmission := make(chan struct{})
+	var releaseAdmissionOnce sync.Once
+	releaseAdmissionBarrier := func() { releaseAdmissionOnce.Do(func() { close(releaseAdmission) }) }
+	t.Cleanup(releaseAdmissionBarrier)
+	mgr.inflightStartHook = func() {
+		started <- struct{}{}
+		<-releaseAdmission
+	}
+
+	type enqueueResult struct {
+		id       string
+		filename string
+		err      error
+	}
+	enqueue := func(filename string) enqueueResult {
+		id, finalFilename, err := mgr.Enqueue(context.Background(), &DownloadRequest{
+			URL:             requestURL,
+			Filename:        filename,
+			Path:            root,
+			CollisionPolicy: "ask",
+		})
+		return enqueueResult{id: id, filename: finalFilename, err: err}
+	}
+
+	firstDone := make(chan enqueueResult, 1)
+	go func() { firstDone <- enqueue("first.bin") }()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first collision request did not reach the inflight admission barrier")
+	}
+
+	secondDone := make(chan enqueueResult, 1)
+	go func() { secondDone <- enqueue("second.bin") }()
+
+	var second enqueueResult
+	secondReturned := false
+	select {
+	case second = <-secondDone:
+		secondReturned = true
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("second collision request neither returned nor reached the admission barrier")
+	}
+	releaseAdmissionBarrier()
+
+	var first enqueueResult
+	select {
+	case first = <-firstDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first collision request did not finish after releasing the admission barrier")
+	}
+	if !secondReturned {
+		select {
+		case second = <-secondDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("second collision request did not finish after releasing the admission barrier")
+		}
+	}
+
+	if first.err != nil || first.id == "" || first.filename != "first.bin" {
+		t.Fatalf("first collision request = %#v, want queued first.bin", first)
+	}
+	if !errors.Is(second.err, types.ErrAlreadyActive) {
+		t.Fatalf("second concurrent same-URL request = %#v, want errors.Is(err, types.ErrAlreadyActive)", second)
+	}
+	if second.id != "" || second.filename != "" {
+		t.Fatalf("rejected concurrent request returned id=%q filename=%q, want empty", second.id, second.filename)
+	}
+	if _, err := os.Stat(filepath.Join(root, "second.bin") + types.IncompleteSuffix); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("rejected concurrent request left a working reservation: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "second.bin")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("rejected concurrent request created a destination: %v", err)
+	}
+
+	active := pool.GetAll()
+	if len(active) != 1 || active[0].URL != requestURL || active[0].Filename != "first.bin" {
+		t.Fatalf("pool after concurrent admission = %#v, want only first.bin", active)
+	}
+	master, err := store.LoadMasterList()
+	if err != nil {
+		t.Fatalf("load master list: %v", err)
+	}
+	if len(master.Downloads) != 1 ||
+		master.Downloads[0].URL != requestURL ||
+		master.Downloads[0].Filename != "first.bin" {
+		t.Fatalf("master list after concurrent admission = %#v, want only first.bin", master.Downloads)
+	}
+}

@@ -118,6 +118,7 @@ $CollisionTestNames = @(
   $ReplacementTestName,
   'TestCollisionAskInferredFilenameWhenProbeFails',
   'TestCollisionAskLenientContentDispositionFilenameNoOverwrite',
+  'TestCollisionAskConcurrentSameURLAdmissionBlocked',
   'TestCollisionReplaceSkipsPreexistingBackupNames',
   'TestCollisionReplaceRejectsNonRegularFiles',
   'TestCollisionReplaceRetainsBackupAndWorkingOnPublishFailure',

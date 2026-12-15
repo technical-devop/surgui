@@ -91,6 +91,7 @@ COLLISION_TEST_NAMES=(
   "$REPLACEMENT_TEST_NAME"
   "TestCollisionAskInferredFilenameWhenProbeFails"
   "TestCollisionAskLenientContentDispositionFilenameNoOverwrite"
+  "TestCollisionAskConcurrentSameURLAdmissionBlocked"
   "TestCollisionReplaceSkipsPreexistingBackupNames"
   "TestCollisionReplaceRejectsNonRegularFiles"
   "TestCollisionReplaceRetainsBackupAndWorkingOnPublishFailure"
