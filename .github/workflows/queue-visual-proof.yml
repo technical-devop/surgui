@@ -1,0 +1,87 @@
+name: Queue visual proof (isolated, manual)
+
+# ISOLATED CI-ONLY WORKFLOW — lives on the visual-proof branch, never merged.
+# Purpose: screenshot review of the actual app UI (queue + dialog/settings
+# screens built by the separate worker) in safe synthetic fixture mode.
+# No app UI edits here. No tokens, no personal data, no production daemon,
+# no network exposure, no release. Uploads only PNG + geometry JSON.
+
+on:
+  workflow_dispatch:
+    inputs:
+      preview_url:
+        description: "Base preview URL (loopback only, e.g. http://127.0.0.1:1420)"
+        required: false
+        default: "http://127.0.0.1:1420"
+      targets_json:
+        description: 'Optional JSON targets [{name, path, waitFor}]. Empty uses harness fixture defaults (ul.rows, section.detail-pane).'
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  visual-proof:
+    name: Capture queue screenshots
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Install Playwright Chromium (isolated, no repo lockfile change)
+        run: |
+          mkdir -p /tmp/qvp
+          cp scripts/queue-visual-proof.mjs /tmp/qvp/capture.mjs
+          cd /tmp/qvp
+          npm init -y
+          npm install playwright@1.49.1 --no-audit --no-fund
+          npx playwright install --with-deps chromium
+
+      - name: Start Vite on loopback only (strict port 1420)
+        run: |
+          npx vite --host 127.0.0.1 --port 1420 --strictPort > /tmp/vite-visual-proof.log 2>&1 &
+          echo $! > /tmp/vite-visual-proof.pid
+          timeout 90s bash -c 'until curl --fail --silent http://127.0.0.1:1420/ >/dev/null; do sleep 1; done'
+
+      - name: Capture actual app UI pixels (safe fixture mode)
+        env:
+          PREVIEW_URL: ${{ inputs.preview_url || 'http://127.0.0.1:1420' }}
+          PROOF_TARGETS_JSON: ${{ inputs.targets_json }}
+          PROOF_OUT_DIR: visual-proof-out
+          PROOF_TIMEOUT_MS: "10000"
+        run: |
+          mkdir -p visual-proof-out
+          node /tmp/qvp/capture.mjs
+          ls -l visual-proof-out/
+
+      - name: Upload visual proof (PNG + geometry JSON only)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: queue-visual-proof
+          path: |
+            visual-proof-out/*.png
+            visual-proof-out/*.json
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Stop Vite
+        if: always()
+        run: |
+          if [ -f /tmp/vite-visual-proof.pid ]; then kill "$(cat /tmp/vite-visual-proof.pid)" || true; fi
