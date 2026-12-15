@@ -96,7 +96,7 @@
         {:else}
           No downloads selected.
         {/if}
-        Choose what happens to files already on disk. Preview only — nothing is deleted here.
+        Choose what happens to files already on disk. Preview only — nothing is deleted here. Selection stays disabled until the real backend exists.
       </p>
       <fieldset class="proof-choices">
         <legend class="proof-legend">Files on disk</legend>
@@ -108,8 +108,9 @@
             name="proof-delete-choice"
             value="keep"
             bind:group={choice}
+            disabled={!canConfirm}
           />
-          <span class="proof-radio-text">Keep files<span class="proof-sub">Remove queue records only.</span></span>
+          <span class="proof-radio-text">Keep files<span class="proof-sub">Removes queue records. Finished files stay on disk. Unfinished partial (.surge) files may still be removed asynchronously by the daemon.</span></span>
         </label>
         <label class="proof-radio" for="proof-remove">
           <input
@@ -119,12 +120,13 @@
             name="proof-delete-choice"
             value="delete"
             bind:group={choice}
+            disabled={!canConfirm}
           />
           <span class="proof-radio-text">Delete files<span class="proof-sub">Also removes downloaded bytes from disk.</span></span>
         </label>
       </fieldset>
       <label class="proof-remember" for="proof-remember">
-        <input id="proof-remember" class="proof-input proof-input-small" type="checkbox" bind:checked={remember} />
+        <input id="proof-remember" class="proof-input proof-input-small" type="checkbox" bind:checked={remember} disabled={!canConfirm} />
         <span class="proof-remember-text">Remember my answer</span>
       </label>
       <div class="proof-actions">

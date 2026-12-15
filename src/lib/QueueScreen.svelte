@@ -575,7 +575,7 @@
                   <span class="status" data-status={item.status}>
                     <span class="status-dot" aria-hidden="true"></span>{item.status}
                   </span>
-                  <span class="row-name">{item.name}</span>
+                  <span class="row-name" title={item.name}>{item.name}</span>
                 </span>
                 {#if lifecycleLabel(item) !== null}
                   <span class="lifecycle" class:lifecycle-hook={item.hookFailed === true} role="note">{lifecycleLabel(item)}</span>
@@ -640,7 +640,7 @@
         {@const sel = selected}
         {@const ratio = progressRatio(sel)}
         {@const pct = Math.round(ratio * 100)}
-        <h2 class="detail-name">{sel.name}</h2>
+        <h2 class="detail-name" title={sel.name}>{sel.name}</h2>
         <p class="detail-status">
           <span class="status" data-status={sel.status}>
             <span class="status-dot" aria-hidden="true"></span>{sel.status}
@@ -799,7 +799,7 @@
             {/if}
             {#if pendingRemoveId === sel.id}
               <div class="remove-confirm" role="group" aria-label={`Confirm removal of ${sel.name}`}>
-                <p class="remove-explain">Removing stops the active transfer. A completed final file remains. Partial bytes may change.</p>
+                <p class="remove-explain">Removing stops the active transfer. A completed final file remains. Unfinished partial (.surge) files may still be removed asynchronously by the daemon.</p>
                 <div class="remove-confirm-actions">
                   <button
                     type="button"
@@ -1463,6 +1463,8 @@
     border-radius: 0;
     padding: var(--space-2xs) var(--space-sm);
     min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
   }
 
   .row[data-selected="true"] {
@@ -1503,6 +1505,8 @@
     color: var(--color-ink);
     cursor: pointer;
     min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
   }
 
   .row-top {
@@ -1510,9 +1514,12 @@
     align-items: baseline;
     gap: var(--space-sm);
     min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
   }
 
   .row-name {
+    flex: 1 1 auto;
     font-family: var(--font-ui);
     font-weight: 600;
     font-size: var(--text-base);
@@ -1521,6 +1528,7 @@
     text-overflow: ellipsis;
     white-space: nowrap;
     min-width: 0;
+    max-width: 100%;
   }
 
   .status {
@@ -1670,9 +1678,12 @@
 
   .row-actions {
     display: flex;
+    flex: 0 0 auto;
     flex-wrap: wrap;
     gap: var(--space-xs);
     padding-inline: var(--space-2xs);
+    min-width: 0;
+    max-width: 100%;
   }
 
   /* ---- Buttons ---- */

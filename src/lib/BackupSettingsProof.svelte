@@ -49,7 +49,7 @@
         bind:group={fileChoice}
         disabled={disabled}
       />
-      <span class="backup-radio-text">Keep files<span class="backup-sub">Remove queue records only.</span></span>
+      <span class="backup-radio-text">Keep files<span class="backup-sub">Removes queue records. Finished files stay on disk. Unfinished partial (.surge) files may still be removed asynchronously by the daemon.</span></span>
     </label>
     <label class="backup-radio" for={`${idPrefix}-delete`}>
       <input
