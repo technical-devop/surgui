@@ -1,7 +1,30 @@
-name: Linux build (manual)
+name: Linux build (manual) - CI-ONLY integrated queue visual override
+
+# CI-ONLY OVERRIDE — NEVER MERGE TO PRODUCT BRANCH.
+# This file lives ONLY on the CI-only screenshot branch (bdc3a51) for the
+# actual integrated QueueScreen sample mode. It temporarily replaces the
+# build-linux-x64 job with the already-reviewed safe visual-proof pattern
+# from .surge-stage/visual-harness/workflow.yml. Do NOT merge this override
+# to any product branch; restore the original linux-build.yml there.
+# Reason: GitHub API returns 404 when dispatching a new workflow filename
+# absent from the default branch, so this isolated branch reuses the
+# already-registered filename .github/workflows/linux-build.yml and the
+# owner dispatches by filename on this isolated ref only.
+# Scope: production App default browser sample (no ?proof= query, no mock
+# route) using the built-in synthetic SAMPLE_ITEMS. Real Chromium pixels via
+# Playwright only — never synthetic images, never faked passes.
+# Safety kept: Vite loopback only (127.0.0.1:1420 strict), Playwright isolated
+# npm in /tmp (no repo lockfile change), permissions contents:read, no
+# secrets, bounded diagnostics on failure, no network except install
+# dependencies on the GH runner, PNG+JSON artifacts only.
 
 on:
   workflow_dispatch:
+    inputs:
+      preview_url:
+        description: "Base preview URL (loopback only, e.g. http://127.0.0.1:1420)"
+        required: false
+        default: "http://127.0.0.1:1420"
 
 permissions:
   contents: read
@@ -11,29 +34,15 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build-linux-x64:
-    name: Build Linux x64 deb + AppImage
+  visual-proof:
+    name: Capture integrated queue screenshots
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-
-      - name: Install Tauri system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            build-essential \
-            curl \
-            wget \
-            file \
-            libxdo-dev \
-            libssl-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev
 
       - name: Setup Node.js 24
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
@@ -41,73 +50,55 @@ jobs:
           node-version: 24
           cache: npm
 
-      - name: Setup stable Rust
-        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          components: rustfmt, clippy
-
-      - name: Setup Go 1.26.0
-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
-        with:
-          go-version: '1.26.0'
-          cache: false
-
-      - name: Build pinned Surge (loopback, Linux x64)
-        run: bash scripts/build-surge-linux.sh
-
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: Check frontend
-        run: npm run check
+      - name: Install Playwright Chromium (isolated, no repo lockfile change)
+        run: |
+          mkdir -p /tmp/iqv
+          cp scripts/integrated-queue-visual.mjs /tmp/iqv/capture.mjs
+          cd /tmp/iqv
+          npm init -y
+          npm install playwright@1.49.1 --no-audit --no-fund
+          npx playwright install --with-deps chromium
 
-      - name: Test frontend
-        run: npm test
+      - name: Start Vite on loopback only (strict port 1420)
+        run: |
+          npx vite --host 127.0.0.1 --port 1420 --strictPort > /tmp/vite-integrated-queue.log 2>&1 &
+          echo $! > /tmp/vite-integrated-queue.pid
+          timeout 90s bash -c 'until curl --fail --silent http://127.0.0.1:1420/ >/dev/null; do sleep 1; done'
 
-      - name: Build frontend
-        run: npm run build
-
-      - name: Check Rust formatting
-        working-directory: src-tauri
-        run: cargo fmt --check
-
-      - name: Test Rust
-        working-directory: src-tauri
+      - name: Capture actual integrated queue pixels (safe sample mode)
         env:
-          SURGUI_TEST_DAEMON: ${{ github.workspace }}/src-tauri/resources/surge-x86_64-unknown-linux-gnu
+          PREVIEW_URL: ${{ inputs.preview_url || 'http://127.0.0.1:1420' }}
+          PROOF_OUT_DIR: visual-proof-out
+          PROOF_TIMEOUT_MS: "10000"
         run: |
-          test -x "$SURGUI_TEST_DAEMON"
-          cargo build --bin hash-state-helper
-          export SURGUI_HASH_HELPER_EXE="$PWD/target/debug/hash-state-helper"
-          test -x "$SURGUI_HASH_HELPER_EXE"
-          cargo test -- --test-threads=1
+          mkdir -p visual-proof-out
+          node /tmp/iqv/capture.mjs
+          ls -l visual-proof-out/
 
-      - name: Clippy
-        working-directory: src-tauri
-        run: cargo clippy --all-targets -- -D warnings
-
-      - name: Check Surge Tauri resources
+      - name: Show Vite server log on failure (CI synthetic data only)
+        if: failure()
         run: |
-          test -f src-tauri/resources/Surge-LICENSE
-          test -f src-tauri/resources/surge-x86_64-unknown-linux-gnu
-          test -x src-tauri/resources/surge-x86_64-unknown-linux-gnu
-          ls -l src-tauri/resources/
+          echo "--- /tmp/vite-integrated-queue.log (bounded, CI synthetic fixture mode only) ---"
+          if [ -f /tmp/vite-integrated-queue.log ]; then
+            tail -n 200 /tmp/vite-integrated-queue.log
+          else
+            echo "(missing /tmp/vite-integrated-queue.log)"
+          fi
 
-      - name: Build Tauri deb + AppImage
-        run: npm run tauri build -- --bundles deb,appimage
-
-      - name: Upload deb artifact
+      - name: Upload integrated queue visual proof (PNG + geometry JSON only)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: surgui-linux-x64-deb
-          path: src-tauri/target/release/bundle/deb/*.deb
+          name: integrated-queue-visual
+          path: |
+            visual-proof-out/*.png
+            visual-proof-out/*.json
           if-no-files-found: error
           retention-days: 7
 
-      - name: Upload AppImage artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: surgui-linux-x64-appimage
-          path: src-tauri/target/release/bundle/appimage/*.AppImage
-          if-no-files-found: error
-          retention-days: 7
+      - name: Stop Vite
+        if: always()
+        run: |
+          if [ -f /tmp/vite-integrated-queue.pid ]; then kill "$(cat /tmp/vite-integrated-queue.pid)" || true; fi
