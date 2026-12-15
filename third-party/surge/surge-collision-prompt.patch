@@ -75,7 +75,7 @@
 +			http.Error(w, "collision_policy is not supported for this request", http.StatusNotImplemented)
 +			return
 +		}
-+		if resolved.request.CollisionPolicy == collisionPolicyAsk && errors.Is(err, types.ErrAlreadyActive) {
++		if errors.Is(err, types.ErrAlreadyActive) {
 +			writeDuplicateDownloadRejected(w)
 +			return
 +		}
@@ -201,16 +201,17 @@
  func executeGlobalShutdown(reason string) error {
 --- a/internal/orchestrator/manager.go
 +++ b/internal/orchestrator/manager.go
-@@ -45,7 +45,8 @@
+@@ -45,7 +45,9 @@
  	shutdownOnce    sync.Once
  	categoryMoves   atomic.Int64
  	inflightMu      sync.Mutex
  	inflight        map[string]*inflightEnqueue
 +	inflightURLs    map[string]int
++	inflightGuarded map[string]int
  	downloadLocksMu sync.Mutex
  	downloadLocks   map[string]*downloadLock
  	// Test hooks make concurrent enqueue tests deterministic without affecting
-@@ -220,9 +221,27 @@
+@@ -220,9 +222,28 @@
  	Headers            map[string]string
  	IsExplicitCategory bool
  	SkipApproval       bool
@@ -221,6 +222,7 @@
  	EnqueueTimeout     time.Duration
 +
 +	replacementAuth *ReplacementAuthorization
++	collisionGuarded bool
 +}
 +
 +// DestinationCollisionError reports an existing destination for an opt-in
@@ -238,10 +240,21 @@
  }
  
  // Enqueue probes and reserves a stable destination before dispatching to the queue layer.
-@@ -245,13 +264,87 @@
+@@ -245,13 +266,109 @@
  	return mgr.enqueueResolved(ctx, req, requestID)
  }
  
++// EnqueueCollisionReplay enqueues a user-approved collision replay while
++// rejecting a second active download for the same URL.
++func (mgr *LifecycleManager) EnqueueCollisionReplay(ctx context.Context, req *DownloadRequest) (string, string, error) {
++	if mgr.pool == nil {
++		return "", "", types.ErrServiceUnavailable
++	}
++
++	utils.Debug("Lifecycle: EnqueueCollisionReplay from host %s (Filename: %s)", utils.URLHostForLog(req.URL), req.Filename)
++	return mgr.enqueueResolvedWithGuard(ctx, req, "", true)
++}
++
 +// EnqueueReplacement is the only internal trusted entry point that may enqueue
 +// a replacement. Public requests cannot set OnExists=replace or a replacement
 +// marker because ArtifactPolicy.Validate still rejects them. The authorization
@@ -257,12 +270,19 @@
 +	}
 +	copyRequest := *req
 +	copyRequest.replacementAuth = auth
++	copyRequest.collisionGuarded = true
 +	copyRequest.Artifact.OnExists = "replace"
 +	copyRequest.Artifact.ReplacementID = auth.markerID()
 +	if err := validateReplacementRequest(&copyRequest, auth); err != nil {
 +		auth.abandon()
 +		return "", "", err
 +	}
++	releaseCollisionURL, err := mgr.admitCollisionURL(copyRequest.URL, true)
++	if err != nil {
++		auth.abandon()
++		return "", "", err
++	}
++	defer releaseCollisionURL()
 +	id, filename, err := mgr.enqueueNew(ctx, &copyRequest, "")
 +	if err != nil {
 +		auth.abandon()
@@ -310,6 +330,10 @@
 +}
 +
  func (mgr *LifecycleManager) enqueueResolved(ctx context.Context, req *DownloadRequest, requestID string) (string, string, error) {
++	return mgr.enqueueResolvedWithGuard(ctx, req, requestID, false)
++}
++
++func (mgr *LifecycleManager) enqueueResolvedWithGuard(ctx context.Context, req *DownloadRequest, requestID string, forceGuard bool) (string, string, error) {
  	copyRequest := *req
  	req = &copyRequest
 -	if err := req.Artifact.Validate(); err != nil {
@@ -328,23 +352,23 @@
  	if req.URL == "" {
  		return "", "", types.ErrURLRequired
  	}
-@@ -258,6 +351,15 @@
+@@ -258,6 +375,15 @@
  	if req.Path == "" {
  		return "", "", types.ErrDestRequired
  	}
-+	var releaseCollisionURL func()
-+	if req.CollisionPolicy == "ask" {
-+		release, err := mgr.admitCollisionURL(req.URL)
-+		if err != nil {
-+			return "", "", err
-+		}
-+		releaseCollisionURL = release
-+		defer releaseCollisionURL()
++	guardActive := forceGuard || req.CollisionPolicy == "ask"
++	if guardActive {
++		req.collisionGuarded = true
 +	}
++	releaseCollisionURL, err := mgr.admitCollisionURL(req.URL, guardActive)
++	if err != nil {
++		return "", "", err
++	}
++	defer releaseCollisionURL()
  	if requestID != "" {
  		return mgr.enqueueNew(ctx, req, requestID)
  	}
-@@ -289,10 +391,64 @@
+@@ -289,10 +415,88 @@
  	close(entry.done)
  	mgr.inflightMu.Unlock()
  	return entry.id, entry.filename, entry.err
@@ -354,8 +378,12 @@
 +	return strings.TrimRight(url, "/")
 +}
 +
-+func (mgr *LifecycleManager) activeCollisionDuplicateLocked(normalizedURL string) bool {
-+	if mgr.inflightURLs[normalizedURL] > 0 {
++func (mgr *LifecycleManager) activeCollisionDuplicateLocked(normalizedURL string, guarded bool) bool {
++	if guarded {
++		if mgr.inflightURLs[normalizedURL] > 0 {
++			return true
++		}
++	} else if mgr.inflightGuarded[normalizedURL] > 0 {
 +		return true
 +	}
 +	if mgr.pool == nil {
@@ -366,6 +394,13 @@
 +			continue
 +		}
 +		if cfg.ProgressState != nil && !progress.CfgProgress(&cfg).Done.Load() {
++			if guarded || cfg.CollisionGuarded {
++				return true
++			}
++		}
++	}
++	for _, finalizingURL := range mgr.pool.FinalizingURLs() {
++		if normalizeCollisionDuplicateURL(finalizingURL) == normalizedURL {
 +			return true
 +		}
 +	}
@@ -377,10 +412,10 @@
 +// across probe, reservation, persistence, or event publication. The slot is
 +// released after the scheduler handoff, so a later waiter observes the queued
 +// or active pool entry instead of an admission gap.
-+func (mgr *LifecycleManager) admitCollisionURL(url string) (func(), error) {
++func (mgr *LifecycleManager) admitCollisionURL(url string, guarded bool) (func(), error) {
 +	normalizedURL := normalizeCollisionDuplicateURL(url)
 +	mgr.inflightMu.Lock()
-+	if mgr.activeCollisionDuplicateLocked(normalizedURL) {
++	if mgr.activeCollisionDuplicateLocked(normalizedURL, guarded) {
 +		mgr.inflightMu.Unlock()
 +		return nil, types.ErrAlreadyActive
 +	}
@@ -388,6 +423,12 @@
 +		mgr.inflightURLs = make(map[string]int)
 +	}
 +	mgr.inflightURLs[normalizedURL]++
++	if guarded {
++		if mgr.inflightGuarded == nil {
++			mgr.inflightGuarded = make(map[string]int)
++		}
++		mgr.inflightGuarded[normalizedURL]++
++	}
 +	mgr.inflightMu.Unlock()
 +
 +	var once sync.Once
@@ -399,6 +440,13 @@
 +			} else {
 +				delete(mgr.inflightURLs, normalizedURL)
 +			}
++			if guarded {
++				if remaining := mgr.inflightGuarded[normalizedURL] - 1; remaining > 0 {
++					mgr.inflightGuarded[normalizedURL] = remaining
++				} else {
++					delete(mgr.inflightGuarded, normalizedURL)
++				}
++			}
 +			mgr.inflightMu.Unlock()
 +		})
 +	}, nil
@@ -409,7 +457,7 @@
  // different filename, authentication headers, or scheduling options and must
  // therefore be enqueued independently.
  func enqueueCoalescingKey(req *DownloadRequest) string {
-@@ -303,6 +459,7 @@
+@@ -303,6 +507,7 @@
  	writeString(req.URL)
  	writeString(req.Filename)
  	writeString(req.Path)
@@ -417,7 +465,7 @@
  	writeString(req.Artifact.OnExists)
  	writeString(req.Artifact.ExpectedSHA256)
  	fmt.Fprintf(&key, "%d:", len(req.Mirrors))
-@@ -321,7 +478,7 @@
+@@ -321,7 +526,7 @@
  		writeString(req.Headers[name])
  	}
  
@@ -426,7 +474,7 @@
  	return key.String()
  }
  
-@@ -339,8 +496,13 @@
+@@ -339,8 +544,13 @@
  }
  
  func (mgr *LifecycleManager) enqueueNew(ctx context.Context, req *DownloadRequest, requestID string) (string, string, error) {
@@ -442,7 +490,7 @@
  	}
  	req.Artifact = req.Artifact.Normalized()
  	settings := mgr.GetSettings()
-@@ -402,13 +564,18 @@
+@@ -402,13 +612,18 @@
  	}
  
  	isNameActive := mgr.buildIsNameActive()
@@ -462,7 +510,7 @@
  			req.URL,
  			req.Filename,
  			req.Path,
-@@ -416,9 +583,13 @@
+@@ -416,9 +631,13 @@
  			settings,
  			probeResult,
  			isNameActive,
@@ -477,7 +525,7 @@
  			return "", "", fmt.Errorf("failed to resolve destination: %w", err)
  		}
  
-@@ -441,7 +612,10 @@
+@@ -441,7 +660,10 @@
  		// pick a different name instead of truncating this in-flight download.
  		if err := reserveWorkingFile(finalPath, finalFilename); err != nil {
  			if errors.Is(err, os.ErrExist) {
@@ -489,7 +537,7 @@
  					return "", "", types.ErrDestinationExists
  				}
  				continue
-@@ -469,6 +643,15 @@
+@@ -469,6 +691,15 @@
  			Workers:      req.Workers,
  			MinChunkSize: req.MinChunkSize,
  		}
@@ -505,7 +553,7 @@
  		// A removal of this download must follow its queued publication. This
  		// lock is per ID: event backpressure never holds the scheduler lock or
  		// prevents operations on other downloads. All paths below return.
-@@ -493,6 +676,9 @@
+@@ -493,6 +724,9 @@
  				Workers:      queuedEvent.Workers,
  				MinChunkSize: queuedEvent.MinChunkSize,
  			}); err != nil {
@@ -515,7 +563,7 @@
  				utils.Debug("Lifecycle: Failed to persist queued download synchronously: %v", err)
  			}
  			if len(cfg.Headers) > 0 {
-@@ -511,7 +697,18 @@
+@@ -511,7 +745,18 @@
  					Headers:      maps.Clone(cfg.Headers),
  				}
  				if err := store.SaveStateWithOptions(cfg.URL, queuedEvent.DestPath, snapshot, store.SaveStateOptions{SkipFileHash: true}); err != nil {
@@ -535,7 +583,7 @@
  						utils.Debug("Lifecycle: Failed to roll back queued download after header persistence failure: %v", rollbackErr)
  					}
  					return fmt.Errorf("persist queued download headers: %w", err)
-@@ -520,6 +717,9 @@
+@@ -520,6 +765,9 @@
  			return nil
  		})
  		if err != nil {
@@ -545,9 +593,17 @@
  			_ = os.Remove(surgePath)
  			return "", "", err
  		}
+@@ -591,6 +839,7 @@
+ 	cfg := types.DownloadRecord{Artifact: req.Artifact,
++		CollisionGuarded:   req.collisionGuarded || req.CollisionPolicy == "ask",
+ 		URL:                req.URL,
+ 		Mirrors:            req.Mirrors,
+ 		OutputPath:         finalPath,
+ 		ID:                 id,
+ 		Filename:           finalFilename,
 --- /dev/null
 +++ b/cmd/collision_prompt.go
-@@ -0,0 +1,565 @@
+@@ -0,0 +1,573 @@
 +package cmd
 +
 +import (
@@ -940,6 +996,10 @@
 +		}
 +		id, filename, err := enqueueCollisionReplacement(service, decision)
 +		if err != nil {
++			if errors.Is(err, types.ErrAlreadyActive) {
++				writeDuplicateDownloadRejected(w)
++				return
++			}
 +			// Never echo the retained URL, headers, token, path, or raw error.
 +			http.Error(w, "Unable to enqueue collision replacement", collisionDecisionEnqueueStatus(err))
 +			return
@@ -954,6 +1014,10 @@
 +
 +	id, filename, err := enqueueCollisionDownload(service, decision)
 +	if err != nil {
++		if errors.Is(err, types.ErrAlreadyActive) {
++			writeDuplicateDownloadRejected(w)
++			return
++		}
 +		// Never echo the retained URL, headers, token, path, or raw error.
 +		http.Error(w, "Unable to enqueue collision download", collisionDecisionEnqueueStatus(err))
 +		return
@@ -1003,7 +1067,7 @@
 +		MinChunkSize:       decision.minChunkSize,
 +		EnqueueTimeout:     decision.enqueueTimeout,
 +	}
-+	return lifecycle.Enqueue(currentEnqueueContext(), request)
++	return lifecycle.EnqueueCollisionReplay(currentEnqueueContext(), request)
 +}
 +
 +// enqueueCollisionReplacement is the dedicated internal trusted path for the
@@ -1113,3 +1177,122 @@
 +	collisionDecisions.shutdown()
 +	return err
 +}
+--- a/internal/orchestrator/duplicate.go
++++ b/internal/orchestrator/duplicate.go
+@@ -48,11 +48,30 @@
+ 	// Check persisted completed/paused/queued entries in DB.
+-	if exists, err := store.CheckDownloadExists(normalizedInputURL); err == nil && exists {
+-		return &DuplicateResult{
+-			Exists:   true,
+-			IsActive: false,
+-			URL:      normalizedInputURL,
+-		}
+-	}
++	if list, err := store.LoadMasterList(); err == nil && list != nil {
++		var matched *types.DownloadRecord
++		for i := range list.Downloads {
++			download := &list.Downloads[i]
++			if download.URL != normalizedInputURL {
++				continue
++			}
++			if download.Status == "downloading" {
++				return &DuplicateResult{
++					Exists:   true,
++					IsActive: true,
++					URL:      normalizedInputURL,
++				}
++			}
++			if matched == nil {
++				matched = download
++			}
++		}
++		if matched != nil {
++			return &DuplicateResult{
++				Exists:   true,
++				IsActive: false,
++				URL:      normalizedInputURL,
++			}
++		}
++	}
+ 
+ 	return nil
+ }
+--- a/internal/scheduler/scheduler.go
++++ b/internal/scheduler/scheduler.go
+@@ -47,7 +47,7 @@
+ 	progressDone   chan struct{}              // closed when progressCh must no longer be sent to
+ 	downloads      map[string]*activeDownload // Track active downloads for pause/resume
+ 	queued         map[string]*queuedTask     // Track queued downloads
+-	finalizing     map[string]struct{}        // nil for standalone schedulers
++	finalizing     map[string]string          // id -> URL; nil for standalone schedulers
+ 	mu             sync.RWMutex
+ 	wg             sync.WaitGroup // We use this to wait for all active downloads to pause before exiting the program
+ 	maxDownloads   int
+@@ -318,35 +318,52 @@
+ 	p.mu.Lock()
+ 	defer p.mu.Unlock()
+ 	if p.finalizing == nil {
+-		p.finalizing = make(map[string]struct{})
++		p.finalizing = make(map[string]string)
+ 	}
+ }
+ 
+ func (p *Scheduler) beginFinalization(id string, owner *activeDownload) (bool, error) {
+ 	p.mu.Lock()
+ 	defer p.mu.Unlock()
+ 	if p.finalizing == nil {
+ 		return false, nil
+ 	}
+ 	if p.downloads[id] != owner {
+ 		return false, context.Canceled
+ 	}
+-	p.finalizing[id] = struct{}{}
++	finalizingURL := ""
++	if owner != nil {
++		finalizingURL = owner.config.URL
++	}
++	p.finalizing[id] = finalizingURL
+ 	return true, nil
+ }
+ 
+ func (p *Scheduler) FinishFinalization(id string) {
+ 	p.mu.Lock()
+ 	defer p.mu.Unlock()
+ 	delete(p.finalizing, id)
+ }
+ 
+ func (p *Scheduler) IsFinalizing(id string) bool {
+ 	p.mu.RLock()
+ 	defer p.mu.RUnlock()
+ 	_, pending := p.finalizing[id]
+ 	return pending
+ }
+ 
++// FinalizingURLs returns the URLs of transfers awaiting lifecycle settlement.
++func (p *Scheduler) FinalizingURLs() []string {
++	p.mu.RLock()
++	defer p.mu.RUnlock()
++	urls := make([]string, 0, len(p.finalizing))
++	for _, url := range p.finalizing {
++		if url != "" {
++			urls = append(urls, url)
++		}
++	}
++	return urls
++}
++
+ // ActiveCount returns the number of queued, transferring or finalizing jobs.
+ func (p *Scheduler) ActiveCount() int {
+--- a/internal/types/models.go
++++ b/internal/types/models.go
+@@ -86,9 +86,10 @@
+ 	ProgressState      interface{}          `json:"-"` // typically *progress.DownloadProgress
+ 	Runtime            *RuntimeConfig       `json:"-"`
+ 	Headers            map[string]string    `json:"-"`
+ 	Limiter            ByteLimiter          `json:"-"`
+ 	IsExplicitCategory bool                 `json:"-"`
+ 	SupportsRange      bool                 `json:"-"`
++	CollisionGuarded   bool                 `json:"-"`
+ }
+ 
+ // MasterList holds all tracked downloads.
