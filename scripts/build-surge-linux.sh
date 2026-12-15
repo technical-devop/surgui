@@ -140,6 +140,7 @@ COLLISION_TEST_NAMES=(
   "TestCollisionReplaceRecoveryPostBackupPublishFailureRequiresRecovery"
   "TestCollisionReplaceRecoveryManifestLookupRejectsTampering"
   "TestCollisionReplaceRecoverySurvivesChildProcessCrash"
+  "TestCollisionReplaceRecoveryCrashChildHelper"
   "TestCollisionReplaceRecoveryPartialManifestWriteFailsClosed"
   "TestCollisionReplaceRecoveryManifestSyncFailureFailsClosed"
   "TestCollisionReplaceRecoveryManifestCloseFailureFailsClosed"

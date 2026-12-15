@@ -28,6 +28,57 @@ import (
 	"github.com/SurgeDM/Surge/internal/types"
 )
 
+func waitSurguiCollisionNamingDone(t *testing.T, what string, done <-chan struct{}, timeout time.Duration) bool {
+	t.Helper()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		t.Errorf("timed out waiting for %s", what)
+		return false
+	}
+}
+
+func runSurguiCollisionNamingBounded(t *testing.T, what string, fn func()) bool {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		fn()
+	}()
+	return waitSurguiCollisionNamingDone(t, what, done, 10*time.Second)
+}
+
+func waitSurguiCollisionNamingWaitGroup(t *testing.T, what string, wg *sync.WaitGroup, timeout time.Duration) bool {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		wg.Wait()
+	}()
+	return waitSurguiCollisionNamingDone(t, what, done, timeout)
+}
+
+func closeSurguiCollisionNamingTestServer(t *testing.T, server *httptest.Server) {
+	t.Helper()
+	if server == nil {
+		return
+	}
+	if !runSurguiCollisionNamingBounded(t, "test server close", server.Close) {
+		server.CloseClientConnections()
+	}
+}
+
+func shutdownSurguiCollisionNamingManager(t *testing.T, mgr *LifecycleManager) bool {
+	t.Helper()
+	if mgr == nil {
+		return true
+	}
+	return runSurguiCollisionNamingBounded(t, "lifecycle manager shutdown", mgr.Shutdown)
+}
+
 func TestCollisionNamingBrowserSuffixPreservesExistingFile(t *testing.T) {
 	const (
 		baseName         = "report.pdf"
@@ -5657,19 +5708,25 @@ func TestCollisionAskConcurrentSameURLAdmissionBlocked(t *testing.T) {
 	pool := scheduler.New(progressCh, 1)
 	mgr := NewLifecycleManager(pool, nil, config.DefaultSettings())
 
-	t.Cleanup(mgr.Shutdown)
-	t.Cleanup(origin.Close)
-	t.Cleanup(releaseOriginDownload)
-
 	started := make(chan struct{}, 2)
 	releaseAdmission := make(chan struct{})
 	var releaseAdmissionOnce sync.Once
 	releaseAdmissionBarrier := func() { releaseAdmissionOnce.Do(func() { close(releaseAdmission) }) }
-	t.Cleanup(releaseAdmissionBarrier)
 	mgr.inflightStartHook = func() {
 		started <- struct{}{}
 		<-releaseAdmission
 	}
+
+	var workers sync.WaitGroup
+	t.Cleanup(func() {
+		releaseAdmissionBarrier()
+		releaseOriginDownload()
+		if waitSurguiCollisionNamingWaitGroup(t, "same-policy enqueue goroutines", &workers, 10*time.Second) {
+			mgr.inflightStartHook = nil
+		}
+		shutdownSurguiCollisionNamingManager(t, mgr)
+		closeSurguiCollisionNamingTestServer(t, origin)
+	})
 
 	type enqueueResult struct {
 		id       string
@@ -5677,7 +5734,9 @@ func TestCollisionAskConcurrentSameURLAdmissionBlocked(t *testing.T) {
 		err      error
 	}
 	enqueue := func(filename string) enqueueResult {
-		id, finalFilename, err := mgr.Enqueue(context.Background(), &DownloadRequest{
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		id, finalFilename, err := mgr.Enqueue(ctx, &DownloadRequest{
 			URL:             requestURL,
 			Filename:        filename,
 			Path:            root,
@@ -5687,7 +5746,11 @@ func TestCollisionAskConcurrentSameURLAdmissionBlocked(t *testing.T) {
 	}
 
 	firstDone := make(chan enqueueResult, 1)
-	go func() { firstDone <- enqueue("first.bin") }()
+	workers.Add(1)
+	go func() {
+		defer workers.Done()
+		firstDone <- enqueue("first.bin")
+	}()
 	select {
 	case <-started:
 	case <-time.After(5 * time.Second):
@@ -5695,7 +5758,11 @@ func TestCollisionAskConcurrentSameURLAdmissionBlocked(t *testing.T) {
 	}
 
 	secondDone := make(chan enqueueResult, 1)
-	go func() { secondDone <- enqueue("second.bin") }()
+	workers.Add(1)
+	go func() {
+		defer workers.Done()
+		secondDone <- enqueue("second.bin")
+	}()
 
 	var second enqueueResult
 	secondReturned := false
@@ -5785,15 +5852,10 @@ func TestCollisionMixedPolicyConcurrentSameURLAdmissionBlocked(t *testing.T) {
 	pool := scheduler.New(progressCh, 1)
 	mgr := NewLifecycleManager(pool, nil, config.DefaultSettings())
 
-	t.Cleanup(mgr.Shutdown)
-	t.Cleanup(origin.Close)
-	t.Cleanup(releaseOriginDownload)
-
 	admissionStarted := make(chan struct{})
 	releaseAdmission := make(chan struct{})
 	var releaseAdmissionOnce sync.Once
 	releaseAdmissionBarrier := func() { releaseAdmissionOnce.Do(func() { close(releaseAdmission) }) }
-	t.Cleanup(releaseAdmissionBarrier)
 	var hookCalls atomic.Int32
 	mgr.inflightStartHook = func() {
 		if hookCalls.Add(1) == 1 {
@@ -5802,13 +5864,26 @@ func TestCollisionMixedPolicyConcurrentSameURLAdmissionBlocked(t *testing.T) {
 		}
 	}
 
+	var workers sync.WaitGroup
+	t.Cleanup(func() {
+		releaseAdmissionBarrier()
+		releaseOriginDownload()
+		if waitSurguiCollisionNamingWaitGroup(t, "mixed-policy enqueue goroutines", &workers, 10*time.Second) {
+			mgr.inflightStartHook = nil
+		}
+		shutdownSurguiCollisionNamingManager(t, mgr)
+		closeSurguiCollisionNamingTestServer(t, origin)
+	})
+
 	type enqueueResult struct {
 		id       string
 		filename string
 		err      error
 	}
 	enqueue := func(policy, filename string) enqueueResult {
-		id, finalFilename, err := mgr.Enqueue(context.Background(), &DownloadRequest{
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		id, finalFilename, err := mgr.Enqueue(ctx, &DownloadRequest{
 			URL:             requestURL,
 			Filename:        filename,
 			Path:            root,
@@ -5818,7 +5893,11 @@ func TestCollisionMixedPolicyConcurrentSameURLAdmissionBlocked(t *testing.T) {
 	}
 
 	firstDone := make(chan enqueueResult, 1)
-	go func() { firstDone <- enqueue("ask", "ask-first.bin") }()
+	workers.Add(1)
+	go func() {
+		defer workers.Done()
+		firstDone <- enqueue("ask", "ask-first.bin")
+	}()
 	select {
 	case <-admissionStarted:
 	case <-time.After(5 * time.Second):
@@ -5826,7 +5905,11 @@ func TestCollisionMixedPolicyConcurrentSameURLAdmissionBlocked(t *testing.T) {
 	}
 
 	secondDone := make(chan enqueueResult, 1)
-	go func() { secondDone <- enqueue("", "legacy-second.bin") }()
+	workers.Add(1)
+	go func() {
+		defer workers.Done()
+		secondDone <- enqueue("", "legacy-second.bin")
+	}()
 
 	var second enqueueResult
 	select {
@@ -5929,10 +6012,6 @@ func TestCollisionAskFinalizingSameURLAdmissionBlocked(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(payload)
 	}))
-	t.Cleanup(func() {
-		releaseSecondTransfer()
-		closeSurguiCollisionTestServer(t, origin)
-	})
 	requestURL := origin.URL + "/finalizing-same-url"
 
 	bus := NewEventBus()
@@ -5959,21 +6038,28 @@ func TestCollisionAskFinalizingSameURLAdmissionBlocked(t *testing.T) {
 		}
 		return previousRename(from, to)
 	}
+
+	enqueueCtx, cancelEnqueues := context.WithCancel(context.Background())
+	var enqueues sync.WaitGroup
 	t.Cleanup(func() {
 		releaseRename()
 		releaseSecondTransfer()
+		cancelEnqueues()
 		cleanupCore()
-		select {
-		case <-workerDone:
-		case <-time.After(5 * time.Second):
-			t.Log("lifecycle worker did not stop before cleanup timeout")
+		workerStopped := waitSurguiCollisionNamingDone(t, "finalizing lifecycle worker", workerDone, 10*time.Second)
+		enqueuesStopped := waitSurguiCollisionNamingWaitGroup(t, "finalizing enqueue goroutine", &enqueues, 10*time.Second)
+		mgrStopped := shutdownSurguiCollisionNamingManager(t, mgr)
+		busStopped := false
+		if mgrStopped {
+			busStopped = runSurguiCollisionNamingBounded(t, "event bus shutdown", bus.Shutdown)
 		}
-		mgr.Shutdown()
-		bus.Shutdown()
-		renameArtifactNoReplace = previousRename
+		closeSurguiCollisionNamingTestServer(t, origin)
+		if workerStopped && enqueuesStopped && mgrStopped && busStopped {
+			renameArtifactNoReplace = previousRename
+		}
 	})
 
-	firstCtx, cancelFirst := context.WithTimeout(context.Background(), 10*time.Second)
+	firstCtx, cancelFirst := context.WithTimeout(enqueueCtx, 10*time.Second)
 	firstID, firstResolved, err := mgr.Enqueue(firstCtx, &DownloadRequest{
 		URL:             requestURL,
 		Filename:        firstFilename,
@@ -6039,8 +6125,10 @@ func TestCollisionAskFinalizingSameURLAdmissionBlocked(t *testing.T) {
 		err      error
 	}
 	secondDone := make(chan finalizingEnqueueResult, 1)
+	enqueues.Add(1)
 	go func() {
-		secondCtx, cancelSecond := context.WithTimeout(context.Background(), 10*time.Second)
+		defer enqueues.Done()
+		secondCtx, cancelSecond := context.WithTimeout(enqueueCtx, 10*time.Second)
 		defer cancelSecond()
 		id, filename, err := mgr.Enqueue(secondCtx, &DownloadRequest{
 			URL:             requestURL,

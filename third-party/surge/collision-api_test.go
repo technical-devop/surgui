@@ -4078,6 +4078,10 @@ func TestSurguiCollisionDecisionReplayActiveDuplicateBlocked(t *testing.T) {
 		t.Fatalf("pool before collision replay = %#v, want only active %q", beforePool, active.ID)
 	}
 
+	if !collisionDecisionPending(decisionID) {
+		t.Fatalf("collision decision %q was not pending before replay", decisionID)
+	}
+	pendingBeforeReplay := surguiCollisionPendingDecisionCount()
 	decisionBody, err := json.Marshal(map[string]string{
 		"decision_id": decisionID,
 		"action":      "download_anyway",
@@ -4086,13 +4090,30 @@ func TestSurguiCollisionDecisionReplayActiveDuplicateBlocked(t *testing.T) {
 		t.Fatalf("marshal download_anyway decision request: %v", err)
 	}
 	decisionCode, decisionRaw := postCollisionDecisionForTest(t, daemon, authToken, http.MethodPost, decisionBody)
-	if decisionCode == http.StatusOK {
-		var queued struct {
-			Status string `json:"status"`
-		}
-		if json.Unmarshal(decisionRaw, &queued) == nil && queued.Status == "queued" {
-			t.Errorf("collision decision replay reported queued while the same URL was already active: %s", decisionRaw)
-		}
+	if decisionCode != http.StatusConflict {
+		t.Fatalf("collision decision replay while same URL active returned %d, want 409 duplicate rejection: %s", decisionCode, decisionRaw)
+	}
+	if collisionDecisionPending(decisionID) {
+		t.Errorf("collision decision replay did not consume pending decision %q", decisionID)
+	}
+	if got := surguiCollisionPendingDecisionCount(); got != pendingBeforeReplay-1 {
+		t.Errorf("collision decision replay left %d pending decision(s), want %d after consuming %q", got, pendingBeforeReplay-1, decisionID)
+	}
+	var duplicate map[string]string
+	if err := json.Unmarshal(decisionRaw, &duplicate); err != nil {
+		t.Fatalf("decode collision decision duplicate rejection %q: %v", decisionRaw, err)
+	}
+	if len(duplicate) != 2 ||
+		duplicate["status"] != "error" ||
+		duplicate["message"] != "Download rejected: Duplicate download detected (Headless mode)" {
+		t.Errorf("collision decision replay response = %s, want exact duplicate rejection with status=error", decisionRaw)
+	}
+	assertCollisionDecisionNoEcho(t, "collision decision replay", decisionRaw, decisionID, collisionURL)
+	if got := origin.actualRequests.Load(); got != 1 {
+		t.Errorf("collision decision replay caused %d actual origin download request(s), want exactly 1", got)
+	}
+	if got := origin.activeTransfers.Load(); got != 1 {
+		t.Errorf("collision decision replay changed active origin transfers to %d, want 1", got)
 	}
 
 	var sameURLPool []types.DownloadRecord

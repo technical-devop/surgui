@@ -167,6 +167,7 @@ $CollisionTestNames = @(
   'TestCollisionReplaceRecoveryPostBackupPublishFailureRequiresRecovery',
   'TestCollisionReplaceRecoveryManifestLookupRejectsTampering',
   'TestCollisionReplaceRecoverySurvivesChildProcessCrash',
+  'TestCollisionReplaceRecoveryCrashChildHelper',
   'TestCollisionReplaceRecoveryPartialManifestWriteFailsClosed',
   'TestCollisionReplaceRecoveryManifestSyncFailureFailsClosed',
   'TestCollisionReplaceRecoveryManifestCloseFailureFailsClosed',
