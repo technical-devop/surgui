@@ -591,3 +591,57 @@ export function resolveFolderPickerResult(
   if (normalized.kind === "invalid") return { kind: "invalid", reason: normalized.reason };
   return { kind: "apply", value: normalized.value };
 }
+
+/* ---- Multi-select helpers (checked vs detail selection) ----
+ * `checked` is bulk intent; detail selection (`selectedId` in QueueScreen)
+ * stays separate. All helpers are pure and return a new Set so Svelte 5
+ * reactivity sees a new identity on every toggle. Scope is always explicit:
+ * callers pass the visible (filtered) ids; hidden ids are never touched by
+ * select-all and are reported separately in the UI. Pruning drops ids for
+ * records that no longer exist; connection changes clear the whole set in
+ * the component effect (see `connectionKey`). No backend calls here. */
+
+export function pruneCheckedIds(
+  checked: Set<string> | Iterable<string>,
+  validIds: Set<string> | Iterable<string>,
+): Set<string> {
+  const valid = validIds instanceof Set ? validIds : new Set(validIds);
+  const next = new Set<string>();
+  for (const id of checked) {
+    if (valid.has(id)) next.add(id);
+  }
+  return next;
+}
+
+export function withCheckedToggled(checked: Set<string>, id: string, next: boolean): Set<string> {
+  const out = new Set(checked);
+  if (next) out.add(id);
+  else out.delete(id);
+  return out;
+}
+
+export function withSelectAllToggled(
+  checked: Set<string>,
+  visibleIds: string[] | Iterable<string>,
+  next: boolean,
+): Set<string> {
+  const out = new Set(checked);
+  if (next) {
+    for (const id of visibleIds) out.add(id);
+  } else {
+    for (const id of visibleIds) out.delete(id);
+  }
+  return out;
+}
+
+export function visibleCheckedIds(checked: Set<string>, visibleIds: string[]): string[] {
+  return visibleIds.filter((id) => checked.has(id));
+}
+
+export function isAllVisibleChecked(checked: Set<string>, visibleIds: string[]): boolean {
+  return visibleIds.length > 0 && visibleIds.every((id) => checked.has(id));
+}
+
+export function isSomeVisibleChecked(checked: Set<string>, visibleIds: string[]): boolean {
+  return visibleIds.some((id) => checked.has(id));
+}

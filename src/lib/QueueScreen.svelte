@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { filterQueue, formatEta, formatSizePair, formatSpeed, groupByStatus, lifecycleLabel, lifecycleSuffix, progressRatio } from "./queue/queue";
+  import { filterQueue, formatEta, formatSizePair, formatSpeed, groupByStatus, isAllVisibleChecked, isSomeVisibleChecked, lifecycleLabel, lifecycleSuffix, progressRatio, pruneCheckedIds, visibleCheckedIds, withCheckedToggled, withSelectAllToggled } from "./queue/queue";
   import type { BulkAction, BulkSummary, BulkUncertainty, HashIntentWarning, QueueItem, StatusFilter } from "./queue/types";
   import { STATUS_ORDER } from "./queue/types";
   import { findDownloadHash, hashCopyValue, hashDisplayForRow, isHashComplete } from "./queue/hashes";
@@ -33,6 +33,7 @@
     hashesLoading = false,
     hashError = null,
     onRefreshHashes = undefined,
+    connectionKey = null,
   }: {
     items: QueueItem[];
     mode: "offline" | "sample" | "native";
@@ -59,6 +60,11 @@
     hashesLoading?: boolean;
     hashError?: string | null;
     onRefreshHashes?: () => void;
+    /** UI-only connection generation: reset bulk-checked set when it changes.
+     * App passes snapshot.connectionSeq (mirrors the controller connection
+     * epoch, not the Rust backend epoch); sample/offline callers leave it
+     * null and rely on mode changes instead. Never a daemon identifier. */
+    connectionKey?: string | number | null;
   } = $props();
 
   let copiedKind = $state<"md5" | "sha256" | null>(null);
@@ -101,6 +107,13 @@
   let selectedId = $state<string | null>(rows.length > 0 ? rows[0].id : null);
   let pendingRemoveId = $state<string | null>(null);
 
+  // Bulk-checked set is independent from detail selection `selectedId`:
+  // checkbox = bulk intent (never applied — no backend), row button/detail
+  // pane = inspection. Visible scope only; hidden ids survive filtering but
+  // are counted separately and never touched by select-all.
+  let checked = $state<Set<string>>(new Set());
+  let selectAllEl = $state<HTMLInputElement | null>(null);
+
   // Sync from items only: track `items`, write rows/selection untracked so
   // local row actions (pause/remove/select) never retrigger this effect.
   $effect(() => {
@@ -112,6 +125,21 @@
         selectedId = next[0].id;
       }
       if (next.length === 0) selectedId = null;
+      // Prune checked ids for records that no longer exist. Hidden-by-filter
+      // ids survive (explicit scope); removed ids never do.
+      checked = pruneCheckedIds(checked, next.map((r) => r.id));
+    });
+  });
+
+  // Reset bulk-checked set on connection change. Tracks the explicit
+  // `connectionKey` when provided (App passes snapshot.connectionSeq, the
+  // UI-only generation that bumps on every connect/disconnect even when
+  // phase repeats with overlapping ids), falling back to `mode` so
+  // sample/offline callers without a key still reset. Not the Rust epoch.
+  $effect(() => {
+    const _key = connectionKey ?? mode;
+    untrack(() => {
+      checked = new Set();
     });
   });
 
@@ -168,12 +196,42 @@
   // either surface may be in flight at a time.
   const controlsBusy = $derived((controllingId !== null && controllingId !== undefined) || bulkBusy);
 
+  // Multi-select derivations: visible-row scope only, honest count, no guess.
+  const visibleIds = $derived(filtered.map((r) => r.id));
+  const checkedVisibleIdList = $derived(visibleCheckedIds(checked, visibleIds));
+  const checkedCount = $derived(checkedVisibleIdList.length);
+  const allVisibleChecked = $derived(isAllVisibleChecked(checked, visibleIds));
+  const someVisibleChecked = $derived(isSomeVisibleChecked(checked, visibleIds));
+  const hiddenCheckedCount = $derived(checked.size - checkedCount);
+
+  // Indeterminate select-all: some but not all visible rows checked.
+  $effect(() => {
+    const el = selectAllEl;
+    if (!el) return;
+    el.indeterminate = someVisibleChecked && !allVisibleChecked;
+  });
+
+  function toggleCheck(id: string, next: boolean) {
+    checked = withCheckedToggled(checked, id, next);
+  }
+
+  function toggleSelectAll(next: boolean) {
+    checked = withSelectAllToggled(checked, visibleIds, next);
+  }
+
   function setStatus(id: string, status: QueueItem["status"]) {
     rows = rows.map((r) => (r.id === id ? { ...r, status, speedBps: status === "active" ? r.speedBps : 0 } : r));
   }
 
   function removeRow(id: string) {
-    rows = rows.filter((r) => r.id !== id);
+    const next = rows.filter((r) => r.id !== id);
+    if (next.length === rows.length) return;
+    rows = next;
+    // Local sample removal (queued Cancel / completed Clear) never flows
+    // through the items-prop sync above, so prune here too. Hidden-by-filter
+    // ids that still exist survive; only truly removed ids drop, keeping
+    // hiddenCheckedCount honest with no stale counts.
+    checked = pruneCheckedIds(checked, rows.map((r) => r.id));
     if (selectedId === id) selectedId = rows.length > 0 ? rows[0].id : null;
   }
 
@@ -273,6 +331,61 @@
         </button>
       {/each}
     </div>
+  </section>
+
+  <section class="select-bar" aria-label="Multi-select downloads">
+    <label class="select-all" for="queue-select-all">
+      <input
+        id="queue-select-all"
+        class="select-box"
+        type="checkbox"
+        bind:this={selectAllEl}
+        checked={allVisibleChecked}
+        disabled={filtered.length === 0}
+        aria-label={allVisibleChecked ? "Deselect all filtered downloads" : "Select all filtered downloads"}
+        onchange={(event) => toggleSelectAll(event.currentTarget.checked)}
+      />
+      <span class="select-all-text">Select all</span>
+    </label>
+    <span class="select-count" role="status" aria-live="polite">
+      {checkedCount} selected
+    </span>
+    <div class="select-actions" role="group" aria-label="Apply to the selected downloads">
+      <button
+        type="button"
+        class="btn btn-select"
+        disabled={true}
+        title="Bulk actions unavailable — backend not implemented"
+        aria-label={`Pause ${checkedCount} selected downloads (unavailable — backend not implemented)`}
+        aria-describedby="select-actions-unavailable"
+      >
+        Pause
+      </button>
+      <button
+        type="button"
+        class="btn btn-select"
+        disabled={true}
+        title="Bulk actions unavailable — backend not implemented"
+        aria-label={`Stop ${checkedCount} selected downloads (unavailable — backend not implemented)`}
+        aria-describedby="select-actions-unavailable"
+      >
+        Stop
+      </button>
+      <button
+        type="button"
+        class="btn btn-select btn-danger"
+        disabled={true}
+        title="Bulk actions unavailable — backend not implemented"
+        aria-label={`Remove ${checkedCount} selected downloads (unavailable — backend not implemented)`}
+        aria-describedby="select-actions-unavailable"
+      >
+        Remove
+      </button>
+    </div>
+    <p class="select-note" id="select-actions-unavailable" role="note">Bulk actions unavailable — backend not implemented. Selection only highlights rows; nothing is applied. Use the per-row and detail-pane actions instead.</p>
+    {#if hiddenCheckedCount > 0}
+      <p class="select-note" role="note">{hiddenCheckedCount} selected {hiddenCheckedCount === 1 ? "row is" : "rows are"} hidden by the current filter. Select-all applies to visible rows only.</p>
+    {/if}
   </section>
 
   {#if mode === "native"}
@@ -443,7 +556,15 @@
           {#each filtered as item (item.id)}
             {@const ratio = progressRatio(item)}
             {@const pct = Math.round(ratio * 100)}
-            <li class="row" data-status={item.status} data-selected={selectedId === item.id}>
+            <li class="row" data-status={item.status} data-selected={selectedId === item.id} data-checked={checked.has(item.id)}>
+              <input
+                id={`queue-check-${item.id}`}
+                type="checkbox"
+                class="row-check"
+                checked={checked.has(item.id)}
+                aria-label={`Select ${item.name} for bulk action`}
+                onchange={(event) => toggleCheck(item.id, event.currentTarget.checked)}
+              />
               <button
                 type="button"
                 class="row-main"
@@ -455,7 +576,7 @@
                   <span class="status" data-status={item.status}>
                     <span class="status-dot" aria-hidden="true"></span>{item.status}
                   </span>
-                  <span class="row-name">{item.name}</span>
+                  <span class="row-name" title={item.name}>{item.name}</span>
                 </span>
                 {#if lifecycleLabel(item) !== null}
                   <span class="lifecycle" class:lifecycle-hook={item.hookFailed === true} role="note">{lifecycleLabel(item)}</span>
@@ -520,7 +641,7 @@
         {@const sel = selected}
         {@const ratio = progressRatio(sel)}
         {@const pct = Math.round(ratio * 100)}
-        <h2 class="detail-name">{sel.name}</h2>
+        <h2 class="detail-name" title={sel.name}>{sel.name}</h2>
         <p class="detail-status">
           <span class="status" data-status={sel.status}>
             <span class="status-dot" aria-hidden="true"></span>{sel.status}
@@ -740,6 +861,10 @@
     <span>{groups.active.length} active</span>
     <span aria-hidden="true">·</span>
     <span>{formatSpeed(activeSpeed)} overall</span>
+    {#if checkedCount > 0}
+      <span aria-hidden="true">·</span>
+      <span>{checkedCount} selected</span>
+    {/if}
   </footer>
 </div>
 
@@ -989,6 +1114,75 @@
     color: var(--color-accent-ink);
     background: var(--color-ink);
     border-color: var(--color-ink);
+  }
+
+  /* ---- Multi-select bar (production: selection scope, always-disabled bulk) ---- */
+  .select-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-xs) var(--space-sm);
+    border: 1px solid var(--color-rule);
+    background: var(--color-paper-2);
+    padding: var(--space-xs) var(--space-sm);
+    min-width: 0;
+  }
+  .select-all {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-2xs);
+    min-height: var(--control-h);
+    cursor: pointer;
+    min-width: 0;
+  }
+  .select-all:has(.select-box:disabled) {
+    cursor: not-allowed;
+  }
+  .select-box {
+    width: 1.125rem;
+    height: 1.125rem;
+    flex: none;
+    accent-color: var(--color-accent);
+    cursor: pointer;
+  }
+  .select-box:disabled {
+    cursor: not-allowed;
+    opacity: 0.55;
+  }
+  .select-all-text {
+    font-family: var(--font-mono);
+    font-size: var(--text-xs);
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--color-ink);
+    white-space: nowrap;
+  }
+  .select-count {
+    font-family: var(--font-mono);
+    font-size: var(--text-xs);
+    font-variant-numeric: tabular-nums;
+    letter-spacing: 0.04em;
+    color: var(--color-muted);
+    white-space: nowrap;
+  }
+  .select-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2xs);
+    margin-left: auto;
+    min-width: 0;
+  }
+  .btn-select {
+    min-height: 2.25rem;
+  }
+  .select-note {
+    flex: 1 1 100%;
+    margin: 0;
+    font-family: var(--font-mono);
+    font-size: var(--text-xs);
+    color: var(--color-neutral);
+    overflow-wrap: anywhere;
+    min-width: 0;
   }
 
   /* ---- Bulk actions (daemon-wide, not filtered) ---- */
@@ -1252,24 +1446,31 @@
     right: 16%;
   }
 
-  /* ---- Rows ---- */
+  /* ---- Rows (compact approved density: noticeably shorter, same tokens) ---- */
   .rows {
     list-style: none;
     margin: 0;
     padding: 0;
     display: flex;
     flex-direction: column;
-    gap: var(--space-2xs);
+    gap: 2px;
   }
 
   .row {
     display: flex;
-    flex-direction: column;
-    gap: var(--space-2xs);
+    flex-direction: row;
+    align-items: flex-start;
+    gap: var(--space-xs);
     border: 1px solid transparent;
     border-radius: 0;
-    padding: var(--space-xs) var(--space-sm);
+    padding: var(--space-2xs) var(--space-sm);
     min-width: 0;
+    max-width: 100%;
+    /* Keep focus outlines visible: the outer row must not clip (overflow
+     * hidden here clips checkbox/row-main :focus-visible rings). Single-line
+     * ellipsis is still enforced by the inner .row-main/.row-top/.row-name
+     * chain, which keeps overflow hidden + min-width 0. */
+    overflow: visible;
   }
 
   .row[data-selected="true"] {
@@ -1277,18 +1478,41 @@
     background: var(--color-accent-wash);
   }
 
+  /* Bulk-checked rows stay visually distinct from detail-selected rows:
+     checked = dashed rule + checkbox state; selected = accent wash. */
+  .row[data-checked="true"] {
+    border-color: var(--color-rule-2);
+    border-style: dashed;
+  }
+  .row[data-selected="true"][data-checked="true"] {
+    border-style: solid;
+    border-color: var(--color-accent);
+  }
+
+  .row-check {
+    width: 1.125rem;
+    height: 1.125rem;
+    flex: none;
+    margin-top: 0.2rem;
+    accent-color: var(--color-accent);
+    cursor: pointer;
+  }
+
   .row-main {
     display: flex;
+    flex: 1 1 auto;
     flex-direction: column;
-    gap: var(--space-xs);
+    gap: 2px;
     background: none;
     border: 0;
-    padding: var(--space-2xs);
+    padding: 0;
     text-align: start;
     font: inherit;
     color: var(--color-ink);
     cursor: pointer;
     min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
   }
 
   .row-top {
@@ -1296,9 +1520,12 @@
     align-items: baseline;
     gap: var(--space-sm);
     min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
   }
 
   .row-name {
+    flex: 1 1 auto;
     font-family: var(--font-ui);
     font-weight: 600;
     font-size: var(--text-base);
@@ -1307,6 +1534,7 @@
     text-overflow: ellipsis;
     white-space: nowrap;
     min-width: 0;
+    max-width: 100%;
   }
 
   .status {
@@ -1411,7 +1639,7 @@
 
   .progress {
     display: block;
-    height: 0.375rem;
+    height: 0.25rem;
     border-radius: 0;
     background-color: var(--color-paper-3);
     background-image: repeating-linear-gradient(
@@ -1446,18 +1674,22 @@
   .row-meta {
     display: flex;
     flex-wrap: wrap;
-    gap: var(--space-xs);
+    gap: var(--space-2xs) var(--space-xs);
     font-family: var(--font-mono);
     font-size: var(--text-xs);
+    line-height: 1.35;
     font-variant-numeric: tabular-nums;
     color: var(--color-neutral);
   }
 
   .row-actions {
     display: flex;
+    flex: 0 0 auto;
     flex-wrap: wrap;
     gap: var(--space-xs);
     padding-inline: var(--space-2xs);
+    min-width: 0;
+    max-width: 100%;
   }
 
   /* ---- Buttons ---- */

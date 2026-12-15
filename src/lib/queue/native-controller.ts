@@ -129,6 +129,15 @@ export function projectBatchRecovery(recovery: BatchRecovery): {
 
 export interface NativeState {
   phase: NativePhase;
+  /**
+   * UI-only connection generation for selection clearing. Mirrors the
+   * controller connection epoch (`connectionEpoch()`) in every emitted
+   * snapshot. Not the Rust backend epoch and never a daemon identifier;
+   * no sensitive data. Bumps on every connect/managed-start/disconnect so
+   * same-phase reconnects with overlapping item ids still clear stale UI
+   * selection.
+   */
+  connectionSeq?: number;
   items: QueueItem[];
   error: string | null;
   refreshing: boolean;
@@ -860,6 +869,7 @@ interface ActiveBatchContext {
 export class NativeQueueController {
   readonly state: NativeState = {
     phase: "offline",
+    connectionSeq: 0,
     items: [],
     error: null,
     refreshing: false,
@@ -1190,6 +1200,7 @@ export class NativeQueueController {
     if (this.disposed) return;
     this.onChange({
       phase: this.state.phase,
+      connectionSeq: this.epoch,
       items: this.state.items.map((i) => ({ ...i })),
       error: this.state.error,
       refreshing: this.state.refreshing,

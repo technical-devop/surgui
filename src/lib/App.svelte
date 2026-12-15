@@ -51,7 +51,7 @@
   // folder and advanced connection. Drafts live outside the tab conditional so
   // switching tabs never clears edits and never restarts the daemon.
   let activeTab = $state<AppTab>("downloads");
-  let snapshot = $state<NativeState>({ phase: "offline", items: [], error: null, refreshing: false, controllingId: null, adding: false, addOutcome: null, collision: null, batch: null, managed: false, rateLimitBps: null, rateLoading: false, rateSaving: false, rateError: null, rateUnconfirmed: false, maxConcurrent: null, maxConcurrentLoading: false, maxConcurrentSaving: false, maxConcurrentError: null, maxConcurrentUnconfirmed: false, maxConcurrentRestartPending: false, downloadDir: null, downloadDirLoading: false, downloadDirSaving: false, downloadDirError: null, downloadDirUnconfirmed: false, locationOpeningId: null, locationError: null, locationErrorId: null, bulkAction: null, bulkSummary: null, bulkUncertainties: [], bulkUncertaintyOverflow: 0, hashIntentWarnings: [], hashIntentWarningOverflow: 0, hashDefaultEnabled: null, hashDefaultLoading: false, hashDefaultSaving: false, hashDefaultError: null, hashes: [], hashesLoading: false, hashError: null });
+  let snapshot = $state<NativeState>({ phase: "offline", connectionSeq: 0, items: [], error: null, refreshing: false, controllingId: null, adding: false, addOutcome: null, collision: null, batch: null, managed: false, rateLimitBps: null, rateLoading: false, rateSaving: false, rateError: null, rateUnconfirmed: false, maxConcurrent: null, maxConcurrentLoading: false, maxConcurrentSaving: false, maxConcurrentError: null, maxConcurrentUnconfirmed: false, maxConcurrentRestartPending: false, downloadDir: null, downloadDirLoading: false, downloadDirSaving: false, downloadDirError: null, downloadDirUnconfirmed: false, locationOpeningId: null, locationError: null, locationErrorId: null, bulkAction: null, bulkSummary: null, bulkUncertainties: [], bulkUncertaintyOverflow: 0, hashIntentWarnings: [], hashIntentWarningOverflow: 0, hashDefaultEnabled: null, hashDefaultLoading: false, hashDefaultSaving: false, hashDefaultError: null, hashes: [], hashesLoading: false, hashError: null });
   // Per-batch hash choice. Initialized from the persisted default; the user
   // may override per batch without changing the default. Snapshotted once at
   // submission so an in-flight toggle cannot retarget the running batch.
@@ -1345,6 +1345,7 @@
     <QueueScreen
       items={snapshot.items}
       mode={queueMode}
+      connectionKey={snapshot.connectionSeq ?? snapshot.phase}
       controllingId={snapshot.controllingId ?? null}
       onControl={handleNativeControl}
       isManaged={isManaged}
