@@ -2074,7 +2074,11 @@ impl ConnectionState {
             return Err(BridgeError::Superseded);
         }
         let (mode, client, epoch) = self.active_mode_snapshot()?;
-        Ok(QueueSnapshotBinding { mode, client, epoch })
+        Ok(QueueSnapshotBinding {
+            mode,
+            client,
+            epoch,
+        })
     }
 
     fn managed_rate_snapshot(&self) -> Result<ManagedRateSnapshot, BridgeError> {
@@ -14708,10 +14712,7 @@ mod tests {
             .connect(&base, "test-token")
             .await
             .expect("connect listener");
-        let snapshot = manager
-            .list_downloads_snapshot()
-            .await
-            .expect("snapshot");
+        let snapshot = manager.list_downloads_snapshot().await.expect("snapshot");
         let backend_epoch = manager.state.lock().expect("state lock").epoch;
         assert_eq!(
             snapshot.epoch, backend_epoch,
