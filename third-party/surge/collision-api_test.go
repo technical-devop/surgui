@@ -3149,6 +3149,8 @@ const (
 	surguiCollisionCompletedHistoryFilename = "surgui-completed-history.bin"
 	surguiCollisionCompletedHistoryNumbered = "surgui-completed-history (1).bin"
 	surguiCollisionActiveDuplicateFilename  = "surgui-active-duplicate.bin"
+	surguiCollisionStaleHistoryFilename     = "surgui-stale-downloading-history.bin"
+	surguiCollisionStaleHistoryNumbered     = "surgui-stale-downloading-history (1).bin"
 )
 
 type surguiCollisionCompletedFixture struct {
@@ -3358,6 +3360,156 @@ func assertSurguiCollisionCompletedHistoryRow(t *testing.T, fixture *surguiColli
 		record.TotalSize != int64(len(fixture.originalBytes)) ||
 		record.CompletedAt <= 0 {
 		t.Fatalf("completed history row changed: %#v", record)
+	}
+}
+
+type surguiCollisionStaleHistoryFixture struct {
+	setup           *surguiCollisionAPISetup
+	daemon          *httptest.Server
+	authToken       string
+	dir             string
+	filename        string
+	originalPath    string
+	originalBytes   []byte
+	newPayload      []byte
+	requestURL      string
+	origin          *httptest.Server
+	originDownloads *atomic.Int32
+	completedRow    *types.DownloadRecord
+	staleRow        *types.DownloadRecord
+	retainedRows    []*types.DownloadRecord
+}
+
+func setupSurguiCollisionStaleHistoryFixture(t *testing.T, includeCompleted, warnOnDuplicate bool) *surguiCollisionStaleHistoryFixture {
+	t.Helper()
+	const authToken = "surgui-test-token-stale-downloading-0123456789abcdef"
+	filename := surguiCollisionStaleHistoryFilename
+	dir := t.TempDir()
+	setup := setupSurguiCollisionAPI(t, dir, func(settings *config.Settings) {
+		settings.General.WarnOnDuplicate.Value = warnOnDuplicate
+		settings.Extension.ExtensionPrompt.Value = false
+	})
+	previousProgram := serverProgram
+	serverProgram = nil
+	t.Cleanup(func() { serverProgram = previousProgram })
+
+	originalBytes := []byte("existing destination bytes retained for stale downloading row warn=" + strconv.FormatBool(warnOnDuplicate))
+	newPayload := []byte("numbered download_anyway payload after stale downloading row warn=" + strconv.FormatBool(warnOnDuplicate))
+	originalPath := filepath.Join(dir, filename)
+	if err := os.WriteFile(originalPath, originalBytes, 0o600); err != nil {
+		t.Fatalf("seed existing destination for stale history: %v", err)
+	}
+
+	origin, originDownloads := newSurguiCollisionBoundedOrigin(t, filename, newPayload)
+	requestURL := origin.URL + "/stale-downloading-history-same-url"
+	fixture := &surguiCollisionStaleHistoryFixture{
+		setup:           setup,
+		authToken:       authToken,
+		dir:             dir,
+		filename:        filename,
+		originalPath:    originalPath,
+		originalBytes:   originalBytes,
+		newPayload:      newPayload,
+		requestURL:      requestURL,
+		origin:          origin,
+		originDownloads: originDownloads,
+	}
+
+	completedID := "surgui-stale-history-completed-" + strconv.FormatBool(warnOnDuplicate)
+	if includeCompleted {
+		if err := store.AddToMasterList(types.DownloadRecord{
+			ID:          completedID,
+			URL:         requestURL,
+			URLHash:     store.URLHash(requestURL),
+			Filename:    filename,
+			OutputPath:  dir,
+			DestPath:    originalPath,
+			Status:      "completed",
+			Downloaded:  int64(len(originalBytes)),
+			TotalSize:   int64(len(originalBytes)),
+			CreatedAt:   1700000000,
+			CompletedAt: 1700000100,
+		}); err != nil {
+			t.Fatalf("seed retained completed history record: %v", err)
+		}
+	}
+	staleID := "surgui-stale-history-downloading-" + strconv.FormatBool(warnOnDuplicate)
+	if err := store.AddToMasterList(types.DownloadRecord{
+		ID:          staleID,
+		URL:         requestURL,
+		URLHash:     store.URLHash(requestURL),
+		Filename:    filename,
+		OutputPath:  dir,
+		DestPath:    originalPath,
+		Status:      "downloading",
+		Downloaded:  17,
+		TotalSize:   4096,
+		CreatedAt:   1700000200,
+	}); err != nil {
+		t.Fatalf("seed stale persisted downloading record: %v", err)
+	}
+
+	loadRetained := func(id, label string) *types.DownloadRecord {
+		record, err := store.GetDownload(id)
+		if err != nil || record == nil {
+			t.Fatalf("fixture: retained %s row %q was not persisted: record=%#v err=%v", label, id, record, err)
+		}
+		return record
+	}
+	if includeCompleted {
+		fixture.completedRow = loadRetained(completedID, "completed history")
+		fixture.retainedRows = append(fixture.retainedRows, fixture.completedRow)
+	}
+	fixture.staleRow = loadRetained(staleID, "stale downloading")
+	fixture.retainedRows = append(fixture.retainedRows, fixture.staleRow)
+
+	if exists, err := store.CheckDownloadExists(requestURL); err != nil || !exists {
+		t.Fatalf("fixture: persisted history for %q was not found: exists=%v err=%v", requestURL, exists, err)
+	}
+
+	daemon := httptest.NewServer(corsMiddleware(authMiddleware(authToken, limitAPIRequestBody(setup.mux))))
+	t.Cleanup(func() { closeSurguiCollisionTestServer(t, daemon) })
+	fixture.daemon = daemon
+	return fixture
+}
+
+func assertSurguiCollisionRetainedHistoryRows(t *testing.T, fixture *surguiCollisionStaleHistoryFixture, additionalRows int) {
+	t.Helper()
+	for _, want := range fixture.retainedRows {
+		got, err := store.GetDownload(want.ID)
+		if err != nil || got == nil {
+			t.Fatalf("retained historical row %q = %#v (err=%v), want present unchanged", want.ID, got, err)
+		}
+		if !reflect.DeepEqual(*got, *want) {
+			t.Fatalf("retained historical row %q changed:\n got=%#v\nwant=%#v", want.ID, *got, *want)
+		}
+	}
+	master, err := store.LoadMasterList()
+	if err != nil {
+		t.Fatalf("load master list for retained history check: %v", err)
+	}
+	if len(master.Downloads) != len(fixture.retainedRows)+additionalRows {
+		t.Fatalf("master list has %d rows, want %d retained + %d additional: %#v", len(master.Downloads), len(fixture.retainedRows), additionalRows, master.Downloads)
+	}
+}
+
+func assertSurguiCollisionHistoryIDs(t *testing.T, setup *surguiCollisionAPISetup, wantIDs ...string) {
+	t.Helper()
+	history, err := setup.service.History()
+	if err != nil {
+		t.Fatalf("load completed history: %v", err)
+	}
+	if len(history) != len(wantIDs) {
+		t.Fatalf("completed history has %d row(s), want %d: %#v", len(history), len(wantIDs), history)
+	}
+	gotIDs := make(map[string]bool, len(history))
+	for _, record := range history {
+		gotIDs[record.ID] = true
+	}
+	for _, id := range wantIDs {
+		if !gotIDs[id] {
+			t.Fatalf("completed history lacks %q: %#v", id, history)
+		}
 	}
 }
 
@@ -3598,6 +3750,136 @@ func TestSurguiCollisionCompletedHistoryDownloadAnyway(t *testing.T) {
 			}
 			if len(master.Downloads) != 2 {
 				t.Fatalf("master list has %d rows, want historical + second: %#v", len(master.Downloads), master.Downloads)
+			}
+			if got := len(fixture.setup.pool.GetAll()); got != 0 {
+				t.Fatalf("pool retained %d record(s) after download_anyway completion", got)
+			}
+			if got := fixture.originDownloads.Load(); got != 1 {
+				t.Fatalf("download_anyway made %d origin download(s), want exactly 1", got)
+			}
+		})
+	}
+}
+
+func TestSurguiCollisionStalePersistedDownloadingRowDownloadAnyway(t *testing.T) {
+	cases := []struct {
+		name             string
+		includeCompleted bool
+		warnOnDuplicate  bool
+	}{
+		{name: "completed_and_stale_downloading_same_url_warn_true", includeCompleted: true, warnOnDuplicate: true},
+		{name: "completed_and_stale_downloading_same_url_warn_false", includeCompleted: true, warnOnDuplicate: false},
+		{name: "stale_downloading_only_same_url_warn_true", includeCompleted: false, warnOnDuplicate: true},
+		{name: "stale_downloading_only_same_url_warn_false", includeCompleted: false, warnOnDuplicate: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := setupSurguiCollisionStaleHistoryFixture(t, tc.includeCompleted, tc.warnOnDuplicate)
+			if fixture.staleRow.Status != "downloading" || fixture.staleRow.URL != fixture.requestURL {
+				t.Fatalf("fixture stale persisted row = %#v, want downloading for %q", fixture.staleRow, fixture.requestURL)
+			}
+			if got := fixture.setup.pool.ActiveCount(); got != 0 {
+				t.Fatalf("fixture active pool count = %d, want 0 (no active transfer or finalization)", got)
+			}
+			if poolRows := fixture.setup.pool.GetAll(); len(poolRows) != 0 {
+				t.Fatalf("fixture active pool = %#v, want empty (no active transfer or finalization)", poolRows)
+			}
+			assertSurguiCollisionRetainedHistoryRows(t, fixture, 0)
+			wantHistoryBefore := []string(nil)
+			if fixture.completedRow != nil {
+				wantHistoryBefore = append(wantHistoryBefore, fixture.completedRow.ID)
+			}
+			assertSurguiCollisionHistoryIDs(t, fixture.setup, wantHistoryBefore...)
+
+			code, raw := postSurguiManagedCollisionAdd(t, fixture.daemon, fixture.authToken, fixture.requestURL, false)
+			if bytes.Contains(raw, []byte("Download rejected: Duplicate download detected (Headless mode)")) {
+				t.Fatalf("stale persisted downloading row caused misleading active duplicate rejection: %d %s", code, raw)
+			}
+			if code != http.StatusConflict {
+				t.Fatalf("POST /download with stale persisted downloading row returned %d, want 409 collision prompt: %s", code, raw)
+			}
+			decisionID, resolvedName := decodeSurguiCollisionPrompt(t, raw)
+			t.Cleanup(func() { deletePendingCollisionDecisionForTest(t, decisionID) })
+			if resolvedName != fixture.filename {
+				t.Fatalf("collision filename = %q, want %q: %s", resolvedName, fixture.filename, raw)
+			}
+			if !collisionDecisionPending(decisionID) {
+				t.Fatalf("collision decision %q was not pending after the prompt", decisionID)
+			}
+			originalAfterPrompt, err := os.ReadFile(fixture.originalPath)
+			if err != nil || !bytes.Equal(originalAfterPrompt, fixture.originalBytes) {
+				t.Fatalf("original destination changed after collision prompt: %q %v", originalAfterPrompt, err)
+			}
+			if got := fixture.originDownloads.Load(); got != 0 {
+				t.Fatalf("collision prompt started %d origin download(s), want 0", got)
+			}
+			if got := fixture.setup.pool.ActiveCount(); got != 0 {
+				t.Fatalf("stale persisted row activated pool count %d during collision prompt, want 0", got)
+			}
+			assertSurguiCollisionRetainedHistoryRows(t, fixture, 0)
+			assertSurguiCollisionHistoryIDs(t, fixture.setup, wantHistoryBefore...)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			terminalStream, terminalCleanup, err := fixture.setup.service.StreamEvents(ctx)
+			if err != nil {
+				t.Fatalf("subscribe to stale-history events: %v", err)
+			}
+			t.Cleanup(terminalCleanup)
+
+			decisionCode, decisionRaw := postSurguiCollisionDecisionAction(t, fixture.daemon, fixture.authToken, decisionID, "download_anyway")
+			if decisionCode != http.StatusOK {
+				t.Fatalf("POST /collision-decision download_anyway returned %d, want 200: %s", decisionCode, decisionRaw)
+			}
+			var queued struct {
+				Status   string `json:"status"`
+				ID       string `json:"id"`
+				Filename string `json:"filename"`
+			}
+			if err := json.Unmarshal(decisionRaw, &queued); err != nil {
+				t.Fatalf("decode download_anyway response %q: %v", decisionRaw, err)
+			}
+			if queued.Status != "queued" || strings.TrimSpace(queued.ID) == "" ||
+				queued.ID == fixture.staleRow.ID || (fixture.completedRow != nil && queued.ID == fixture.completedRow.ID) {
+				t.Fatalf("download_anyway response = %#v, want queued with a new id", queued)
+			}
+			if queued.Filename != surguiCollisionStaleHistoryNumbered {
+				t.Fatalf("download_anyway filename = %q, want %q", queued.Filename, surguiCollisionStaleHistoryNumbered)
+			}
+			if collisionDecisionPending(decisionID) {
+				t.Fatalf("download_anyway decision %q remained pending", decisionID)
+			}
+
+			terminal := waitSurguiTerminalEvent(t, terminalStream, queued.ID, 15*time.Second)
+			if terminal.Type != types.EventComplete {
+				t.Fatalf("download_anyway terminal event type = %d, want %d (%s); err=%v", terminal.Type, types.EventComplete, types.EventTypeToString(terminal.Type), terminal.Err)
+			}
+			numberedPath := filepath.Join(fixture.dir, surguiCollisionStaleHistoryNumbered)
+			numberedBytes, err := os.ReadFile(numberedPath)
+			if err != nil || !bytes.Equal(numberedBytes, fixture.newPayload) {
+				t.Fatalf("numbered download_anyway bytes = %q (err=%v), want exact %q", numberedBytes, err, fixture.newPayload)
+			}
+			originalAfter, err := os.ReadFile(fixture.originalPath)
+			if err != nil || !bytes.Equal(originalAfter, fixture.originalBytes) {
+				t.Fatalf("original destination changed after download_anyway completion: %q %v", originalAfter, err)
+			}
+			workingPath := filepath.Join(fixture.dir, fixture.filename+types.IncompleteSuffix)
+			if _, err := os.Stat(workingPath); !os.IsNotExist(err) {
+				t.Fatalf("download_anyway left working file %s: %v", workingPath, err)
+			}
+			assertSurguiCollisionDirFiles(t, fixture.dir, fixture.filename, surguiCollisionStaleHistoryNumbered)
+
+			record := waitSurguiCollisionDownloadStatus(t, queued.ID, "completed")
+			if record.URL != fixture.requestURL || record.Filename != surguiCollisionStaleHistoryNumbered ||
+				record.DestPath != numberedPath || record.Downloaded != int64(len(fixture.newPayload)) ||
+				record.TotalSize != int64(len(fixture.newPayload)) {
+				t.Fatalf("completed numbered record = %#v", record)
+			}
+			assertSurguiCollisionRetainedHistoryRows(t, fixture, 1)
+			wantHistoryAfter := append([]string{queued.ID}, wantHistoryBefore...)
+			assertSurguiCollisionHistoryIDs(t, fixture.setup, wantHistoryAfter...)
+			if got := fixture.setup.pool.ActiveCount(); got != 0 {
+				t.Fatalf("pool active count = %d after download_anyway completion, want 0", got)
 			}
 			if got := len(fixture.setup.pool.GetAll()); got != 0 {
 				t.Fatalf("pool retained %d record(s) after download_anyway completion", got)

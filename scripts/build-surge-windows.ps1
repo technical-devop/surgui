@@ -84,6 +84,7 @@ $CollisionAPITestNames = @(
   'TestSurguiCollisionCompletedHistoryDownloadAnyway',
   'TestSurguiCollisionCompletedHistoryReplace',
   'TestSurguiCollisionCompletedHistoryCancel',
+  'TestSurguiCollisionStalePersistedDownloadingRowDownloadAnyway',
   'TestSurguiCollisionActiveDuplicateBlocked',
   'TestSurguiCollisionLegacyDuplicateWarningStillRejects',
   'TestSurguiCollisionAskExtensionApprovalStillRejects',

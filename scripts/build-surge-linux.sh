@@ -57,6 +57,7 @@ COLLISION_API_TEST_NAMES=(
   "TestSurguiCollisionCompletedHistoryDownloadAnyway"
   "TestSurguiCollisionCompletedHistoryReplace"
   "TestSurguiCollisionCompletedHistoryCancel"
+  "TestSurguiCollisionStalePersistedDownloadingRowDownloadAnyway"
   "TestSurguiCollisionActiveDuplicateBlocked"
   "TestSurguiCollisionLegacyDuplicateWarningStillRejects"
   "TestSurguiCollisionAskExtensionApprovalStillRejects"
