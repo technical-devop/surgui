@@ -197,6 +197,87 @@ async function probeGeometry(page, selector) {
   }
 }
 
+// Bounded failure diagnostics (CI synthetic fixture mode only, no
+// credentials, no network — local page state only). Every string is
+// truncated and whitespace-collapsed so logs stay small and cannot leak
+// unbounded DOM content. Called only on failure; the original error is
+// always rethrown so the run still exits 1 and no PNG is written.
+function sanitizeText(value, maxLen) {
+  if (typeof value !== "string") return "";
+  return value.replace(/\s+/g, " ").trim().slice(0, maxLen);
+}
+
+async function dumpCaptureDiagnostics(page, url, target, reason, extra) {
+  const MAX_ERR = 500;
+  const MAX_BODY = 2000;
+  const MAX_OVERLAY = 2000;
+  try {
+    if (reason && typeof reason === "object") reason.__visualProofDiagnosed = true;
+    const title = await page.title().catch(() => "");
+    const currentUrl = page.url ? page.url() : url;
+    console.error(`visual-proof: DIAG url=${url}`);
+    console.error(`visual-proof: DIAG currentUrl=${currentUrl}`);
+    console.error(`visual-proof: DIAG target=${target.name} selector=${target.waitFor}`);
+    console.error(`visual-proof: DIAG title=${JSON.stringify(sanitizeText(title, 200))}`);
+    console.error(`visual-proof: DIAG reason=${sanitizeText(String(reason && reason.message ? reason.message : reason), MAX_ERR)}`);
+    const pageErrors = Array.isArray(extra?.pageErrors) ? extra.pageErrors : [];
+    console.error(`visual-proof: DIAG pageerrors=${pageErrors.length}`);
+    for (const [i, e] of pageErrors.slice(0, 5).entries()) {
+      console.error(`visual-proof: DIAG pageerror[${i}]=${JSON.stringify(sanitizeText(String(e), MAX_ERR))}`);
+    }
+    const consoleErrors = Array.isArray(extra?.consoleErrors) ? extra.consoleErrors : [];
+    console.error(`visual-proof: DIAG consoleErrors=${consoleErrors.length}`);
+    for (const [i, e] of consoleErrors.slice(0, 10).entries()) {
+      console.error(`visual-proof: DIAG console.error[${i}]=${JSON.stringify(sanitizeText(String(e), MAX_ERR))}`);
+    }
+    // Synthetic fixture body text only (sample rows / Vite overlay).
+    // innerText, never innerHTML; truncated to a fixed bound.
+    const bodyText = await page
+      .evaluate(() => (document.body ? document.body.innerText : ""))
+      .catch(() => "");
+    console.error(`visual-proof: DIAG bodyText=${JSON.stringify(sanitizeText(bodyText, MAX_BODY))}`);
+    // Vite dev error overlay text (shadow DOM aware), truncated.
+    const overlayText = await page
+      .evaluate(() => {
+        const els = Array.from(document.querySelectorAll("vite-error-overlay, #vite-error-overlay, .vite-error-overlay"));
+        const parts = [];
+        for (const el of els) {
+          try {
+            if (el.shadowRoot) parts.push(el.shadowRoot.textContent || "");
+            parts.push(el.textContent || "");
+          } catch {
+            /* ignore */
+          }
+        }
+        return parts.join("\n");
+      })
+      .catch(() => "");
+    if (sanitizeText(overlayText, 10).length > 0) {
+      console.error(`visual-proof: DIAG viteOverlay=${JSON.stringify(sanitizeText(overlayText, MAX_OVERLAY))}`);
+    } else {
+      console.error(`visual-proof: DIAG viteOverlay=(none)`);
+    }
+    // Presence counts for the probed regions — cheap boolean signal for
+    // blank-page vs wrong-state failures. No content dumped here.
+    const counts = await page
+      .evaluate((selectors) => {
+        const out = {};
+        for (const [key, sel] of Object.entries(selectors)) {
+          try {
+            out[key] = document.querySelectorAll(sel).length;
+          } catch {
+            out[key] = -1;
+          }
+        }
+        return out;
+      }, PROBE_SELECTORS)
+      .catch(() => null);
+    console.error(`visual-proof: DIAG counts=${JSON.stringify(counts)}`);
+  } catch (diagError) {
+    console.error(`visual-proof: DIAG collection failed: ${sanitizeText(String(diagError && diagError.message ? diagError.message : diagError), 300)}`);
+  }
+}
+
 async function captureOne(browser, viewport, target) {
   const url = `${previewBase}${target.path}`;
   const context = await browser.newContext({
@@ -204,33 +285,38 @@ async function captureOne(browser, viewport, target) {
   });
   const page = await context.newPage();
   // Fail loudly on app runtime errors — never swallow them silently.
-  let pageError = null;
+  const pageErrors = [];
   page.on("pageerror", (error) => {
-    pageError = error;
+    pageErrors.push(error && error.stack ? error.stack : String(error));
   });
   const consoleErrors = [];
   page.on("console", (message) => {
     if (message.type() === "error") {
       const text = message.text();
       consoleErrors.push(text);
-      console.error(`visual-proof: console.error at ${url}: ${text}`);
+      console.error(`visual-proof: console.error at ${url}: ${text.slice(0, 500)}`);
     }
   });
+  const firstPageError = () => (pageErrors.length > 0 ? pageErrors[0] : null);
   try {
     await page.goto(url, { waitUntil: "domcontentloaded", timeout: timeoutMs });
     // Hard requirement: the actual app UI state must be present and visible.
-    // Missing selector => throw => fail the run, never synthesize pixels.
+    // Missing selector => dump bounded diagnostics, then throw => fail the
+    // run, never synthesize pixels, never mask the failure.
     await page
       .waitForSelector(target.waitFor, { timeout: timeoutMs, state: "visible" })
-      .catch(() => {
-        throw new Error(
+      .catch(async (waitError) => {
+        const reason = new Error(
           `required selector ${JSON.stringify(target.waitFor)} not visible at ${url} within ${timeoutMs}ms`,
         );
+        if (waitError && waitError.message) reason.cause = waitError.message;
+        await dumpCaptureDiagnostics(page, url, target, reason, { pageErrors, consoleErrors });
+        throw reason;
       });
-    if (pageError) {
-      throw new Error(
-        `pageerror before capture at ${url}: ${pageError.message ?? pageError}`,
-      );
+    if (firstPageError()) {
+      const reason = new Error(`pageerror before capture at ${url}: ${String(firstPageError()).slice(0, 500)}`);
+      await dumpCaptureDiagnostics(page, url, target, reason, { pageErrors, consoleErrors });
+      throw reason;
     }
     // Ensure the target (e.g. the full settings area) is scrolled into view
     // so it is not clipped in viewport-gated layouts.
@@ -241,9 +327,11 @@ async function captureOne(browser, viewport, target) {
     }).catch(() => {});
     const primary = await probeGeometry(page, target.waitFor);
     if (primary === null) {
-      throw new Error(
+      const reason = new Error(
         `required selector ${JSON.stringify(target.waitFor)} has no geometry at ${url}`,
       );
+      await dumpCaptureDiagnostics(page, url, target, reason, { pageErrors, consoleErrors });
+      throw reason;
     }
     // Responsive geometry: measure, never mask. Overflow is reported, not
     // hidden (no CSS overrides here) so the JSON shows the true widths.
@@ -271,10 +359,10 @@ async function captureOne(browser, viewport, target) {
     } catch {
       accessibility = null;
     }
-    if (pageError) {
-      throw new Error(
-        `pageerror at ${url}: ${pageError.message ?? pageError}`,
-      );
+    if (firstPageError()) {
+      const reason = new Error(`pageerror at ${url}: ${String(firstPageError()).slice(0, 500)}`);
+      await dumpCaptureDiagnostics(page, url, target, reason, { pageErrors, consoleErrors });
+      throw reason;
     }
     const pngName = `${target.name}-${viewport.label}.png`;
     const jsonName = `${target.name}-${viewport.label}.json`;
@@ -319,6 +407,15 @@ async function captureOne(browser, viewport, target) {
         `docScrollW=${widths ? widths.documentScrollWidth : "n/a"} ` +
         `winW=${widths ? widths.viewportWidth : "n/a"}`,
     );
+  } catch (error) {
+    // Best-effort diagnostics for any other failure (e.g. goto timeout,
+    // screenshot failure). Already-diagnosed selector/pageerror throws skip
+    // a second dump. The original error is always rethrown: failure is
+    // preserved, never masked, and no PNG is written on failure.
+    if (!error || error.__visualProofDiagnosed !== true) {
+      await dumpCaptureDiagnostics(page, url, target, error, { pageErrors, consoleErrors });
+    }
+    throw error;
   } finally {
     await context.close();
   }

@@ -76,6 +76,16 @@ jobs:
           node /tmp/qvp/capture.mjs
           ls -l visual-proof-out/
 
+      - name: Show Vite server log on failure (CI synthetic data only)
+        if: failure()
+        run: |
+          echo "--- /tmp/vite-visual-proof.log (bounded, CI synthetic fixture mode only) ---"
+          if [ -f /tmp/vite-visual-proof.log ]; then
+            tail -n 200 /tmp/vite-visual-proof.log
+          else
+            echo "(missing /tmp/vite-visual-proof.log)"
+          fi
+
       - name: Upload visual proof (PNG + geometry JSON only)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
