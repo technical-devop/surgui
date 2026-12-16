@@ -15547,10 +15547,7 @@ mod tests {
             "an exited real managed child must not accept a recovery lookup"
         );
         let debug = format!("{result:?}");
-        for sentinel in [
-            RECOVERY_TEST_DESTINATION_NAME,
-            RECOVERY_TEST_CANDIDATE_NAME,
-        ] {
+        for sentinel in [RECOVERY_TEST_DESTINATION_NAME, RECOVERY_TEST_CANDIDATE_NAME] {
             assert!(
                 !debug.contains(sentinel),
                 "real managed child exit error must stay sanitized"
