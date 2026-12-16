@@ -209,6 +209,41 @@ where
     Ok((md5.finish_hex(), format!("{:x}", sha256.finalize()), total))
 }
 
+#[cfg(all(test, windows))]
+fn stream_digests_with_observer<F, O>(
+    mut read: F,
+    cancel: &Arc<AtomicBool>,
+    mut observe: O,
+) -> Result<(String, String, u64), FileHashError>
+where
+    F: FnMut(&mut [u8]) -> std::io::Result<usize>,
+    O: FnMut(u64, usize, u64),
+{
+    use sha2::{Digest as _, Sha256};
+
+    let mut md5 = Md5::new();
+    let mut sha256 = Sha256::new();
+    let mut buffer = vec![0u8; HASH_BUFFER_BYTES];
+    let mut total = 0u64;
+    let mut read_count = 0u64;
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(FileHashError::Changed);
+        }
+        let read_len = read(&mut buffer).map_err(|_| FileHashError::Io)?;
+        if read_len == 0 {
+            break;
+        }
+        let chunk = &buffer[..read_len];
+        md5.update(chunk);
+        sha256.update(chunk);
+        total = total.saturating_add(read_len as u64);
+        read_count = read_count.saturating_add(1);
+        observe(read_count, read_len, total);
+    }
+    Ok((md5.finish_hex(), format!("{:x}", sha256.finalize()), total))
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
@@ -494,6 +529,10 @@ mod windows {
     const MAX_COMPONENT_UNITS: usize = 255;
     const WINDOWS_TICKS_PER_SECOND: u64 = 10_000_000;
     const WINDOWS_TO_UNIX_EPOCH_SECONDS: i64 = 11_644_473_600;
+    pub(super) const PRODUCTION_FILE_SHARE: u32 =
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    #[cfg(test)]
+    pub(super) const WRITE_DENYING_FILE_SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_DELETE;
 
     pub(super) fn hash(
         path: &Path,
@@ -558,6 +597,86 @@ mod windows {
         hash_with_hook(path, expected_size, cancel, hook)
     }
 
+    #[cfg(test)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct ReadProgress {
+        pub(super) read_count: u64,
+        pub(super) chunk_len: usize,
+        pub(super) total_read: u64,
+    }
+
+    #[cfg(test)]
+    pub(super) fn hash_with_read_hook_for_test(
+        path: &Path,
+        expected_size: Option<u64>,
+        cancel: &Arc<AtomicBool>,
+        hook: impl FnOnce(&Path, ReadProgress),
+    ) -> Result<FileDigests, FileHashError> {
+        let opened = OpenedFile::open(path)?;
+        let before = opened.before;
+        if let Some(expected) = expected_size {
+            if expected != before.size {
+                return Err(FileHashError::Changed);
+            }
+        }
+        let mut hook = Some(hook);
+        let (md5, sha256, total) = stream_digests_with_observer(
+            |buffer| read_handle(opened.file.raw(), buffer),
+            cancel,
+            |read_count, chunk_len, total_read| {
+                if read_count != 1 {
+                    return;
+                }
+                if let Some(hook) = hook.take() {
+                    hook(
+                        path,
+                        ReadProgress {
+                            read_count,
+                            chunk_len,
+                            total_read,
+                        },
+                    );
+                }
+            },
+        )?;
+        if total != before.size || cancel.load(Ordering::SeqCst) {
+            return Err(FileHashError::Changed);
+        }
+        opened.verify_unchanged()?;
+        Ok(FileDigests {
+            md5,
+            sha256,
+            size: total,
+            mtime_sec: before.mtime_sec,
+            mtime_nsec: before.mtime_nsec,
+            ctime_sec: before.ctime_sec,
+            ctime_nsec: before.ctime_nsec,
+            file_dev: before.dev,
+            file_ino: before.ino,
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) struct TestOpenedFile {
+        opened: OpenedFile,
+    }
+
+    #[cfg(test)]
+    impl TestOpenedFile {
+        pub(super) fn open_with_share(
+            path: &Path,
+            share: u32,
+        ) -> Result<Self, FileHashError> {
+            Ok(Self {
+                opened: OpenedFile::open_with_share(path, share)?,
+            })
+        }
+
+        pub(super) fn read_some(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            read_handle(self.opened.file.raw(), buffer)
+        }
+    }
+
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     struct ObjectIdentity {
         volume: u64,
@@ -576,6 +695,10 @@ mod windows {
 
     impl OpenedFile {
         fn open(path: &Path) -> Result<Self, FileHashError> {
+            Self::open_with_share(path, PRODUCTION_FILE_SHARE)
+        }
+
+        fn open_with_share(path: &Path, file_share: u32) -> Result<Self, FileHashError> {
             let (drive, names) = parse_local_path(path)?;
             let (root, root_info) = open_root(drive)?;
             let root_identity = object_identity(&root_info);
@@ -583,7 +706,7 @@ mod windows {
             let mut dir_identities = Vec::new();
             for name in &names[..names.len() - 1] {
                 let parent = ancestors.last().ok_or(FileHashError::InvalidPath)?.raw();
-                let (handle, info) = open_component(parent, name, true)?;
+                let (handle, info) = open_component(parent, name, true, PRODUCTION_FILE_SHARE)?;
                 if info.dwVolumeSerialNumber as u64 != root_identity.volume {
                     return Err(FileHashError::NonLocal);
                 }
@@ -592,7 +715,7 @@ mod windows {
             }
             let parent = ancestors.last().ok_or(FileHashError::InvalidPath)?.raw();
             let last = names.last().ok_or(FileHashError::InvalidPath)?;
-            let (file, info) = open_component(parent, last, false)?;
+            let (file, info) = open_component(parent, last, false, file_share)?;
             if info.dwVolumeSerialNumber as u64 != root_identity.volume {
                 return Err(FileHashError::NonLocal);
             }
@@ -628,8 +751,8 @@ mod windows {
             }
             let mut parent = fresh_root;
             for (index, name) in self.names[..self.names.len() - 1].iter().enumerate() {
-                let (handle, info) =
-                    open_component(parent.raw(), name, true).map_err(|_| FileHashError::Changed)?;
+                let (handle, info) = open_component(parent.raw(), name, true, PRODUCTION_FILE_SHARE)
+                    .map_err(|_| FileHashError::Changed)?;
                 if object_identity(&info) != self.dir_identities[index] {
                     return Err(FileHashError::Changed);
                 }
@@ -637,7 +760,8 @@ mod windows {
             }
             let last = self.names.last().ok_or(FileHashError::Changed)?;
             let (final_handle, final_info) =
-                open_component(parent.raw(), last, false).map_err(|_| FileHashError::Changed)?;
+                open_component(parent.raw(), last, false, PRODUCTION_FILE_SHARE)
+                    .map_err(|_| FileHashError::Changed)?;
             if identity_from_info(final_handle.raw(), &final_info)? != self.before {
                 return Err(FileHashError::Changed);
             }
@@ -781,6 +905,7 @@ mod windows {
         parent: HANDLE,
         name: &[u16],
         directory: bool,
+        share: u32,
     ) -> Result<(Handle, BY_HANDLE_FILE_INFORMATION), FileHashError> {
         if name.is_empty() || name.len() > MAX_COMPONENT_UNITS {
             return Err(FileHashError::InvalidPath);
@@ -833,7 +958,7 @@ mod windows {
                 &mut io_status,
                 null(),
                 FILE_ATTRIBUTE_NORMAL,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                share,
                 FILE_OPEN,
                 options,
                 null(),
@@ -1792,5 +1917,768 @@ mod tests {
             Err(FileHashError::Changed)
         );
         remove_all_best_effort(&root);
+    }
+
+    #[cfg(windows)]
+    const PROBE_SIZE: usize = 1_048_576;
+    #[cfg(windows)]
+    const PROBE_ALREADY_READ_OFFSET: usize = 1234;
+    #[cfg(windows)]
+    const PROBE_NOT_YET_READ_OFFSET: usize = HASH_BUFFER_BYTES + 1234;
+    #[cfg(windows)]
+    const PROBE_ORIGINAL_BYTE: u8 = b'a';
+    #[cfg(windows)]
+    const PROBE_ALREADY_READ_BYTE: u8 = b'b';
+    #[cfg(windows)]
+    const PROBE_NOT_YET_READ_BYTE: u8 = b'c';
+
+    #[cfg(windows)]
+    struct ProbeDir {
+        path: PathBuf,
+    }
+
+    #[cfg(windows)]
+    impl ProbeDir {
+        fn new(tag: &str) -> Self {
+            Self {
+                path: temp_dir(tag),
+            }
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.path
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for ProbeDir {
+        fn drop(&mut self) {
+            remove_all_best_effort(&self.path);
+        }
+    }
+
+    #[cfg(windows)]
+    fn probe_sha256(bytes: &[u8]) -> String {
+        use sha2::{Digest as _, Sha256};
+        format!("{:x}", Sha256::digest(bytes))
+    }
+
+    #[cfg(windows)]
+    fn probe_error_label(error: &FileHashError) -> &'static str {
+        match error {
+            FileHashError::InvalidPath => "InvalidPath",
+            FileHashError::UnsupportedPlatform => "UnsupportedPlatform",
+            FileHashError::NonLocal => "NonLocal",
+            FileHashError::Symlink => "Symlink",
+            FileHashError::Missing => "Missing",
+            FileHashError::NotRegular => "NotRegular",
+            FileHashError::Changed => "Changed",
+            FileHashError::Io => "Io",
+        }
+    }
+
+    #[cfg(windows)]
+    fn probe_hash_result_label(result: &Result<FileDigests, FileHashError>) -> String {
+        match result {
+            Ok(_) => "Ok".to_string(),
+            Err(error) => format!("Err({})", probe_error_label(error)),
+        }
+    }
+
+    #[cfg(windows)]
+    fn probe_open_result_label(
+        result: &Result<super::windows::TestOpenedFile, FileHashError>,
+    ) -> String {
+        match result {
+            Ok(_) => "Ok".to_string(),
+            Err(error) => format!("Err({})", probe_error_label(error)),
+        }
+    }
+
+    #[cfg(windows)]
+    fn probe_io_result_label<T>(result: &std::io::Result<T>) -> String {
+        match result {
+            Ok(_) => "Ok".to_string(),
+            Err(error) => format!(
+                "Err(kind={:?},os={:?})",
+                error.kind(),
+                error.raw_os_error()
+            ),
+        }
+    }
+
+    #[cfg(windows)]
+    fn probe_assert_after_first_read(progress: super::windows::ReadProgress) {
+        assert_eq!(
+            progress.read_count, 1,
+            "read hook must run after exactly the first actual read"
+        );
+        assert_eq!(
+            progress.chunk_len, HASH_BUFFER_BYTES,
+            "first read must fill the production hash buffer"
+        );
+        assert_eq!(
+            progress.total_read, progress.chunk_len as u64,
+            "read hook must run after the first chunk before the next read"
+        );
+        assert_eq!(
+            progress.total_read, HASH_BUFFER_BYTES as u64,
+            "deterministic barrier must be the production 64 KiB read boundary"
+        );
+        assert!(
+            progress.total_read < PROBE_SIZE as u64,
+            "read hook must run before the final read reaches EOF"
+        );
+        assert!(
+            PROBE_ALREADY_READ_OFFSET < HASH_BUFFER_BYTES,
+            "already-read mutation offset must be in the consumed first chunk"
+        );
+        assert!(
+            PROBE_NOT_YET_READ_OFFSET >= HASH_BUFFER_BYTES,
+            "not-yet-read mutation offset must follow the consumed first chunk"
+        );
+        assert!(
+            PROBE_NOT_YET_READ_OFFSET < PROBE_SIZE,
+            "not-yet-read mutation offset must fit inside the fixture"
+        );
+        assert_ne!(
+            PROBE_ALREADY_READ_OFFSET, PROBE_NOT_YET_READ_OFFSET,
+            "two-byte mutation offsets must be distinct"
+        );
+        assert_ne!(
+            PROBE_ALREADY_READ_BYTE, PROBE_NOT_YET_READ_BYTE,
+            "two-byte mutation values must be distinct"
+        );
+    }
+
+    #[cfg(windows)]
+    fn probe_read_byte_at(path: &std::path::Path, offset: usize) -> u8 {
+        use std::io::{Read, Seek, SeekFrom};
+
+        assert!(
+            offset < PROBE_SIZE,
+            "probe byte offset must be inside the fixture"
+        );
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .open(path)
+            .expect("open mutation probe fixture for byte assertion");
+        file.seek(SeekFrom::Start(offset as u64))
+            .expect("seek mutation probe fixture for byte assertion");
+        let mut byte = [0u8; 1];
+        file.read_exact(&mut byte)
+            .expect("read mutation probe fixture byte");
+        byte[0]
+    }
+
+    #[cfg(windows)]
+    fn probe_write_byte_in_place(path: &std::path::Path, offset: usize, value: u8) {
+        use std::io::{Seek, SeekFrom, Write};
+
+        assert!(
+            offset < PROBE_SIZE,
+            "probe mutation offset must be inside the fixture"
+        );
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("open mutation probe fixture for one-byte in-place write");
+        file.seek(SeekFrom::Start(offset as u64))
+            .expect("seek mutation probe fixture to mutation offset");
+        file.write_all(&[value])
+            .expect("write one-byte in-place mutation");
+        file.flush()
+            .expect("flush one-byte in-place mutation without truncating");
+    }
+
+    #[cfg(windows)]
+    fn probe_mutation_case(case: &str, mutations: &[(usize, u8)]) {
+        assert!(
+            !mutations.is_empty(),
+            "mutation case must contain at least one distinct byte mutation"
+        );
+        for (index, &(offset, value)) in mutations.iter().enumerate() {
+            assert!(
+                offset < PROBE_SIZE,
+                "mutation offset must fit inside the fixture"
+            );
+            assert_ne!(
+                value, PROBE_ORIGINAL_BYTE,
+                "mutation must change the fixture byte"
+            );
+            for &(other_offset, _) in &mutations[..index] {
+                assert_ne!(
+                    offset, other_offset,
+                    "mutation offsets must be distinct within a case"
+                );
+            }
+        }
+        match case {
+            "already_read" => assert_eq!(
+                mutations,
+                [(PROBE_ALREADY_READ_OFFSET, PROBE_ALREADY_READ_BYTE)].as_slice()
+            ),
+            "not_yet_read" => assert_eq!(
+                mutations,
+                [(PROBE_NOT_YET_READ_OFFSET, PROBE_NOT_YET_READ_BYTE)].as_slice()
+            ),
+            "mixed" => {
+                assert_eq!(
+                    mutations,
+                    [
+                        (PROBE_ALREADY_READ_OFFSET, PROBE_ALREADY_READ_BYTE),
+                        (PROBE_NOT_YET_READ_OFFSET, PROBE_NOT_YET_READ_BYTE),
+                    ]
+                    .as_slice(),
+                    "mixed case must apply a distinct two-byte mutation, one already read and one not yet read"
+                );
+            }
+            _ => panic!("unknown mutation case"),
+        }
+
+        let root = ProbeDir::new(&format!("windows-stream-{case}"));
+        let file = root.path().join("live.bin");
+        let data = vec![PROBE_ORIGINAL_BYTE; PROBE_SIZE];
+        assert!(
+            data.iter().all(|&byte| byte == PROBE_ORIGINAL_BYTE),
+            "original fixture must be uniform before mutation"
+        );
+        std::fs::write(&file, &data).expect("write mutation probe fixture");
+        assert_eq!(
+            std::fs::read(&file).expect("read original mutation probe fixture"),
+            data,
+            "original fixture bytes must match the in-memory oracle bytes"
+        );
+        for &(offset, _) in mutations {
+            assert_eq!(
+                probe_read_byte_at(&file, offset),
+                PROBE_ORIGINAL_BYTE,
+                "fixture byte before mutation must be the original byte"
+            );
+        }
+
+        let original_sha = probe_sha256(&data);
+        let prefix_len = HASH_BUFFER_BYTES;
+        let mut final_data = data.clone();
+        let mut mixed_data = data.clone();
+        for &(offset, value) in mutations {
+            assert_eq!(final_data[offset], PROBE_ORIGINAL_BYTE);
+            final_data[offset] = value;
+            if offset >= prefix_len {
+                mixed_data[offset] = value;
+            }
+        }
+        assert_eq!(
+            &mixed_data[..prefix_len],
+            &data[..prefix_len],
+            "mixed expected bytes must keep the old already-read prefix"
+        );
+        assert_eq!(
+            &mixed_data[prefix_len..],
+            &final_data[prefix_len..],
+            "mixed expected bytes must use the new unread suffix"
+        );
+        let mixed_sha = probe_sha256(&mixed_data);
+        let final_sha = probe_sha256(&final_data);
+        if case == "mixed" {
+            assert_ne!(
+                mixed_data, data,
+                "mixed expected bytes must differ from the original fixture"
+            );
+            assert_ne!(
+                mixed_data, final_data,
+                "mixed expected bytes must differ from the final fixture"
+            );
+            assert_ne!(
+                mixed_sha, original_sha,
+                "mixed expected SHA-256 must differ from original SHA-256"
+            );
+            assert_ne!(
+                mixed_sha, final_sha,
+                "mixed expected SHA-256 must differ from final SHA-256"
+            );
+            assert_ne!(
+                original_sha, final_sha,
+                "original and final fixture SHA-256 must be distinct"
+            );
+        }
+
+        let mut hook_path_matched = false;
+        let mut hook_progress = None;
+        let result = super::windows::hash_with_read_hook_for_test(
+            file.as_path(),
+            Some(data.len() as u64),
+            &cancel(),
+            |observed_path, progress| {
+                hook_path_matched = observed_path == file.as_path();
+                hook_progress = Some(progress);
+                probe_assert_after_first_read(progress);
+                assert_eq!(
+                    progress.total_read, prefix_len as u64,
+                    "hook offset must be exactly the 64 KiB read boundary"
+                );
+                let already_count = mutations
+                    .iter()
+                    .filter(|&&(offset, _)| offset < progress.total_read as usize)
+                    .count();
+                let unread_count = mutations
+                    .iter()
+                    .filter(|&&(offset, _)| offset >= progress.total_read as usize)
+                    .count();
+                match case {
+                    "already_read" => {
+                        assert_eq!(already_count, 1);
+                        assert_eq!(unread_count, 0);
+                    }
+                    "not_yet_read" => {
+                        assert_eq!(already_count, 0);
+                        assert_eq!(unread_count, 1);
+                    }
+                    "mixed" => {
+                        assert_eq!(already_count, 1);
+                        assert_eq!(unread_count, 1);
+                    }
+                    _ => panic!("unknown mutation case"),
+                }
+                assert_eq!(
+                    std::fs::metadata(observed_path)
+                        .expect("metadata before in-place mutation")
+                        .len(),
+                    PROBE_SIZE as u64,
+                    "mutation hook must observe the original fixture length"
+                );
+                for &(offset, _) in mutations {
+                    assert_eq!(
+                        probe_read_byte_at(observed_path, offset),
+                        PROBE_ORIGINAL_BYTE,
+                        "hook must observe original fixture bytes before mutation"
+                    );
+                }
+                for &(offset, value) in mutations {
+                    probe_write_byte_in_place(observed_path, offset, value);
+                    assert_eq!(
+                        probe_read_byte_at(observed_path, offset),
+                        value,
+                        "hook must observe the one-byte in-place mutation at the expected offset"
+                    );
+                }
+                assert_eq!(
+                    std::fs::metadata(observed_path)
+                        .expect("metadata after in-place mutation")
+                        .len(),
+                    PROBE_SIZE as u64,
+                    "in-place one-byte writes must not truncate the fixture"
+                );
+            },
+        );
+        let progress = hook_progress.expect("read hook must fire after the first actual read");
+        assert!(hook_path_matched, "read hook must observe the hashed path");
+        probe_assert_after_first_read(progress);
+
+        let final_bytes = std::fs::read(&file).expect("read final mutation probe fixture");
+        assert_eq!(
+            final_bytes.len(),
+            PROBE_SIZE,
+            "synthetic mutation must preserve file length"
+        );
+        assert_eq!(
+            final_bytes, final_data,
+            "in-place one-byte mutations must produce only the expected final fixture bytes"
+        );
+        for &(offset, value) in mutations {
+            assert_eq!(
+                final_bytes[offset], value,
+                "fixture byte after mutation must match the expected final byte"
+            );
+        }
+        assert_eq!(
+            probe_sha256(&final_bytes),
+            final_sha,
+            "known final SHA-256 must match the fixture"
+        );
+
+        let result_label = probe_hash_result_label(&result);
+        let returned_sha = result
+            .as_ref()
+            .ok()
+            .map(|digests| digests.sha256.as_str())
+            .unwrap_or("-");
+        let relation = match &result {
+            Ok(digests) => {
+                let mut matched = Vec::new();
+                if digests.sha256 == mixed_sha {
+                    matched.push("mixed");
+                }
+                if digests.sha256 == original_sha {
+                    matched.push("original");
+                }
+                if digests.sha256 == final_sha {
+                    matched.push("final");
+                }
+                if matched.is_empty() {
+                    "other".to_string()
+                } else {
+                    format!("equal_{}", matched.join("+equal_"))
+                }
+            }
+            Err(_) => "not_ok".to_string(),
+        };
+        let err_changed = matches!(&result, Err(FileHashError::Changed));
+        let result_size = result.as_ref().ok().map(|digests| digests.size);
+        let mutation_offsets = mutations
+            .iter()
+            .map(|(offset, _)| offset.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let mutation_bytes = mutations
+            .iter()
+            .map(|(_, value)| value.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        eprintln!(
+            "WINDOWS_HASH_STREAM_PROBE case={case} hook_read_count={} hook_chunk_len={} hook_total_read={} barrier=after_first_read fixture_size={} mutation_offsets={} mutation_bytes={} original_sha256={} mixed_sha256={} final_sha256={} returned={} returned_sha256={} digest_relation={} err_changed={} result_size={:?} same_length=true",
+            progress.read_count,
+            progress.chunk_len,
+            progress.total_read,
+            PROBE_SIZE,
+            mutation_offsets,
+            mutation_bytes,
+            original_sha,
+            mixed_sha,
+            final_sha,
+            result_label,
+            returned_sha,
+            relation,
+            err_changed,
+            result_size
+        );
+    }
+
+    #[cfg(windows)]
+    fn probe_unchanged_case() {
+        let root = ProbeDir::new("windows-stream-unchanged");
+        let file = root.path().join("live.bin");
+        let data = vec![PROBE_ORIGINAL_BYTE; PROBE_SIZE];
+        std::fs::write(&file, &data).expect("write unchanged probe fixture");
+        assert_eq!(
+            std::fs::read(&file).expect("read unchanged fixture bytes"),
+            data,
+            "unchanged control fixture bytes must match the oracle bytes"
+        );
+        let original_sha = probe_sha256(&data);
+
+        let mut hook_progress = None;
+        let result = super::windows::hash_with_read_hook_for_test(
+            file.as_path(),
+            Some(data.len() as u64),
+            &cancel(),
+            |observed_path, progress| {
+                assert_eq!(observed_path, file.as_path());
+                probe_assert_after_first_read(progress);
+                hook_progress = Some(progress);
+            },
+        );
+        let progress = hook_progress.expect("read hook must fire after the first actual read");
+        probe_assert_after_first_read(progress);
+        let final_bytes = std::fs::read(&file).expect("read unchanged final probe fixture");
+        assert_eq!(final_bytes, data, "unchanged control fixture must not change");
+        let final_sha = probe_sha256(&final_bytes);
+        let digests = result.expect("unchanged control must hash successfully");
+        assert_eq!(
+            digests.sha256, original_sha,
+            "unchanged control digest must match the original"
+        );
+        eprintln!(
+            "WINDOWS_HASH_STREAM_PROBE case=unchanged hook_read_count={} hook_chunk_len={} hook_total_read={} barrier=after_first_read fixture_size={} mutation_offsets=- mutation_bytes=- original_sha256={} mixed_sha256={} final_sha256={} returned=Ok returned_sha256={} digest_relation={} err_changed=false result_size={:?} same_length=true",
+            progress.read_count,
+            progress.chunk_len,
+            progress.total_read,
+            PROBE_SIZE,
+            original_sha,
+            original_sha,
+            final_sha,
+            digests.sha256,
+            if digests.sha256 == original_sha && final_sha == original_sha {
+                "equal_original"
+            } else {
+                "other"
+            },
+            Some(digests.size)
+        );
+    }
+
+    #[cfg(windows)]
+    fn probe_path_replacement_case() {
+        let root = ProbeDir::new("windows-stream-replacement");
+        let file = root.path().join("live.bin");
+        let replacement = root.path().join("replacement.bin");
+        let data = vec![PROBE_ORIGINAL_BYTE; PROBE_SIZE];
+        let replacement_data = vec![PROBE_NOT_YET_READ_BYTE; PROBE_SIZE];
+        std::fs::write(&file, &data).expect("write replacement probe fixture");
+        std::fs::write(&replacement, &replacement_data)
+            .expect("write replacement probe control fixture");
+        assert_eq!(
+            std::fs::read(&file).expect("read replacement original fixture"),
+            data,
+            "replacement control original fixture bytes must match the oracle bytes"
+        );
+        assert_eq!(
+            std::fs::read(&replacement).expect("read replacement control fixture"),
+            replacement_data,
+            "replacement control replacement fixture bytes must match the oracle bytes"
+        );
+        let original_sha = probe_sha256(&data);
+        let replacement_sha = probe_sha256(&replacement_data);
+
+        let mut hook_progress = None;
+        let mut replacement_applied = false;
+        let result = super::windows::hash_with_read_hook_for_test(
+            file.as_path(),
+            Some(data.len() as u64),
+            &cancel(),
+            |observed_path, progress| {
+                assert_eq!(observed_path, file.as_path());
+                probe_assert_after_first_read(progress);
+                hook_progress = Some(progress);
+                std::fs::rename(&replacement, observed_path)
+                    .expect("replace path after first read in control hook");
+                replacement_applied = true;
+            },
+        );
+        let progress = hook_progress.expect("read hook must fire after the first actual read");
+        probe_assert_after_first_read(progress);
+        assert!(replacement_applied, "replacement control must replace the path");
+        let final_bytes = std::fs::read(&file).expect("read replacement final probe fixture");
+        assert_eq!(
+            final_bytes, replacement_data,
+            "replacement control must leave the replacement at the original path"
+        );
+        assert_eq!(
+            probe_sha256(&final_bytes),
+            replacement_sha,
+            "replacement control final SHA-256 must match the replacement"
+        );
+        let result_label = probe_hash_result_label(&result);
+        let returned_sha = result
+            .as_ref()
+            .ok()
+            .map(|digests| digests.sha256.as_str())
+            .unwrap_or("-");
+        let relation = match &result {
+            Ok(digests) if digests.sha256 == original_sha => "equal_original",
+            Ok(digests) if digests.sha256 == replacement_sha => "equal_replacement",
+            Ok(_) => "other",
+            Err(_) => "not_ok",
+        };
+        let err_changed = matches!(&result, Err(FileHashError::Changed));
+        eprintln!(
+            "WINDOWS_HASH_STREAM_PROBE case=path_replacement hook_read_count={} hook_chunk_len={} hook_total_read={} barrier=after_first_read fixture_size={} mutation_offsets=- mutation_bytes=- original_sha256={} mixed_sha256=not_applicable final_sha256={} returned={} returned_sha256={} digest_relation={} err_changed={} replacement_applied=true same_length=true",
+            progress.read_count,
+            progress.chunk_len,
+            progress.total_read,
+            PROBE_SIZE,
+            original_sha,
+            replacement_sha,
+            result_label,
+            returned_sha,
+            relation,
+            err_changed
+        );
+        assert_eq!(
+            result,
+            Err(FileHashError::Changed),
+            "path replacement control must fail closed"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "Windows streaming hash mutation diagnostic; run explicitly with --ignored"]
+    fn windows_stream_mutation_probe() {
+        eprintln!(
+            "WINDOWS_HASH_STREAM_PROBE meta=start size={} buffer={} already_read_offset={} already_read_byte={} not_yet_read_offset={} not_yet_read_byte={} mixed_offsets=two_distinct barrier=after_first_read mutation_kind=in_place_one_byte_seek_write attempts_per_case=1",
+            PROBE_SIZE,
+            HASH_BUFFER_BYTES,
+            PROBE_ALREADY_READ_OFFSET,
+            PROBE_ALREADY_READ_BYTE,
+            PROBE_NOT_YET_READ_OFFSET,
+            PROBE_NOT_YET_READ_BYTE
+        );
+        probe_mutation_case(
+            "already_read",
+            &[(PROBE_ALREADY_READ_OFFSET, PROBE_ALREADY_READ_BYTE)],
+        );
+        probe_mutation_case(
+            "not_yet_read",
+            &[(PROBE_NOT_YET_READ_OFFSET, PROBE_NOT_YET_READ_BYTE)],
+        );
+        probe_mutation_case(
+            "mixed",
+            &[
+                (PROBE_ALREADY_READ_OFFSET, PROBE_ALREADY_READ_BYTE),
+                (PROBE_NOT_YET_READ_OFFSET, PROBE_NOT_YET_READ_BYTE),
+            ],
+        );
+        probe_unchanged_case();
+        probe_path_replacement_case();
+        eprintln!(
+            "WINDOWS_HASH_STREAM_PROBE_SUMMARY cases=already_read,not_yet_read,mixed,unchanged,path_replacement hook_after_first_read=true in_place_one_byte_writes=true mixed_oracle=true outcomes_only=true diagnostic_only=true"
+        );
+    }
+
+    #[cfg(windows)]
+    fn probe_rename_backup_case(case: &str, share: u32) {
+        let root = ProbeDir::new(&format!("windows-rename-{case}"));
+        let file = root.path().join("live.bin");
+        let working = root.path().join("live.bin.surge");
+        let backup = root.path().join("live.bin.surge-backup-0123456789abcdef");
+        let original = vec![b'o'; 4096];
+        let replacement = vec![b'w'; 4096];
+        std::fs::write(&file, &original).expect("write rename probe destination fixture");
+        std::fs::write(&working, &replacement).expect("write rename probe working fixture");
+
+        let opened = super::windows::TestOpenedFile::open_with_share(&file, share);
+        let open_label = probe_open_result_label(&opened);
+        let mut backup_label = "skipped".to_string();
+        let mut publish_label = "skipped".to_string();
+        let mut content_match = "not_checked".to_string();
+        let mut handle_read_label = "not_checked".to_string();
+        let mut both_moves_succeeded = false;
+        if let Ok(mut handle) = opened {
+            let backup_result = std::fs::rename(&file, &backup);
+            backup_label = probe_io_result_label(&backup_result);
+            if backup_result.is_ok() {
+                let publish_result = std::fs::rename(&working, &file);
+                publish_label = probe_io_result_label(&publish_result);
+                if publish_result.is_ok() {
+                    both_moves_succeeded = true;
+                    let backup_bytes = std::fs::read(&backup);
+                    let destination_bytes = std::fs::read(&file);
+                    content_match = match (backup_bytes, destination_bytes) {
+                        (Ok(backup_bytes), Ok(destination_bytes)) => {
+                            if backup_bytes == original && destination_bytes == replacement {
+                                "true".to_string()
+                            } else {
+                                "false".to_string()
+                            }
+                        }
+                        _ => "read_error".to_string(),
+                    };
+                }
+            }
+            let mut buffer = [0u8; 4];
+            handle_read_label = probe_io_result_label(&handle.read_some(&mut buffer));
+        }
+        eprintln!(
+            "WINDOWS_HASH_SHARE_PROBE case={case} open={open_label} backup_rename={backup_label} publish_rename={publish_label} backup_and_destination_match={content_match} open_handle_read={handle_read_label} rename_sequence=dest_to_backup_then_working_to_dest"
+        );
+        if both_moves_succeeded {
+            assert_eq!(
+                content_match, "true",
+                "rename/backup sequence must preserve original and publish replacement"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "Windows write-denying sharing diagnostic; run explicitly with --ignored"]
+    fn windows_write_denying_share_probe() {
+        eprintln!(
+            "WINDOWS_HASH_SHARE_PROBE meta=start candidate_share=READ|DELETE production_share=READ|WRITE|DELETE"
+        );
+
+        {
+            let root = ProbeDir::new("windows-share-existing-writer");
+            let file = root.path().join("live.bin");
+            std::fs::write(&file, b"share probe fixture").expect("write share fixture");
+            let existing_writer = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&file)
+                .expect("open existing writer");
+            let candidate_open = super::windows::TestOpenedFile::open_with_share(
+                &file,
+                super::windows::WRITE_DENYING_FILE_SHARE,
+            );
+            let candidate_label = probe_open_result_label(&candidate_open);
+            drop(candidate_open);
+            let production_open = super::windows::TestOpenedFile::open_with_share(
+                &file,
+                super::windows::PRODUCTION_FILE_SHARE,
+            );
+            let production_label = probe_open_result_label(&production_open);
+            assert!(
+                production_open.is_ok(),
+                "production sharing must still open alongside an existing writer"
+            );
+            drop(production_open);
+            drop(existing_writer);
+            let after_drop = super::windows::TestOpenedFile::open_with_share(
+                &file,
+                super::windows::WRITE_DENYING_FILE_SHARE,
+            );
+            let after_drop_label = probe_open_result_label(&after_drop);
+            assert!(
+                after_drop.is_ok(),
+                "candidate sharing open must succeed after the existing writer closes"
+            );
+            eprintln!(
+                "WINDOWS_HASH_SHARE_PROBE case=share_existing_writer existing_writer=open candidate_share_open={candidate_label} production_share_open={production_label} candidate_after_existing_writer_closed={after_drop_label}"
+            );
+        }
+
+        {
+            let root = ProbeDir::new("windows-share-new-writer");
+            let file = root.path().join("live.bin");
+            std::fs::write(&file, b"share probe fixture").expect("write share fixture");
+            let mut candidate_handle = super::windows::TestOpenedFile::open_with_share(
+                &file,
+                super::windows::WRITE_DENYING_FILE_SHARE,
+            )
+            .expect("open candidate sharing handle");
+            let mut buffer = [0u8; 4];
+            let candidate_read_label =
+                probe_io_result_label(&candidate_handle.read_some(&mut buffer));
+            let candidate_writer = std::fs::OpenOptions::new().write(true).open(&file);
+            let candidate_writer_label = probe_io_result_label(&candidate_writer);
+            drop(candidate_writer);
+            drop(candidate_handle);
+            let writer_after_drop = std::fs::OpenOptions::new().write(true).open(&file);
+            let writer_after_drop_label = probe_io_result_label(&writer_after_drop);
+            assert!(
+                writer_after_drop.is_ok(),
+                "new writer must succeed after the candidate handle closes"
+            );
+            drop(writer_after_drop);
+            let production_handle = super::windows::TestOpenedFile::open_with_share(
+                &file,
+                super::windows::PRODUCTION_FILE_SHARE,
+            )
+            .expect("open production sharing handle");
+            let production_writer = std::fs::OpenOptions::new().write(true).open(&file);
+            let production_writer_label = probe_io_result_label(&production_writer);
+            assert!(
+                production_writer.is_ok(),
+                "production sharing must still allow a new writer"
+            );
+            drop(production_writer);
+            drop(production_handle);
+            eprintln!(
+                "WINDOWS_HASH_SHARE_PROBE case=share_new_writer candidate_open=Ok candidate_read={candidate_read_label} candidate_share_new_writer={candidate_writer_label} writer_after_candidate_closed={writer_after_drop_label} production_share_new_writer={production_writer_label}"
+            );
+        }
+
+        probe_rename_backup_case(
+            "rename_backup_production",
+            super::windows::PRODUCTION_FILE_SHARE,
+        );
+        probe_rename_backup_case(
+            "rename_backup_candidate",
+            super::windows::WRITE_DENYING_FILE_SHARE,
+        );
+
+        eprintln!(
+            "WINDOWS_HASH_SHARE_PROBE_SUMMARY cases=share_existing_writer,share_new_writer,rename_backup_production,rename_backup_candidate production_sharing_unchanged=true actual_go_no_replace_primitive=deferred diagnostic_only=true"
+        );
     }
 }
