@@ -122,6 +122,24 @@ impl fmt::Debug for QueueSnapshotDto {
     }
 }
 
+#[allow(dead_code)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct QueuePauseAckDto {
+    acknowledged: bool,
+    action: &'static str,
+    id: String,
+}
+
+impl fmt::Debug for QueuePauseAckDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QueuePauseAckDto")
+            .field("acknowledged", &self.acknowledged)
+            .field("action", &self.action)
+            .finish()
+    }
+}
+
 /// App-wide automatic-hash preference. The first-run value is `false`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -2816,6 +2834,31 @@ impl ConnectionManager {
     ) -> Result<QueueSnapshotBinding, BridgeError> {
         let state = self.state.lock().map_err(|_| BridgeError::State)?;
         state.bind_snapshot_epoch(snapshot_epoch)
+    }
+
+    #[allow(dead_code)]
+    async fn pause_from_queue_snapshot(
+        &self,
+        snapshot_epoch: u64,
+        id: &str,
+    ) -> Result<QueuePauseAckDto, BridgeError> {
+        let binding = self.bind_queue_snapshot(snapshot_epoch)?;
+        #[cfg(test)]
+        self.queue_pause_send_pause.wait();
+        binding
+            .client
+            .control_download(ControlAction::Pause, id)
+            .await?;
+        let state = self.state.lock().map_err(|_| BridgeError::State)?;
+        if state.epoch != binding.epoch {
+            return Err(BridgeError::Superseded);
+        }
+        drop(state);
+        Ok(QueuePauseAckDto {
+            acknowledged: true,
+            action: "pause",
+            id: id.to_owned(),
+        })
     }
 
     /// Re-query `/list` on the active connection.
