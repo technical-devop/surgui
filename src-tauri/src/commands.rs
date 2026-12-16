@@ -22,8 +22,7 @@ use crate::progress_stream::ProgressStream;
 use crate::surge_client::{
     AddOutcome, BulkControlAction, BulkControlOutcome, CollisionAction, CollisionChallenge,
     CollisionRecoveryLookup, CollisionResolution, ConnectError, ControlAction, Download,
-    SurgeClient,
-    MAX_CONCURRENT_DOWNLOADS_MAX, MAX_CONCURRENT_DOWNLOADS_MIN, MAX_DOWNLOAD_DIR_LEN,
+    SurgeClient, MAX_CONCURRENT_DOWNLOADS_MAX, MAX_CONCURRENT_DOWNLOADS_MIN, MAX_DOWNLOAD_DIR_LEN,
     MAX_RATE_LIMIT_BPS,
 };
 
@@ -14493,8 +14492,7 @@ mod tests {
                     }
                     match step {
                         RecoveryTestStep::Reply { status_line, body } => {
-                            let Some(mut stream) =
-                                recovery_test_accept(&listener, &thread_stop)
+                            let Some(mut stream) = recovery_test_accept(&listener, &thread_stop)
                             else {
                                 break;
                             };
@@ -14517,8 +14515,7 @@ mod tests {
                             started,
                             release,
                         } => {
-                            let Some(mut stream) =
-                                recovery_test_accept(&listener, &thread_stop)
+                            let Some(mut stream) = recovery_test_accept(&listener, &thread_stop)
                             else {
                                 break;
                             };
@@ -14890,7 +14887,10 @@ mod tests {
             1,
             "recovery lookup must send exactly one query parameter"
         );
-        assert_eq!(pairs[0].0, "id", "recovery query parameter must be named id");
+        assert_eq!(
+            pairs[0].0, "id",
+            "recovery query parameter must be named id"
+        );
         assert!(
             pairs[0].1 == RECOVERY_TEST_JOB_ID,
             "recovery lookup must round-trip the requested job id (value withheld)"
