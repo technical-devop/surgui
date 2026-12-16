@@ -141,6 +141,7 @@ $ConditionalRemoveTestNames = @(
   'TestSurguiConditionalRemoveValidationLengthsAndRedaction',
   'TestSurguiConditionalRemoveExistingDeleteRemains'
 )
+$ConditionalSystemRootDiagnosticTestName = 'TestSurguiConditionalRemoveSystemRootDiagnostic'
 $CollisionTestName = 'TestCollisionNamingBrowserSuffixPreservesExistingFile'
 $ReplacementTestName = 'TestCollisionNamingReplacePolicyPreservesOriginalAsBackup'
 $CollisionTestNames = @(
@@ -276,6 +277,8 @@ $CollisionTestLog = Join-Path $RunDir 'collision-naming-test.log'
 $CollisionAPITestLog = Join-Path $RunDir 'collision-api-test.log'
 $ConditionalRemoveTestLogDir = Join-Path $RunDir 'conditional-remove-api-test-logs'
 $ConditionalRemoveCompileLog = Join-Path $ConditionalRemoveTestLogDir 'compile.log'
+$ConditionalSystemRootDiagnosticControlLog = Join-Path $ConditionalRemoveTestLogDir 'systemroot-diagnostic-control.log'
+$ConditionalSystemRootDiagnosticRestoreLog = Join-Path $ConditionalRemoveTestLogDir 'systemroot-diagnostic-restore.log'
 $ConditionalRemoveTestBin = Join-Path $RunDir 'conditional-remove-api.test.exe'
 $ConditionalRemoveTestTimeout = '120s'
 $SchedulerTestLog = Join-Path $RunDir 'scheduler-filename-test.log'
@@ -303,7 +306,7 @@ $RunPrefix = $RunDir + [System.IO.Path]::DirectorySeparatorChar
 
 # Never overwrite preexisting data: every per-run path must be absent
 # (a fresh GUID dir guarantees this; presence means a bug or collision).
-foreach ($p in @($Archive, $SrcParent, $SrcDir, $CollisionTestDest, $CollisionAPITestDest, $ConditionalRemoveTestDest, $SandboxTmp, $GoTmp, $GoCache, $GoModCache, $GoPathDir, $CollisionTestLog, $CollisionAPITestLog, $ConditionalRemoveTestLogDir, $ConditionalRemoveCompileLog, $ConditionalRemoveTestBin, $SchedulerTestLog, $DiagnosticTestDest, $DiagnosticState, $DiagAppData, $DiagLocalAppData, $DiagUserProfile, $DiagHome, $DiagTemp, $DiagXdgConfig, $DiagXdgState, $DiagXdgData, $DiagXdgCache, $DiagXdgRuntime, $DiagXdgConfigDirs, $DiagXdgDataDirs, $DiagnosticMarkerFile, $DiagnosticPreflightFile, $DiagnosticPreflightErrnoFile)) {
+foreach ($p in @($Archive, $SrcParent, $SrcDir, $CollisionTestDest, $CollisionAPITestDest, $ConditionalRemoveTestDest, $SandboxTmp, $GoTmp, $GoCache, $GoModCache, $GoPathDir, $CollisionTestLog, $CollisionAPITestLog, $ConditionalRemoveTestLogDir, $ConditionalRemoveCompileLog, $ConditionalSystemRootDiagnosticControlLog, $ConditionalSystemRootDiagnosticRestoreLog, $ConditionalRemoveTestBin, $SchedulerTestLog, $DiagnosticTestDest, $DiagnosticState, $DiagAppData, $DiagLocalAppData, $DiagUserProfile, $DiagHome, $DiagTemp, $DiagXdgConfig, $DiagXdgState, $DiagXdgData, $DiagXdgCache, $DiagXdgRuntime, $DiagXdgConfigDirs, $DiagXdgDataDirs, $DiagnosticMarkerFile, $DiagnosticPreflightFile, $DiagnosticPreflightErrnoFile)) {
   if (-not $p.StartsWith($RunPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
     throw "Per-run path escaped confinement: $p. Refusing to build."
   }
@@ -741,6 +744,9 @@ foreach ($name in $ConditionalRemoveTestNames) {
     throw "Staged conditional record removal API test lacks expected test: $name. Refusing to build."
   }
 }
+if (-not (Select-String -LiteralPath $ConditionalRemoveTestDest -Pattern ('func ' + $ConditionalSystemRootDiagnosticTestName + '\(t \*testing\.T\)') -Quiet)) {
+  throw "Staged conditional record removal API test lacks expected diagnostic test: $ConditionalSystemRootDiagnosticTestName. Refusing to build."
+}
 
 Write-Host 'Compiling conditional record removal API test package (fail closed)...'
 # No bounded in-script timeout is applied here: there is no safe in-script way
@@ -774,6 +780,118 @@ if (Test-Path -LiteralPath $ConditionalRemoveCompileLog) {
 if ($ConditionalRemoveCompileExit -ne 0) {
   throw "conditional record removal API test compile failed with exit code $ConditionalRemoveCompileExit. Refusing to build."
 }
+
+Write-Host 'Running conditional SystemRoot diagnostics (test-only evidence, two isolated OS processes)...'
+# Diagnostic-only comparison: same tcp4 loopback listener probe in two separate
+# OS processes with per-process environment, varying only the allowlisted mode
+# env var. Control keeps TestMain's temporary SystemRoot after the Go test
+# verifies its precondition (nonempty and normalized-different from the
+# preserved genuine root); restore restores the real SystemRoot saved via
+# SURGUI_CONDITIONAL_TEST_SYSTEM_ROOT using the same save/check/restore
+# pattern as the collision API invocation, with post-set verification in the
+# Go test. No claim is made that other environment directories are literally
+# identical across processes. Diagnostics are nonfatal evidence: infrastructure
+# failures are caught below as a single fixed generic error, env is always
+# restored, and execution always falls through to the mandatory conditional
+# test aggregate below. Failures, skips, or missing markers are reported
+# distinctly as inconclusive and never as PASS. No path/env/token values are
+# printed; only fixed synthetic marker lines plus the allowlisted mode/status.
+$ConditionalSystemRootDiagnosticCases = @(
+  @{ Mode = 'control'; Log = $ConditionalSystemRootDiagnosticControlLog },
+  @{ Mode = 'restore'; Log = $ConditionalSystemRootDiagnosticRestoreLog }
+)
+$ConditionalSystemRootDiagnosticHadPriorRoot = Test-Path env:SURGUI_CONDITIONAL_TEST_SYSTEM_ROOT
+$ConditionalSystemRootDiagnosticPriorRoot = $env:SURGUI_CONDITIONAL_TEST_SYSTEM_ROOT
+$ConditionalSystemRootDiagnosticHadPriorMode = Test-Path env:SURGUI_CONDITIONAL_TEST_SYSTEM_ROOT_MODE
+$ConditionalSystemRootDiagnosticPriorMode = $env:SURGUI_CONDITIONAL_TEST_SYSTEM_ROOT_MODE
+$ConditionalSystemRootDiagnosticSummary = @()
+try {
+ try {
+  $ConditionalSystemRootDiagnosticValue = $env:SystemRoot
+  if ([string]::IsNullOrEmpty($ConditionalSystemRootDiagnosticValue)) { throw 'conditional SystemRoot diagnostic requires parent SystemRoot. Refusing to build.' }
+  $env:SURGUI_CONDITIONAL_TEST_SYSTEM_ROOT = $ConditionalSystemRootDiagnosticValue
+  foreach ($ConditionalSystemRootDiagnosticCase in $ConditionalSystemRootDiagnosticCases) {
+    $ConditionalSystemRootDiagnosticMode = [string]$ConditionalSystemRootDiagnosticCase.Mode
+    $ConditionalSystemRootDiagnosticCaseLog = [string]$ConditionalSystemRootDiagnosticCase.Log
+    if (-not $ConditionalSystemRootDiagnosticCaseLog.StartsWith($RunPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+      throw 'Conditional SystemRoot diagnostic log path escaped per-run confinement. Refusing to build.'
+    }
+    if (Test-Path -LiteralPath $ConditionalSystemRootDiagnosticCaseLog) {
+      throw "Refusing to overwrite preexisting conditional SystemRoot diagnostic log: $ConditionalSystemRootDiagnosticCaseLog. Refusing to build."
+    }
+    $env:SURGUI_CONDITIONAL_TEST_SYSTEM_ROOT_MODE = $ConditionalSystemRootDiagnosticMode
+    $ConditionalSystemRootDiagnosticExit = 0
+    Push-Location $SrcDir
+    try {
+      $env:CGO_ENABLED = '0'
+      $env:GOTOOLCHAIN = 'local'
+      $env:GOMAXPROCS = '2'
+      $env:GOMEMLIMIT = '2GiB'
+      $env:GOFLAGS = '-trimpath'
+      $env:TMPDIR = $SandboxTmp
+      $env:TMP = $SandboxTmp
+      $env:TEMP = $SandboxTmp
+      $env:GOTMPDIR = $GoTmp
+      $env:GOCACHE = $GoCache
+      $env:GOMODCACHE = $GoModCache
+      $env:GOPATH = $GoPathDir
+      $ConditionalSystemRootDiagnosticArgs = @('test', '-p', '1', './cmd', '-run', ('^' + $ConditionalSystemRootDiagnosticTestName + '$'), '-count=1', ('-timeout=' + $ConditionalRemoveTestTimeout), '-v')
+      & go @ConditionalSystemRootDiagnosticArgs *> $ConditionalSystemRootDiagnosticCaseLog
+      $ConditionalSystemRootDiagnosticExit = $LASTEXITCODE
+    } finally {
+      Pop-Location
+    }
+    $ConditionalSystemRootDiagnosticOutput = @()
+    if (Test-Path -LiteralPath $ConditionalSystemRootDiagnosticCaseLog) {
+      $ConditionalSystemRootDiagnosticOutput = @(Get-Content -LiteralPath $ConditionalSystemRootDiagnosticCaseLog)
+    }
+    $ConditionalSystemRootDiagnosticMarkerPatterns = @(
+      '^CI_DIAG:conditional_sysroot condition=(control|restore) listener=(ok closed=ok|error errno=([0-9]{1,5}|unknown)|close_error errno=([0-9]{1,5}|unknown))$',
+      '^CI_DIAG:conditional_sysroot condition=(control|restore) listener=not_attempted reason=missing_saved_root$',
+      '^CI_DIAG:conditional_sysroot condition=control listener=not_attempted reason=missing_precondition$',
+      '^CI_DIAG:conditional_sysroot condition=restore listener=not_attempted reason=restore_mismatch$',
+      '^CI_DIAG:conditional_sysroot condition=invalid listener=not_attempted reason=invalid_mode$',
+      '^CI_DIAG:conditional_sysroot diagnostic=skipped reason=non_windows$',
+      '^CI_DIAG:conditional_sysroot diagnostic=skipped reason=optin$'
+    )
+    foreach ($ConditionalSystemRootDiagnosticLine in $ConditionalSystemRootDiagnosticOutput) {
+      foreach ($ConditionalSystemRootDiagnosticMarkerPattern in $ConditionalSystemRootDiagnosticMarkerPatterns) {
+        if ($ConditionalSystemRootDiagnosticLine -cmatch $ConditionalSystemRootDiagnosticMarkerPattern) {
+          Write-Host $ConditionalSystemRootDiagnosticLine
+          break
+        }
+      }
+    }
+    $ConditionalSystemRootDiagnosticRunLine = '=== RUN   ' + $ConditionalSystemRootDiagnosticTestName
+    $ConditionalSystemRootDiagnosticPassPrefix = '--- PASS: ' + $ConditionalSystemRootDiagnosticTestName + ' '
+    $ConditionalSystemRootDiagnosticFailPrefix = '--- FAIL: ' + $ConditionalSystemRootDiagnosticTestName + ' '
+    $ConditionalSystemRootDiagnosticRunFound = @($ConditionalSystemRootDiagnosticOutput | Where-Object { $_.TrimEnd() -ceq $ConditionalSystemRootDiagnosticRunLine }).Count -gt 0
+    $ConditionalSystemRootDiagnosticSkipFound = @($ConditionalSystemRootDiagnosticOutput | Where-Object { $_ -match '^[ \t]*--- SKIP:' }).Count -gt 0
+    $ConditionalSystemRootDiagnosticPassFound = @($ConditionalSystemRootDiagnosticOutput | Where-Object { $_.TrimEnd().StartsWith($ConditionalSystemRootDiagnosticPassPrefix, [System.StringComparison]::Ordinal) }).Count -gt 0
+    $ConditionalSystemRootDiagnosticFailFound = @($ConditionalSystemRootDiagnosticOutput | Where-Object { $_.TrimEnd().StartsWith($ConditionalSystemRootDiagnosticFailPrefix, [System.StringComparison]::Ordinal) }).Count -gt 0
+    if ($ConditionalSystemRootDiagnosticSkipFound) {
+      $ConditionalSystemRootDiagnosticStatus = 'SKIP'
+    } elseif ($ConditionalSystemRootDiagnosticRunFound -and $ConditionalSystemRootDiagnosticPassFound -and (-not $ConditionalSystemRootDiagnosticFailFound) -and $ConditionalSystemRootDiagnosticExit -eq 0) {
+      $ConditionalSystemRootDiagnosticStatus = 'PASS'
+      $ConditionalSystemRootDiagnosticExpectedMarker = 'CI_DIAG:conditional_sysroot condition=' + $ConditionalSystemRootDiagnosticMode + ' listener=ok closed=ok'
+      $ConditionalSystemRootDiagnosticMarkerFound = @($ConditionalSystemRootDiagnosticOutput | Where-Object { $_.TrimEnd() -ceq $ConditionalSystemRootDiagnosticExpectedMarker }).Count -gt 0
+      if (-not $ConditionalSystemRootDiagnosticMarkerFound) {
+        $ConditionalSystemRootDiagnosticStatus = 'INCONCLUSIVE'
+      }
+    } else {
+      $ConditionalSystemRootDiagnosticStatus = 'FAIL'
+    }
+    Write-Host ("DIAGNOSTIC conditional_sysroot mode=" + $ConditionalSystemRootDiagnosticMode + " status=" + $ConditionalSystemRootDiagnosticStatus + " exit=" + $ConditionalSystemRootDiagnosticExit)
+    $ConditionalSystemRootDiagnosticSummary += ($ConditionalSystemRootDiagnosticMode + '=' + $ConditionalSystemRootDiagnosticStatus)
+  }
+ } catch {
+  Write-Host 'DIAGNOSTIC conditional_sysroot error=diagnostic_failed'
+ }
+} finally {
+  if ($ConditionalSystemRootDiagnosticHadPriorRoot) { $env:SURGUI_CONDITIONAL_TEST_SYSTEM_ROOT = $ConditionalSystemRootDiagnosticPriorRoot } else { Remove-Item env:SURGUI_CONDITIONAL_TEST_SYSTEM_ROOT -ErrorAction SilentlyContinue }
+  if ($ConditionalSystemRootDiagnosticHadPriorMode) { $env:SURGUI_CONDITIONAL_TEST_SYSTEM_ROOT_MODE = $ConditionalSystemRootDiagnosticPriorMode } else { Remove-Item env:SURGUI_CONDITIONAL_TEST_SYSTEM_ROOT_MODE -ErrorAction SilentlyContinue }
+}
+Write-Host ("DIAGNOSTIC conditional_sysroot summary " + ($ConditionalSystemRootDiagnosticSummary -join ' '))
 
 Write-Host 'Running conditional record removal API regression tests (isolated process per exact test, fail closed)...'
 $ConditionalRemoveTestFailures = 0

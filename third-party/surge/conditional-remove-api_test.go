@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -13,9 +15,11 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -99,6 +103,12 @@ const (
 	surguiConditionalBarrierTimeout  = 15 * time.Second
 	surguiConditionalCleanupTimeout  = 10 * time.Second
 	surguiConditionalStablePollDelay = 10 * time.Millisecond
+
+	surguiConditionalDiagnosticSavedSystemRootEnv = "SURGUI_CONDITIONAL_TEST_SYSTEM_ROOT"
+	surguiConditionalDiagnosticModeEnv           = "SURGUI_CONDITIONAL_TEST_SYSTEM_ROOT_MODE"
+	surguiConditionalDiagnosticModeControl       = "control"
+	surguiConditionalDiagnosticModeRestore       = "restore"
+	surguiConditionalDiagnosticErrnoUnknown      = "unknown"
 )
 
 var surguiConditionalTokenPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
@@ -630,6 +640,102 @@ func TestSurguiConditionalRemoveExistingDeleteRemains(t *testing.T) {
 		return true
 	})
 	assertSurguiConditionalFileBytes(t, oldPath, oldPayload)
+}
+
+func surguiConditionalDiagnosticErrno(err error) string {
+	if err == nil {
+		return surguiConditionalDiagnosticErrnoUnknown
+	}
+	var errno syscall.Errno
+	if !errors.As(err, &errno) {
+		return surguiConditionalDiagnosticErrnoUnknown
+	}
+	value := uint64(errno)
+	if value > 65535 {
+		return surguiConditionalDiagnosticErrnoUnknown
+	}
+	return strconv.FormatUint(value, 10)
+}
+
+func surguiConditionalDiagnosticNormalizeWinPath(path string) string {
+	trimmed := strings.TrimSpace(path)
+	trimmed = strings.ReplaceAll(trimmed, "/", "\\")
+	for len(trimmed) > 1 && strings.HasSuffix(trimmed, "\\") {
+		if len(trimmed) == 3 && trimmed[1] == ':' {
+			break
+		}
+		trimmed = strings.TrimSuffix(trimmed, "\\")
+	}
+	return strings.ToUpper(trimmed)
+}
+
+// TestSurguiConditionalRemoveSystemRootDiagnostic is a test-only Windows CI
+// diagnostic, run in its own OS process for each allowlisted mode. "control"
+// keeps TestMain's temporary SystemRoot in place after verifying the control
+// precondition (current SystemRoot nonempty and normalized-different from the
+// preserved genuine root); "restore" restores the real SystemRoot from the
+// dedicated saved-root env var supplied by the build script and verifies the
+// restored value after setting. Both modes use the same tcp4 loopback
+// listener call in separate OS processes with per-process environment; no
+// claim is made that other environment directories are literally identical
+// across processes. The test logs only fixed synthetic tokens plus a bounded
+// numeric errno, never raw env values or paths, and closes the listener on
+// success. It does not change the conditional fixture or its strict skip
+// gates. Other named mandatory tests are unaffected: they run under separate
+// exact -run filters and never depend on this diagnostic mode.
+func TestSurguiConditionalRemoveSystemRootDiagnostic(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		fmt.Printf("CI_DIAG:conditional_sysroot diagnostic=skipped reason=non_windows\n")
+		t.Skip()
+		return
+	}
+	mode := os.Getenv(surguiConditionalDiagnosticModeEnv)
+	if mode == "" {
+		fmt.Printf("CI_DIAG:conditional_sysroot diagnostic=skipped reason=optin\n")
+		t.Skip()
+		return
+	}
+	switch mode {
+	case surguiConditionalDiagnosticModeControl:
+		currentSystemRoot := os.Getenv("SystemRoot")
+		savedSystemRoot := os.Getenv(surguiConditionalDiagnosticSavedSystemRootEnv)
+		if currentSystemRoot == "" || savedSystemRoot == "" || surguiConditionalDiagnosticNormalizeWinPath(currentSystemRoot) == surguiConditionalDiagnosticNormalizeWinPath(savedSystemRoot) {
+			fmt.Printf("CI_DIAG:conditional_sysroot condition=control listener=not_attempted reason=missing_precondition\n")
+			t.Fail()
+			return
+		}
+	case surguiConditionalDiagnosticModeRestore:
+		savedSystemRoot := os.Getenv(surguiConditionalDiagnosticSavedSystemRootEnv)
+		if savedSystemRoot == "" {
+			fmt.Printf("CI_DIAG:conditional_sysroot condition=restore listener=not_attempted reason=missing_saved_root\n")
+			t.Fail()
+			return
+		}
+		t.Setenv("SystemRoot", savedSystemRoot)
+		restoredSystemRoot := os.Getenv("SystemRoot")
+		if restoredSystemRoot == "" || surguiConditionalDiagnosticNormalizeWinPath(restoredSystemRoot) != surguiConditionalDiagnosticNormalizeWinPath(savedSystemRoot) {
+			fmt.Printf("CI_DIAG:conditional_sysroot condition=restore listener=not_attempted reason=restore_mismatch\n")
+			t.Fail()
+			return
+		}
+	default:
+		fmt.Printf("CI_DIAG:conditional_sysroot condition=invalid listener=not_attempted reason=invalid_mode\n")
+		t.Fail()
+		return
+	}
+
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		fmt.Printf("CI_DIAG:conditional_sysroot condition=%s listener=error errno=%s\n", mode, surguiConditionalDiagnosticErrno(err))
+		t.Fail()
+		return
+	}
+	if closeErr := listener.Close(); closeErr != nil {
+		fmt.Printf("CI_DIAG:conditional_sysroot condition=%s listener=close_error errno=%s\n", mode, surguiConditionalDiagnosticErrno(closeErr))
+		t.Fail()
+		return
+	}
+	fmt.Printf("CI_DIAG:conditional_sysroot condition=%s listener=ok closed=ok\n", mode)
 }
 
 func newSurguiConditionalFixture(t *testing.T) *surguiConditionalFixture {
