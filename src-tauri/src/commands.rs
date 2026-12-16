@@ -2383,7 +2383,12 @@ struct QueuePauseArmed {
 #[cfg(test)]
 impl QueuePauseSeam {
     #[cfg(target_os = "linux")]
-    fn arm(&self) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::SyncSender<()>) {
+    fn arm(
+        &self,
+    ) -> (
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::SyncSender<()>,
+    ) {
         let (entered, entered_rx) = std::sync::mpsc::sync_channel(1);
         let (release, release_rx) = std::sync::mpsc::sync_channel(1);
         let mut inner = match self.inner.lock() {
@@ -14989,8 +14994,7 @@ mod tests {
         if content_length > PAUSE_TEST_BODY_CAP {
             return Err("listener request body exceeded byte cap".to_string());
         }
-        let mut remaining =
-            content_length.saturating_sub(head_text.len().saturating_sub(head_end));
+        let mut remaining = content_length.saturating_sub(head_text.len().saturating_sub(head_end));
         let mut body_bytes = head
             .get(head_end..)
             .map(|tail| tail.to_vec())
@@ -15135,8 +15139,7 @@ mod tests {
                 let mut captured = Vec::with_capacity(steps.len() + 1);
                 let io_deadline = std::time::Instant::now() + PAUSE_TEST_IO_DEADLINE;
                 for step in steps {
-                    let Some(mut stream) =
-                        pause_test_accept(&listener, io_deadline, &stop_worker)?
+                    let Some(mut stream) = pause_test_accept(&listener, io_deadline, &stop_worker)?
                     else {
                         return Ok(captured);
                     };
@@ -15310,10 +15313,23 @@ mod tests {
             .expect("current epoch exact pause ack must succeed");
 
         let captured = server.finish();
-        assert_eq!(captured.len(), 3, "exact success must send connect, snapshot, and pause");
-        assert!(pause_test_is_list_only(&captured[0]), "first request must be GET /list");
-        assert!(pause_test_is_list_only(&captured[1]), "second request must be GET /list");
-        assert!(captured[2].request_line.starts_with("POST "), "third request must be POST");
+        assert_eq!(
+            captured.len(),
+            3,
+            "exact success must send connect, snapshot, and pause"
+        );
+        assert!(
+            pause_test_is_list_only(&captured[0]),
+            "first request must be GET /list"
+        );
+        assert!(
+            pause_test_is_list_only(&captured[1]),
+            "second request must be GET /list"
+        );
+        assert!(
+            captured[2].request_line.starts_with("POST "),
+            "third request must be POST"
+        );
         assert!(
             rate_test_path(&captured[2]) == "/pause?id=selected-a",
             "pause POST target must carry exactly the acknowledged id"
@@ -15327,10 +15343,7 @@ mod tests {
             pause_test_reply("200 OK", RATE_TEST_LIST),
             pause_test_reply("200 OK", RATE_TEST_LIST),
         ]);
-        let server_b = pause_test_spawn_scripted(vec![pause_test_reply(
-            "200 OK",
-            RATE_TEST_LIST,
-        )]);
+        let server_b = pause_test_spawn_scripted(vec![pause_test_reply("200 OK", RATE_TEST_LIST)]);
         let manager = ConnectionManager::default();
         manager
             .connect(server_a.base(), "test-token")
@@ -15354,12 +15367,20 @@ mod tests {
         );
         let captured_a = server_a.finish();
         let captured_b = server_b.finish();
-        assert_eq!(captured_a.len(), 2, "listener A saw only connect and snapshot /list");
+        assert_eq!(
+            captured_a.len(),
+            2,
+            "listener A saw only connect and snapshot /list"
+        );
         assert!(
             captured_a.iter().all(pause_test_is_list_only),
             "stale snapshot must not send a POST to listener A"
         );
-        assert_eq!(captured_b.len(), 1, "listener B saw only its reconnect /list");
+        assert_eq!(
+            captured_b.len(),
+            1,
+            "listener B saw only its reconnect /list"
+        );
         assert!(
             pause_test_is_list_only(&captured_b[0]),
             "reconnect listener B must not receive the stale POST"
@@ -15378,10 +15399,7 @@ mod tests {
                 r#"{"status":"pause_requested","id":"captured-a"}"#,
             ),
         ]);
-        let server_b = pause_test_spawn_scripted(vec![pause_test_reply(
-            "200 OK",
-            RATE_TEST_LIST,
-        )]);
+        let server_b = pause_test_spawn_scripted(vec![pause_test_reply("200 OK", RATE_TEST_LIST)]);
         let manager = Arc::new(ConnectionManager::default());
         manager
             .connect(server_a.base(), "test-token")
@@ -15438,15 +15456,32 @@ mod tests {
         );
         let captured_a = server_a.finish();
         let captured_b = server_b.finish();
-        assert_eq!(captured_a.len(), 3, "listener A must capture the old POST exactly once");
-        assert!(pause_test_is_list_only(&captured_a[0]), "listener A first request must be GET /list");
-        assert!(pause_test_is_list_only(&captured_a[1]), "listener A second request must be GET /list");
-        assert!(captured_a[2].request_line.starts_with("POST "), "listener A third request must be POST");
+        assert_eq!(
+            captured_a.len(),
+            3,
+            "listener A must capture the old POST exactly once"
+        );
+        assert!(
+            pause_test_is_list_only(&captured_a[0]),
+            "listener A first request must be GET /list"
+        );
+        assert!(
+            pause_test_is_list_only(&captured_a[1]),
+            "listener A second request must be GET /list"
+        );
+        assert!(
+            captured_a[2].request_line.starts_with("POST "),
+            "listener A third request must be POST"
+        );
         assert!(
             rate_test_path(&captured_a[2]) == "/pause?id=captured-a",
             "captured old client must send the exact selected pause id"
         );
-        assert_eq!(captured_b.len(), 1, "listener B must see only its reconnect /list");
+        assert_eq!(
+            captured_b.len(),
+            1,
+            "listener B must see only its reconnect /list"
+        );
         assert!(
             pause_test_is_list_only(&captured_b[0]),
             "listener B must not receive the old captured client's POST"
@@ -15456,7 +15491,8 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn pause_from_queue_snapshot_lost_or_malformed_old_reply_after_reconnect_stays_ambiguous() {
+    async fn pause_from_queue_snapshot_lost_or_malformed_old_reply_after_reconnect_stays_ambiguous()
+    {
         let cases = [
             ("lost", "DROP", "", BridgeError::Network),
             (
@@ -15479,10 +15515,8 @@ mod tests {
                     release: release_rx,
                 },
             ]);
-            let server_b = pause_test_spawn_scripted(vec![pause_test_reply(
-                "200 OK",
-                RATE_TEST_LIST,
-            )]);
+            let server_b =
+                pause_test_spawn_scripted(vec![pause_test_reply("200 OK", RATE_TEST_LIST)]);
             let manager = Arc::new(ConnectionManager::default());
             manager
                 .connect(server_a.base(), "test-token")
@@ -15545,7 +15579,10 @@ mod tests {
                 "case {case}: a late old reply failure after reconnect must stay ambiguous, not become Superseded"
             );
             assert!(
-                matches!(result, Err(BridgeError::Network | BridgeError::InvalidResponse)),
+                matches!(
+                    result,
+                    Err(BridgeError::Network | BridgeError::InvalidResponse)
+                ),
                 "case {case}: late old failure must not be reported as a definite local non-send"
             );
             let captured_a = server_a.finish();
@@ -15555,9 +15592,18 @@ mod tests {
                 3,
                 "case {case}: ambiguous pause must not be retried on listener A"
             );
-            assert!(pause_test_is_list_only(&captured_a[0]), "case {case}: first A request must be GET /list");
-            assert!(pause_test_is_list_only(&captured_a[1]), "case {case}: second A request must be GET /list");
-            assert!(captured_a[2].request_line.starts_with("POST "), "case {case}: third A request must be POST");
+            assert!(
+                pause_test_is_list_only(&captured_a[0]),
+                "case {case}: first A request must be GET /list"
+            );
+            assert!(
+                pause_test_is_list_only(&captured_a[1]),
+                "case {case}: second A request must be GET /list"
+            );
+            assert!(
+                captured_a[2].request_line.starts_with("POST "),
+                "case {case}: third A request must be POST"
+            );
             assert!(
                 rate_test_path(&captured_a[2]) == "/pause?id=late-ambiguous",
                 "case {case}: pause POST target must carry exactly the requested id"
@@ -15602,10 +15648,7 @@ mod tests {
             let server = pause_test_spawn_scripted(vec![
                 pause_test_reply("200 OK", RATE_TEST_LIST),
                 pause_test_reply("200 OK", RATE_TEST_LIST),
-                PauseTestStep::Reply {
-                    status_line,
-                    body,
-                },
+                PauseTestStep::Reply { status_line, body },
             ]);
             let manager = ConnectionManager::default();
             manager
@@ -15632,9 +15675,18 @@ mod tests {
                 3,
                 "case {case} must send connect, snapshot, and one pause POST without retry"
             );
-            assert!(pause_test_is_list_only(&captured[0]), "case {case}: first request must be GET /list");
-            assert!(pause_test_is_list_only(&captured[1]), "case {case}: second request must be GET /list");
-            assert!(captured[2].request_line.starts_with("POST "), "case {case}: third request must be POST");
+            assert!(
+                pause_test_is_list_only(&captured[0]),
+                "case {case}: first request must be GET /list"
+            );
+            assert!(
+                pause_test_is_list_only(&captured[1]),
+                "case {case}: second request must be GET /list"
+            );
+            assert!(
+                captured[2].request_line.starts_with("POST "),
+                "case {case}: third request must be POST"
+            );
             assert!(
                 rate_test_path(&captured[2]) == "/pause?id=exact-id",
                 "case {case}: pause POST target must carry exactly the requested id"
