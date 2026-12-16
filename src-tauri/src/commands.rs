@@ -16191,6 +16191,1116 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reconnect_after_actual_reservation_cannot_retarget_operation_to_replacement() {
+        // The planned operation(QueueSnapshotBinding) spawn API is intentionally
+        // missing; this test is an honest compile blocker, not behavioral RED.
+        struct ReleaseOnSuccessOnly {
+            sender: Option<tokio::sync::oneshot::Sender<()>>,
+        }
+
+        impl ReleaseOnSuccessOnly {
+            fn new(sender: tokio::sync::oneshot::Sender<()>) -> Self {
+                Self {
+                    sender: Some(sender),
+                }
+            }
+
+            fn release(&mut self, context: &str) {
+                let sender = self
+                    .sender
+                    .take()
+                    .unwrap_or_else(|| panic!("{context}: release already signalled"));
+                sender
+                    .send(())
+                    .unwrap_or_else(|_| panic!("{context}: release receiver was dropped"));
+            }
+        }
+
+        impl Drop for ReleaseOnSuccessOnly {
+            fn drop(&mut self) {
+                // Failure/cleanup while the release is still held closes the
+                // channel without releasing the operation, so it must not
+                // dispatch. This cannot undo a release already signalled, a
+                // request that was already sent before cleanup began, or any
+                // network activity after a panic; abort/Drop are best effort
+                // and a bounded test-process timeout remains required.
+                let _ = self.sender.take();
+            }
+        }
+
+        struct WorkerGuard {
+            worker: Option<QueueMutationWorker>,
+        }
+
+        impl WorkerGuard {
+            fn new(worker: QueueMutationWorker) -> Self {
+                Self {
+                    worker: Some(worker),
+                }
+            }
+
+            fn abort(&mut self) {
+                if let Some(worker) = self.worker.as_ref() {
+                    worker.abort();
+                }
+            }
+
+            async fn abort_and_join_bounded(&mut self, deadline: Instant, context: &str) {
+                self.abort();
+                let waited = match self.worker.as_mut() {
+                    Some(worker) => {
+                        tokio::time::timeout_at(
+                            tokio::time::Instant::from_std(deadline),
+                            worker.join(),
+                        )
+                        .await
+                    }
+                    None => return,
+                };
+                self.worker.take();
+                if waited.is_err() {
+                    panic!(
+                        "{context}: aborted worker did not join within the shared bounded scenario deadline; \
+                         Tokio abort is best effort, does not undo a request already sent, cannot guarantee \
+                         no network after panic, and may not stop stuck blocking work; a bounded \
+                         test-process timeout remains required"
+                    );
+                }
+            }
+
+            async fn join_bounded(
+                &mut self,
+                deadline: Instant,
+                context: &str,
+            ) -> Result<(), tokio::task::JoinError> {
+                let waited = {
+                    let worker = self.worker.as_mut().expect("worker already joined");
+                    tokio::time::timeout_at(
+                        tokio::time::Instant::from_std(deadline),
+                        worker.join(),
+                    )
+                    .await
+                };
+                match waited {
+                    Ok(result) => {
+                        self.worker.take();
+                        result
+                    }
+                    Err(_) => {
+                        self.abort();
+                        panic!(
+                            "{context}: worker join exceeded the shared bounded scenario deadline; \
+                             Tokio abort is best effort, does not undo a request already sent, cannot \
+                             guarantee no network after panic, and a bounded test-process timeout \
+                             remains required for stuck blocking work"
+                        );
+                    }
+                }
+            }
+        }
+
+        impl Drop for WorkerGuard {
+            fn drop(&mut self) {
+                // During panic/unwind Drop cannot await a bounded join. Abort
+                // is best-effort cancellation of future polling only: it does
+                // not undo a request already sent, cannot guarantee no network
+                // after panic, and it cannot forcibly stop a task stuck in
+                // blocking work. A bounded test-process timeout remains the
+                // required process-level outer bound.
+                self.abort();
+            }
+        }
+
+        fn scenario_remaining(deadline: Instant, context: &str) -> Result<Duration, String> {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                Err(format!(
+                    "{context} exceeded the shared bounded scenario deadline"
+                ))
+            } else {
+                Ok(remaining)
+            }
+        }
+
+        fn scenario_trim_ascii(mut bytes: &[u8]) -> &[u8] {
+            while let Some((first, rest)) = bytes.split_first() {
+                if first.is_ascii_whitespace() {
+                    bytes = rest;
+                } else {
+                    break;
+                }
+            }
+            while let Some((last, rest)) = bytes.split_last() {
+                if last.is_ascii_whitespace() {
+                    bytes = rest;
+                } else {
+                    break;
+                }
+            }
+            bytes
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum ScenarioRequestKind {
+            List,
+            Pause,
+            Other,
+        }
+
+        impl ScenarioRequestKind {
+            const COUNT: usize = 3;
+
+            fn index(self) -> usize {
+                match self {
+                    Self::List => 0,
+                    Self::Pause => 1,
+                    Self::Other => 2,
+                }
+            }
+
+            fn label(self) -> &'static str {
+                match self {
+                    Self::List => "list",
+                    Self::Pause => "pause",
+                    Self::Other => "other",
+                }
+            }
+        }
+
+        #[derive(Clone, Copy, Default)]
+        struct ScenarioCounts {
+            counts: [usize; ScenarioRequestKind::COUNT],
+            overflow: bool,
+        }
+
+        impl ScenarioCounts {
+            fn count(&self, kind: ScenarioRequestKind) -> usize {
+                self.counts[kind.index()]
+            }
+
+            fn total(&self) -> usize {
+                self.counts.iter().sum()
+            }
+
+            fn summary(&self) -> String {
+                format!(
+                    "{}={} {}={} {}={} overflow={}",
+                    ScenarioRequestKind::List.label(),
+                    self.count(ScenarioRequestKind::List),
+                    ScenarioRequestKind::Pause.label(),
+                    self.count(ScenarioRequestKind::Pause),
+                    ScenarioRequestKind::Other.label(),
+                    self.count(ScenarioRequestKind::Other),
+                    self.overflow
+                )
+            }
+
+            fn assert_matches(
+                &self,
+                list: usize,
+                pause: usize,
+                other: usize,
+                context: &str,
+            ) {
+                let summary = self.summary();
+                assert_eq!(
+                    self.count(ScenarioRequestKind::List),
+                    list,
+                    "{context}: {} count mismatch; {summary}",
+                    ScenarioRequestKind::List.label()
+                );
+                assert_eq!(
+                    self.count(ScenarioRequestKind::Pause),
+                    pause,
+                    "{context}: {} count mismatch; {summary}",
+                    ScenarioRequestKind::Pause.label()
+                );
+                assert_eq!(
+                    self.count(ScenarioRequestKind::Other),
+                    other,
+                    "{context}: {} count mismatch; {summary}",
+                    ScenarioRequestKind::Other.label()
+                );
+                assert!(
+                    !self.overflow,
+                    "{context}: fixed request capture overflow is sticky; {summary}"
+                );
+            }
+        }
+
+        struct ScenarioCaptureState {
+            counts: ScenarioCounts,
+            recorded: usize,
+        }
+
+        impl ScenarioCaptureState {
+            const CAPTURE_LIMIT: usize = 16;
+
+            fn new() -> Self {
+                Self {
+                    counts: ScenarioCounts::default(),
+                    recorded: 0,
+                }
+            }
+
+            fn record(&mut self, kind: ScenarioRequestKind) -> Result<(), String> {
+                if self.recorded >= Self::CAPTURE_LIMIT {
+                    self.counts.overflow = true;
+                    return Err(
+                        "listener request capture overflowed its fixed capacity".to_string()
+                    );
+                }
+                self.recorded += 1;
+                let slot = &mut self.counts.counts[kind.index()];
+                *slot = slot.saturating_add(1);
+                Ok(())
+            }
+
+            fn snapshot(&self) -> ScenarioCounts {
+                self.counts
+            }
+        }
+
+        fn scenario_accept(
+            listener: &TcpListener,
+            deadline: Instant,
+            stop: &AtomicBool,
+        ) -> Result<Option<TcpStream>, String> {
+            listener
+                .set_nonblocking(true)
+                .map_err(|error| {
+                    format!("listener nonblocking setup failed: {:?}", error.kind())
+                })?;
+            loop {
+                if pause_test_is_stopped(stop) {
+                    return Ok(None);
+                }
+                let remaining = scenario_remaining(deadline, "listener accept")?;
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        stream.set_nonblocking(false).map_err(|error| {
+                            format!("listener blocking setup failed: {:?}", error.kind())
+                        })?;
+                        return Ok(Some(stream));
+                    }
+                    Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(std::cmp::min(remaining, PAUSE_TEST_POLL));
+                    }
+                    Err(error) => {
+                        return Err(format!("listener accept failed: {:?}", error.kind()))
+                    }
+                }
+            }
+        }
+
+        fn scenario_read(
+            stream: &mut TcpStream,
+            buffer: &mut [u8],
+            deadline: Instant,
+            stop: &AtomicBool,
+        ) -> Result<Option<usize>, String> {
+            loop {
+                if pause_test_is_stopped(stop) {
+                    return Err("listener stopped while reading".to_string());
+                }
+                let remaining = scenario_remaining(deadline, "listener read")?;
+                stream
+                    .set_read_timeout(Some(std::cmp::min(remaining, PAUSE_TEST_POLL)))
+                    .map_err(|error| {
+                        format!("listener read timeout setup failed: {:?}", error.kind())
+                    })?;
+                match stream.read(buffer) {
+                    Ok(0) => return Ok(None),
+                    Ok(count) => return Ok(Some(count)),
+                    Err(ref error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            || error.kind() == std::io::ErrorKind::TimedOut => {}
+                    Err(error) => {
+                        return Err(format!("listener read failed: {:?}", error.kind()))
+                    }
+                }
+            }
+        }
+
+        fn scenario_classify_request_line(
+            line: &[u8],
+        ) -> Result<ScenarioRequestKind, String> {
+            const REQUEST_LINE_CAP: usize = 512;
+            if line.len() > REQUEST_LINE_CAP {
+                return Err("listener request line exceeded fixed cap".to_string());
+            }
+            let mut fields = line.split(|byte| *byte == b' ');
+            let method = fields.next().unwrap_or(b"");
+            let target = fields.next().unwrap_or(b"");
+            let version = fields.next().unwrap_or(b"");
+            if fields.next().is_some() {
+                return Ok(ScenarioRequestKind::Other);
+            }
+            if method == &b"GET"[..]
+                && target == &b"/list"[..]
+                && version == &b"HTTP/1.1"[..]
+            {
+                Ok(ScenarioRequestKind::List)
+            } else if method == &b"POST"[..]
+                && target == &b"/pause?id=reserved-a"[..]
+                && version == &b"HTTP/1.1"[..]
+            {
+                Ok(ScenarioRequestKind::Pause)
+            } else {
+                Ok(ScenarioRequestKind::Other)
+            }
+        }
+
+        fn scenario_content_length(head: &[u8], head_end: usize) -> Result<usize, String> {
+            const REQUEST_BODY_CAP: usize = 16 * 1024;
+            let head = head
+                .get(..head_end)
+                .ok_or_else(|| "invalid listener request head span".to_string())?;
+            let mut lines = head.split(|byte| *byte == b'\n');
+            let _ = lines.next();
+            let mut content_length = 0usize;
+            for raw_line in lines {
+                let line = if raw_line.last() == Some(&b'\r') {
+                    &raw_line[..raw_line.len() - 1]
+                } else {
+                    raw_line
+                };
+                if line.is_empty() {
+                    break;
+                }
+                let Some(colon) = line.iter().position(|byte| *byte == b':') else {
+                    continue;
+                };
+                let name = &line[..colon];
+                if !name.eq_ignore_ascii_case(b"content-length") {
+                    continue;
+                }
+                let value = scenario_trim_ascii(&line[colon + 1..]);
+                if value.is_empty() || !value.iter().all(|byte| byte.is_ascii_digit()) {
+                    return Err("invalid listener request content-length".to_string());
+                }
+                let mut parsed = 0usize;
+                for digit in value {
+                    parsed = parsed
+                        .checked_mul(10)
+                        .and_then(|current| current.checked_add(usize::from(*digit - b'0')))
+                        .ok_or_else(|| "listener content-length overflow".to_string())?;
+                    if parsed > REQUEST_BODY_CAP {
+                        return Err("listener request body exceeded fixed cap".to_string());
+                    }
+                }
+                content_length = parsed;
+            }
+            Ok(content_length)
+        }
+
+        fn scenario_read_request_kind(
+            stream: &mut TcpStream,
+            deadline: Instant,
+            stop: &AtomicBool,
+        ) -> Result<ScenarioRequestKind, String> {
+            const REQUEST_HEAD_CAP: usize = 8 * 1024;
+            const REQUEST_BODY_CAP: usize = 16 * 1024;
+            let mut head = [0u8; REQUEST_HEAD_CAP];
+            let mut filled = 0usize;
+            let head_end = loop {
+                if pause_test_is_stopped(stop) {
+                    return Err("listener stopped while reading".to_string());
+                }
+                let remaining = scenario_remaining(deadline, "listener request head read")?;
+                stream
+                    .set_read_timeout(Some(std::cmp::min(remaining, PAUSE_TEST_POLL)))
+                    .map_err(|error| {
+                        format!("listener read timeout setup failed: {:?}", error.kind())
+                    })?;
+                let mut chunk = [0u8; 512];
+                match stream.read(&mut chunk) {
+                    Ok(0) => {
+                        return Err(
+                            "listener connection closed before complete request head".to_string()
+                        )
+                    }
+                    Ok(count) => {
+                        if filled + count > REQUEST_HEAD_CAP {
+                            return Err("listener request head exceeded fixed cap".to_string());
+                        }
+                        head[filled..filled + count].copy_from_slice(&chunk[..count]);
+                        filled += count;
+                        if let Some(position) =
+                            head[..filled].windows(4).position(|window| window == b"\r\n\r\n")
+                        {
+                            break position + 4;
+                        }
+                    }
+                    Err(ref error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            || error.kind() == std::io::ErrorKind::TimedOut => {}
+                    Err(error) => {
+                        return Err(format!("listener request read failed: {:?}", error.kind()))
+                    }
+                }
+            };
+            let line_end = head[..head_end]
+                .windows(2)
+                .position(|window| window == b"\r\n")
+                .ok_or_else(|| {
+                    "listener request head lacked request line terminator".to_string()
+                })?;
+            let kind = scenario_classify_request_line(&head[..line_end])?;
+            let content_length = scenario_content_length(&head, head_end)?;
+            let body_already_read = filled.saturating_sub(head_end);
+            if body_already_read > REQUEST_BODY_CAP {
+                return Err("listener request body exceeded fixed cap".to_string());
+            }
+            let mut remaining_body = content_length.saturating_sub(body_already_read);
+            let mut discard = [0u8; 512];
+            while remaining_body > 0 {
+                let chunk_len = std::cmp::min(remaining_body, discard.len());
+                let Some(count) =
+                    scenario_read(stream, &mut discard[..chunk_len], deadline, stop)?
+                else {
+                    return Err(
+                        "listener connection closed before complete request body".to_string()
+                    );
+                };
+                remaining_body -= count;
+            }
+            Ok(kind)
+        }
+
+        enum GuardedWaitError {
+            ListenerFailure(String),
+            ScenarioDeadlineExceeded,
+        }
+
+        enum GuardedWaitEvent<T> {
+            Ready(T),
+            Changed { closed: bool },
+            Deadline,
+        }
+
+        async fn wait_guarded<F, T>(
+            future: F,
+            failure_rx: &mut tokio::sync::watch::Receiver<Option<String>>,
+            deadline: Instant,
+            context: &str,
+        ) -> Result<T, GuardedWaitError>
+        where
+            F: Future<Output = T>,
+        {
+            tokio::pin!(future);
+            let deadline_future =
+                tokio::time::sleep_until(tokio::time::Instant::from_std(deadline));
+            tokio::pin!(deadline_future);
+            loop {
+                if let Some(error) = failure_rx.borrow().clone() {
+                    return Err(GuardedWaitError::ListenerFailure(error));
+                }
+                let event = tokio::select! {
+                    biased;
+                    result = &mut future => GuardedWaitEvent::Ready(result),
+                    changed = failure_rx.changed() => GuardedWaitEvent::Changed {
+                        closed: changed.is_err(),
+                    },
+                    _ = &mut deadline_future => GuardedWaitEvent::Deadline,
+                };
+                match event {
+                    GuardedWaitEvent::Ready(result) => {
+                        if let Some(error) = failure_rx.borrow().clone() {
+                            return Err(GuardedWaitError::ListenerFailure(error));
+                        }
+                        return Ok(result);
+                    }
+                    GuardedWaitEvent::Changed { closed } => {
+                        if let Some(error) = failure_rx.borrow().clone() {
+                            return Err(GuardedWaitError::ListenerFailure(error));
+                        }
+                        if closed {
+                            return Err(GuardedWaitError::ListenerFailure(format!(
+                                "{context}: listener failure signal closed before explicit stop"
+                            )));
+                        }
+                    }
+                    GuardedWaitEvent::Deadline => {
+                        if let Some(error) = failure_rx.borrow().clone() {
+                            return Err(GuardedWaitError::ListenerFailure(error));
+                        }
+                        return Err(GuardedWaitError::ScenarioDeadlineExceeded);
+                    }
+                }
+            }
+        }
+
+        struct ScenarioListener {
+            base: String,
+            stop: Arc<AtomicBool>,
+            capture: Arc<Mutex<ScenarioCaptureState>>,
+            worker: Option<thread::JoinHandle<Result<(), String>>>,
+            deadline: Instant,
+        }
+
+        struct ScenarioListenerStop {
+            counts: ScenarioCounts,
+            joined: bool,
+            worker_error: Option<String>,
+        }
+
+        impl ScenarioListener {
+            fn start(
+                label: &'static str,
+                deadline: Instant,
+                failure_tx: tokio::sync::watch::Sender<Option<String>>,
+            ) -> Self {
+                let listener = TcpListener::bind("127.0.0.1:0")
+                    .expect("bind independent loopback scenario listener");
+                listener
+                    .set_nonblocking(true)
+                    .expect("nonblocking independent loopback scenario listener");
+                let addr = listener
+                    .local_addr()
+                    .expect("independent loopback scenario listener local addr");
+                let stop = Arc::new(AtomicBool::new(false));
+                let capture = Arc::new(Mutex::new(ScenarioCaptureState::new()));
+                let stop_worker = Arc::clone(&stop);
+                let capture_worker = Arc::clone(&capture);
+                let worker = thread::spawn(move || -> Result<(), String> {
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        (|| -> Result<(), String> {
+                            loop {
+                                if pause_test_is_stopped(&stop_worker) {
+                                    return Ok(());
+                                }
+                                let Some(mut stream) =
+                                    scenario_accept(&listener, deadline, &stop_worker)?
+                                else {
+                                    return Ok(());
+                                };
+                                let kind = match scenario_read_request_kind(
+                                    &mut stream,
+                                    deadline,
+                                    &stop_worker,
+                                ) {
+                                    Ok(kind) => kind,
+                                    Err(_) if pause_test_is_stopped(&stop_worker) => {
+                                        return Ok(());
+                                    }
+                                    Err(error) => return Err(error),
+                                };
+                                {
+                                    let mut guard = capture_worker
+                                        .lock()
+                                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                    guard.record(kind)?;
+                                }
+                                let (status_line, body) = match kind {
+                                    ScenarioRequestKind::List => ("200 OK", RATE_TEST_LIST),
+                                    ScenarioRequestKind::Pause => (
+                                        "200 OK",
+                                        r#"{"status":"pause_requested","id":"reserved-a"}"#,
+                                    ),
+                                    ScenarioRequestKind::Other => ("400 Bad Request", "{}"),
+                                };
+                                if let Err(error) = pause_test_write_response(
+                                    &mut stream,
+                                    status_line,
+                                    body,
+                                    deadline,
+                                    &stop_worker,
+                                ) {
+                                    if pause_test_is_stopped(&stop_worker) {
+                                        return Ok(());
+                                    }
+                                    return Err(error);
+                                }
+                            }
+                        })()
+                    }))
+                    .unwrap_or_else(|_| Err("listener loop panicked".to_string()));
+                    let outcome = match outcome {
+                        Ok(()) if !pause_test_is_stopped(&stop_worker) => {
+                            Err("listener loop exited before explicit stop".to_string())
+                        }
+                        other => other,
+                    };
+                    if let Err(error) = &outcome {
+                        let _ = failure_tx.send(Some(format!("{label}: {error}")));
+                    }
+                    outcome
+                });
+                Self {
+                    base: format!("http://{addr}"),
+                    stop,
+                    capture,
+                    worker: Some(worker),
+                    deadline,
+                }
+            }
+
+            fn base(&self) -> &str {
+                &self.base
+            }
+
+            fn captured_count(&self) -> usize {
+                self.counts().total()
+            }
+
+            fn counts(&self) -> ScenarioCounts {
+                let guard = self
+                    .capture
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.snapshot()
+            }
+
+            fn assert_alive(
+                &self,
+                context: &str,
+                failure_rx: &tokio::sync::watch::Receiver<Option<String>>,
+            ) {
+                if let Some(error) = failure_rx.borrow().clone() {
+                    panic!("{context}: listener reported failure: {error}");
+                }
+                let worker = self
+                    .worker
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("{context}: listener worker already joined"));
+                assert!(
+                    !worker.is_finished(),
+                    "{context}: listener worker exited before explicit stop; continuous coverage is not claimed"
+                );
+            }
+
+            fn assert_alive_before_release(
+                &self,
+                context: &str,
+                failure_rx: &tokio::sync::watch::Receiver<Option<String>>,
+            ) {
+                if let Some(error) = failure_rx.borrow().clone() {
+                    panic!("{context}: listener reported failure before release: {error}");
+                }
+                let alive = self
+                    .worker
+                    .as_ref()
+                    .is_some_and(|worker| !worker.is_finished());
+                assert!(
+                    alive,
+                    "{context}: listener must be positively alive before release; an exited worker would invalidate capture"
+                );
+            }
+
+            fn stop_and_join_bounded(mut self, context: &str) -> ScenarioListenerStop {
+                self.stop.store(true, Ordering::SeqCst);
+                while self
+                    .worker
+                    .as_ref()
+                    .is_some_and(|worker| !worker.is_finished())
+                {
+                    let remaining = self.deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    thread::sleep(std::cmp::min(remaining, Duration::from_millis(5)));
+                }
+                let Some(worker) = self.worker.take() else {
+                    panic!("{context}: listener worker handle already joined");
+                };
+                let (joined, worker_error) = if worker.is_finished() {
+                    match worker.join() {
+                        Ok(result) => (true, result.err()),
+                        Err(_) => (true, Some("listener worker panicked".to_string())),
+                    }
+                } else {
+                    drop(worker);
+                    (false, None)
+                };
+                let counts = self
+                    .capture
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .snapshot();
+                ScenarioListenerStop {
+                    counts,
+                    joined,
+                    worker_error,
+                }
+            }
+        }
+
+        impl Drop for ScenarioListener {
+            fn drop(&mut self) {
+                // Cooperative cancellation is best effort. Dropping an
+                // unfinished JoinHandle cannot cancel a blocked OS thread, and
+                // it cannot guarantee no network after panic; a bounded
+                // test-process timeout remains the required outer bound.
+                self.stop.store(true, Ordering::SeqCst);
+                while self
+                    .worker
+                    .as_ref()
+                    .is_some_and(|worker| !worker.is_finished())
+                {
+                    let remaining = self.deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    thread::sleep(std::cmp::min(remaining, Duration::from_millis(5)));
+                }
+                if let Some(worker) = self.worker.take() {
+                    if worker.is_finished() {
+                        let _ = worker.join();
+                    } else {
+                        drop(worker);
+                    }
+                }
+            }
+        }
+
+        const SCENARIO_WAIT: Duration = Duration::from_secs(60);
+        let scenario_deadline = Instant::now() + SCENARIO_WAIT;
+        let (failure_tx, mut failure_rx) =
+            tokio::sync::watch::channel::<Option<String>>(None);
+        let server_a =
+            ScenarioListener::start("listener A", scenario_deadline, failure_tx.clone());
+        let manager = Arc::new(ConnectionManager::default());
+        match wait_guarded(
+            manager.connect(server_a.base(), "test-token"),
+            &mut failure_rx,
+            scenario_deadline,
+            "connect listener A",
+        )
+        .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => panic!("connect listener A failed: {error:?}"),
+            Err(GuardedWaitError::ListenerFailure(error)) => {
+                panic!("connect listener A aborted: {error}")
+            }
+            Err(GuardedWaitError::ScenarioDeadlineExceeded) => {
+                panic!(
+                    "connect listener A must complete within the shared bounded scenario deadline"
+                )
+            }
+        }
+        server_a.assert_alive("after connect listener A", &failure_rx);
+        server_a
+            .counts()
+            .assert_matches(1, 0, 0, "listener A after real connect");
+        let snapshot = manager
+            .queue_mutation_snapshot()
+            .expect("queue mutation snapshot on listener A");
+        let (expected_mode_a, expected_client_a, expected_epoch_a) = manager
+            .acquire_active_with_mode()
+            .expect("capture active listener A manager mode, client, and epoch before reconnect");
+        assert!(
+            expected_mode_a == ActiveConnection::Manual,
+            "listener A connect must be the real manager Manual connection"
+        );
+        assert_eq!(
+            expected_epoch_a, snapshot.epoch,
+            "queue mutation snapshot epoch must equal the active listener A manager epoch"
+        );
+        let (reserved_tx, reserved_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let expected_client_for_binding = Arc::clone(&expected_client_a);
+        let (caller, worker) = manager.spawn_detached_queue_mutation(
+            snapshot,
+            move |binding: QueueSnapshotBinding| async move {
+                assert!(
+                    binding.mode == expected_mode_a,
+                    "reservation must bind the captured listener A manager mode before the hook"
+                );
+                assert_eq!(
+                    binding.epoch, expected_epoch_a,
+                    "reservation must bind the captured listener A manager epoch before the hook"
+                );
+                assert!(
+                    Arc::ptr_eq(&binding.client, &expected_client_for_binding),
+                    "reservation must capture the exact listener A client Arc obtained from manager state before reconnect, not merely matching wire behavior"
+                );
+                let _ = reserved_tx.send(());
+                let released = tokio::time::timeout_at(
+                    tokio::time::Instant::from_std(scenario_deadline),
+                    release_rx,
+                )
+                .await;
+                match released {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) | Err(_) => {
+                        // Release was dropped/closed or the shared scenario
+                        // deadline elapsed during cleanup: do not dispatch.
+                        return QueueMutationCompletion::RequestResult(Err(
+                            BridgeError::Superseded,
+                        ));
+                    }
+                }
+                let control = tokio::time::timeout_at(
+                    tokio::time::Instant::from_std(scenario_deadline),
+                    binding
+                        .client
+                        .control_download(ControlAction::Pause, "reserved-a"),
+                )
+                .await;
+                let result = match control {
+                    Ok(result) => result.map_err(BridgeError::from),
+                    Err(_) => Err(BridgeError::Network),
+                };
+                QueueMutationCompletion::RequestResult(result)
+            },
+        );
+        let mut release = ReleaseOnSuccessOnly::new(release_tx);
+        let mut worker_guard = WorkerGuard::new(worker);
+        match wait_guarded(
+            reserved_rx,
+            &mut failure_rx,
+            scenario_deadline,
+            "reservation hook wait",
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                worker_guard
+                    .abort_and_join_bounded(
+                        scenario_deadline,
+                        "reservation hook dropped before binding",
+                    )
+                    .await;
+                panic!("reservation hook sender must not drop before binding");
+            }
+            Err(GuardedWaitError::ListenerFailure(error)) => {
+                worker_guard
+                    .abort_and_join_bounded(
+                        scenario_deadline,
+                        "reservation hook listener failure",
+                    )
+                    .await;
+                panic!("reservation hook wait aborted: {error}");
+            }
+            Err(GuardedWaitError::ScenarioDeadlineExceeded) => {
+                worker_guard
+                    .abort_and_join_bounded(scenario_deadline, "reservation hook timeout")
+                    .await;
+                panic!(
+                    "reservation hook must signal within the shared bounded scenario deadline"
+                );
+            }
+        }
+        server_a.assert_alive("after reservation hook before listener B", &failure_rx);
+        server_a
+            .counts()
+            .assert_matches(1, 0, 0, "listener A after reservation hook before listener B");
+
+        // Listener B is an independent continuously accepting loopback server
+        // with the same absolute bounded scenario deadline as listener A and
+        // every await below. It starts before reconnect and runs until
+        // explicitly stopped after A settles; failures and early exits are
+        // reported immediately through the shared failure signal.
+        let server_b =
+            ScenarioListener::start("listener B", scenario_deadline, failure_tx.clone());
+        drop(failure_tx);
+
+        match wait_guarded(
+            manager.connect(server_b.base(), "test-token"),
+            &mut failure_rx,
+            scenario_deadline,
+            "reconnect listener B",
+        )
+        .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => {
+                worker_guard
+                    .abort_and_join_bounded(scenario_deadline, "reconnect listener B failure")
+                    .await;
+                panic!("reconnect listener B acknowledgement failed: {error:?}");
+            }
+            Err(GuardedWaitError::ListenerFailure(error)) => {
+                worker_guard
+                    .abort_and_join_bounded(
+                        scenario_deadline,
+                        "reconnect listener B listener failure",
+                    )
+                    .await;
+                panic!("reconnect listener B aborted: {error}");
+            }
+            Err(GuardedWaitError::ScenarioDeadlineExceeded) => {
+                worker_guard
+                    .abort_and_join_bounded(scenario_deadline, "reconnect listener B timeout")
+                    .await;
+                panic!(
+                    "reconnect listener B acknowledgement must complete within the shared bounded scenario deadline"
+                );
+            }
+        }
+        server_b.assert_alive("after reconnect acknowledgement", &failure_rx);
+        server_b
+            .counts()
+            .assert_matches(1, 0, 0, "listener B after reconnect acknowledgement");
+        assert_eq!(
+            server_b.captured_count(),
+            1,
+            "reconnect acknowledgement must follow listener B's real connect list request"
+        );
+        let (expected_mode_b, expected_client_b, expected_epoch_b) = manager
+            .acquire_active_with_mode()
+            .expect("capture replacement listener B manager state after reconnect");
+        assert!(
+            expected_mode_b == ActiveConnection::Manual,
+            "reconnect to listener B must install a Manual replacement connection"
+        );
+        assert_ne!(
+            expected_epoch_b, expected_epoch_a,
+            "reconnect must advance to a distinct manager epoch"
+        );
+        assert!(
+            !Arc::ptr_eq(&expected_client_b, &expected_client_a),
+            "reconnect must install a distinct replacement client Arc"
+        );
+        assert_eq!(
+            server_a.captured_count(),
+            1,
+            "reconnect to B must not send the reserved control request before release"
+        );
+        server_a
+            .counts()
+            .assert_matches(1, 0, 0, "listener A after reconnect before release");
+        server_b
+            .counts()
+            .assert_matches(1, 0, 0, "listener B after reconnect before release");
+        server_b.assert_alive_before_release(
+            "before explicit release of reserved operation",
+            &failure_rx,
+        );
+        server_a.assert_alive_before_release(
+            "before explicit release of reserved operation",
+            &failure_rx,
+        );
+
+        release.release("explicitly release reserved operation");
+        let result = match wait_guarded(
+            caller.wait(),
+            &mut failure_rx,
+            scenario_deadline,
+            "reserved operation caller wait",
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(GuardedWaitError::ListenerFailure(error)) => {
+                worker_guard
+                    .abort_and_join_bounded(
+                        scenario_deadline,
+                        "reserved operation listener failure",
+                    )
+                    .await;
+                panic!("reserved operation caller aborted: {error}");
+            }
+            Err(GuardedWaitError::ScenarioDeadlineExceeded) => {
+                worker_guard
+                    .abort_and_join_bounded(
+                        scenario_deadline,
+                        "reserved operation caller timeout",
+                    )
+                    .await;
+                panic!(
+                    "reserved operation caller must finish within the shared bounded scenario deadline; abort on timeout is best effort, cannot undo a request already sent or guarantee no network after panic, and a bounded test-process timeout remains required for stuck blocking work"
+                );
+            }
+        };
+        worker_guard
+            .join_bounded(scenario_deadline, "reserved operation worker")
+            .await
+            .expect("reserved operation worker");
+
+        let stopped_a = server_a.stop_and_join_bounded(
+            "listener A explicit bounded stop after reserved operation settled",
+        );
+        assert!(
+            stopped_a.joined,
+            "listener A must be explicitly joined after stop; dropping an unfinished handle is best effort, cannot cancel a blocked OS thread or guarantee no network after panic, and a bounded test-process timeout remains required"
+        );
+        assert!(
+            stopped_a.worker_error.is_none(),
+            "listener A worker must not have failed: {:?}",
+            stopped_a.worker_error
+        );
+        stopped_a
+            .counts
+            .assert_matches(1, 1, 0, "listener A after reserved operation settled");
+        assert_eq!(
+            stopped_a.counts.total(),
+            2,
+            "listener A must capture the real connect list request and exactly one reserved control request; {}",
+            stopped_a.counts.summary()
+        );
+        server_b.assert_alive("after listener A settled before listener B stop", &failure_rx);
+        server_b.counts().assert_matches(
+            1,
+            0,
+            0,
+            "listener B after listener A settled before listener B stop",
+        );
+        assert_eq!(
+            server_b.captured_count(),
+            1,
+            "listener B must still have only its reconnect list request after listener A settled and before listener B explicit stop"
+        );
+        let stopped_b = server_b.stop_and_join_bounded(
+            "listener B explicit bounded stop after listener A settled",
+        );
+        assert!(
+            stopped_b.joined,
+            "listener B must be explicitly joined after stop; dropping an unfinished handle is best effort, cannot cancel a blocked OS thread or guarantee no network after panic, and a bounded test-process timeout remains required"
+        );
+        assert!(
+            stopped_b.worker_error.is_none(),
+            "listener B worker must not have failed: {:?}",
+            stopped_b.worker_error
+        );
+        stopped_b.counts.assert_matches(
+            1,
+            0,
+            0,
+            "listener B across the observed interval before reconnect until explicit stop after listener A settled",
+        );
+        assert_eq!(
+            stopped_b.counts.total(),
+            1,
+            "listener B must see exactly its reconnect list request across the observed interval before reconnect until explicit stop after listener A settled; {}",
+            stopped_b.counts.summary()
+        );
+        assert!(
+            failure_rx.borrow().is_none(),
+            "no listener may report an early exit or failure before explicit stop"
+        );
+        assert_eq!(
+            result,
+            Err(BridgeError::BulkUnconfirmed),
+            "every production RequestResult is classified ambiguous as BulkUnconfirmed even without reconnect; this assertion does not prove a reconnect-specific fence"
+        );
+        let disconnect_manager = Arc::clone(&manager);
+        // `tokio::time::timeout_at` only bounds this test's wait for the
+        // blocking join handle. It does not cancel or stop `disconnect()` once
+        // the spawn_blocking task is running; abort/Drop are best effort,
+        // cannot undo an already sent request or guarantee no network after a
+        // panic, and a stuck blocking teardown still requires a bounded
+        // test-process timeout.
+        match tokio::time::timeout_at(
+            tokio::time::Instant::from_std(scenario_deadline),
+            tokio::task::spawn_blocking(move || disconnect_manager.disconnect()),
+        )
+        .await
+        {
+            Ok(joined) => {
+                joined.expect("manager teardown blocking task panicked");
+            }
+            Err(_) => panic!(
+                "manager teardown did not complete within the shared bounded scenario deadline; Tokio timeout does not stop an already-running spawn_blocking task, abort/Drop are best effort, cannot undo an already sent request or guarantee no network after panic, and a bounded test-process timeout remains required"
+            ),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pause_from_queue_snapshot_lost_or_malformed_old_reply_after_reconnect_stays_ambiguous()
     {
         let cases = [
