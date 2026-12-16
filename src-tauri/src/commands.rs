@@ -16411,8 +16411,8 @@ mod tests {
 ///       operation: F,
 ///   ) -> (QueueMutationCaller<T>, QueueMutationWorker)`
 ///   where `T: Send + 'static`,
-///         `F: FnOnce() -> Fut + Send + 'static`, and
-///         `Fut: Future<Output = QueueMutationCompletion<T>> + Send + 'static`.
+///   `F: FnOnce() -> Fut + Send + 'static`, and
+///   `Fut: Future<Output = QueueMutationCompletion<T>> + Send + 'static`.
 ///   Admission is bounded (a small fixed per-manager capacity) and
 ///   nonblocking before any worker task or lifecycle ticket is created. The
 ///   admission permit is owned by the worker across completion, panic, and
@@ -16458,8 +16458,8 @@ mod tests {
 /// - `#[cfg(test)] QueueMutationGuardEvent` (`Copy + Clone + Debug + PartialEq
 ///   + Eq`) and `#[cfg(test)] QueueMutationGuardEventRecorder` (`Send + Sync`),
 ///   installed via `#[cfg(test)]
-///   ConnectionManager::set_queue_mutation_guard_event_recorder(
-///       &self, recorder: Arc<QueueMutationGuardEventRecorder>)`: a
+///     ConnectionManager::set_queue_mutation_guard_event_recorder(
+///     &self, recorder: Arc<QueueMutationGuardEventRecorder>)`: a
 ///   synchronous, nonblocking event recorder emitted by the ACTUAL guard
 ///   boundary, never by a fake simulator or test closure. Events carry the
 ///   worker's `worker_id`:
@@ -16469,15 +16469,15 @@ mod tests {
 ///     immediately before dropping its owned permit;
 ///   - `AfterPermitDrop { worker_id }`: emitted by the actual guard
 ///     immediately after dropping its owned permit.
-///   `QueueMutationGuardEventRecorder::new() -> Self` creates a recorder with
-///   fixed, preallocated, lock-free atomic slots and
-///   `snapshot(&self) -> Vec<QueueMutationGuardEvent>` returns recorded events
-///   in order. Guard hooks append synchronously without locking, waiting,
-///   `.await`, condition waits, allocation, panics, or spawned/deferred tasks,
-///   including while unwinding on panic and during abort cancellation. Overflow
-///   is sticky and makes `snapshot` fail deterministically; no blocking mutex
-///   is held in `Drop`. Tests read the recorder by snapshot after joining, not
-///   by waiting on a condition.
+///     `QueueMutationGuardEventRecorder::new() -> Self` creates a recorder with
+///     fixed, preallocated, lock-free atomic slots and
+///     `snapshot(&self) -> Vec<QueueMutationGuardEvent>` returns recorded events
+///     in order. Guard hooks append synchronously without locking, waiting,
+///     `.await`, condition waits, allocation, panics, or spawned/deferred tasks,
+///     including while unwinding on panic and during abort cancellation. Overflow
+///     is sticky and makes `snapshot` fail deterministically; no blocking mutex
+///     is held in `Drop`. Tests read the recorder by snapshot after joining, not
+///     by waiting on a condition.
 /// - Event observation is only evidence of the actual guard events observed in
 ///   that execution; it cannot prove all schedules, thread interleavings, or
 ///   timing windows. Stress/schedule exploration remains required when the real
@@ -17662,7 +17662,7 @@ mod queue_gate_tests {
         a_worker.release_before_unlock_barrier();
         let a_result = a_caller_task.wait("acknowledged A caller").await;
         assert!(
-            !matches!(a_result, Ok(_)),
+            a_result.is_err(),
             "ordinary request acknowledgement must not surface as a terminal success"
         );
         assert!(
