@@ -92,6 +92,49 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
+// Capture real timer primitives before any test enables fake timers. The
+// watchdog therefore bounds waits even while t.mock.timers controls setTimeout.
+const REAL_SET_TIMEOUT = globalThis.setTimeout.bind(globalThis);
+const REAL_CLEAR_TIMEOUT = globalThis.clearTimeout.bind(globalThis);
+const REAL_SET_IMMEDIATE = globalThis.setImmediate.bind(globalThis);
+const REAL_CLEAR_IMMEDIATE = globalThis.clearImmediate.bind(globalThis);
+
+function withRealWatchdog(promise, label, timeoutMs = 2000) {
+  let timer = null;
+  const watchdog = new Promise((_resolve, reject) => {
+    timer = REAL_SET_TIMEOUT(() => {
+      reject(new Error(`bounded wait exceeded for ${label} after ${timeoutMs}ms`));
+    }, timeoutMs);
+  });
+  return Promise.race([Promise.resolve(promise), watchdog]).finally(() => {
+    if (timer !== null) REAL_CLEAR_TIMEOUT(timer);
+  });
+}
+
+async function flushAsync() {
+  // Bounded setImmediate ticks that never linger: each handle is cleared on
+  // settlement/timeout, and only REAL_* primitives are used so Node test
+  // timers (t.mock.timers) are undisturbed.
+  for (const label of ["flushAsync pass 1", "flushAsync pass 2"]) {
+    let immediate = null;
+    let timer = null;
+    try {
+      const tick = new Promise((resolve) => {
+        immediate = REAL_SET_IMMEDIATE(resolve);
+      });
+      const watchdog = new Promise((_resolve, reject) => {
+        timer = REAL_SET_TIMEOUT(() => {
+          reject(new Error(`bounded wait exceeded for ${label} after 2000ms`));
+        }, 2000);
+      });
+      await Promise.race([tick, watchdog]);
+    } finally {
+      if (immediate !== null) REAL_CLEAR_IMMEDIATE(immediate);
+      if (timer !== null) REAL_CLEAR_TIMEOUT(timer);
+    }
+  }
+}
+
 describe("selected control orchestration", () => {
   it("mixed pause state dispatches sequentially and reconciles fresh after the operation", async () => {
     const items = [
@@ -766,24 +809,30 @@ describe("selected control orchestration", () => {
         controlTimeoutMs: 5,
       }),
     );
-    await reconcileStarted.promise;
-    controlGate.resolve({ acknowledged: true, action: "pause", id: "a" });
-    await Promise.resolve();
-    reconcileGate.resolve({ fresh: true });
-    const summary = await pending;
+    pending.catch(() => {});
+    try {
+      await withRealWatchdog(reconcileStarted.promise, "reconcile started");
+      controlGate.resolve({ acknowledged: true, action: "pause", id: "a" });
+      await Promise.resolve();
+      reconcileGate.resolve({ fresh: true });
+      const summary = await pending;
 
-    assert.equal(summary.status, "unconfirmed");
-    assert.equal(summary.stopReason, "timeout");
-    assert.equal(summary.acknowledged, 0);
-    assert.equal(summary.unconfirmed, 1);
-    assert.equal(summary.unattempted, 1);
-    assert.equal(summary.results[0].status, "unconfirmed");
-    assert.equal(summary.results[0].code, "timeout");
-    assert.equal(summary.results[1].status, "unattempted");
-    assert.equal(calls.filter((c) => c.kind === "control").length, 1);
-    assert.equal(calls.filter((c) => c.kind === "reconcile").length, 1);
-    assert.match(summary.message, /not retried automatically/i);
-    assert.match(summary.message, /refresh the queue later/i);
+      assert.equal(summary.status, "unconfirmed");
+      assert.equal(summary.stopReason, "timeout");
+      assert.equal(summary.acknowledged, 0);
+      assert.equal(summary.unconfirmed, 1);
+      assert.equal(summary.unattempted, 1);
+      assert.equal(summary.results[0].status, "unconfirmed");
+      assert.equal(summary.results[0].code, "timeout");
+      assert.equal(summary.results[1].status, "unattempted");
+      assert.equal(calls.filter((c) => c.kind === "control").length, 1);
+      assert.equal(calls.filter((c) => c.kind === "reconcile").length, 1);
+      assert.match(summary.message, /not retried automatically/i);
+      assert.match(summary.message, /refresh the queue later/i);
+    } finally {
+      controlGate.resolve({ acknowledged: true, action: "pause", id: "a" });
+      reconcileGate.resolve({ fresh: true });
+    }
   });
 
   it("reconcile deadline reports a failed fresh follow-up without claiming fresh reconciliation", async () => {
@@ -989,6 +1038,480 @@ describe("selected control orchestration", () => {
     assert.match(summary.results[0].message, /completed file is not removed/i);
     assert.match(summary.results[0].message, /replacement record/i);
   });
+
+  it(
+    "PROPOSED safety requirement (not current contract): control timeout returns a bounded unconfirmed summary but keeps the shared fence poisoned until the late control settles",
+    { timeout: 5000 },
+    async (t) => {
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      t.after(() => {
+        t.mock.timers.reset();
+      });
+      // PROPOSED stronger contract: the UI summary may return bounded
+      // unconfirmed, but the shared queue-mutation fence must stay
+      // poisoned/held while the real underlying control is still unresolved
+      // (or until a safe owner explicitly recovers it). A timeout does not
+      // cancel the side effect, and a fresh reconcile that finishes before a
+      // late mutation must not automatically unlock the fence.
+      const lock = makeGuard();
+      const controlGate = deferred();
+      let controlSettled = false;
+      const firstPort = makePort({
+        control() {
+          return controlGate.promise.finally(() => {
+            controlSettled = true;
+          });
+        },
+        reconcile() {
+          return Promise.resolve({ fresh: true });
+        },
+      });
+      const firstPending = runSelectedControl(
+        request({
+          selectedIds: ["a"],
+          items: [{ id: "a", status: "active" }],
+          port: firstPort.port,
+          guard: lock.guard,
+          controlTimeoutMs: 10,
+        }),
+      );
+      firstPending.catch(() => {});
+      let firstSummary = null;
+      try {
+        await flushAsync();
+        assert.equal(
+          firstPort.calls.filter((call) => call.kind === "control").length,
+          1,
+        );
+        assert.equal(controlSettled, false);
+        t.mock.timers.tick(10);
+        await flushAsync();
+
+        firstSummary = await withRealWatchdog(
+          firstPending,
+          "control timeout summary",
+        );
+        assert.equal(firstSummary.status, "unconfirmed");
+        assert.equal(firstSummary.stopReason, "timeout");
+        assert.equal(firstSummary.acknowledged, 0);
+        assert.equal(firstSummary.unconfirmed, 1);
+        assert.equal(firstSummary.results[0].status, "unconfirmed");
+        assert.equal(firstSummary.results[0].code, "timeout");
+        assert.equal(firstSummary.reconciled, "done");
+        assert.equal(
+          controlSettled,
+          false,
+          "a timeout summary must not cancel or settle the underlying control",
+        );
+        assert.equal(
+          lock.isHeld(),
+          true,
+          "PROPOSED safety requirement: the shared fence must stay poisoned/held while the timed-out control is unresolved, even after an early fresh reconcile",
+        );
+        assert.equal(lock.acquireCount(), 1);
+        const heldBeforeSecondControl = lock.isHeld();
+
+        const secondPort = makePort({});
+        const secondSummary = await withRealWatchdog(
+          runSelectedControl(
+            request({
+              selectedIds: ["b"],
+              items: [{ id: "b", status: "active" }],
+              port: secondPort.port,
+              guard: lock.guard,
+            }),
+          ),
+          "second mutation while late control pending",
+        );
+        assert.equal(
+          heldBeforeSecondControl,
+          true,
+          "fake guard must already be held before the overlapping second attempt while the timed-out control is unresolved",
+        );
+        assert.equal(
+          secondSummary.status,
+          "rejected",
+          "the second selected mutation must stay blocked while the first control is unresolved",
+        );
+        assert.equal(secondSummary.stopReason, "operationLockUnavailable");
+        assert.equal(secondSummary.dispatched, false);
+        assert.equal(
+          secondPort.calls.filter((call) => call.kind === "control").length,
+          0,
+          "no overlapping control dispatch is allowed",
+        );
+        assert.equal(
+          secondPort.calls.filter((call) => call.kind === "reconcile").length,
+          0,
+          "a rejected second mutation must not run a fresh reconcile",
+        );
+        assert.equal(
+          lock.isHeld(),
+          true,
+          "fake guard must remain held after the overlapping second attempt while the timed-out control is unresolved",
+        );
+        assert.equal(lock.acquireCount(), 1);
+      } finally {
+        controlGate.resolve({ acknowledged: true, action: "pause", id: "a" });
+      }
+
+      await flushAsync();
+      assert.equal(controlSettled, true);
+      assert.equal(
+        firstPort.calls.filter((call) => call.kind === "control").length,
+        1,
+        "the timed-out original control is never retried",
+      );
+      assert.equal(
+        firstPort.calls.filter((call) => call.kind === "reconcile").length,
+        1,
+      );
+      assert.equal(
+        lock.isHeld(),
+        false,
+        "PROPOSED safety requirement: the fence is released only after the real operation settles",
+      );
+      assert.equal(lock.releaseCount(), 1);
+    },
+  );
+
+  it(
+    "PROPOSED safety requirement (not current contract): reconcile timeout returns a bounded failed-reconcile summary but keeps the shared fence poisoned until the late reconcile settles",
+    { timeout: 5000 },
+    async (t) => {
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      t.after(() => {
+        t.mock.timers.reset();
+      });
+      // Same PROPOSED stronger contract for a timed-out reconcile: the
+      // summary may report the follow-up as not fresh, but the underlying
+      // reconcile is still running, so the shared fence must stay
+      // poisoned/held until it settles (or a safe owner explicitly recovers).
+      const lock = makeGuard();
+      const reconcileGate = deferred();
+      const reconcileStarted = deferred();
+      let reconcileSettled = false;
+      const firstPort = makePort({
+        control(_connection, action, id) {
+          return Promise.resolve({ acknowledged: true, action, id });
+        },
+        reconcile() {
+          reconcileStarted.resolve();
+          return reconcileGate.promise.finally(() => {
+            reconcileSettled = true;
+          });
+        },
+      });
+      const firstPending = runSelectedControl(
+        request({
+          selectedIds: ["a"],
+          items: [{ id: "a", status: "active" }],
+          port: firstPort.port,
+          guard: lock.guard,
+          reconcileTimeoutMs: 10,
+        }),
+      );
+      firstPending.catch(() => {});
+      let firstSummary = null;
+      try {
+        await withRealWatchdog(reconcileStarted.promise, "reconcile started");
+        assert.equal(reconcileSettled, false);
+        t.mock.timers.tick(10);
+        await flushAsync();
+
+        firstSummary = await withRealWatchdog(
+          firstPending,
+          "reconcile timeout summary",
+        );
+        assert.equal(firstSummary.status, "done");
+        assert.equal(firstSummary.acknowledged, 1);
+        assert.equal(firstSummary.reconciled, "failed");
+        assert.equal(firstSummary.stale, false);
+        assert.match(
+          firstSummary.message,
+          /not confirmed; refresh the queue later/i,
+        );
+        assert.ok(!firstSummary.message.includes("reconciled with a fresh read"));
+        assert.equal(
+          reconcileSettled,
+          false,
+          "a reconcile timeout must not cancel or settle the underlying reconcile",
+        );
+        assert.equal(
+          lock.isHeld(),
+          true,
+          "PROPOSED safety requirement: the shared fence must stay poisoned/held while the timed-out reconcile is unresolved",
+        );
+        assert.equal(lock.acquireCount(), 1);
+        const heldBeforeSecondReconcile = lock.isHeld();
+
+        const secondPort = makePort({});
+        const secondSummary = await withRealWatchdog(
+          runSelectedControl(
+            request({
+              selectedIds: ["b"],
+              items: [{ id: "b", status: "active" }],
+              port: secondPort.port,
+              guard: lock.guard,
+            }),
+          ),
+          "second mutation while late reconcile pending",
+        );
+        assert.equal(
+          heldBeforeSecondReconcile,
+          true,
+          "fake guard must already be held before the overlapping second attempt while the timed-out reconcile is unresolved",
+        );
+        assert.equal(
+          secondSummary.status,
+          "rejected",
+          "the second selected mutation must stay blocked while the first reconcile is unresolved",
+        );
+        assert.equal(secondSummary.stopReason, "operationLockUnavailable");
+        assert.equal(secondSummary.dispatched, false);
+        assert.equal(
+          secondPort.calls.filter((call) => call.kind === "control").length,
+          0,
+        );
+        assert.equal(
+          secondPort.calls.filter((call) => call.kind === "reconcile").length,
+          0,
+        );
+        assert.equal(
+          lock.isHeld(),
+          true,
+          "fake guard must remain held after the overlapping second attempt while the timed-out reconcile is unresolved",
+        );
+        assert.equal(lock.acquireCount(), 1);
+      } finally {
+        reconcileGate.resolve({ fresh: true });
+      }
+
+      await flushAsync();
+      assert.equal(reconcileSettled, true);
+      assert.equal(
+        firstPort.calls.filter((call) => call.kind === "control").length,
+        1,
+      );
+      assert.equal(
+        firstPort.calls.filter((call) => call.kind === "reconcile").length,
+        1,
+      );
+      assert.equal(
+        lock.isHeld(),
+        false,
+        "PROPOSED safety requirement: the fence is released only after the real reconcile settles",
+      );
+      assert.equal(lock.releaseCount(), 1);
+    },
+  );
+
+  // Do not model a fake `{ code: "unauthorized" }` typed rejection: the Rust
+  // adapter serializes known errors as strings. These variants assert only
+  // that arbitrary wrapper text mentioning a known token must remain
+  // ambiguous, and are registered independently so both are reported.
+  const arbitraryErrorVariants = [
+    {
+      name: "string text mentioning notconnected",
+      makeError: () => "upstream wrapper reported notconnected",
+    },
+    {
+      name: "Error text mentioning unauthorized",
+      makeError: () => new Error("proxy said unauthorized while reading the response"),
+    },
+  ];
+  for (const variant of arbitraryErrorVariants) {
+    it(
+      `PROPOSED rejection-classification safety requirement: arbitrary ${variant.name} stays ambiguous and stops later dispatch`,
+      async () => {
+        const err = variant.makeError();
+        const { port, calls } = makePort({
+          async control(_connection, action, id) {
+            if (id === "a") throw err;
+            return { acknowledged: true, action, id };
+          },
+        });
+        const summary = await runSelectedControl(
+          request({
+            selectedIds: ["a", "b"],
+            items: [
+              { id: "a", status: "active" },
+              { id: "b", status: "active" },
+            ],
+            port,
+          }),
+        );
+        assert.equal(
+          summary.results[0].status,
+          "unconfirmed",
+          `arbitrary error ${String(err)} must remain ambiguous`,
+        );
+        assert.equal(summary.results[0].code, "ambiguous");
+        assert.equal(summary.status, "unconfirmed");
+        assert.equal(summary.stopReason, "unconfirmed");
+        assert.equal(summary.results[1].status, "unattempted");
+        assert.equal(
+          calls.filter((call) => call.kind === "control").length,
+          1,
+          "ambiguous arbitrary errors must stop later dispatch",
+        );
+      },
+    );
+  }
+
+  it("partial results with a failed reconcile emit the refresh-later warning", async () => {
+    const { port, calls } = makePort({
+      async control(_connection, action, id) {
+        if (id === "b") throw "unauthorized";
+        return { acknowledged: true, action, id };
+      },
+      async reconcile() {
+        throw new Error("read joined an existing refresh");
+      },
+    });
+    const summary = await runSelectedControl(
+      request({
+        selectedIds: ["a", "b", "c"],
+        items: [
+          { id: "a", status: "active" },
+          { id: "b", status: "active" },
+          { id: "c", status: "active" },
+        ],
+        port,
+      }),
+    );
+    assert.equal(summary.status, "partial");
+    assert.equal(summary.acknowledged, 2);
+    assert.equal(summary.failed, 1);
+    assert.equal(summary.unconfirmed, 0);
+    assert.equal(summary.unattempted, 0);
+    assert.equal(summary.stopReason, null);
+    assert.equal(summary.reconciled, "failed");
+    assert.equal(summary.stale, false);
+    assert.match(summary.message, /not confirmed; refresh the queue later/i);
+    assert.ok(!summary.message.includes("reconciled with a fresh read"));
+    assert.equal(calls.filter((call) => call.kind === "control").length, 3);
+    assert.equal(calls.filter((call) => call.kind === "reconcile").length, 1);
+  });
+
+  it("connection epoch and client validation is mandatory and rejects before binding or IPC", async () => {
+    const invalidConnections = [
+      { epoch: -1, client: {} },
+      { epoch: 1.5, client: {} },
+      { epoch: Number.NaN, client: {} },
+      { epoch: Number.MAX_SAFE_INTEGER + 1, client: {} },
+      { epoch: "1", client: {} },
+      { epoch: 1, client: null },
+    ];
+    for (const connection of invalidConnections) {
+      const lock = makeGuard();
+      const { port, calls } = makePort({});
+      const summary = await runSelectedControl(
+        request({ connection, port, guard: lock.guard }),
+      );
+      assert.equal(summary.status, "rejected");
+      assert.equal(summary.stopReason, "invalidConnection");
+      assert.equal(summary.dispatched, false);
+      assert.equal(calls.filter((call) => call.kind === "bind").length, 0);
+      assert.equal(calls.filter((call) => call.kind === "control").length, 0);
+      assert.equal(lock.acquireCount(), 0);
+    }
+  });
+
+  it("advisory isCurrent false or throwing is mandatory early-stop and marks stale with no dispatch", async () => {
+    const client = {};
+    const isCurrentHandlers = [
+      () => false,
+      () => undefined,
+      () => {
+        throw new Error("connection lost");
+      },
+    ];
+    for (const isCurrent of isCurrentHandlers) {
+      const { port, calls } = makePort({ isCurrent });
+      const summary = await runSelectedControl(
+        request({
+          selectedIds: ["a", "b"],
+          items: [
+            { id: "a", status: "active" },
+            { id: "b", status: "active" },
+          ],
+          connection: { epoch: 11, client },
+          port,
+        }),
+      );
+      assert.equal(summary.status, "stopped");
+      assert.equal(summary.stopReason, "connectionChanged");
+      assert.equal(summary.stale, true);
+      assert.equal(summary.dispatched, false);
+      assert.equal(summary.reconciled, "skipped");
+      assert.equal(summary.connectionEpoch, 11);
+      assert.equal(summary.results[0].status, "unattempted");
+      assert.equal(summary.results[1].status, "unattempted");
+      assert.equal(calls.filter((call) => call.kind === "control").length, 0);
+      assert.equal(calls.filter((call) => call.kind === "reconcile").length, 0);
+      const bindCall = calls.find((call) => call.kind === "bind");
+      const currentCall = calls.find((call) => call.kind === "isCurrent");
+      assert.equal(bindCall.connection.epoch, 11);
+      assert.equal(bindCall.connection.client, client);
+      assert.equal(currentCall.connection, bindCall.connection);
+      assert.equal(Object.isFrozen(bindCall.connection), true);
+    }
+  });
+
+  // This exercises one dispatch timeout stopping the tail; it is not an
+  // end-to-end upper bound on duration, because each item may still consume
+  // up to controlTimeoutMs before the first timeout stops the run.
+  it(
+    "maximum-sized selection: one dispatch timeout stops every remaining item (single-timeout stop, not an end-to-end duration bound)",
+    { timeout: 5000 },
+    async (t) => {
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      t.after(() => {
+        t.mock.timers.reset();
+      });
+      const controlGate = deferred();
+      const selectedIds = Array.from(
+        { length: MAX_SELECTED_CONTROL_ITEMS },
+        (_value, index) => `id-${index}`,
+      );
+      const { port, calls } = makePort({
+        control() {
+          return controlGate.promise;
+        },
+      });
+      const pending = runSelectedControl(
+        request({
+          selectedIds,
+          items: selectedIds.map((id) => ({ id, status: "active" })),
+          port,
+          controlTimeoutMs: 10,
+        }),
+      );
+      pending.catch(() => {});
+      let summary = null;
+      try {
+        await flushAsync();
+        assert.equal(calls.filter((call) => call.kind === "control").length, 1);
+        t.mock.timers.tick(10);
+        await flushAsync();
+      } finally {
+        controlGate.resolve({ acknowledged: true, action: "pause", id: "id-0" });
+      }
+      summary = await withRealWatchdog(pending, "max-selection summary");
+      await flushAsync();
+      assert.equal(summary.total, MAX_SELECTED_CONTROL_ITEMS);
+      assert.equal(summary.status, "unconfirmed");
+      assert.equal(summary.stopReason, "timeout");
+      assert.equal(summary.unconfirmed, 1);
+      assert.equal(summary.unattempted, MAX_SELECTED_CONTROL_ITEMS - 1);
+      assert.equal(summary.results.length, MAX_SELECTED_CONTROL_ITEMS);
+      assert.equal(summary.results[0].code, "timeout");
+      assert.ok(summary.results.slice(1).every((result) => result.status === "unattempted"));
+      assert.equal(calls.filter((call) => call.kind === "control").length, 1);
+      assert.equal(calls.filter((call) => call.kind === "reconcile").length, 1);
+    },
+  );
 });
 
 function makeAbortSignal() {
