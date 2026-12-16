@@ -1103,11 +1103,6 @@ describe("selected control orchestration", () => {
           false,
           "a timeout summary must not cancel or settle the underlying control",
         );
-        assert.equal(
-          lock.isHeld(),
-          true,
-          "PROPOSED safety requirement: the shared fence must stay poisoned/held while the timed-out control is unresolved, even after an early fresh reconcile",
-        );
         assert.equal(lock.acquireCount(), 1);
         const heldBeforeSecondControl = lock.isHeld();
 
@@ -1122,6 +1117,11 @@ describe("selected control orchestration", () => {
             }),
           ),
           "second mutation while late control pending",
+        );
+        assert.equal(
+          lock.isHeld(),
+          true,
+          "PROPOSED safety requirement: the shared fence must stay poisoned/held while the timed-out control is unresolved, even after an early fresh reconcile",
         );
         assert.equal(
           heldBeforeSecondControl,
@@ -1237,11 +1237,6 @@ describe("selected control orchestration", () => {
           false,
           "a reconcile timeout must not cancel or settle the underlying reconcile",
         );
-        assert.equal(
-          lock.isHeld(),
-          true,
-          "PROPOSED safety requirement: the shared fence must stay poisoned/held while the timed-out reconcile is unresolved",
-        );
         assert.equal(lock.acquireCount(), 1);
         const heldBeforeSecondReconcile = lock.isHeld();
 
@@ -1256,6 +1251,11 @@ describe("selected control orchestration", () => {
             }),
           ),
           "second mutation while late reconcile pending",
+        );
+        assert.equal(
+          lock.isHeld(),
+          true,
+          "PROPOSED safety requirement: the shared fence must stay poisoned/held while the timed-out reconcile is unresolved",
         );
         assert.equal(
           heldBeforeSecondReconcile,
