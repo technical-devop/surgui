@@ -14870,7 +14870,9 @@ mod tests {
     // separate from the older shared scripted helpers so their existing test
     // behavior is not changed, while every read/write/accept/watch here is
     // bounded by a total deadline and a byte cap, and cleanup is panic-safe.
-    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::sync::atomic::AtomicBool;
+    #[cfg(target_os = "linux")]
+    use std::sync::atomic::AtomicUsize;
 
     const PAUSE_TEST_IO_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
     const PAUSE_TEST_WATCH_WINDOW: std::time::Duration = std::time::Duration::from_millis(300);
@@ -14883,6 +14885,7 @@ mod tests {
             status_line: &'static str,
             body: String,
         },
+        #[cfg(target_os = "linux")]
         Gated {
             status_line: &'static str,
             body: String,
@@ -15165,6 +15168,7 @@ mod tests {
         watch_tx: Option<mpsc::SyncSender<()>>,
         completion: mpsc::Receiver<Result<Vec<RateTestCaptured>, String>>,
         worker: Option<thread::JoinHandle<()>>,
+        #[cfg(target_os = "linux")]
         captured_count: Arc<AtomicUsize>,
     }
 
@@ -15174,8 +15178,10 @@ mod tests {
         let (watch_tx, watch_rx) = mpsc::sync_channel(1);
         let (completion_tx, completion_rx) = mpsc::sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));
+        #[cfg(target_os = "linux")]
         let captured_count = Arc::new(AtomicUsize::new(0));
         let stop_worker = Arc::clone(&stop);
+        #[cfg(target_os = "linux")]
         let count_worker = Arc::clone(&captured_count);
         let worker = thread::spawn(move || {
             let result = (|| -> Result<Vec<RateTestCaptured>, String> {
@@ -15187,6 +15193,7 @@ mod tests {
                         return Ok(captured);
                     };
                     captured.push(pause_test_capture(&mut stream, io_deadline, &stop_worker)?);
+                    #[cfg(target_os = "linux")]
                     count_worker.fetch_add(1, Ordering::SeqCst);
                     match step {
                         PauseTestStep::Reply { status_line, body } => {
@@ -15200,6 +15207,7 @@ mod tests {
                                 )?;
                             }
                         }
+                        #[cfg(target_os = "linux")]
                         PauseTestStep::Gated {
                             status_line,
                             body,
@@ -15239,6 +15247,7 @@ mod tests {
             watch_tx: Some(watch_tx),
             completion: completion_rx,
             worker: Some(worker),
+            #[cfg(target_os = "linux")]
             captured_count,
         }
     }
@@ -15248,6 +15257,7 @@ mod tests {
             &self.base
         }
 
+        #[cfg(target_os = "linux")]
         fn captured_count(&self) -> usize {
             self.captured_count.load(Ordering::SeqCst)
         }
