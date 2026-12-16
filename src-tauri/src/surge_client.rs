@@ -1426,9 +1426,7 @@ fn valid_collision_recovery_job_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= MAX_COLLISION_RECOVERY_ID_BYTES
         && !id.contains(['/', '\\', '\0'])
-        && !id
-            .chars()
-            .any(|ch| ch < '\u{20}' || ch == '\u{7f}')
+        && !id.chars().any(|ch| ch < '\u{20}' || ch == '\u{7f}')
 }
 
 /// Structural validation for an optional basename hint.

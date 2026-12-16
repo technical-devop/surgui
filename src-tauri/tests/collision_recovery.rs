@@ -1172,10 +1172,8 @@ async fn collision_recovery_sensitive_valid_basenames_are_returned_but_never_deb
                 1 => success_body_with_overrides(None, None, Some(name.clone()), None),
                 _ => success_body_with_overrides(None, None, None, Some(name.clone())),
             };
-            let server = ScriptedServer::spawn(vec![
-                ("200 OK", LIST_BODY.to_string()),
-                ("200 OK", body),
-            ]);
+            let server =
+                ScriptedServer::spawn(vec![("200 OK", LIST_BODY.to_string()), ("200 OK", body)]);
             let base = server.base_url();
             let outcome = timed_connect_and_lookup(&base).await;
             let captured = server.finish();
@@ -1251,10 +1249,8 @@ async fn collision_recovery_rejects_dot_and_dotdot_names() {
                 1 => success_body_with_overrides(None, None, Some(hostile.to_string()), None),
                 _ => success_body_with_overrides(None, None, None, Some(hostile.to_string())),
             };
-            let server = ScriptedServer::spawn(vec![
-                ("200 OK", LIST_BODY.to_string()),
-                ("200 OK", body),
-            ]);
+            let server =
+                ScriptedServer::spawn(vec![("200 OK", LIST_BODY.to_string()), ("200 OK", body)]);
             let base = server.base_url();
             let outcome = timed_connect_and_lookup(&base).await;
             let captured = server.finish();
@@ -1298,7 +1294,11 @@ async fn collision_recovery_streaming_oversized_unknown_length_is_rejected() {
     let captured = server.finish();
     assert_authenticated_recovery_request(&captured);
     let error = outcome.expect_err("streaming oversized recovery body must be rejected");
-    assert!(matches!(error, ConnectError::BodyTooLarge), "got {:?}", error);
+    assert!(
+        matches!(error, ConnectError::BodyTooLarge),
+        "got {:?}",
+        error
+    );
     assert_sanitized_error(&error);
 }
 
