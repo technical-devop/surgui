@@ -1308,6 +1308,237 @@ describe("selected control orchestration", () => {
     },
   );
 
+  it(
+    "PROPOSED safety requirement (not current contract): ambiguous control settlement before or after timeout keeps the fence poisoned with no overlap",
+    { timeout: 5000 },
+    async (t) => {
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      t.after(() => {
+        t.mock.timers.reset();
+      });
+      // Ordering coverage for the summary race: whether the ambiguous raw
+      // settlement wins before the control timer fires, or the bounded
+      // timeout summary returns while the original promise is still pending,
+      // the shared fence must remain poisoned/held and no overlapping
+      // mutation or reconcile may be dispatched. Raw recovery/fencing tokens
+      // on either the lease or the rejection error are not release proof.
+      const lockVariants = [
+        { name: "plain guard", tokens: null },
+        {
+          name: "recovery-token guard",
+          tokens: { recoveryToken: "caller-asserted-recovery" },
+        },
+        {
+          name: "fencing-token guard",
+          tokens: { fencingToken: "caller-asserted-fence" },
+        },
+      ];
+      const orderingVariants = [
+        "ambiguous-settlement-before-timeout-wins-race",
+        "timeout-summary-before-ambiguous-settlement",
+      ];
+
+      for (const ordering of orderingVariants) {
+        for (const variant of lockVariants) {
+          let held = false;
+          let acquireCount = 0;
+          let releaseCount = 0;
+          const guard = {
+            acquire() {
+              if (held) throw new Error("busy");
+              held = true;
+              acquireCount += 1;
+              const release = () => {
+                if (!held) return;
+                held = false;
+                releaseCount += 1;
+              };
+              return variant.tokens === null
+                ? release
+                : { ...variant.tokens, release };
+            },
+          };
+          const lock = {
+            guard,
+            isHeld: () => held,
+            acquireCount: () => acquireCount,
+            releaseCount: () => releaseCount,
+          };
+          const settlementBeforeTimeout =
+            ordering === "ambiguous-settlement-before-timeout-wins-race";
+          const gate = deferred();
+          let controlSettled = false;
+          const firstPort = makePort({
+            control() {
+              return gate.promise.finally(() => {
+                controlSettled = true;
+              });
+            },
+            reconcile() {
+              return Promise.resolve({ fresh: true });
+            },
+          });
+          const firstPending = runSelectedControl(
+            request({
+              selectedIds: ["a", "b"],
+              items: [
+                { id: "a", status: "active" },
+                { id: "b", status: "active" },
+                { id: "c", status: "active" },
+              ],
+              port: firstPort.port,
+              guard: lock.guard,
+              controlTimeoutMs: 10,
+            }),
+          );
+          firstPending.catch(() => {});
+          let firstSummary = null;
+
+          const assertSecondBlocked = async (label) => {
+            const secondPort = makePort({});
+            const secondSummary = await withRealWatchdog(
+              runSelectedControl(
+                request({
+                  selectedIds: ["c"],
+                  items: [{ id: "c", status: "active" }],
+                  port: secondPort.port,
+                  guard: lock.guard,
+                }),
+              ),
+              `${ordering} ${label} second mutation`,
+            );
+            assert.equal(
+              secondSummary.status,
+              "rejected",
+              `${variant.name}: ${ordering}: ${label}: second mutation must be blocked`,
+            );
+            assert.equal(
+              secondSummary.stopReason,
+              "operationLockUnavailable",
+              `${variant.name}: ${ordering}: ${label}`,
+            );
+            assert.equal(
+              secondSummary.dispatched,
+              false,
+              `${variant.name}: ${ordering}: ${label}: second mutation must not dispatch`,
+            );
+            assert.equal(
+              secondSummary.acknowledged,
+              0,
+              `${variant.name}: ${ordering}: ${label}`,
+            );
+            assert.equal(
+              secondPort.calls.filter((call) => call.kind === "control").length,
+              0,
+              `${variant.name}: ${ordering}: ${label}: no overlapping control`,
+            );
+            assert.equal(
+              secondPort.calls.filter((call) => call.kind === "reconcile").length,
+              0,
+              `${variant.name}: ${ordering}: ${label}: no overlapping reconcile`,
+            );
+            assert.equal(lock.acquireCount(), 1, `${variant.name}: ${ordering}: ${label}`);
+            assert.equal(lock.isHeld(), true, `${variant.name}: ${ordering}: ${label}: fence must stay held`);
+            assert.equal(lock.releaseCount(), 0, `${variant.name}: ${ordering}: ${label}`);
+          };
+
+          try {
+            await flushAsync();
+            assert.equal(
+              firstPort.calls.filter((call) => call.kind === "control").length,
+              1,
+              `${variant.name}: ${ordering}: first control dispatched once`,
+            );
+            assert.equal(controlSettled, false, `${variant.name}: ${ordering}`);
+
+            if (settlementBeforeTimeout) {
+              gate.reject(
+                Object.assign(new Error("raw ambiguous control failure"), {
+                  recoveryToken: "caller-asserted-recovery",
+                  fencingToken: "caller-asserted-fence",
+                }),
+              );
+            } else {
+              t.mock.timers.tick(10);
+              await flushAsync();
+              assert.equal(
+                controlSettled,
+                false,
+                `${variant.name}: ${ordering}: timeout summary must not settle the underlying control`,
+              );
+            }
+
+            firstSummary = await withRealWatchdog(
+              firstPending,
+              `${variant.name}: ${ordering}: first summary`,
+            );
+            assert.equal(firstSummary.status, "unconfirmed", `${variant.name}: ${ordering}`);
+            assert.equal(firstSummary.acknowledged, 0, `${variant.name}: ${ordering}`);
+            assert.equal(firstSummary.unconfirmed, 1, `${variant.name}: ${ordering}`);
+            assert.equal(firstSummary.unattempted, 1, `${variant.name}: ${ordering}`);
+            assert.equal(firstSummary.results[0].status, "unconfirmed", `${variant.name}: ${ordering}`);
+            assert.equal(
+              firstSummary.results[0].code,
+              settlementBeforeTimeout ? "ambiguous" : "timeout",
+              `${variant.name}: ${ordering}: settlement ordering must choose the expected summary code`,
+            );
+            assert.equal(
+              firstSummary.stopReason,
+              settlementBeforeTimeout ? "unconfirmed" : "timeout",
+              `${variant.name}: ${ordering}: settlement ordering must choose the expected stop reason`,
+            );
+            assert.equal(firstSummary.reconciled, "done", `${variant.name}: ${ordering}`);
+            assert.equal(
+              controlSettled,
+              settlementBeforeTimeout,
+              `${variant.name}: ${ordering}: only the pre-timeout ordering settles the original control`,
+            );
+            assert.equal(lock.acquireCount(), 1, `${variant.name}: ${ordering}`);
+            assert.equal(lock.isHeld(), true, `${variant.name}: ${ordering}: fence poisoned after first summary`);
+            assert.equal(lock.releaseCount(), 0, `${variant.name}: ${ordering}`);
+
+            if (settlementBeforeTimeout) {
+              await assertSecondBlocked("after ambiguous settlement");
+            } else {
+              await assertSecondBlocked("while original control pending");
+              gate.reject(
+                Object.assign(new Error("raw ambiguous late control failure"), {
+                  recoveryToken: "caller-asserted-recovery",
+                  fencingToken: "caller-asserted-fence",
+                }),
+              );
+              await flushAsync();
+              assert.equal(controlSettled, true, `${variant.name}: ${ordering}: late rejection settles original control`);
+              assert.equal(
+                lock.isHeld(),
+                true,
+                `${variant.name}: ${ordering}: late raw rejection and token strings must not release the poisoned fence`,
+              );
+              assert.equal(lock.releaseCount(), 0, `${variant.name}: ${ordering}`);
+              await assertSecondBlocked("after late ambiguous settlement");
+            }
+
+            assert.equal(lock.isHeld(), true, `${variant.name}: ${ordering}: fence stays held fail closed`);
+            assert.equal(lock.releaseCount(), 0, `${variant.name}: ${ordering}`);
+            assert.equal(
+              firstPort.calls.filter((call) => call.kind === "control").length,
+              1,
+              `${variant.name}: ${ordering}: timed-out/original control is never retried`,
+            );
+            assert.equal(
+              firstPort.calls.filter((call) => call.kind === "reconcile").length,
+              1,
+              `${variant.name}: ${ordering}: no extra reconcile after late settlement`,
+            );
+          } finally {
+            gate.reject(new Error("bounded test cleanup"));
+            await flushAsync();
+          }
+        }
+      }
+    },
+  );
+
   // Only the trusted SelectedControlPortFailure class is a typed rejection
   // discriminant. Exact/arbitrary strings, Error instances and plain objects
   // with plausible fields must remain ambiguous.
