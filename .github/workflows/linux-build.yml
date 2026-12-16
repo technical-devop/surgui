@@ -7,21 +7,27 @@
 # this branch only; the Windows product workflow and build scripts stay
 # untouched.
 #
-# DB-only service-path observation of the EventRemoved handler using a
-# standalone EventBus, a LifecycleManager with a nil scheduler, and a
-# LocalDownloadService directly over them. It does NOT run a daemon, live
-# scheduler, or production initialization; the actual owned-daemon lifecycle
-# gap remains UNVERIFIED. Evidence is baseline observation only, not evidence
-# that identity removal is safe.
+# Includes the existing DB-only service-path observation of the EventRemoved
+# handler using a standalone EventBus, a LifecycleManager with a nil scheduler,
+# and a LocalDownloadService directly over them (no daemon, live scheduler, or
+# production initialization), plus the in-process actual-runtime live-scheduler
+# observation that calls production initializeRootLocalRuntime and uses the
+# production GlobalService/GlobalLifecycle/GlobalPool wiring with the real
+# scheduler in-process. Neither observation runs a separately launched daemon;
+# the actual owned-daemon lifecycle gap remains UNVERIFIED. Evidence is
+# diagnostic observation only, not authorization/safety evidence.
 #
 # It extracts a fresh pinned Surge archive, verifies its SHA-256 fail closed,
 # applies the unchanged product patches strictly in product order, then
 # applies a temporary diagnostic-only seam patch to the ignored staged copy
-# (never to tracked product sources/patches/scripts). The fixture's incomplete
-# and complete cases each run in their own separate Go test OS process with an
-# exact -run selector and bounded -timeout. No app installer is built and no
-# artifacts are uploaded.
-name: EventRemoved DB-only service-path diagnostic (CI-only, NEVER MERGE)
+# (never to tracked product sources/patches/scripts). Each fixture case runs in
+# its own separate Go test OS process with an exact -run selector, bounded
+# -timeout, and an outer wall-clock bound that also covers compilation. Child
+# output is captured into private capped logs, never echoed or printed, and
+# only fixed case/status/fail fields plus strict-schema synthetic CI_DIAG lines
+# are emitted. All three cases run even if one fails, with nonzero aggregate
+# exit after all cases. No app installer is built and no artifacts are uploaded.
+name: EventRemoved lifecycle diagnostics (CI-only, NEVER MERGE)
 
 on:
   workflow_dispatch:
@@ -35,7 +41,7 @@ concurrency:
 
 jobs:
   lifecycle-removed-db-only-baseline:
-    name: EventRemoved DB-only baseline (${{ matrix.label }})
+    name: EventRemoved lifecycle diagnostics (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
@@ -58,31 +64,33 @@ jobs:
           go-version: '1.26.0'
           cache: false
 
-      - name: Observe EventRemoved DB-only service path in freshly extracted staged source
+      - name: Observe EventRemoved DB-only and in-process live-scheduler paths in freshly extracted staged source
         shell: bash
         run: |
           set -euo pipefail
+          umask 077
           ROOT="$(pwd)"
           VERSION="$(tr -d ' \t\r\n' < third-party/surge/SURGE_VERSION)"
           EXPECTED_SHA="$(tr -d ' \t\r\n' < third-party/surge/SURGE_SHA256)"
           CODELOAD_URL="https://codeload.github.com/SurgeDM/Surge/tar.gz/refs/tags/${VERSION}"
           PATCH_DIAG="$ROOT/third-party/surge/lifecycle-removed-barrier-diagnostic.patch"
           FIXTURE="$ROOT/third-party/surge/lifecycle-removed-barrier_test.go"
+          FIXTURE_LIVE="$ROOT/third-party/surge/lifecycle-live-scheduler_test.go"
 
           STAGE="$ROOT/.surge-stage"
           mkdir -p "$STAGE"
           if [ "$STAGE" != "$ROOT/.surge-stage" ]; then
-            echo "ERROR: staging dir escaped repo confinement: $STAGE" >&2
+            echo "ERROR: staging dir escaped repo confinement" >&2
             exit 1
           fi
           if [[ "$VERSION" =~ [^A-Za-z0-9._-] ]]; then
-            echo "ERROR: unsafe VERSION for staging filename: $VERSION" >&2
+            echo "ERROR: unsafe VERSION for staging filename" >&2
             exit 1
           fi
           RUN_DIR="$(mktemp -d "$STAGE/run-XXXXXX")"
           case "$RUN_DIR" in
             "$STAGE"/run-*) ;;
-            *) echo "ERROR: per-run dir escaped staging confinement: $RUN_DIR" >&2; exit 1 ;;
+            *) echo "ERROR: per-run dir escaped staging confinement" >&2; exit 1 ;;
           esac
 
           ARCHIVE="$RUN_DIR/surge-${VERSION}.tar.gz"
@@ -101,22 +109,32 @@ jobs:
           RUN_XDG_CACHE="$RUN_DIR/xdg-cache"
           RUN_XDG_RUNTIME="$RUN_DIR/xdg-runtime"
           TEST_DEST="$SRC_DIR/cmd/lifecycle_removed_barrier_test.go"
+          TEST_DEST_LIVE="$SRC_DIR/cmd/lifecycle_live_scheduler_test.go"
           TEST_LOG_INCOMPLETE="$RUN_DIR/lifecycle-removed-barrier-incomplete.log"
           TEST_LOG_COMPLETED="$RUN_DIR/lifecycle-removed-barrier-completed.log"
+          TEST_LOG_LIVE="$RUN_DIR/lifecycle-live-scheduler.log"
+          HELPER_DIR="$RUN_DIR/ci-guard"
+          HELPER_MAIN="$HELPER_DIR/main.go"
+          HELPER_POSIX="$HELPER_DIR/proc_posix.go"
+          HELPER_WINDOWS="$HELPER_DIR/proc_windows.go"
+          HELPER_MOD="$HELPER_DIR/go.mod"
+          HELPER_BIN="$RUN_DIR/ci-guard-bin.exe"
+          HELPER_BUILD_LOG="$RUN_DIR/ci-guard-build.log"
+          HELPER_STDERR_LOG="$RUN_DIR/ci-guard-stderr.log"
 
-          for p in "$ARCHIVE" "$PATCH_DIAG_STAGED" "$SRC_PARENT" "$SRC_DIR" "$TEST_DEST" "$TEST_LOG_INCOMPLETE" "$TEST_LOG_COMPLETED"; do
+          for p in "$ARCHIVE" "$PATCH_DIAG_STAGED" "$SRC_PARENT" "$SRC_DIR" "$TEST_DEST" "$TEST_DEST_LIVE" "$TEST_LOG_INCOMPLETE" "$TEST_LOG_COMPLETED" "$TEST_LOG_LIVE" "$HELPER_DIR" "$HELPER_MAIN" "$HELPER_POSIX" "$HELPER_WINDOWS" "$HELPER_MOD" "$HELPER_BIN" "$HELPER_BUILD_LOG" "$HELPER_STDERR_LOG"; do
             case "$p" in
               "$RUN_DIR"/*) ;;
-              *) echo "ERROR: per-run path escaped confinement: $p" >&2; exit 1 ;;
+              *) echo "ERROR: per-run path escaped confinement" >&2; exit 1 ;;
             esac
             if [ -e "$p" ]; then
-              echo "ERROR: refusing to overwrite preexisting path: $p" >&2
+              echo "ERROR: refusing to overwrite preexisting per-run path" >&2
               exit 1
             fi
           done
 
           mkdir -p "$SRC_PARENT" "$RUN_TMP" "$RUN_GOTMP" "$RUN_GOCACHE" "$RUN_GOMODCACHE" "$RUN_GOPATH" \
-            "$RUN_HOME" "$RUN_XDG_CONFIG" "$RUN_XDG_DATA" "$RUN_XDG_STATE" "$RUN_XDG_CACHE" "$RUN_XDG_RUNTIME"
+            "$RUN_HOME" "$RUN_XDG_CONFIG" "$RUN_XDG_DATA" "$RUN_XDG_STATE" "$RUN_XDG_CACHE" "$RUN_XDG_RUNTIME" "$HELPER_DIR"
           export TMPDIR="$RUN_TMP" TMP="$RUN_TMP" TEMP="$RUN_TMP" GOTMPDIR="$RUN_GOTMP"
           export GOCACHE="$RUN_GOCACHE" GOMODCACHE="$RUN_GOMODCACHE" GOPATH="$RUN_GOPATH"
           export HOME="$RUN_HOME" USERPROFILE="$RUN_HOME" APPDATA="$RUN_HOME" LOCALAPPDATA="$RUN_HOME"
@@ -124,9 +142,15 @@ jobs:
             XDG_STATE_HOME="$RUN_XDG_STATE" XDG_CACHE_HOME="$RUN_XDG_CACHE" XDG_RUNTIME_DIR="$RUN_XDG_RUNTIME"
 
           echo "Downloading fresh pinned Surge source archive into isolated staging..."
-          curl -sSL --fail --retry 3 --max-time 300 -o "$ARCHIVE" "$CODELOAD_URL"
+          if ! curl -sSL --fail --retry 3 --max-time 300 -o "$ARCHIVE" "$CODELOAD_URL" 2>"$RUN_DIR/curl-error.log"; then
+            echo "ERROR: pinned archive download failed" >&2
+            exit 1
+          fi
           echo "Verifying pinned SHA-256 (fail closed)..."
-          echo "${EXPECTED_SHA}  ${ARCHIVE}" | sha256sum -c -
+          if ! printf '%s  %s\n' "$EXPECTED_SHA" "$ARCHIVE" | sha256sum -c - >/dev/null 2>&1; then
+            echo "ERROR: pinned archive SHA-256 verification failed" >&2
+            exit 1
+          fi
           echo "Extracting archive into isolated staging..."
           tar -xzf "$ARCHIVE" -C "$SRC_PARENT"
           test -f "$SRC_DIR/go.mod"
@@ -138,7 +162,7 @@ jobs:
             "$ROOT/third-party/surge/surge-collision-replace.patch" \
             "$ROOT/third-party/surge/surge-collision-prompt.patch"; do
             if grep -q '^diff --git' "$patch"; then
-              echo "ERROR: product patch contains diff --git header: $patch" >&2
+              echo "ERROR: product patch contains diff --git header" >&2
               exit 1
             fi
             (
@@ -150,7 +174,7 @@ jobs:
 
           echo "Applying CI-only EventRemoved diagnostic seam to staged copy..."
           if [ ! -f "$PATCH_DIAG" ]; then
-            echo "ERROR: diagnostic patch missing: $PATCH_DIAG" >&2
+            echo "ERROR: diagnostic patch missing" >&2
             exit 1
           fi
           tr -d '\r' < "$PATCH_DIAG" > "$PATCH_DIAG_STAGED"
@@ -171,11 +195,19 @@ jobs:
 
           echo "Installing test-only fixture into staged cmd package..."
           if [ ! -f "$FIXTURE" ]; then
-            echo "ERROR: diagnostic fixture missing: $FIXTURE" >&2
+            echo "ERROR: diagnostic fixture missing" >&2
+            exit 1
+          fi
+          if [ ! -f "$FIXTURE_LIVE" ]; then
+            echo "ERROR: live-scheduler diagnostic fixture missing" >&2
             exit 1
           fi
           if [ -e "$TEST_DEST" ]; then
-            echo "ERROR: refusing to overwrite staged fixture destination: $TEST_DEST" >&2
+            echo "ERROR: refusing to overwrite staged fixture destination" >&2
+            exit 1
+          fi
+          if [ -e "$TEST_DEST_LIVE" ]; then
+            echo "ERROR: refusing to overwrite staged live fixture destination" >&2
             exit 1
           fi
           cp -- "$FIXTURE" "$TEST_DEST"
@@ -183,58 +215,555 @@ jobs:
             echo "ERROR: staged fixture differs from source" >&2
             exit 1
           fi
+          cp -- "$FIXTURE_LIVE" "$TEST_DEST_LIVE"
+          if ! cmp -s "$FIXTURE_LIVE" "$TEST_DEST_LIVE"; then
+            echo "ERROR: staged live fixture differs from source" >&2
+            exit 1
+          fi
+
+          tee "$HELPER_MOD" >/dev/null <<'GOMOD'
+          module surgui-ci-guard
+
+          go 1.26
+          GOMOD
+
+          tee "$HELPER_POSIX" >/dev/null <<'GOPOSIX'
+          //go:build !windows
+
+          package main
+
+          import (
+              "os/exec"
+              "syscall"
+          )
+
+          func configureCmd(cmd *exec.Cmd) {
+              cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+          }
+
+          func killProcessTree(pid int) {
+              if pid <= 0 {
+                  return
+              }
+              _ = syscall.Kill(-pid, syscall.SIGKILL)
+              _ = syscall.Kill(pid, syscall.SIGKILL)
+          }
+          GOPOSIX
+
+          tee "$HELPER_WINDOWS" >/dev/null <<'GOWIN'
+          //go:build windows
+
+          package main
+
+          import (
+              "os/exec"
+              "strconv"
+          )
+
+          func configureCmd(cmd *exec.Cmd) {}
+
+          func killProcessTree(pid int) {
+              if pid <= 0 {
+                  return
+              }
+              _ = exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(pid)).Run()
+          }
+          GOWIN
+
+          tee "$HELPER_MAIN" >/dev/null <<'GOMAIN'
+          package main
+
+          import (
+              "fmt"
+              "io"
+              "os"
+              "os/exec"
+              "regexp"
+              "strings"
+              "sync"
+              "time"
+          )
+
+          const maxCaptureBytes int64 = 1 << 20
+
+          const (
+              livePayloadPrefix = "CI_DIAG:lifecycle_live_scheduler runtime_label=in-process_actual_runtime production_initialization=initializeRootLocalRuntime production_service=GlobalService production_lifecycle=GlobalLifecycle production_pool=GlobalPool real_scheduler=true single_production_worker=true standalone_daemon=false production_http_route=true pre_event_identity=exact pre_event_completed=false pre_dest=incomplete pre_incomplete_file=present unrelated_row=unchanged unrelated_detail=unchanged sentinel=unchanged delete_response_bounded=true post_ack_handler_returned=true post_ack_row=deleted post_ack_detail=deleted incomplete_file_after=removed final_file_after=absent row_resurrection=none settle_checked=true origin_transfer="
+              livePayloadSuffix = " authorization_safety_evidence=false"
+          )
+
+          var allowedCaseIDs = map[string]bool{
+              "incomplete": true,
+              "completed":  true,
+              "live":       true,
+          }
+
+          var allowedFailCategories = map[string]bool{
+              "none":                 true,
+              "log_open_error":       true,
+              "start_error":          true,
+              "termination_failed":   true,
+              "timeout":              true,
+              "output_truncated":     true,
+              "log_write_error":      true,
+              "log_close_error":      true,
+              "log_read_error":       true,
+              "exit_unknown":         true,
+              "exit_nonzero":         true,
+              "skip_detected":        true,
+              "run_missing":          true,
+              "run_ambiguous":        true,
+              "pass_missing":         true,
+              "pass_ambiguous":       true,
+              "fail_marker_detected": true,
+              "ci_diag_invalid":      true,
+              "ci_diag_missing":      true,
+              "ci_diag_ambiguous":    true,
+              "internal_error":       true,
+          }
+
+          type caseSpec struct {
+              id             string
+              testName       string
+              goTimeout      string
+              wallTimeout    time.Duration
+              passPattern    *regexp.Regexp
+              passDiagnostic string
+              failurePattern *regexp.Regexp
+          }
+
+          func quotedLinePattern(filename, payload string) *regexp.Regexp {
+              return regexp.MustCompile(`^    ` + regexp.QuoteMeta(filename) + `:[0-9]{1,7}: ` + regexp.QuoteMeta(payload) + `$`)
+          }
+
+          func caseSpecs() map[string]caseSpec {
+              incompletePayload := "CI_DIAG:lifecycle_removed_baseline case=incomplete-cancel-removes-partial-preserves-completed observation=db_only_service_path standalone_bus=true scheduler=nil daemon=not-running production_initialization=not-exercised pre_record=present post_record=deleted completed_bytes=preserved partial=removed-by-baseline-handler sentinel=preserved actual_owned_daemon_lifecycle_gap=unverified"
+              completedPayload := "CI_DIAG:lifecycle_removed_baseline case=completed-removal-preserves-completed observation=db_only_service_path standalone_bus=true scheduler=nil daemon=not-running production_initialization=not-exercised pre_record=present post_record=deleted completed_bytes=preserved partial=not-seeded sentinel=preserved actual_owned_daemon_lifecycle_gap=unverified"
+              removedFailure := regexp.MustCompile(`^CI_DIAG:lifecycle_removed_teardown_unproven reason=(delete-goroutine|lifecycle-worker)$`)
+              livePass := regexp.MustCompile(`^    lifecycle_live_scheduler_test\.go:[0-9]{1,7}: ` + regexp.QuoteMeta(livePayloadPrefix) + `(request-canceled|held-until-cleanup-release)` + regexp.QuoteMeta(livePayloadSuffix) + `$`)
+              liveFailure := regexp.MustCompile(`^(CI_DIAG:lifecycle_live_scheduler_teardown_unproven reason=(pre-handler-gate-unreleased|delete-handler|http-handler-tracker-missing|http-server-shutdown|http-serve-goroutine|http-handlers|origin-shutdown|runtime-shutdown)|CI_DIAG:lifecycle_live_scheduler_pre_handler_gate_unproven reason=(expected-removal-not-ready|expected-dest-not-confined|event-type-mismatch|event-id-mismatch|event-dest-mismatch|event-dest-not-confined|pre-handler-signal-timeout|pre-handler-release-channel-closed|pre-handler-release-not-exact-validated-event|pre-handler-release-timeout))$`)
+              return map[string]caseSpec{
+                  "incomplete": {
+                      id:             "incomplete",
+                      testName:       "TestSurguiLifecycleRemovedBarrierIncomplete",
+                      goTimeout:      "60s",
+                      wallTimeout:    180 * time.Second,
+                      passPattern:    quotedLinePattern("lifecycle_removed_barrier_test.go", incompletePayload),
+                      passDiagnostic: incompletePayload,
+                      failurePattern: removedFailure,
+                  },
+                  "completed": {
+                      id:             "completed",
+                      testName:       "TestSurguiLifecycleRemovedBarrierCompleted",
+                      goTimeout:      "60s",
+                      wallTimeout:    180 * time.Second,
+                      passPattern:    quotedLinePattern("lifecycle_removed_barrier_test.go", completedPayload),
+                      passDiagnostic: completedPayload,
+                      failurePattern: removedFailure,
+                  },
+                  "live": {
+                      id:             "live",
+                      testName:       "TestSurguiLifecycleLiveSchedulerRemoval",
+                      goTimeout:      "90s",
+                      wallTimeout:    240 * time.Second,
+                      passPattern:    livePass,
+                      passDiagnostic: "",
+                      failurePattern: liveFailure,
+                  },
+              }
+          }
+
+          func emitSummary(caseID, status, failCategory string, exitCode int) {
+              if !allowedCaseIDs[caseID] {
+                  return
+              }
+              if status != "pass" && status != "fail" {
+                  return
+              }
+              if !allowedFailCategories[failCategory] {
+                  status = "fail"
+                  failCategory = "internal_error"
+                  exitCode = 1
+              }
+              if exitCode < 0 || exitCode > 255 {
+                  exitCode = 1
+              }
+              fmt.Printf("CI_DIAG:lifecycle_case case=%s status=%s fail_category=%s exit_code=%d\n", caseID, status, failCategory, exitCode)
+          }
+
+          type cappedLogWriter struct {
+              mu        sync.Mutex
+              file      *os.File
+              limit     int64
+              written   int64
+              truncated bool
+              writeErr  error
+              overflow  chan struct{}
+              once      sync.Once
+          }
+
+          func (w *cappedLogWriter) markOverflowLocked() {
+              w.truncated = true
+              w.once.Do(func() { close(w.overflow) })
+          }
+
+          func (w *cappedLogWriter) Write(p []byte) (int, error) {
+              w.mu.Lock()
+              defer w.mu.Unlock()
+              total := len(p)
+              if total == 0 {
+                  return 0, nil
+              }
+              if w.writeErr != nil {
+                  return total, nil
+              }
+              if w.written >= w.limit {
+                  w.markOverflowLocked()
+                  return total, nil
+              }
+              remaining := w.limit - w.written
+              chunk := p
+              if int64(len(chunk)) > remaining {
+                  chunk = chunk[:int(remaining)]
+              }
+              if len(chunk) > 0 {
+                  n, err := w.file.Write(chunk)
+                  w.written += int64(n)
+                  if err != nil {
+                      w.writeErr = err
+                      w.markOverflowLocked()
+                      return total, nil
+                  }
+                  if n != len(chunk) {
+                      w.writeErr = io.ErrShortWrite
+                      w.markOverflowLocked()
+                      return total, nil
+                  }
+              }
+              if int64(len(p)) > remaining {
+                  w.markOverflowLocked()
+              }
+              return total, nil
+          }
+
+          type logAnalysis struct {
+              runCount         int
+              passCount        int
+              skipFound        bool
+              failMarkerFound  bool
+              invalidCIDiag    bool
+              passDiagCount    int
+              passDiag         string
+              failureDiagCount int
+              failureDiag      string
+          }
+
+          func analyzeLog(spec caseSpec, data []byte) logAnalysis {
+              var result logAnalysis
+              runLine := "=== RUN   " + spec.testName
+              passLine := regexp.MustCompile(`^--- PASS: ` + regexp.QuoteMeta(spec.testName) + ` \([0-9]+(\.[0-9]+)?s\)$`)
+              skipPattern := regexp.MustCompile(`^[ \t]*--- SKIP:`)
+              failPattern := regexp.MustCompile(`^[ \t]*--- FAIL:`)
+              for _, raw := range strings.Split(string(data), "\n") {
+                  line := strings.TrimSuffix(raw, "\r")
+                  if line == runLine {
+                      result.runCount++
+                  }
+                  if passLine.MatchString(line) {
+                      result.passCount++
+                  }
+                  if skipPattern.MatchString(line) {
+                      result.skipFound = true
+                  }
+                  if failPattern.MatchString(line) {
+                      result.failMarkerFound = true
+                  }
+                  matched := false
+                  if spec.id == "live" {
+                      if m := spec.passPattern.FindStringSubmatch(line); m != nil {
+                          matched = true
+                          result.passDiagCount++
+                          origin := m[1]
+                          if origin == "request-canceled" || origin == "held-until-cleanup-release" {
+                              result.passDiag = livePayloadPrefix + origin + livePayloadSuffix
+                          } else {
+                              result.invalidCIDiag = true
+                          }
+                      }
+                  } else if spec.passPattern.MatchString(line) {
+                      matched = true
+                      result.passDiagCount++
+                      result.passDiag = spec.passDiagnostic
+                  }
+                  if spec.failurePattern.MatchString(line) {
+                      matched = true
+                      result.failureDiagCount++
+                      result.failureDiag = line
+                  }
+                  if !matched && strings.Contains(line, "CI_DIAG:") {
+                      result.invalidCIDiag = true
+                  }
+              }
+              if result.passDiagCount != 1 {
+                  result.passDiag = ""
+              }
+              if result.failureDiagCount != 1 {
+                  result.failureDiag = ""
+              }
+              return result
+          }
+
+          func run(caseID string) int {
+              if len(os.Args) != 3 {
+                  emitSummary(caseID, "fail", "internal_error", 1)
+                  return 1
+              }
+              spec, ok := caseSpecs()[caseID]
+              if !ok {
+                  emitSummary(caseID, "fail", "internal_error", 1)
+                  return 1
+              }
+              logPath := os.Args[2]
+              logFile, err := os.OpenFile(logPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+              if err != nil {
+                  emitSummary(caseID, "fail", "log_open_error", 126)
+                  return 126
+              }
+              cmd := exec.Command("go", "test", "-p", "1", "./cmd", "-run", "^"+spec.testName+"$", "-count=1", "-timeout="+spec.goTimeout, "-v")
+              cmd.Env = os.Environ()
+              configureCmd(cmd)
+              writer := &cappedLogWriter{file: logFile, limit: maxCaptureBytes, overflow: make(chan struct{})}
+              cmd.Stdout = writer
+              cmd.Stderr = writer
+              if err := cmd.Start(); err != nil {
+                  _ = logFile.Close()
+                  emitSummary(caseID, "fail", "start_error", 126)
+                  return 126
+              }
+              doneCh := make(chan struct{})
+              go func() {
+                  _ = cmd.Wait()
+                  close(doneCh)
+              }()
+              timer := time.NewTimer(spec.wallTimeout)
+              defer timer.Stop()
+              waitDone := false
+              timedOut := false
+              overflowed := false
+              select {
+              case <-doneCh:
+                  waitDone = true
+              case <-timer.C:
+                  select {
+                  case <-doneCh:
+                      waitDone = true
+                  default:
+                      timedOut = true
+                      killProcessTree(cmd.Process.Pid)
+                      select {
+                      case <-doneCh:
+                          waitDone = true
+                      case <-time.After(5 * time.Second):
+                      }
+                  }
+              case <-writer.overflow:
+                  select {
+                  case <-doneCh:
+                      waitDone = true
+                  default:
+                      overflowed = true
+                      killProcessTree(cmd.Process.Pid)
+                      select {
+                      case <-doneCh:
+                          waitDone = true
+                      case <-time.After(5 * time.Second):
+                      }
+                  }
+              }
+              if !waitDone {
+                  emitSummary(caseID, "fail", "termination_failed", 126)
+                  return 126
+              }
+              closeErr := logFile.Close()
+              if timedOut {
+                  emitSummary(caseID, "fail", "timeout", 124)
+                  return 124
+              }
+              if overflowed {
+                  emitSummary(caseID, "fail", "output_truncated", 125)
+                  return 125
+              }
+              if writer.writeErr != nil {
+                  emitSummary(caseID, "fail", "log_write_error", 125)
+                  return 125
+              }
+              if closeErr != nil {
+                  emitSummary(caseID, "fail", "log_close_error", 126)
+                  return 126
+              }
+              truncated := writer.truncated
+              info, statErr := os.Stat(logPath)
+              if statErr != nil {
+                  emitSummary(caseID, "fail", "log_read_error", 126)
+                  return 126
+              }
+              if info.Size() > maxCaptureBytes {
+                  truncated = true
+              }
+              var data []byte
+              if !truncated {
+                  data, err = os.ReadFile(logPath)
+                  if err != nil {
+                      emitSummary(caseID, "fail", "log_read_error", 126)
+                      return 126
+                  }
+                  if int64(len(data)) > maxCaptureBytes {
+                      truncated = true
+                      data = nil
+                  }
+              }
+              if cmd.ProcessState == nil {
+                  emitSummary(caseID, "fail", "exit_unknown", 1)
+                  return 1
+              }
+              childExit := cmd.ProcessState.ExitCode()
+              if childExit != 0 {
+                  normalized := childExit
+                  if normalized < 1 || normalized > 255 {
+                      normalized = 1
+                  }
+                  emitSummary(caseID, "fail", "exit_nonzero", normalized)
+                  if !truncated {
+                      analysis := analyzeLog(spec, data)
+                      if analysis.failureDiagCount == 1 && analysis.failureDiag != "" && !analysis.invalidCIDiag {
+                          fmt.Println(analysis.failureDiag)
+                      }
+                  }
+                  return normalized
+              }
+              if truncated {
+                  emitSummary(caseID, "fail", "output_truncated", 125)
+                  return 125
+              }
+              analysis := analyzeLog(spec, data)
+              failCategory := "none"
+              switch {
+              case analysis.skipFound:
+                  failCategory = "skip_detected"
+              case analysis.runCount == 0:
+                  failCategory = "run_missing"
+              case analysis.runCount > 1:
+                  failCategory = "run_ambiguous"
+              case analysis.passCount == 0:
+                  failCategory = "pass_missing"
+              case analysis.passCount > 1:
+                  failCategory = "pass_ambiguous"
+              case analysis.failMarkerFound:
+                  failCategory = "fail_marker_detected"
+              case analysis.invalidCIDiag:
+                  failCategory = "ci_diag_invalid"
+              case analysis.passDiagCount == 0:
+                  failCategory = "ci_diag_missing"
+              case analysis.passDiagCount > 1:
+                  failCategory = "ci_diag_ambiguous"
+              case analysis.failureDiagCount > 1:
+                  failCategory = "ci_diag_ambiguous"
+              case analysis.failureDiagCount > 0:
+                  failCategory = "ci_diag_invalid"
+              }
+              if failCategory == "none" {
+                  emitSummary(caseID, "pass", "none", 0)
+                  fmt.Println(analysis.passDiag)
+                  return 0
+              }
+              emitSummary(caseID, "fail", failCategory, 1)
+              if analysis.failureDiagCount == 1 && analysis.failureDiag != "" && !analysis.invalidCIDiag {
+                  fmt.Println(analysis.failureDiag)
+              }
+              return 1
+          }
+
+          func main() {
+              if len(os.Args) < 2 || !allowedCaseIDs[os.Args[1]] {
+                  os.Exit(1)
+              }
+              caseID := os.Args[1]
+              exitCode := 1
+              func() {
+                  defer func() {
+                      if recover() != nil {
+                          emitSummary(caseID, "fail", "internal_error", 1)
+                          exitCode = 1
+                      }
+                  }()
+                  exitCode = run(caseID)
+              }()
+              os.Exit(exitCode)
+          }
+          GOMAIN
 
           # Original SystemRoot for Windows TestMain replacement. Pass it only
           # through the fixture's private env var; never print it. Each go test
           # invocation below is a separate process for one exact case.
           ORIGINAL_SYSTEM_ROOT="${SystemRoot:-${SYSTEMROOT:-}}"
 
-          echo "Running incomplete and complete cases in separate exact Go test processes (bounded, no-skip)..."
           cd "$SRC_DIR"
           export CGO_ENABLED=0 GOTOOLCHAIN=local GOMAXPROCS=2 GOMEMLIMIT=2GiB GOFLAGS=-trimpath
+          HELPER_BIN_ARG="$HELPER_BIN"
           if command -v cygpath >/dev/null 2>&1; then
             export TMPDIR="$(cygpath -w "$RUN_TMP")" TMP="$(cygpath -w "$RUN_TMP")" TEMP="$(cygpath -w "$RUN_TMP")" GOTMPDIR="$(cygpath -w "$RUN_GOTMP")"
             export GOCACHE="$(cygpath -w "$RUN_GOCACHE")" GOMODCACHE="$(cygpath -w "$RUN_GOMODCACHE")" GOPATH="$(cygpath -w "$RUN_GOPATH")"
             export HOME="$(cygpath -w "$RUN_HOME")" USERPROFILE="$(cygpath -w "$RUN_HOME")" APPDATA="$(cygpath -w "$RUN_HOME")" LOCALAPPDATA="$(cygpath -w "$RUN_HOME")"
+            HELPER_BIN_ARG="$(cygpath -w "$HELPER_BIN")"
+          fi
+
+          if ! ( cd "$HELPER_DIR" && GOWORK=off GOPROXY=off GOSUMDB=off GOTOOLCHAIN=local go build -o "$HELPER_BIN_ARG" . ) >"$HELPER_BUILD_LOG" 2>&1; then
+            echo "ERROR: CI diagnostic guard build failed" >&2
+            exit 1
           fi
 
           run_case() {
-            local label="$1"
-            local test_name="$2"
-            local log_file="$3"
+            local case_id="$1"
+            local log_file="$2"
+            local log_arg="$log_file"
             local status=0
-            echo "Running exact test ${test_name} in its own OS process (${label})..."
+            if command -v cygpath >/dev/null 2>&1; then
+              log_arg="$(cygpath -w "$log_file")"
+            fi
             if [ -n "$ORIGINAL_SYSTEM_ROOT" ]; then
-              SURGUI_LIFECYCLE_DIAGNOSTIC_SYSTEM_ROOT="$ORIGINAL_SYSTEM_ROOT" \
-                go test -p 1 ./cmd -run "^${test_name}\$" -count=1 -timeout=60s -v >"$log_file" 2>&1 || status=$?
+              if SURGUI_LIFECYCLE_DIAGNOSTIC_SYSTEM_ROOT="$ORIGINAL_SYSTEM_ROOT" \
+                "$HELPER_BIN" "$case_id" "$log_arg" 2>"$HELPER_STDERR_LOG"; then
+                status=0
+              else
+                status=$?
+              fi
             else
-              go test -p 1 ./cmd -run "^${test_name}\$" -count=1 -timeout=60s -v >"$log_file" 2>&1 || status=$?
+              if "$HELPER_BIN" "$case_id" "$log_arg" 2>"$HELPER_STDERR_LOG"; then
+                status=0
+              else
+                status=$?
+              fi
             fi
-            cat "$log_file"
-            if [ "$status" -ne 0 ]; then
-              echo "ERROR: ${test_name} failed with exit code ${status}" >&2
-              exit "$status"
+            if [[ ! "$status" =~ ^[0-9]{1,3}$ ]]; then
+              status=1
             fi
-            if ! grep -Fxq -- "=== RUN   ${test_name}" "$log_file"; then
-              echo "ERROR: exact ${test_name} RUN line missing (zero-match guard)" >&2
-              exit 1
+            return "$status"
+          }
+
+          overall_exit=0
+          record_case_failure() {
+            local rc="$1"
+            if [[ ! "$rc" =~ ^[0-9]{1,3}$ ]] || [ "$rc" -eq 0 ]; then
+              rc=1
             fi
-            if grep -Eq -- '^[[:space:]]*--- SKIP:' "$log_file"; then
-              echo "ERROR: SKIP found in ${test_name} log; refusing skip" >&2
-              exit 1
-            fi
-            if ! grep -Eq -- "^--- PASS: ${test_name} \\(" "$log_file"; then
-              echo "ERROR: exact ${test_name} PASS line missing" >&2
-              exit 1
-            fi
-            if grep -Eq -- '^[[:space:]]*--- FAIL:' "$log_file"; then
-              echo "ERROR: FAIL found in ${test_name} log" >&2
-              exit 1
+            if [ "$overall_exit" -eq 0 ]; then
+              overall_exit="$rc"
             fi
           }
 
-          run_case incomplete TestSurguiLifecycleRemovedBarrierIncomplete "$TEST_LOG_INCOMPLETE"
-          run_case completed TestSurguiLifecycleRemovedBarrierCompleted "$TEST_LOG_COMPLETED"
+          run_case incomplete "$TEST_LOG_INCOMPLETE" || record_case_failure "$?"
+          run_case completed "$TEST_LOG_COMPLETED" || record_case_failure "$?"
+          run_case live "$TEST_LOG_LIVE" || record_case_failure "$?"
 
-          echo "DB-only service-path EventRemoved observation completed for both separate test processes."
-          echo "NOT a running daemon, live scheduler, or production initialization; actual owned-daemon lifecycle gap UNVERIFIED; not safety evidence."
+          if [ "$overall_exit" -ne 0 ]; then
+            exit "$overall_exit"
+          fi
