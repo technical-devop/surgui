@@ -1935,6 +1935,8 @@ fn spawn_hash_worker(
 struct TestManagedConnection {
     client: Arc<SurgeClient>,
     pid: u32,
+    /// Simulated owner-reported exit flag. `false` only means no exit has been
+    /// signaled to this fixture, not that a real child is alive.
     exited: bool,
 }
 
@@ -2101,6 +2103,37 @@ impl ConnectionState {
         self.managed
             .as_ref()
             .is_some_and(|server| !server.has_exited() && server.pid() == snapshot.pid)
+    }
+
+    /// Internal, instantaneous check of owner-observed managed binding state.
+    ///
+    /// Returns true only when this state still has the same managed mode,
+    /// epoch, pid, and client identity captured in `snapshot`, and the child
+    /// has not been reported exited by its owner (`has_exited` is false). That
+    /// exit observation is asynchronous: the owner thread polls the child
+    /// nominally every 50ms, but scheduling or other work can delay that poll
+    /// arbitrarily, so this rejects child exits the owner has observed/reported,
+    /// but an exit that already happened while the owner is still unaware can
+    /// slip through. Even a direct OS check has a post-check race between
+    /// observing the child and later publication. Therefore `true` does not
+    /// prove the child is alive or make publication race-free. Keep this
+    /// method internal; never ship or wire it as a public/Tauri API until
+    /// robust owned identity+publication semantics are agreed.
+    fn managed_snapshot_is_current(&self, snapshot: &ManagedRateSnapshot) -> bool {
+        if self.epoch != snapshot.epoch || self.active != ActiveConnection::Managed {
+            return false;
+        }
+        #[cfg(test)]
+        if let Some(test) = self.test_managed.as_ref() {
+            return !test.exited
+                && test.pid == snapshot.pid
+                && Arc::ptr_eq(&test.client, &snapshot.client);
+        }
+        self.managed.as_ref().is_some_and(|server| {
+            !server.has_exited()
+                && server.pid() == snapshot.pid
+                && Arc::ptr_eq(&server.client(), &snapshot.client)
+        })
     }
 
     fn clear_active(&mut self) {
@@ -2973,11 +3006,20 @@ impl ConnectionManager {
     /// Look up one collision recovery record on the owned managed daemon.
     ///
     /// Manual and disconnected connections fail closed before any request.
-    /// The client and epoch are captured together under the state lock, the
-    /// network round trip runs without it, and a validated observation or
-    /// ambiguous unavailable result is published only if that epoch is still
-    /// current. Errors map only to stable sanitized codes and are never
-    /// retried.
+    /// The client, epoch, pid, and mode are captured together under the state
+    /// lock, and the network round trip runs without it. The result is
+    /// captured first and then both success and failure are published only if
+    /// the captured binding is still current by owner-observed state (same
+    /// active managed mode, epoch, pid, client identity, and no exit reported
+    /// by the owner); a stale outcome of either kind maps to `Superseded`.
+    /// This is not a liveness or atomic publication guarantee: the owner polls
+    /// the child nominally every 50ms, but scheduling or other work can delay
+    /// that poll arbitrarily, so a child exit already observed by the OS but
+    /// still unreported by the owner can pass, and a child can exit immediately
+    /// after the check. Even direct OS checks have that post-check race. Keep
+    /// the internal currentness check unexposed and unwired until robust owned
+    /// identity+publication semantics are agreed. Errors map only to stable
+    /// sanitized codes and are never retried.
     pub async fn get_collision_recovery(
         &self,
         id: &str,
@@ -2986,17 +3028,13 @@ impl ConnectionManager {
             let state = self.state.lock().map_err(|_| BridgeError::State)?;
             state.managed_location_snapshot()?
         };
-        match snapshot.client.get_collision_recovery(id).await {
-            Ok(lookup) => {
-                let state = self.state.lock().map_err(|_| BridgeError::State)?;
-                if state.epoch != snapshot.epoch {
-                    return Err(BridgeError::Superseded);
-                }
-                drop(state);
-                Ok(lookup)
-            }
-            Err(error) => Err(BridgeError::from(error)),
+        let result = snapshot.client.get_collision_recovery(id).await;
+        let state = self.state.lock().map_err(|_| BridgeError::State)?;
+        if !state.managed_snapshot_is_current(&snapshot) {
+            return Err(BridgeError::Superseded);
         }
+        drop(state);
+        result.map_err(BridgeError::from)
     }
 
     /// Enqueue a download on the active connection through the legacy route.
@@ -4350,9 +4388,11 @@ impl ConnectionManager {
         state.epoch
     }
 
-    /// Simulate the owned managed child exiting without a connection
-    /// transition. The epoch and hash fence deliberately stay unchanged, so
-    /// readers must not mistake the loss for a lifecycle supersession.
+    /// Simulate the owner reporting an observed managed child exit without a
+    /// connection transition. This flips only the fixture's owner-observation
+    /// flag; it does not model OS liveness or race timing. The epoch and hash
+    /// fence deliberately stay unchanged, so readers must not mistake the loss
+    /// for a lifecycle supersession.
     #[cfg(all(test, target_os = "linux"))]
     fn mark_test_managed_exited(&self) {
         let mut state = self.state.lock().expect("test state lock");
@@ -5204,6 +5244,66 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
         !pid_alive(pid)
+    }
+
+    #[cfg(target_os = "linux")]
+    struct RealManagedChildFixture {
+        root: PathBuf,
+        manager: ConnectionManager,
+        torn_down: bool,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl RealManagedChildFixture {
+        fn new(tag: &str) -> Self {
+            Self {
+                root: fresh_dir(tag),
+                manager: ConnectionManager::default(),
+                torn_down: false,
+            }
+        }
+
+        fn root(&self) -> &Path {
+            &self.root
+        }
+
+        fn manager(&self) -> &ConnectionManager {
+            &self.manager
+        }
+
+        /// Stop/join the owned child through the manager's owner handle, then
+        /// remove only this fixture's temp directory once bounded teardown
+        /// proves the owner reaped it. Never signals a bare pid. If the owner
+        /// or its bounded Drop path cannot confirm exit, keep the directory and
+        /// report the blocker instead of deleting files while a child may run.
+        fn teardown(&mut self) -> bool {
+            if self.torn_down {
+                return false;
+            }
+            self.torn_down = true;
+            let drained = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.manager.shutdown_managed()
+            }))
+            .unwrap_or(false);
+            if drained {
+                remove_all_best_effort(&self.root);
+                true
+            } else {
+                eprintln!(
+                    "BLOCKER: managed owner did not prove bounded child exit; preserving fixture temp directory"
+                );
+                false
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for RealManagedChildFixture {
+        fn drop(&mut self) {
+            if !self.torn_down {
+                let _ = self.teardown();
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -15136,5 +15236,329 @@ mod tests {
             "the unavailable lookup must authenticate GET /collision-recovery exactly once"
         );
         recovery_test_assert_recovery_request(&captured[1]);
+    }
+
+    async fn recovery_test_delayed_status_after_reconnect_is_superseded(
+        status_line: &'static str,
+        body: String,
+    ) {
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let server_a = RecoveryTestServer::spawn(vec![
+            RecoveryTestStep::Reply {
+                status_line: "200 OK",
+                body: RATE_TEST_LIST.to_string(),
+            },
+            RecoveryTestStep::ReplyAfterRelease {
+                status_line,
+                body,
+                started: started_tx,
+                release: release_rx,
+            },
+        ]);
+        let manager = Arc::new(ConnectionManager::default());
+        let (_client_a, _epoch_a) =
+            recovery_test_install_managed(&manager, &server_a.base_url(), 4242).await;
+
+        let lookup_manager = Arc::clone(&manager);
+        let lookup = tokio::spawn(async move {
+            lookup_manager
+                .get_collision_recovery(RECOVERY_TEST_JOB_ID)
+                .await
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("recovery GET must reach the delayed fixture");
+
+        let (watch_tx, watch_rx) = mpsc::channel();
+        let server_b = RecoveryTestServer::spawn(vec![
+            RecoveryTestStep::Reply {
+                status_line: "200 OK",
+                body: RATE_TEST_LIST.to_string(),
+            },
+            RecoveryTestStep::Watch {
+                signal: watch_rx,
+                window: RECOVERY_TEST_WATCH_WINDOW,
+            },
+        ]);
+        let (_client_b, _epoch_b) =
+            recovery_test_install_managed(&manager, &server_b.base_url(), 4243).await;
+
+        release_tx
+            .send(())
+            .expect("release delayed recovery response");
+        let result = tokio::time::timeout(Duration::from_secs(5), lookup)
+            .await
+            .expect("recovery lookup task must finish")
+            .expect("recovery lookup task");
+        assert_eq!(
+            result,
+            Err(BridgeError::Superseded),
+            "a stale recovery status must map to Superseded, not the original outcome"
+        );
+        let debug = format!("{result:?}");
+        for sentinel in [
+            RECOVERY_TEST_TOKEN,
+            RECOVERY_TEST_RAW_PATH,
+            RECOVERY_TEST_ERROR_SENTINEL,
+            RECOVERY_TEST_DESTINATION_NAME,
+            RECOVERY_TEST_CANDIDATE_NAME,
+        ] {
+            assert!(
+                !debug.contains(sentinel),
+                "stale recovery error must stay sanitized"
+            );
+        }
+
+        watch_tx.send(()).expect("start replacement watch");
+        let captured_b = server_b.finish();
+        assert_eq!(
+            captured_b.len(),
+            1,
+            "the replacement connection must receive no stale or retried recovery GET"
+        );
+        assert!(captured_b[0].request_line.starts_with("GET /list "));
+
+        let captured_a = server_a.finish();
+        assert_eq!(
+            captured_a.len(),
+            2,
+            "the original managed connection must receive exactly one recovery GET"
+        );
+        assert!(captured_a[0].request_line.starts_with("GET /list "));
+        recovery_test_assert_recovery_request(&captured_a[1]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn delayed_recovery_error_after_reconnect_is_superseded_and_not_retried() {
+        recovery_test_delayed_status_after_reconnect_is_superseded(
+            "401 Unauthorized",
+            "synthetic-recovery-unauthorized".to_string(),
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn delayed_recovery_not_found_after_reconnect_is_superseded_and_not_retried() {
+        recovery_test_delayed_status_after_reconnect_is_superseded(
+            "404 Not Found",
+            "synthetic-recovery-delayed-not-found".to_string(),
+        )
+        .await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn delayed_recovery_response_after_test_managed_exit_is_not_published() {
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let server = RecoveryTestServer::spawn(vec![
+            RecoveryTestStep::Reply {
+                status_line: "200 OK",
+                body: RATE_TEST_LIST.to_string(),
+            },
+            RecoveryTestStep::ReplyAfterRelease {
+                status_line: "200 OK",
+                body: recovery_test_observation_body(),
+                started: started_tx,
+                release: release_rx,
+            },
+        ]);
+        let manager = Arc::new(ConnectionManager::default());
+        let (_client, _epoch) =
+            recovery_test_install_managed(&manager, &server.base_url(), 4242).await;
+
+        let lookup_manager = Arc::clone(&manager);
+        let lookup = tokio::spawn(async move {
+            lookup_manager
+                .get_collision_recovery(RECOVERY_TEST_JOB_ID)
+                .await
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("recovery GET must reach the delayed fixture");
+
+        let epoch_before = manager.state.lock().expect("state lock").epoch;
+        manager.mark_test_managed_exited();
+        let epoch_after = manager.state.lock().expect("state lock").epoch;
+        assert_eq!(
+            epoch_before, epoch_after,
+            "the test-managed exit fixture must not advance the epoch"
+        );
+
+        release_tx
+            .send(())
+            .expect("release delayed recovery response");
+        let result = tokio::time::timeout(Duration::from_secs(5), lookup)
+            .await
+            .expect("recovery lookup task must finish")
+            .expect("recovery lookup task");
+        assert_eq!(
+            result,
+            Err(BridgeError::Superseded),
+            "a delayed response after the test-managed exit must not be published"
+        );
+        let debug = format!("{result:?}");
+        for sentinel in [
+            RECOVERY_TEST_TOKEN,
+            RECOVERY_TEST_RAW_PATH,
+            RECOVERY_TEST_ERROR_SENTINEL,
+            RECOVERY_TEST_DESTINATION_NAME,
+            RECOVERY_TEST_CANDIDATE_NAME,
+        ] {
+            assert!(
+                !debug.contains(sentinel),
+                "an exited test-managed binding must not publish recovery names"
+            );
+        }
+
+        let captured = server.finish();
+        assert_eq!(
+            captured.len(),
+            2,
+            "the exited managed connection must receive exactly one recovery GET"
+        );
+        assert!(captured[0].request_line.starts_with("GET /list "));
+        recovery_test_assert_recovery_request(&captured[1]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn simulated_daemon_snapshot_state_depends_on_owner_reported_exit_only() {
+        let server = RecoveryTestServer::spawn(vec![RecoveryTestStep::Reply {
+            status_line: "200 OK",
+            body: RATE_TEST_LIST.to_string(),
+        }]);
+        let manager = ConnectionManager::default();
+        let (_client, _epoch) =
+            recovery_test_install_managed(&manager, &server.base_url(), 4242).await;
+        let snapshot = {
+            let state = manager.state.lock().expect("state lock");
+            state
+                .managed_location_snapshot()
+                .expect("simulated managed snapshot")
+        };
+
+        // Deterministic daemon-like simulation: the fixture has not signaled
+        // an owner-observed exit yet. `true` here means only "not reported
+        // exited by the simulated owner"; it does not assert a real child is
+        // alive, that an unreported exit cannot pass this check, or that
+        // publication is race-free.
+        {
+            let state = manager.state.lock().expect("state lock");
+            assert!(
+                state.managed_snapshot_is_current(&snapshot),
+                "snapshot stays current while the simulated owner has not signaled exit"
+            );
+        }
+
+        // Signaling an owner-observed exit (without an epoch change) must
+        // reject the same captured snapshot.
+        manager.mark_test_managed_exited();
+        {
+            let state = manager.state.lock().expect("state lock");
+            assert!(
+                !state.managed_snapshot_is_current(&snapshot),
+                "snapshot must be rejected after the simulated owner signals exit"
+            );
+        }
+
+        let captured = server.finish();
+        assert_eq!(
+            captured.len(),
+            1,
+            "the simulated setup consumes only the pinned client's initial /list"
+        );
+        assert!(captured[0].request_line.starts_with("GET /list "));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn recovery_currentness_rejects_real_managed_child_exit_without_epoch_change() {
+        let _guard = port_lock().lock().await;
+        let Some(binary) = real_daemon_binary() else {
+            eprintln!("skipping: real daemon fixture not available");
+            return;
+        };
+        let mut fixture = RealManagedChildFixture::new("recovery-real-child-exit");
+        let home = fixture.root().join("home");
+        std::fs::create_dir(&home).expect("create home");
+        let state_dir = fixture.root().join("state");
+        let manager = fixture.manager();
+        start_managed_at(manager, &binary, &state_dir, &home)
+            .await
+            .expect("managed daemon must start");
+        let pid = managed_pid(manager).expect("owned server retained");
+        assert!(pid_alive(pid));
+
+        let snapshot = {
+            let state = manager.state.lock().expect("state lock");
+            let snapshot = state
+                .managed_location_snapshot()
+                .expect("real managed snapshot");
+            assert!(
+                state.managed_snapshot_is_current(&snapshot),
+                "captured binding not yet reported exited by the owner must be current under the advisory check"
+            );
+            snapshot
+        };
+        let epoch = snapshot.epoch;
+
+        // Kill only through the owner handle; no bare pid is ever signaled.
+        assert!(
+            kill_managed_child_for_test(manager),
+            "owned child kill request must reach the owner thread"
+        );
+        assert!(
+            wait_pid_dead(pid, Duration::from_secs(10)).await,
+            "owned managed child must actually exit"
+        );
+        // `wait_pid_dead` is only an OS probe and still races after the probe.
+        // The owner may not have reported the exit yet, so the snapshot can
+        // remain current while the owner is unaware; this loop requires only
+        // eventual rejection after the owner observes/reports the exit.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let (same_epoch, current) = {
+                let state = manager.state.lock().expect("state lock");
+                (
+                    state.epoch == epoch,
+                    state.managed_snapshot_is_current(&snapshot),
+                )
+            };
+            assert!(
+                same_epoch,
+                "real child exit must not advance the connection epoch"
+            );
+            if !current {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "real exited child must invalidate the captured managed snapshot"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let result = manager.get_collision_recovery(RECOVERY_TEST_JOB_ID).await;
+        assert_eq!(
+            result,
+            Err(BridgeError::NotConnected),
+            "an exited real managed child must not accept a recovery lookup"
+        );
+        let debug = format!("{result:?}");
+        for sentinel in [
+            RECOVERY_TEST_DESTINATION_NAME,
+            RECOVERY_TEST_CANDIDATE_NAME,
+        ] {
+            assert!(
+                !debug.contains(sentinel),
+                "real managed child exit error must stay sanitized"
+            );
+        }
+        assert!(
+            fixture.teardown(),
+            "owned daemon must be stopped and joined before the fixture temp directory is removed"
+        );
     }
 }

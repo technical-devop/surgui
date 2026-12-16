@@ -1631,8 +1631,17 @@ impl ManagedServer {
         Arc::clone(&self.client)
     }
 
-    /// Non-blocking check: true once the owned child has exited or the
-    /// owner thread is gone. Sanitized (numeric only).
+    /// Non-blocking check: true once the owner thread has reported the owned
+    /// child exited, spawn failed, or the owner/event channel is gone.
+    /// Sanitized (numeric only).
+    ///
+    /// `false` is not proof the child is alive: the owner polls the owned
+    /// child asynchronously nominally every `OWNER_POLL_INTERVAL` (50ms), but
+    /// scheduling or other work can delay that poll arbitrarily, so an exit
+    /// can remain unreported for longer than one interval (and even a direct
+    /// OS probe has a post-check race). `false` only means the exit has not
+    /// been observed, not that the child is live. This is an observation
+    /// check, not an atomic liveness or publication guarantee.
     pub fn has_exited(&self) -> bool {
         if self.exited.load(Ordering::SeqCst) {
             return true;
