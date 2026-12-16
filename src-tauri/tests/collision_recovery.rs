@@ -182,12 +182,7 @@ fn parse_head(head: &str) -> Captured {
     }
 }
 
-fn write_json_response(
-    stream: &mut TcpStream,
-    status_line: &str,
-    body: &str,
-    stop: &AtomicBool,
-) {
+fn write_json_response(stream: &mut TcpStream, status_line: &str, body: &str, stop: &AtomicBool) {
     let response = format!(
         "HTTP/1.1 {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
         status_line,
@@ -330,9 +325,7 @@ fn success_body_with_overrides(
     );
     object.insert(
         "manifest".to_string(),
-        json!(format!(
-            "{PRIVATE_DIR}/.surge-recovery-0123456789abcdef"
-        )),
+        json!(format!("{PRIVATE_DIR}/.surge-recovery-0123456789abcdef")),
     );
     object.insert("job_id".to_string(), json!(JOB_ID));
     object.insert("error".to_string(), json!(RAW_ERROR_SENTINEL));
@@ -624,9 +617,7 @@ fn assert_debug_hides_hostile(debug: &str, hostile: &str) {
 // Bounds connect + lookup with a single timeout while keeping `server` alive
 // for RAII cleanup. Returns the inner outcome; panics on timeout (which still
 // unwinds through `ScriptedServer::drop`).
-async fn timed_connect_and_lookup(
-    base: &str,
-) -> Result<CollisionRecoveryLookup, ConnectError> {
+async fn timed_connect_and_lookup(base: &str) -> Result<CollisionRecoveryLookup, ConnectError> {
     let owned_base = base.to_owned();
     let inner = tokio::time::timeout(CLIENT_TIMEOUT, async move {
         let client = SurgeClient::connect(&owned_base, FIXTURE_TOKEN).await?;
@@ -687,11 +678,10 @@ async fn collision_recovery_success_is_authenticated_basename_only_observation()
     );
     assert!(!*working_present, "working_present must be preserved");
     assert!(*candidate_present, "candidate_present must be preserved");
-    assert!(
-        !*ownership_verified,
-        "ownership_verified must remain false"
-    );
-    let dest = destination_name.as_deref().expect("destination basename present");
+    assert!(!*ownership_verified, "ownership_verified must remain false");
+    let dest = destination_name
+        .as_deref()
+        .expect("destination basename present");
     assert!(
         dest == DESTINATION_NAME,
         "destination basename must be preserved and contain no path"
@@ -701,7 +691,9 @@ async fn collision_recovery_success_is_authenticated_basename_only_observation()
         working_name.is_none(),
         "an omitted optional basename must remain absent"
     );
-    let cand = candidate_name.as_deref().expect("candidate basename present");
+    let cand = candidate_name
+        .as_deref()
+        .expect("candidate basename present");
     assert!(
         cand == CANDIDATE_NAME,
         "candidate basename must be preserved and contain no path"
@@ -710,11 +702,11 @@ async fn collision_recovery_success_is_authenticated_basename_only_observation()
 
     // Local-contract serialization/Debug validated by invariants only: no
     // exact enum shape, no exact Debug string, no required basename dump.
-    let serialized_text = serde_json::to_string(&lookup).expect("local-contract lookup must serialize");
+    let serialized_text =
+        serde_json::to_string(&lookup).expect("local-contract lookup must serialize");
     assert_serialized_local_contract_invariants(&serialized_text);
     // Spot-check that safe observation values survive without pinning shape.
-    let parsed: Value =
-        serde_json::from_str(&serialized_text).expect("serialization must be JSON");
+    let parsed: Value = serde_json::from_str(&serialized_text).expect("serialization must be JSON");
     let mut leaves = Vec::new();
     collect_string_leaves(&parsed, &mut leaves);
     assert!(
@@ -780,8 +772,7 @@ async fn collision_recovery_hostile_destination_name_is_rejected_or_sanitized() 
         assert_authenticated_recovery_request(&captured);
         match &outcome {
             Ok(CollisionRecoveryLookup::Observed {
-                destination_name,
-                ..
+                destination_name, ..
             }) => {
                 match destination_name {
                     None => {}
@@ -801,8 +792,7 @@ async fn collision_recovery_hostile_destination_name_is_rejected_or_sanitized() 
                 let debug = format!("{lookup:?}");
                 assert_debug_hides_hostile(&debug, &hostile);
                 assert_debug_local_contract_invariants(&debug, "Observed");
-                let text =
-                    serde_json::to_string(lookup).expect("observed lookup must serialize");
+                let text = serde_json::to_string(lookup).expect("observed lookup must serialize");
                 assert_serialized_hides_hostile(&text, &hostile);
             }
             Ok(CollisionRecoveryLookup::Unavailable) => {
@@ -855,8 +845,7 @@ async fn collision_recovery_hostile_working_name_is_rejected_or_sanitized() {
                 let debug = format!("{lookup:?}");
                 assert_debug_hides_hostile(&debug, &hostile);
                 assert_debug_local_contract_invariants(&debug, "Observed");
-                let text =
-                    serde_json::to_string(lookup).expect("observed lookup must serialize");
+                let text = serde_json::to_string(lookup).expect("observed lookup must serialize");
                 assert_serialized_hides_hostile(&text, &hostile);
             }
             Ok(CollisionRecoveryLookup::Unavailable) => {
@@ -890,9 +879,7 @@ async fn collision_recovery_hostile_candidate_name_is_rejected_or_sanitized() {
         let captured = server.finish();
         assert_authenticated_recovery_request(&captured);
         match &outcome {
-            Ok(CollisionRecoveryLookup::Observed {
-                candidate_name, ..
-            }) => {
+            Ok(CollisionRecoveryLookup::Observed { candidate_name, .. }) => {
                 match candidate_name {
                     None => {}
                     Some(returned) => {
@@ -911,8 +898,7 @@ async fn collision_recovery_hostile_candidate_name_is_rejected_or_sanitized() {
                 let debug = format!("{lookup:?}");
                 assert_debug_hides_hostile(&debug, &hostile);
                 assert_debug_local_contract_invariants(&debug, "Observed");
-                let text =
-                    serde_json::to_string(lookup).expect("observed lookup must serialize");
+                let text = serde_json::to_string(lookup).expect("observed lookup must serialize");
                 assert_serialized_hides_hostile(&text, &hostile);
             }
             Ok(CollisionRecoveryLookup::Unavailable) => {
@@ -961,8 +947,7 @@ async fn collision_recovery_hostile_status_is_rejected_or_sanitized() {
                 let debug = format!("{lookup:?}");
                 assert_debug_hides_hostile(&debug, &hostile);
                 assert_debug_local_contract_invariants(&debug, "Observed");
-                let text =
-                    serde_json::to_string(lookup).expect("observed lookup must serialize");
+                let text = serde_json::to_string(lookup).expect("observed lookup must serialize");
                 assert_serialized_hides_hostile(&text, &hostile);
             }
             Ok(CollisionRecoveryLookup::Unavailable) => {
