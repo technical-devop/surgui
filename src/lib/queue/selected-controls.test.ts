@@ -2076,6 +2076,86 @@ describe("selected control orchestration", () => {
     }
   });
 
+  it("throwing global performance accessor and absent platform source fail closed before dispatch with cleanup", async () => {
+    const variants = [
+      {
+        name: "throwing global performance accessor",
+        install() {
+          Object.defineProperty(globalThis, "performance", {
+            configurable: true,
+            get() {
+              throw new Error("global performance exploded");
+            },
+          });
+        },
+      },
+      {
+        name: "absent platform source",
+        install() {
+          Object.defineProperty(globalThis, "performance", {
+            configurable: true,
+            writable: true,
+            value: undefined,
+          });
+        },
+      },
+    ];
+    for (const variant of variants) {
+      const descriptor = Object.getOwnPropertyDescriptor(globalThis, "performance");
+      try {
+        variant.install();
+        const lock = makeGuard();
+        const signal = makeAbortSignal();
+        const { port, calls } = makePort({});
+        const summary = await withRealWatchdog(
+          runSelectedControl(
+            request({
+              selectedIds: ["a", "b"],
+              items: [
+                { id: "a", status: "active" },
+                { id: "b", status: "active" },
+              ],
+              port,
+              guard: lock.guard,
+              signal,
+              totalTimeoutMs: 100,
+            }),
+          ),
+          `fail-closed monotonic source ${variant.name}`,
+        );
+        assert.equal(calls.filter((c) => c.kind === "control").length, 0, variant.name);
+        assert.equal(calls.filter((c) => c.kind === "reconcile").length, 0, variant.name);
+        assert.equal(summary.dispatched, false, variant.name);
+        assert.equal(summary.total, 2, variant.name);
+        assert.equal(summary.results.length, 2, variant.name);
+        assert.equal(summary.acknowledged, 0, variant.name);
+        assert.equal(summary.unconfirmed, 0, variant.name);
+        assert.equal(summary.unattempted, 2, variant.name);
+        assert.equal(summary.stopReason, "timeout", variant.name);
+        assert.equal(summary.status, "stopped", variant.name);
+        assert.equal(summary.reconciled, "skipped", variant.name);
+        assert.equal(summary.results[0].status, "unattempted", variant.name);
+        assert.equal(summary.results[0].code, "timeout", variant.name);
+        assert.equal(summary.results[1].status, "unattempted", variant.name);
+        assert.equal(summary.results[1].code, "timeout", variant.name);
+        assert.equal(lock.acquireCount(), 1, variant.name);
+        assert.equal(lock.releaseCount(), 1, variant.name);
+        assert.equal(lock.isHeld(), false, variant.name);
+        assert.equal(signal.listenerCount(), 0, variant.name);
+        assert.equal(signal.addCount, 1, variant.name);
+        assert.equal(signal.removeCount, 1, variant.name);
+      } finally {
+        try {
+          if (descriptor === undefined) {
+            delete globalThis["performance"];
+          } else {
+            Object.defineProperty(globalThis, "performance", descriptor);
+          }
+        } catch {}
+      }
+    }
+  });
+
   it("abort triggered synchronously during advisory isCurrent prevents dispatch with no side effect", async () => {
     const signal = makeAbortSignal();
     const lock = makeGuard();

@@ -316,7 +316,10 @@ export interface SelectedControlRequest {
   readonly operationTimeoutMs?: number;
   /**
    * Optional deterministic monotonic clock in milliseconds for total-deadline
-   * checks. Defaults to `performance.now()`. Must return finite monotonic
+   * checks. Defaults to the platform `performance.now()` monotonic source.
+   * There is no `Date.now()` fallback: wall time is not monotonic. When no
+   * injected source is provided and the platform source is absent or unusable,
+   * the operation fails closed before dispatch. Must return finite monotonic
    * values; an adapter that blocks synchronously still cannot be preempted.
    */
   readonly monotonicNow?: () => number;
@@ -1186,14 +1189,38 @@ export async function runSelectedControl(
       clockProvider = injectedClock as () => unknown;
     } else if (injectedClock !== undefined && injectedClock !== null) {
       clockInvalid = true;
-    } else if (
-      typeof performance !== "undefined" &&
-      typeof performance.now === "function"
-    ) {
-      const platformPerformance = performance;
-      clockProvider = () => platformPerformance.now();
     } else {
-      clockProvider = () => Date.now();
+      // Platform monotonic source only. Wall time (Date.now) is not
+      // monotonic, so there is no synthetic fallback: an absent or unusable
+      // platform source fails closed before dispatch. Every discovery/access
+      // of the global `performance` object and its `now` accessor is guarded
+      // so a throwing global getter also fails closed without leaking the
+      // guard or abort listener (released in the operation finally below).
+      try {
+        const globalScope = globalThis as unknown as Record<string, unknown>;
+        const platformPerformance = globalScope["performance"];
+        if (
+          platformPerformance !== null &&
+          (typeof platformPerformance === "object" ||
+            typeof platformPerformance === "function")
+        ) {
+          const nowCandidate = (platformPerformance as { now?: unknown }).now;
+          if (typeof nowCandidate === "function") {
+            const capturedPerformance = platformPerformance as {
+              now: () => unknown;
+            };
+            const capturedNow = nowCandidate as () => unknown;
+            clockProvider = () => capturedNow.call(capturedPerformance);
+          } else {
+            clockInvalid = true;
+          }
+        } else {
+          clockInvalid = true;
+        }
+      } catch {
+        clockInvalid = true;
+        clockProvider = null;
+      }
     }
   }
   let clockStarted = false;
@@ -1317,7 +1344,15 @@ export async function runSelectedControl(
       let controlInvoked = false;
       let controlTimer: ReturnType<typeof setTimeout> | null = null;
       try {
-        const controlAttempt = Promise.resolve().then(() => {
+        const controlAttempt: Promise<
+          | { kind: "settled"; parsed: ControlSettlementRecord }
+          | { kind: "deadline" }
+          | { kind: "abortedUnsent" }
+        > = Promise.resolve().then<
+          | { kind: "settled"; parsed: ControlSettlementRecord }
+          | { kind: "deadline" }
+          | { kind: "abortedUnsent" }
+        >(() => {
           if (totalDeadlineReached()) {
             return { kind: "deadline" as const };
           }
@@ -1499,7 +1534,15 @@ export async function runSelectedControl(
       } else {
         try {
           let reconcileTimer: ReturnType<typeof setTimeout> | null = null;
-          const reconcileAttempt = Promise.resolve().then(() => {
+          const reconcileAttempt: Promise<
+            | { kind: "ok"; value: unknown }
+            | { kind: "error" }
+            | { kind: "deadline" }
+          > = Promise.resolve().then<
+            | { kind: "ok"; value: unknown }
+            | { kind: "error" }
+            | { kind: "deadline" }
+          >(() => {
             if (totalDeadlineReached()) {
               return { kind: "deadline" as const };
             }
