@@ -1,0 +1,87 @@
+--- a/internal/orchestrator/manager.go
++++ b/internal/orchestrator/manager.go
+@@ -53,6 +53,12 @@ type LifecycleManager struct {
+ 	// Test hooks make concurrent enqueue tests deterministic without affecting
+ 	// production behavior.
+ 	inflightJoinHook    func()
+ 	inflightStartHook   func()
+ 	beforeQueuedPublish func()
++	// SURGUI-CI-DIAGNOSTIC-ONLY (NEVER MERGE): per-manager pre/post probe for
++	// the EventRemoved handler used only by the isolated DB-only service-path
++	// diagnostic fixture (standalone bus/manager, nil scheduler; not a daemon).
++	// Nil in product builds; guarded by its own mutex, never shared globals.
++	eventRemovedDiagMu    sync.Mutex
++	eventRemovedDiagProbe func(types.DownloadEvent, string)
+ }
+ 
+ type inflightEnqueue struct {
+--- a/internal/orchestrator/events.go
++++ b/internal/orchestrator/events.go
+@@ -106,6 +106,31 @@ func finalizeCompletedFile(finalPath string) error {
+ 	return nil
+ }
+ 
++// SURGUI-CI-DIAGNOSTIC-ONLY -- NEVER MERGE.
++// InstallEventRemovedDiagProbe installs a per-manager pre/post probe around
++// the EventRemoved handler for the isolated DB-only service-path observation.
++// Not a running daemon/live scheduler/production initialization seam.
++func (mgr *LifecycleManager) InstallEventRemovedDiagProbe(probe func(types.DownloadEvent, string)) func() {
++	mgr.eventRemovedDiagMu.Lock()
++	previous := mgr.eventRemovedDiagProbe
++	mgr.eventRemovedDiagProbe = probe
++	mgr.eventRemovedDiagMu.Unlock()
++	return func() {
++		mgr.eventRemovedDiagMu.Lock()
++		mgr.eventRemovedDiagProbe = previous
++		mgr.eventRemovedDiagMu.Unlock()
++	}
++}
++
++func (mgr *LifecycleManager) reportEventRemovedDiag(event types.DownloadEvent, phase string) {
++	mgr.eventRemovedDiagMu.Lock()
++	probe := mgr.eventRemovedDiagProbe
++	mgr.eventRemovedDiagMu.Unlock()
++	if probe != nil {
++		probe(event, phase)
++	}
++}
++
+ // StartEventWorker listens to engine events and handles database persistence
+ // and file cleanup, ensuring the core engine remains stateless.
+ func (mgr *LifecycleManager) StartEventWorker(ch <-chan types.DownloadEvent) {
+@@ -579,31 +604,33 @@ func (mgr *LifecycleManager) StartEventWorker(ch <-chan types.DownloadEvent) {
+ 				notify(fmt.Sprintf("Download failed: %s", filename), msg)
+ 			}
+ 
+ 		case types.EventRemoved:
++			mgr.reportEventRemovedDiag(m, "before")
+ 			// Removal is terminal: drop any live replacement authorization so a
+ 			// cancelled job cannot be resumed or finalized later.
+ 			revokeReplacementAuthorization(m.DownloadID)
+ 			// Remove resume metadata before touching files so a deleted download does not
+ 			// come back during startup recovery. DeleteState atomically removes both the
+ 			// detail gob and the master list entry, so no separate RemoveFromMasterList call
+ 			// is needed.
+ 			deleteErr := store.DeleteState(m.DownloadID)
+ 			if deleteErr != nil {
+ 				utils.Debug("Lifecycle: Failed to delete state: %v", deleteErr)
+ 			}
+ 
+ 			// Only incomplete working files should be removed here; completed files have
+ 			// already been promoted to their final name by the completion path.
+ 			if m.DestPath != "" && !m.Completed {
+ 				if err := RemoveIncompleteFile(m.DestPath); err != nil {
+ 					utils.Debug("Lifecycle: Failed to remove incomplete file: %v", err)
+ 				}
+ 			}
+ 			// Only clear the tombstone once removal is durable. If deletion
+ 			// failed, keeping it prevents a queued completion from overwriting the
+ 			// still-present row with a terminal state after Cancel returned.
+ 			if deleteErr == nil {
+ 				clearReplacementPublicationCanceled(m.DownloadID)
+ 			}
++			mgr.reportEventRemovedDiag(m, "after")
+ 
+ 		case types.EventQueued:
+ 			// enqueueResolved already persisted this record synchronously (status="queued")
+ 			// before pool.Add, so the entry normally exists by the time we arrive here.

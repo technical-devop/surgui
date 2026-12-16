@@ -1,4 +1,27 @@
-name: Linux build (manual)
+# TEST-ONLY CI DIAGNOSTIC -- NEVER MERGE INTO PRODUCT WORKFLOWS.
+#
+# This is a diagnostic-only branch. It temporarily reuses the existing
+# manually dispatachable .github/workflows/linux-build.yml path as a clearly
+# marked NEVER MERGE matrix runner instead of a new workflow file. The product
+# Linux app build/installer/artifact steps are intentionally disabled here in
+# this branch only; the Windows product workflow and build scripts stay
+# untouched.
+#
+# DB-only service-path observation of the EventRemoved handler using a
+# standalone EventBus, a LifecycleManager with a nil scheduler, and a
+# LocalDownloadService directly over them. It does NOT run a daemon, live
+# scheduler, or production initialization; the actual owned-daemon lifecycle
+# gap remains UNVERIFIED. Evidence is baseline observation only, not evidence
+# that identity removal is safe.
+#
+# It extracts a fresh pinned Surge archive, verifies its SHA-256 fail closed,
+# applies the unchanged product patches strictly in product order, then
+# applies a temporary diagnostic-only seam patch to the ignored staged copy
+# (never to tracked product sources/patches/scripts). The fixture's incomplete
+# and complete cases each run in their own separate Go test OS process with an
+# exact -run selector and bounded -timeout. No app installer is built and no
+# artifacts are uploaded.
+name: EventRemoved DB-only service-path diagnostic (CI-only, NEVER MERGE)
 
 on:
   workflow_dispatch:
@@ -11,40 +34,23 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build-linux-x64:
-    name: Build Linux x64 deb + AppImage
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
+  lifecycle-removed-db-only-baseline:
+    name: EventRemoved DB-only baseline (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            label: linux
+          - os: windows-latest
+            label: windows
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-
-      - name: Install Tauri system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            build-essential \
-            curl \
-            wget \
-            file \
-            libxdo-dev \
-            libssl-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev
-
-      - name: Setup Node.js 24
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
-        with:
-          node-version: 24
-          cache: npm
-
-      - name: Setup stable Rust
-        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          components: rustfmt, clippy
 
       - name: Setup Go 1.26.0
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
@@ -52,62 +58,183 @@ jobs:
           go-version: '1.26.0'
           cache: false
 
-      - name: Build pinned Surge (loopback, Linux x64)
-        run: bash scripts/build-surge-linux.sh
-
-      - name: Install frontend dependencies
-        run: npm ci
-
-      - name: Check frontend
-        run: npm run check
-
-      - name: Test frontend
-        run: npm test
-
-      - name: Build frontend
-        run: npm run build
-
-      - name: Check Rust formatting
-        working-directory: src-tauri
-        run: cargo fmt --check
-
-      - name: Test Rust
-        working-directory: src-tauri
-        env:
-          SURGUI_TEST_DAEMON: ${{ github.workspace }}/src-tauri/resources/surge-x86_64-unknown-linux-gnu
+      - name: Observe EventRemoved DB-only service path in freshly extracted staged source
+        shell: bash
         run: |
-          test -x "$SURGUI_TEST_DAEMON"
-          cargo build --bin hash-state-helper
-          export SURGUI_HASH_HELPER_EXE="$PWD/target/debug/hash-state-helper"
-          test -x "$SURGUI_HASH_HELPER_EXE"
-          cargo test -- --test-threads=1
+          set -euo pipefail
+          ROOT="$(pwd)"
+          VERSION="$(tr -d ' \t\r\n' < third-party/surge/SURGE_VERSION)"
+          EXPECTED_SHA="$(tr -d ' \t\r\n' < third-party/surge/SURGE_SHA256)"
+          CODELOAD_URL="https://codeload.github.com/SurgeDM/Surge/tar.gz/refs/tags/${VERSION}"
+          PATCH_DIAG="$ROOT/third-party/surge/lifecycle-removed-barrier-diagnostic.patch"
+          FIXTURE="$ROOT/third-party/surge/lifecycle-removed-barrier_test.go"
 
-      - name: Clippy
-        working-directory: src-tauri
-        run: cargo clippy --all-targets -- -D warnings
+          STAGE="$ROOT/.surge-stage"
+          mkdir -p "$STAGE"
+          if [ "$STAGE" != "$ROOT/.surge-stage" ]; then
+            echo "ERROR: staging dir escaped repo confinement: $STAGE" >&2
+            exit 1
+          fi
+          if [[ "$VERSION" =~ [^A-Za-z0-9._-] ]]; then
+            echo "ERROR: unsafe VERSION for staging filename: $VERSION" >&2
+            exit 1
+          fi
+          RUN_DIR="$(mktemp -d "$STAGE/run-XXXXXX")"
+          case "$RUN_DIR" in
+            "$STAGE"/run-*) ;;
+            *) echo "ERROR: per-run dir escaped staging confinement: $RUN_DIR" >&2; exit 1 ;;
+          esac
 
-      - name: Check Surge Tauri resources
-        run: |
-          test -f src-tauri/resources/Surge-LICENSE
-          test -f src-tauri/resources/surge-x86_64-unknown-linux-gnu
-          test -x src-tauri/resources/surge-x86_64-unknown-linux-gnu
-          ls -l src-tauri/resources/
+          ARCHIVE="$RUN_DIR/surge-${VERSION}.tar.gz"
+          PATCH_DIAG_STAGED="$RUN_DIR/lifecycle-removed-barrier-diagnostic.patch"
+          SRC_PARENT="$RUN_DIR/src"
+          SRC_DIR="$SRC_PARENT/Surge-${VERSION#v}"
+          RUN_TMP="$RUN_DIR/tmp"
+          RUN_GOTMP="$RUN_DIR/gotmp"
+          RUN_GOCACHE="$RUN_DIR/gocache"
+          RUN_GOMODCACHE="$RUN_DIR/gomodcache"
+          RUN_GOPATH="$RUN_DIR/gopath"
+          RUN_HOME="$RUN_DIR/home"
+          RUN_XDG_CONFIG="$RUN_DIR/xdg-config"
+          RUN_XDG_DATA="$RUN_DIR/xdg-data"
+          RUN_XDG_STATE="$RUN_DIR/xdg-state"
+          RUN_XDG_CACHE="$RUN_DIR/xdg-cache"
+          RUN_XDG_RUNTIME="$RUN_DIR/xdg-runtime"
+          TEST_DEST="$SRC_DIR/cmd/lifecycle_removed_barrier_test.go"
+          TEST_LOG_INCOMPLETE="$RUN_DIR/lifecycle-removed-barrier-incomplete.log"
+          TEST_LOG_COMPLETED="$RUN_DIR/lifecycle-removed-barrier-completed.log"
 
-      - name: Build Tauri deb + AppImage
-        run: npm run tauri build -- --bundles deb,appimage
+          for p in "$ARCHIVE" "$PATCH_DIAG_STAGED" "$SRC_PARENT" "$SRC_DIR" "$TEST_DEST" "$TEST_LOG_INCOMPLETE" "$TEST_LOG_COMPLETED"; do
+            case "$p" in
+              "$RUN_DIR"/*) ;;
+              *) echo "ERROR: per-run path escaped confinement: $p" >&2; exit 1 ;;
+            esac
+            if [ -e "$p" ]; then
+              echo "ERROR: refusing to overwrite preexisting path: $p" >&2
+              exit 1
+            fi
+          done
 
-      - name: Upload deb artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: surgui-linux-x64-deb
-          path: src-tauri/target/release/bundle/deb/*.deb
-          if-no-files-found: error
-          retention-days: 7
+          mkdir -p "$SRC_PARENT" "$RUN_TMP" "$RUN_GOTMP" "$RUN_GOCACHE" "$RUN_GOMODCACHE" "$RUN_GOPATH" \
+            "$RUN_HOME" "$RUN_XDG_CONFIG" "$RUN_XDG_DATA" "$RUN_XDG_STATE" "$RUN_XDG_CACHE" "$RUN_XDG_RUNTIME"
+          export TMPDIR="$RUN_TMP" TMP="$RUN_TMP" TEMP="$RUN_TMP" GOTMPDIR="$RUN_GOTMP"
+          export GOCACHE="$RUN_GOCACHE" GOMODCACHE="$RUN_GOMODCACHE" GOPATH="$RUN_GOPATH"
+          export HOME="$RUN_HOME" USERPROFILE="$RUN_HOME" APPDATA="$RUN_HOME" LOCALAPPDATA="$RUN_HOME"
+          export XDG_CONFIG_HOME="$RUN_XDG_CONFIG" XDG_DATA_HOME="$RUN_XDG_DATA" \
+            XDG_STATE_HOME="$RUN_XDG_STATE" XDG_CACHE_HOME="$RUN_XDG_CACHE" XDG_RUNTIME_DIR="$RUN_XDG_RUNTIME"
 
-      - name: Upload AppImage artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: surgui-linux-x64-appimage
-          path: src-tauri/target/release/bundle/appimage/*.AppImage
-          if-no-files-found: error
-          retention-days: 7
+          echo "Downloading fresh pinned Surge source archive into isolated staging..."
+          curl -sSL --fail --retry 3 --max-time 300 -o "$ARCHIVE" "$CODELOAD_URL"
+          echo "Verifying pinned SHA-256 (fail closed)..."
+          echo "${EXPECTED_SHA}  ${ARCHIVE}" | sha256sum -c -
+          echo "Extracting archive into isolated staging..."
+          tar -xzf "$ARCHIVE" -C "$SRC_PARENT"
+          test -f "$SRC_DIR/go.mod"
+
+          echo "Applying unchanged product patches strictly in product order..."
+          for patch in \
+            "$ROOT/third-party/surge/surge-bind-loopback.patch" \
+            "$ROOT/third-party/surge/surge-collision-naming.patch" \
+            "$ROOT/third-party/surge/surge-collision-replace.patch" \
+            "$ROOT/third-party/surge/surge-collision-prompt.patch"; do
+            if grep -q '^diff --git' "$patch"; then
+              echo "ERROR: product patch contains diff --git header: $patch" >&2
+              exit 1
+            fi
+            (
+              cd "$SRC_DIR"
+              git apply --check "$patch"
+              git apply "$patch"
+            )
+          done
+
+          echo "Applying CI-only EventRemoved diagnostic seam to staged copy..."
+          if [ ! -f "$PATCH_DIAG" ]; then
+            echo "ERROR: diagnostic patch missing: $PATCH_DIAG" >&2
+            exit 1
+          fi
+          tr -d '\r' < "$PATCH_DIAG" > "$PATCH_DIAG_STAGED"
+          if grep -q '^diff --git' "$PATCH_DIAG_STAGED"; then
+            echo "ERROR: diagnostic patch contains diff --git header" >&2
+            exit 1
+          fi
+          (
+            cd "$SRC_DIR"
+            git apply --check "$PATCH_DIAG_STAGED"
+            git apply "$PATCH_DIAG_STAGED"
+          )
+          grep -Fq 'SURGUI-CI-DIAGNOSTIC-ONLY' "$SRC_DIR/internal/orchestrator/manager.go"
+          grep -Fq 'SURGUI-CI-DIAGNOSTIC-ONLY' "$SRC_DIR/internal/orchestrator/events.go"
+          grep -Fq 'mgr.reportEventRemovedDiag(m, "before")' "$SRC_DIR/internal/orchestrator/events.go"
+          grep -Fq 'mgr.reportEventRemovedDiag(m, "after")' "$SRC_DIR/internal/orchestrator/events.go"
+          grep -Fq 'eventRemovedDiagMu' "$SRC_DIR/internal/orchestrator/events.go"
+
+          echo "Installing test-only fixture into staged cmd package..."
+          if [ ! -f "$FIXTURE" ]; then
+            echo "ERROR: diagnostic fixture missing: $FIXTURE" >&2
+            exit 1
+          fi
+          if [ -e "$TEST_DEST" ]; then
+            echo "ERROR: refusing to overwrite staged fixture destination: $TEST_DEST" >&2
+            exit 1
+          fi
+          cp -- "$FIXTURE" "$TEST_DEST"
+          if ! cmp -s "$FIXTURE" "$TEST_DEST"; then
+            echo "ERROR: staged fixture differs from source" >&2
+            exit 1
+          fi
+
+          # Original SystemRoot for Windows TestMain replacement. Pass it only
+          # through the fixture's private env var; never print it. Each go test
+          # invocation below is a separate process for one exact case.
+          ORIGINAL_SYSTEM_ROOT="${SystemRoot:-${SYSTEMROOT:-}}"
+
+          echo "Running incomplete and complete cases in separate exact Go test processes (bounded, no-skip)..."
+          cd "$SRC_DIR"
+          export CGO_ENABLED=0 GOTOOLCHAIN=local GOMAXPROCS=2 GOMEMLIMIT=2GiB GOFLAGS=-trimpath
+          if command -v cygpath >/dev/null 2>&1; then
+            export TMPDIR="$(cygpath -w "$RUN_TMP")" TMP="$(cygpath -w "$RUN_TMP")" TEMP="$(cygpath -w "$RUN_TMP")" GOTMPDIR="$(cygpath -w "$RUN_GOTMP")"
+            export GOCACHE="$(cygpath -w "$RUN_GOCACHE")" GOMODCACHE="$(cygpath -w "$RUN_GOMODCACHE")" GOPATH="$(cygpath -w "$RUN_GOPATH")"
+            export HOME="$(cygpath -w "$RUN_HOME")" USERPROFILE="$(cygpath -w "$RUN_HOME")" APPDATA="$(cygpath -w "$RUN_HOME")" LOCALAPPDATA="$(cygpath -w "$RUN_HOME")"
+          fi
+
+          run_case() {
+            local label="$1"
+            local test_name="$2"
+            local log_file="$3"
+            local status=0
+            echo "Running exact test ${test_name} in its own OS process (${label})..."
+            if [ -n "$ORIGINAL_SYSTEM_ROOT" ]; then
+              SURGUI_LIFECYCLE_DIAGNOSTIC_SYSTEM_ROOT="$ORIGINAL_SYSTEM_ROOT" \
+                go test -p 1 ./cmd -run "^${test_name}\$" -count=1 -timeout=60s -v >"$log_file" 2>&1 || status=$?
+            else
+              go test -p 1 ./cmd -run "^${test_name}\$" -count=1 -timeout=60s -v >"$log_file" 2>&1 || status=$?
+            fi
+            cat "$log_file"
+            if [ "$status" -ne 0 ]; then
+              echo "ERROR: ${test_name} failed with exit code ${status}" >&2
+              exit "$status"
+            fi
+            if ! grep -Fxq -- "=== RUN   ${test_name}" "$log_file"; then
+              echo "ERROR: exact ${test_name} RUN line missing (zero-match guard)" >&2
+              exit 1
+            fi
+            if grep -Eq -- '^[[:space:]]*--- SKIP:' "$log_file"; then
+              echo "ERROR: SKIP found in ${test_name} log; refusing skip" >&2
+              exit 1
+            fi
+            if ! grep -Eq -- "^--- PASS: ${test_name} \\(" "$log_file"; then
+              echo "ERROR: exact ${test_name} PASS line missing" >&2
+              exit 1
+            fi
+            if grep -Eq -- '^[[:space:]]*--- FAIL:' "$log_file"; then
+              echo "ERROR: FAIL found in ${test_name} log" >&2
+              exit 1
+            fi
+          }
+
+          run_case incomplete TestSurguiLifecycleRemovedBarrierIncomplete "$TEST_LOG_INCOMPLETE"
+          run_case completed TestSurguiLifecycleRemovedBarrierCompleted "$TEST_LOG_COMPLETED"
+
+          echo "DB-only service-path EventRemoved observation completed for both separate test processes."
+          echo "NOT a running daemon, live scheduler, or production initialization; actual owned-daemon lifecycle gap UNVERIFIED; not safety evidence."
