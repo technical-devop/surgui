@@ -2522,9 +2522,7 @@ impl Default for QueueMutationGate {
     fn default() -> Self {
         Self {
             semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
-            admission: Arc::new(tokio::sync::Semaphore::new(
-                QUEUE_MUTATION_ADMISSION_LIMIT,
-            )),
+            admission: Arc::new(tokio::sync::Semaphore::new(QUEUE_MUTATION_ADMISSION_LIMIT)),
             poisoned: AtomicBool::new(false),
             #[cfg(test)]
             guard_event_recorder: Mutex::new(None),
@@ -2831,9 +2829,7 @@ async fn acquire_queue_gate(
 
 #[cfg(not(test))]
 #[allow(dead_code)]
-async fn acquire_queue_gate(
-    gate: &QueueMutationGate,
-) -> Option<tokio::sync::OwnedSemaphorePermit> {
+async fn acquire_queue_gate(gate: &QueueMutationGate) -> Option<tokio::sync::OwnedSemaphorePermit> {
     Arc::clone(&gate.semaphore).acquire_owned().await.ok()
 }
 
@@ -5059,8 +5055,7 @@ impl ConnectionManager {
     {
         let gate = Arc::clone(&self.queue_mutation_gate);
         let Some(admission_permit) = gate.try_admit() else {
-            let (result_tx, result_rx) =
-                tokio::sync::oneshot::channel::<Result<T, BridgeError>>();
+            let (result_tx, result_rx) = tokio::sync::oneshot::channel::<Result<T, BridgeError>>();
             let _ = result_tx.send(Err(BridgeError::BulkUnconfirmed));
             let caller = QueueMutationCaller { result_rx };
             #[cfg(test)]
@@ -5135,7 +5130,9 @@ impl ConnectionManager {
             }
 
             #[cfg(test)]
-            task_before_unlock_barrier.reach_and_wait(&mut before_unlock_release_rx).await;
+            task_before_unlock_barrier
+                .reach_and_wait(&mut before_unlock_release_rx)
+                .await;
 
             if !ambiguous {
                 guard.disarm();
@@ -17764,22 +17761,16 @@ mod queue_gate_tests {
             !excess_worker.has_worker_task(),
             "excess request must create no detached worker task"
         );
-        let excess_join = tokio::time::timeout(
-            QUEUE_GATE_TEST_WAIT,
-            excess_worker.join(),
-        )
-        .await
-        .expect("excess worker join must be immediately ready");
+        let excess_join = tokio::time::timeout(QUEUE_GATE_TEST_WAIT, excess_worker.join())
+            .await
+            .expect("excess worker join must be immediately ready");
         assert!(
             excess_join.is_ok(),
             "excess request has no task to join and must join cleanly"
         );
-        let excess_result = tokio::time::timeout(
-            QUEUE_GATE_TEST_WAIT,
-            excess_caller.wait(),
-        )
-        .await
-        .expect("excess caller result must be immediately ready");
+        let excess_result = tokio::time::timeout(QUEUE_GATE_TEST_WAIT, excess_caller.wait())
+            .await
+            .expect("excess caller result must be immediately ready");
         assert_eq!(
             excess_result,
             Err(BridgeError::BulkUnconfirmed),
@@ -17912,25 +17903,20 @@ mod queue_gate_tests {
                 fake_explicit_proven_terminal(Ok("excess"))
             });
         assert!(!excess_worker.has_worker_task());
-        let excess_join = tokio::time::timeout(
-            QUEUE_GATE_TEST_WAIT,
-            excess_worker.join(),
-        )
-        .await
-        .expect("excess worker join must be immediately ready");
+        let excess_join = tokio::time::timeout(QUEUE_GATE_TEST_WAIT, excess_worker.join())
+            .await
+            .expect("excess worker join must be immediately ready");
         assert!(excess_join.is_ok());
-        let excess_result = tokio::time::timeout(
-            QUEUE_GATE_TEST_WAIT,
-            excess_caller.wait(),
-        )
-        .await
-        .expect("excess caller result must be immediately ready");
+        let excess_result = tokio::time::timeout(QUEUE_GATE_TEST_WAIT, excess_caller.wait())
+            .await
+            .expect("excess caller result must be immediately ready");
         assert_eq!(excess_result, Err(BridgeError::BulkUnconfirmed));
 
         d_worker.request_abort();
         let d_join = d_worker.join("abort admission D waiting worker").await;
         assert!(
-            d_join.expect_err("aborted waiting worker must be cancelled")
+            d_join
+                .expect_err("aborted waiting worker must be cancelled")
                 .is_cancelled(),
             "aborted worker must report cancellation"
         );
@@ -18021,21 +18007,16 @@ mod queue_gate_tests {
         let mut a_caller_task = CallerTaskGuard::spawn(a_caller);
         signal_bounded(a_entered_rx, "in-flight abort A entering dispatch").await;
         assert_eq!(
-            manager
-                .queue_mutation_gate
-                .admission
-                .available_permits(),
+            manager.queue_mutation_gate.admission.available_permits(),
             QUEUE_MUTATION_ADMISSION_LIMIT - 1,
             "an admitted in-flight worker must own exactly one admission permit"
         );
 
         a_worker.request_abort();
         let a_join = a_worker.join("in-flight abort A worker").await;
-        assert!(
-            a_join
-                .expect_err("aborted in-flight worker must be cancelled")
-                .is_cancelled()
-        );
+        assert!(a_join
+            .expect_err("aborted in-flight worker must be cancelled")
+            .is_cancelled());
         assert!(
             manager.queue_mutation_poisoned(),
             "aborting an armed in-flight guard must poison before permit release"
@@ -18043,10 +18024,7 @@ mod queue_gate_tests {
         let a_result = a_caller_task.wait("in-flight abort A caller").await;
         assert!(a_result.is_err());
         assert_eq!(
-            manager
-                .queue_mutation_gate
-                .admission
-                .available_permits(),
+            manager.queue_mutation_gate.admission.available_permits(),
             QUEUE_MUTATION_ADMISSION_LIMIT,
             "aborted in-flight worker must release its admission permit"
         );
@@ -18063,9 +18041,7 @@ mod queue_gate_tests {
         );
         let mut e_worker = WorkerGuard::new(e_worker);
         let mut e_caller_task = CallerTaskGuard::spawn(e_caller);
-        let e_result = e_caller_task
-            .wait("in-flight abort next caller")
-            .await;
+        let e_result = e_caller_task.wait("in-flight abort next caller").await;
         assert!(
             e_result.is_err(),
             "poison must reject the next admitted worker without dispatch"
@@ -18089,7 +18065,9 @@ mod queue_gate_tests {
                 worker_id: index as u64,
             });
         }
-        recorder.record(QueueMutationGuardEvent::AfterPermitDrop { worker_id: u64::MAX });
+        recorder.record(QueueMutationGuardEvent::AfterPermitDrop {
+            worker_id: u64::MAX,
+        });
         let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = recorder.snapshot();
         }));
