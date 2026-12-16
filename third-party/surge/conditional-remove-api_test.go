@@ -738,8 +738,21 @@ func TestSurguiConditionalRemoveSystemRootDiagnostic(t *testing.T) {
 	fmt.Printf("CI_DIAG:conditional_sysroot condition=%s listener=ok closed=ok\n", mode)
 }
 
+func restoreConditionalTestSystemRoot(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS != "windows" {
+		return
+	}
+	savedSystemRoot := os.Getenv(surguiConditionalDiagnosticSavedSystemRootEnv)
+	if savedSystemRoot == "" {
+		t.Fatal("conditional API test requires saved system root")
+	}
+	t.Setenv("SystemRoot", savedSystemRoot)
+}
+
 func newSurguiConditionalFixture(t *testing.T) *surguiConditionalFixture {
 	t.Helper()
+	restoreConditionalTestSystemRoot(t)
 	root := t.TempDir()
 	downloadDir := filepath.Join(root, "downloads")
 	if err := os.MkdirAll(downloadDir, 0o755); err != nil {

@@ -909,25 +909,34 @@ foreach ($name in $ConditionalRemoveTestNames) {
   }
   Write-Host "Running conditional record removal test in isolated OS process: $name"
   $ConditionalRemoveTestExit = 0
-  Push-Location $SrcDir
+  $ConditionalRemoveTestHadPriorRoot = Test-Path env:SURGUI_CONDITIONAL_TEST_SYSTEM_ROOT
+  $ConditionalRemoveTestPriorRoot = $env:SURGUI_CONDITIONAL_TEST_SYSTEM_ROOT
   try {
-    $env:CGO_ENABLED = '0'
-    $env:GOTOOLCHAIN = 'local'
-    $env:GOMAXPROCS = '2'
-    $env:GOMEMLIMIT = '2GiB'
-    $env:GOFLAGS = '-trimpath'
-    $env:TMPDIR = $SandboxTmp
-    $env:TMP = $SandboxTmp
-    $env:TEMP = $SandboxTmp
-    $env:GOTMPDIR = $GoTmp
-    $env:GOCACHE = $GoCache
-    $env:GOMODCACHE = $GoModCache
-    $env:GOPATH = $GoPathDir
-    $ConditionalRemoveTestArgs = @('test', '-p', '1', './cmd', '-run', ('^' + $name + '$'), '-count=1', ('-timeout=' + $ConditionalRemoveTestTimeout), '-v')
-    & go @ConditionalRemoveTestArgs *> $ConditionalRemoveCaseLog
-    $ConditionalRemoveTestExit = $LASTEXITCODE
+    $ConditionalRemoveTestSystemRootValue = $env:SystemRoot
+    if ([string]::IsNullOrEmpty($ConditionalRemoveTestSystemRootValue)) { throw 'conditional API test requires parent SystemRoot. Refusing to build.' }
+    $env:SURGUI_CONDITIONAL_TEST_SYSTEM_ROOT = $ConditionalRemoveTestSystemRootValue
+    Push-Location $SrcDir
+    try {
+      $env:CGO_ENABLED = '0'
+      $env:GOTOOLCHAIN = 'local'
+      $env:GOMAXPROCS = '2'
+      $env:GOMEMLIMIT = '2GiB'
+      $env:GOFLAGS = '-trimpath'
+      $env:TMPDIR = $SandboxTmp
+      $env:TMP = $SandboxTmp
+      $env:TEMP = $SandboxTmp
+      $env:GOTMPDIR = $GoTmp
+      $env:GOCACHE = $GoCache
+      $env:GOMODCACHE = $GoModCache
+      $env:GOPATH = $GoPathDir
+      $ConditionalRemoveTestArgs = @('test', '-p', '1', './cmd', '-run', ('^' + $name + '$'), '-count=1', ('-timeout=' + $ConditionalRemoveTestTimeout), '-v')
+      & go @ConditionalRemoveTestArgs *> $ConditionalRemoveCaseLog
+      $ConditionalRemoveTestExit = $LASTEXITCODE
+    } finally {
+      Pop-Location
+    }
   } finally {
-    Pop-Location
+    if ($ConditionalRemoveTestHadPriorRoot) { $env:SURGUI_CONDITIONAL_TEST_SYSTEM_ROOT = $ConditionalRemoveTestPriorRoot } else { Remove-Item env:SURGUI_CONDITIONAL_TEST_SYSTEM_ROOT -ErrorAction SilentlyContinue }
   }
   $ConditionalRemoveTestOutput = @()
   if (Test-Path -LiteralPath $ConditionalRemoveCaseLog) {
