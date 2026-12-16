@@ -6,7 +6,9 @@ import {
   MAX_SELECTED_CONTROL_BINDING_TOKEN_LENGTH,
   MAX_SELECTED_CONTROL_ID_LENGTH,
   MAX_SELECTED_CONTROL_ITEMS,
+  SelectedControlPortFailure,
   runSelectedControl,
+  selectedControlPortFailure,
 } from "./selected-controls.ts";
 
 function makeGuard() {
@@ -361,7 +363,7 @@ describe("selected control orchestration", () => {
   it("partial results continue after a definitive failure and reconcile once", async () => {
     const { port, calls } = makePort({
       async control(_connection, action, id) {
-        if (id === "b") throw "unauthorized";
+        if (id === "b") throw selectedControlPortFailure("rejected");
         return { acknowledged: true, action, id };
       },
     });
@@ -392,7 +394,7 @@ describe("selected control orchestration", () => {
   it("not-connected mid-run stops the remaining selection", async () => {
     const { port, calls } = makePort({
       async control() {
-        throw "notconnected";
+        throw selectedControlPortFailure("notConnected");
       },
     });
     const summary = await runSelectedControl(
@@ -689,7 +691,7 @@ describe("selected control orchestration", () => {
   it("reconcile error keeps partial action results and reports a non-fresh follow-up", async () => {
     const { port, calls } = makePort({
       async control(_connection, action, id) {
-        if (id === "b") throw "unauthorized";
+        if (id === "b") throw selectedControlPortFailure("rejected");
         return { acknowledged: true, action, id };
       },
       async reconcile() {
@@ -869,7 +871,7 @@ describe("selected control orchestration", () => {
         return true;
       },
       async control() {
-        throw "superseded";
+        throw selectedControlPortFailure("superseded");
       },
     });
     const summary = await runSelectedControl(
@@ -1306,18 +1308,33 @@ describe("selected control orchestration", () => {
     },
   );
 
-  // Do not model a fake `{ code: "unauthorized" }` typed rejection: the Rust
-  // adapter serializes known errors as strings. These variants assert only
-  // that arbitrary wrapper text mentioning a known token must remain
-  // ambiguous, and are registered independently so both are reported.
+  // Only the trusted SelectedControlPortFailure class is a typed rejection
+  // discriminant. Exact/arbitrary strings, Error instances and plain objects
+  // with plausible fields must remain ambiguous.
   const arbitraryErrorVariants = [
     {
       name: "string text mentioning notconnected",
       makeError: () => "upstream wrapper reported notconnected",
     },
     {
+      name: "exact known string notconnected",
+      makeError: () => "notconnected",
+    },
+    {
+      name: "exact known string unauthorized",
+      makeError: () => "unauthorized",
+    },
+    {
       name: "Error text mentioning unauthorized",
       makeError: () => new Error("proxy said unauthorized while reading the response"),
+    },
+    {
+      name: "plain object with code unauthorized",
+      makeError: () => ({ code: "unauthorized" }),
+    },
+    {
+      name: "plain object with notConnected stage",
+      makeError: () => ({ stage: "notConnected" }),
     },
   ];
   for (const variant of arbitraryErrorVariants) {
@@ -1359,10 +1376,46 @@ describe("selected control orchestration", () => {
     );
   }
 
+  it("trusted typed port rejections map known stages and typed timeout stays unconfirmed", async () => {
+    const typedTimeout = await runSelectedControl(
+      request({
+        selectedIds: ["a", "b"],
+        items: [
+          { id: "a", status: "active" },
+          { id: "b", status: "active" },
+        ],
+        port: makePort({
+          async control() {
+            throw new SelectedControlPortFailure("timeout");
+          },
+        }).port,
+      }),
+    );
+    assert.equal(typedTimeout.status, "unconfirmed");
+    assert.equal(typedTimeout.results[0].status, "unconfirmed");
+    assert.equal(typedTimeout.results[0].code, "timeout");
+    assert.equal(typedTimeout.stopReason, "timeout");
+    assert.equal(typedTimeout.results[1].status, "unattempted");
+
+    const typedAmbiguous = await runSelectedControl(
+      request({
+        selectedIds: ["a"],
+        items: [{ id: "a", status: "active" }],
+        port: makePort({
+          async control() {
+            throw new SelectedControlPortFailure("ambiguous");
+          },
+        }).port,
+      }),
+    );
+    assert.equal(typedAmbiguous.status, "unconfirmed");
+    assert.equal(typedAmbiguous.results[0].code, "ambiguous");
+  });
+
   it("partial results with a failed reconcile emit the refresh-later warning", async () => {
     const { port, calls } = makePort({
       async control(_connection, action, id) {
-        if (id === "b") throw "unauthorized";
+        if (id === "b") throw selectedControlPortFailure("rejected");
         return { acknowledged: true, action, id };
       },
       async reconcile() {
@@ -1456,6 +1509,1048 @@ describe("selected control orchestration", () => {
       assert.equal(bindCall.connection.client, client);
       assert.equal(currentCall.connection, bindCall.connection);
       assert.equal(Object.isFrozen(bindCall.connection), true);
+    }
+  });
+
+  it("ambiguous late control settlement keeps a plain guard and any token-bearing lease poisoned fail-closed", async () => {
+    const plainLock = makeGuard();
+    const firstGate = deferred();
+    const firstPort = makePort({
+      control() {
+        return firstGate.promise;
+      },
+    });
+    const firstSummary = await withRealWatchdog(
+      runSelectedControl(
+        request({
+          selectedIds: ["a"],
+          items: [{ id: "a", status: "active" }],
+          port: firstPort.port,
+          guard: plainLock.guard,
+          controlTimeoutMs: 5,
+        }),
+      ),
+      "plain guard timeout summary",
+    );
+    assert.equal(firstSummary.status, "unconfirmed");
+    assert.equal(plainLock.isHeld(), true);
+    firstGate.reject("ambiguous late failure");
+    await flushAsync();
+    assert.equal(plainLock.isHeld(), true);
+    assert.equal(plainLock.releaseCount(), 0);
+
+    const tokenVariants = [
+      { recoveryToken: "caller-asserted-recovery" },
+      { fencingToken: "caller-asserted-fence" },
+      {
+        recoveryToken: "caller-asserted-recovery",
+        fencingToken: "caller-asserted-fence",
+      },
+    ];
+    for (const tokens of tokenVariants) {
+      let leaseHeld = false;
+      let leaseReleaseCount = 0;
+      const tokenGuard = {
+        acquire() {
+          if (leaseHeld) throw new Error("busy");
+          leaseHeld = true;
+          return {
+            ...tokens,
+            release() {
+              if (!leaseHeld) return;
+              leaseHeld = false;
+              leaseReleaseCount += 1;
+            },
+          };
+        },
+      };
+      const gate = deferred();
+      const { port } = makePort({
+        control() {
+          return gate.promise;
+        },
+      });
+      const summary = await withRealWatchdog(
+        runSelectedControl(
+          request({
+            selectedIds: ["a"],
+            items: [{ id: "a", status: "active" }],
+            port,
+            guard: tokenGuard,
+            controlTimeoutMs: 5,
+          }),
+        ),
+        "token-bearing guard timeout summary",
+      );
+      assert.equal(summary.status, "unconfirmed");
+      assert.equal(leaseHeld, true);
+      gate.reject("ambiguous late failure");
+      await flushAsync();
+      assert.equal(
+        leaseHeld,
+        true,
+        "raw recoveryToken/fencingToken strings are not a backend fence",
+      );
+      assert.equal(
+        leaseReleaseCount,
+        0,
+        "a poisoned token-bearing lease must stay held fail closed",
+      );
+    }
+  });
+
+  it("total deadline bounds dispatch and skips reconciliation when it expires", async () => {
+    const gate = deferred();
+    const { port, calls } = makePort({
+      control() {
+        return gate.promise;
+      },
+    });
+    const summary = await withRealWatchdog(
+      runSelectedControl(
+        request({
+          selectedIds: ["a", "b", "c"],
+          items: [
+            { id: "a", status: "active" },
+            { id: "b", status: "active" },
+            { id: "c", status: "active" },
+          ],
+          port,
+          controlTimeoutMs: 1000,
+          totalTimeoutMs: 5,
+        }),
+      ),
+      "total deadline summary",
+    );
+    assert.equal(summary.status, "unconfirmed");
+    assert.equal(summary.stopReason, "timeout");
+    assert.equal(summary.results[0].code, "timeout");
+    assert.equal(summary.results[1].status, "unattempted");
+    assert.equal(summary.results[2].status, "unattempted");
+    assert.equal(calls.filter((call) => call.kind === "control").length, 1);
+    assert.equal(calls.filter((call) => call.kind === "reconcile").length, 0);
+    gate.resolve({ acknowledged: true, action: "pause", id: "a" });
+    await flushAsync();
+  });
+
+  it("monotonic total deadline stops immediate-settlement dispatches between items", async () => {
+    let now = 0;
+    const { port, calls } = makePort({
+      control(_connection, action, id) {
+        now += 4;
+        return Promise.resolve({ acknowledged: true, action, id });
+      },
+    });
+    const summary = await runSelectedControl(
+      request({
+        selectedIds: ["a", "b", "c"],
+        items: [
+          { id: "a", status: "active" },
+          { id: "b", status: "active" },
+          { id: "c", status: "active" },
+        ],
+        port,
+        controlTimeoutMs: 1000,
+        totalTimeoutMs: 5,
+        monotonicNow: () => now,
+      }),
+    );
+
+    assert.deepEqual(
+      calls.filter((call) => call.kind === "control").map((call) => call.id),
+      ["a", "b"],
+      "elapsed monotonic deadline must stop the next dispatch even with immediate settlements",
+    );
+    assert.equal(calls.filter((call) => call.kind === "reconcile").length, 0);
+    assert.equal(summary.stopReason, "timeout");
+    assert.equal(summary.results[2].status, "unattempted");
+    assert.equal(summary.results[2].code, "timeout");
+    assert.equal(summary.reconciled, "failed");
+    assert.match(summary.message, /refresh the queue later/i);
+  });
+
+  it("monotonic total deadline is checked before reconcile after immediate settlements", async () => {
+    let now = 0;
+    const { port, calls } = makePort({
+      control(_connection, action, id) {
+        now += 5;
+        return Promise.resolve({ acknowledged: true, action, id });
+      },
+    });
+    const summary = await runSelectedControl(
+      request({
+        selectedIds: ["a"],
+        items: [{ id: "a", status: "active" }],
+        port,
+        totalTimeoutMs: 5,
+        monotonicNow: () => now,
+      }),
+    );
+
+    assert.equal(calls.filter((call) => call.kind === "control").length, 1);
+    assert.equal(
+      calls.filter((call) => call.kind === "reconcile").length,
+      0,
+      "the elapsed monotonic deadline must skip reconciliation",
+    );
+    assert.equal(summary.stopReason, "timeout");
+    assert.equal(summary.reconciled, "failed");
+    assert.match(summary.message, /refresh the queue later/i);
+  });
+
+  it("total deadline expiring during advisory isCurrent prevents dispatch and does not poison the guard", async () => {
+    let now = 0;
+    const lock = makeGuard();
+    const { port, calls } = makePort({
+      isCurrent() {
+        now = 10;
+        return true;
+      },
+    });
+    const summary = await runSelectedControl(
+      request({
+        selectedIds: ["a", "b"],
+        items: [
+          { id: "a", status: "active" },
+          { id: "b", status: "active" },
+        ],
+        port,
+        guard: lock.guard,
+        totalTimeoutMs: 5,
+        monotonicNow: () => now,
+      }),
+    );
+
+    assert.equal(calls.filter((call) => call.kind === "control").length, 0);
+    assert.equal(calls.filter((call) => call.kind === "reconcile").length, 0);
+    assert.equal(summary.dispatched, false);
+    assert.equal(summary.stopReason, "timeout");
+    assert.equal(summary.status, "stopped");
+    assert.equal(summary.acknowledged, 0);
+    assert.equal(summary.unconfirmed, 0);
+    assert.equal(summary.unattempted, 2);
+    assert.equal(summary.results[0].status, "unattempted");
+    assert.equal(summary.results[0].code, "timeout");
+    assert.equal(summary.results[1].status, "unattempted");
+    assert.equal(summary.reconciled, "skipped");
+    assert.equal(lock.acquireCount(), 1);
+    assert.equal(lock.releaseCount(), 1);
+    assert.equal(lock.isHeld(), false);
+  });
+
+  it("total deadline expiring while the dispatch microtask is queued prevents port.control and does not poison", async () => {
+    let now = 0;
+    const lock = makeGuard();
+    const { port, calls } = makePort({
+      isCurrent() {
+        Promise.resolve().then(() => {
+          now = 10;
+        });
+        return true;
+      },
+    });
+    const summary = await runSelectedControl(
+      request({
+        selectedIds: ["a", "b"],
+        items: [
+          { id: "a", status: "active" },
+          { id: "b", status: "active" },
+        ],
+        port,
+        guard: lock.guard,
+        totalTimeoutMs: 5,
+        monotonicNow: () => now,
+      }),
+    );
+
+    assert.equal(calls.filter((call) => call.kind === "control").length, 0);
+    assert.equal(calls.filter((call) => call.kind === "reconcile").length, 0);
+    assert.equal(summary.dispatched, false);
+    assert.equal(summary.stopReason, "timeout");
+    assert.equal(summary.unattempted, 2);
+    assert.equal(summary.unconfirmed, 0);
+    assert.equal(summary.results[0].status, "unattempted");
+    assert.equal(summary.results[0].code, "timeout");
+    assert.equal(summary.results[1].status, "unattempted");
+    assert.equal(summary.reconciled, "skipped");
+    assert.equal(lock.acquireCount(), 1);
+    assert.equal(lock.releaseCount(), 1);
+    assert.equal(lock.isHeld(), false);
+  });
+
+  it("total deadline expiring during pre-reconcile isCurrent prevents port.reconcile", async () => {
+    let now = 0;
+    let isCurrentCalls = 0;
+    const lock = makeGuard();
+    const { port, calls } = makePort({
+      isCurrent() {
+        isCurrentCalls += 1;
+        if (isCurrentCalls === 3) now = 10;
+        return true;
+      },
+    });
+    const summary = await runSelectedControl(
+      request({
+        selectedIds: ["a"],
+        items: [{ id: "a", status: "active" }],
+        port,
+        guard: lock.guard,
+        totalTimeoutMs: 5,
+        monotonicNow: () => now,
+      }),
+    );
+
+    assert.equal(calls.filter((call) => call.kind === "control").length, 1);
+    assert.equal(
+      calls.filter((call) => call.kind === "reconcile").length,
+      0,
+      "deadline expiring during the pre-reconcile isCurrent check must skip port.reconcile",
+    );
+    assert.equal(isCurrentCalls, 3);
+    assert.equal(summary.acknowledged, 1);
+    assert.equal(summary.stopReason, "timeout");
+    assert.equal(summary.reconciled, "failed");
+    assert.match(summary.message, /refresh the queue later/i);
+    assert.equal(lock.acquireCount(), 1);
+    assert.equal(lock.releaseCount(), 1);
+    assert.equal(lock.isHeld(), false);
+  });
+
+  it("total deadline expiring while the reconcile microtask is queued prevents port.reconcile", async () => {
+    let now = 0;
+    let isCurrentCalls = 0;
+    const lock = makeGuard();
+    const { port, calls } = makePort({
+      isCurrent() {
+        isCurrentCalls += 1;
+        if (isCurrentCalls === 3) {
+          Promise.resolve().then(() => {
+            now = 10;
+          });
+        }
+        return true;
+      },
+    });
+    const summary = await runSelectedControl(
+      request({
+        selectedIds: ["a"],
+        items: [{ id: "a", status: "active" }],
+        port,
+        guard: lock.guard,
+        totalTimeoutMs: 5,
+        monotonicNow: () => now,
+      }),
+    );
+
+    assert.equal(calls.filter((call) => call.kind === "control").length, 1);
+    assert.equal(
+      calls.filter((call) => call.kind === "reconcile").length,
+      0,
+      "deadline expiring before the queued reconcile microtask runs must skip port.reconcile",
+    );
+    assert.equal(isCurrentCalls, 3);
+    assert.equal(summary.acknowledged, 1);
+    assert.equal(summary.stopReason, "timeout");
+    assert.equal(summary.reconciled, "failed");
+    assert.match(summary.message, /refresh the queue later/i);
+    assert.equal(lock.acquireCount(), 1);
+    assert.equal(lock.releaseCount(), 1);
+    assert.equal(lock.isHeld(), false);
+  });
+
+  it("invalid, throwing, or backwards monotonic clock fails closed before dispatch and safely releases guard and listener", async () => {
+    const epochBase = 1_700_000_000_000;
+    const variants = [
+      {
+        name: "throw",
+        next: () => {
+          throw new Error("clock exploded");
+        },
+      },
+      { name: "NaN", next: () => Number.NaN },
+      { name: "backwards", next: () => epochBase - 1 },
+    ];
+    for (const variant of variants) {
+      let reads = 0;
+      const lock = makeGuard();
+      const signal = makeAbortSignal();
+      const { port, calls } = makePort({});
+      const summary = await runSelectedControl(
+        request({
+          selectedIds: ["a", "b"],
+          items: [
+            { id: "a", status: "active" },
+            { id: "b", status: "active" },
+          ],
+          port,
+          guard: lock.guard,
+          signal,
+          totalTimeoutMs: 100,
+          monotonicNow: () => {
+            reads += 1;
+            if (reads === 1) return epochBase;
+            return variant.next();
+          },
+        }),
+      );
+
+      assert.equal(
+        calls.filter((call) => call.kind === "control").length,
+        0,
+        variant.name,
+      );
+      assert.equal(
+        calls.filter((call) => call.kind === "reconcile").length,
+        0,
+        variant.name,
+      );
+      assert.equal(summary.dispatched, false, variant.name);
+      assert.equal(summary.stopReason, "timeout", variant.name);
+      assert.equal(summary.results[0].status, "unattempted", variant.name);
+      assert.equal(summary.results[0].code, "timeout", variant.name);
+      assert.equal(summary.results[1].status, "unattempted", variant.name);
+      assert.equal(lock.acquireCount(), 1, variant.name);
+      assert.equal(lock.releaseCount(), 1, variant.name);
+      assert.equal(lock.isHeld(), false, variant.name);
+      assert.equal(signal.listenerCount(), 0, variant.name);
+    }
+  });
+
+  it("monotonic clock throw/NaN/backwards after a prior dispatched control stops further dispatch and poisons the guard", async () => {
+    const epochBase = 1_700_000_000_000;
+    const variants = [
+      {
+        name: "throw",
+        next: () => {
+          throw new Error("clock exploded");
+        },
+      },
+      { name: "NaN", next: () => Number.NaN },
+      { name: "backwards", next: () => epochBase - 1 },
+    ];
+    for (const variant of variants) {
+      let reads = 0;
+      const lock = makeGuard();
+      const { port, calls } = makePort({
+        control(_connection, action, id) {
+          return Promise.resolve({ acknowledged: true, action, id });
+        },
+      });
+      const summary = await runSelectedControl(
+        request({
+          selectedIds: ["a", "b", "c"],
+          items: [
+            { id: "a", status: "active" },
+            { id: "b", status: "active" },
+            { id: "c", status: "active" },
+          ],
+          port,
+          guard: lock.guard,
+          totalTimeoutMs: 100,
+          monotonicNow: () => {
+            reads += 1;
+            if (reads <= 3) return epochBase;
+            return variant.next();
+          },
+        }),
+      );
+
+      assert.deepEqual(
+        calls.filter((call) => call.kind === "control").map((call) => call.id),
+        ["a"],
+        variant.name,
+      );
+      assert.equal(
+        calls.filter((call) => call.kind === "reconcile").length,
+        0,
+        variant.name,
+      );
+      assert.equal(summary.results[0].status, "acknowledged", variant.name);
+      assert.equal(summary.results[1].status, "unattempted", variant.name);
+      assert.equal(summary.results[2].status, "unattempted", variant.name);
+      assert.equal(summary.stopReason, "timeout", variant.name);
+      assert.equal(summary.reconciled, "failed", variant.name);
+      assert.equal(lock.isHeld(), true, variant.name);
+      assert.equal(lock.releaseCount(), 0, variant.name);
+    }
+  });
+
+  it("guard and abort listener cleanup run even when the initial monotonic clock read fails", async () => {
+    const lock = makeGuard();
+    const signal = makeAbortSignal();
+    const { port, calls } = makePort({});
+    const summary = await runSelectedControl(
+      request({
+        selectedIds: ["a"],
+        items: [{ id: "a", status: "active" }],
+        port,
+        guard: lock.guard,
+        signal,
+        monotonicNow: () => {
+          throw new Error("initial clock failed");
+        },
+      }),
+    );
+
+    assert.equal(calls.filter((call) => call.kind === "control").length, 0);
+    assert.equal(summary.stopReason, "timeout");
+    assert.equal(summary.results[0].status, "unattempted");
+    assert.equal(lock.acquireCount(), 1);
+    assert.equal(lock.releaseCount(), 1);
+    assert.equal(lock.isHeld(), false);
+    assert.equal(signal.addCount, 1);
+    assert.equal(signal.removeCount, 1);
+    assert.equal(signal.listenerCount(), 0);
+  });
+
+  it("throwing platform performance clock fails closed without fallback and still cleans up", async () => {
+    if (
+      typeof performance === "undefined" ||
+      typeof performance.now !== "function"
+    ) {
+      return;
+    }
+    const originalNow = performance.now;
+    let reads = 0;
+    let patched = false;
+    const throwingNow = () => {
+      reads += 1;
+      throw new Error("platform clock exploded");
+    };
+    try {
+      try {
+        Object.defineProperty(performance, "now", {
+          configurable: true,
+          value: throwingNow,
+        });
+        patched = performance.now === throwingNow;
+      } catch {
+        try {
+          performance.now = throwingNow;
+          patched = performance.now === throwingNow;
+        } catch {
+          patched = false;
+        }
+      }
+      if (!patched) return;
+      const lock = makeGuard();
+      const signal = makeAbortSignal();
+      const { port, calls } = makePort({});
+      const summary = await runSelectedControl(
+        request({
+          selectedIds: ["a", "b"],
+          items: [
+            { id: "a", status: "active" },
+            { id: "b", status: "active" },
+          ],
+          port,
+          guard: lock.guard,
+          signal,
+          totalTimeoutMs: 100,
+        }),
+      );
+
+      assert.ok(reads >= 1, "platform clock must be sampled");
+      assert.equal(calls.filter((call) => call.kind === "control").length, 0);
+      assert.equal(calls.filter((call) => call.kind === "reconcile").length, 0);
+      assert.equal(summary.dispatched, false);
+      assert.equal(summary.stopReason, "timeout");
+      assert.equal(summary.results[0].status, "unattempted");
+      assert.equal(summary.results[1].status, "unattempted");
+      assert.equal(lock.acquireCount(), 1);
+      assert.equal(lock.releaseCount(), 1);
+      assert.equal(lock.isHeld(), false);
+      assert.equal(signal.listenerCount(), 0);
+    } finally {
+      try {
+        Object.defineProperty(performance, "now", {
+          configurable: true,
+          writable: true,
+          value: originalNow,
+        });
+      } catch {
+        try {
+          performance.now = originalNow;
+        } catch {}
+      }
+    }
+  });
+
+  it("abort triggered synchronously during advisory isCurrent prevents dispatch with no side effect", async () => {
+    const signal = makeAbortSignal();
+    const lock = makeGuard();
+    let isCurrentCalls = 0;
+    const { port, calls } = makePort({
+      isCurrent() {
+        isCurrentCalls += 1;
+        if (isCurrentCalls === 1) signal.abort();
+        return true;
+      },
+    });
+    const summary = await runSelectedControl(
+      request({
+        selectedIds: ["a", "b"],
+        items: [
+          { id: "a", status: "active" },
+          { id: "b", status: "active" },
+        ],
+        port,
+        guard: lock.guard,
+        signal,
+      }),
+    );
+
+    assert.equal(calls.filter((call) => call.kind === "control").length, 0);
+    assert.equal(calls.filter((call) => call.kind === "reconcile").length, 0);
+    assert.equal(summary.dispatched, false);
+    assert.equal(summary.status, "stopped");
+    assert.equal(summary.stopReason, "aborted");
+    assert.equal(summary.results[0].status, "unattempted");
+    assert.equal(summary.results[0].code, "aborted");
+    assert.equal(summary.results[1].status, "unattempted");
+    assert.equal(summary.results[1].code, "aborted");
+    assert.equal(lock.acquireCount(), 1);
+    assert.equal(lock.releaseCount(), 1);
+    assert.equal(lock.isHeld(), false);
+    assert.equal(signal.listenerCount(), 0);
+  });
+
+  it("abort queued before the scheduled control microtask prevents dispatch with no side effect", async () => {
+    const signal = makeAbortSignal();
+    const lock = makeGuard();
+    let isCurrentCalls = 0;
+    const { port, calls } = makePort({
+      isCurrent() {
+        isCurrentCalls += 1;
+        if (isCurrentCalls === 1) {
+          Promise.resolve().then(() => signal.abort());
+        }
+        return true;
+      },
+    });
+    const summary = await runSelectedControl(
+      request({
+        selectedIds: ["a", "b"],
+        items: [
+          { id: "a", status: "active" },
+          { id: "b", status: "active" },
+        ],
+        port,
+        guard: lock.guard,
+        signal,
+      }),
+    );
+
+    assert.equal(calls.filter((call) => call.kind === "control").length, 0);
+    assert.equal(calls.filter((call) => call.kind === "reconcile").length, 0);
+    assert.equal(summary.dispatched, false);
+    assert.equal(summary.status, "stopped");
+    assert.equal(summary.stopReason, "aborted");
+    assert.equal(summary.results[0].status, "unattempted");
+    assert.equal(summary.results[0].code, "aborted");
+    assert.equal(summary.results[1].status, "unattempted");
+    assert.equal(summary.results[1].code, "aborted");
+    assert.equal(lock.acquireCount(), 1);
+    assert.equal(lock.releaseCount(), 1);
+    assert.equal(lock.isHeld(), false);
+    assert.equal(signal.listenerCount(), 0);
+  });
+
+  it("trusted failure stage getter is parsed once so an alternating stage cannot dispatch later items and poisons the guard", async () => {
+    let stageReads = 0;
+    const stageError = new SelectedControlPortFailure("rejected");
+    Object.defineProperty(stageError, "stage", {
+      configurable: true,
+      get() {
+        stageReads += 1;
+        return stageReads === 1 ? "ambiguous" : "rejected";
+      },
+    });
+    const lock = makeGuard();
+    const { port, calls } = makePort({
+      async control() {
+        throw stageError;
+      },
+    });
+    const summary = await runSelectedControl(
+      request({
+        selectedIds: ["a", "b"],
+        items: [
+          { id: "a", status: "active" },
+          { id: "b", status: "active" },
+        ],
+        port,
+        guard: lock.guard,
+      }),
+    );
+
+    assert.equal(stageReads, 1, "the failure stage getter must be read exactly once");
+    assert.deepEqual(
+      calls.filter((call) => call.kind === "control").map((call) => call.id),
+      ["a"],
+      "an alternating stage getter must not let the tail dispatch",
+    );
+    assert.equal(summary.status, "unconfirmed");
+    assert.equal(summary.stopReason, "unconfirmed");
+    assert.equal(summary.acknowledged, 0);
+    assert.equal(summary.unconfirmed, 1);
+    assert.equal(summary.unattempted, 1);
+    assert.equal(summary.results[0].status, "unconfirmed");
+    assert.equal(summary.results[0].code, "ambiguous");
+    assert.equal(summary.results[1].status, "unattempted");
+    assert.equal(lock.isHeld(), true, "an ambiguous settlement must keep the fence poisoned and held");
+    assert.equal(lock.releaseCount(), 0);
+  });
+
+  it("acknowledgement getter is parsed once and the same record controls guard safety and reporting", async () => {
+    let acknowledgedReads = 0;
+    const ack = { action: "pause", id: "a" };
+    Object.defineProperty(ack, "acknowledged", {
+      enumerable: true,
+      get() {
+        acknowledgedReads += 1;
+        return acknowledgedReads > 1;
+      },
+    });
+    const lock = makeGuard();
+    const { port, calls } = makePort({
+      async control() {
+        return ack;
+      },
+    });
+    const summary = await runSelectedControl(
+      request({
+        selectedIds: ["a", "b"],
+        items: [
+          { id: "a", status: "active" },
+          { id: "b", status: "active" },
+        ],
+        port,
+        guard: lock.guard,
+      }),
+    );
+
+    assert.equal(acknowledgedReads, 1, "the ACK getter must be read exactly once");
+    assert.deepEqual(
+      calls.filter((call) => call.kind === "control").map((call) => call.id),
+      ["a"],
+      "an alternating ACK getter must not dispatch the tail",
+    );
+    assert.equal(summary.status, "unconfirmed");
+    assert.equal(summary.stopReason, "unconfirmed");
+    assert.equal(summary.acknowledged, 0);
+    assert.equal(summary.unconfirmed, 1);
+    assert.equal(summary.unattempted, 1);
+    assert.equal(summary.results[0].status, "unconfirmed");
+    assert.equal(summary.results[0].code, "missingAcknowledgement");
+    assert.equal(summary.results[1].status, "unattempted");
+    assert.equal(lock.isHeld(), true, "an invalid ACK settlement must keep the fence poisoned and held");
+    assert.equal(lock.releaseCount(), 0);
+  });
+
+  it("failed outcome after dispatched mutation and failed reconcile emits refresh warning", async () => {
+    const { port, calls } = makePort({
+      async control() {
+        throw selectedControlPortFailure("rejected");
+      },
+      async reconcile() {
+        throw new Error("no fresh read");
+      },
+    });
+    const summary = await runSelectedControl(
+      request({
+        selectedIds: ["a"],
+        items: [{ id: "a", status: "active" }],
+        port,
+      }),
+    );
+    assert.equal(summary.dispatched, true);
+    assert.equal(summary.status, "failed");
+    assert.equal(summary.reconciled, "failed");
+    assert.equal(calls.filter((call) => call.kind === "control").length, 1);
+    assert.equal(calls.filter((call) => call.kind === "reconcile").length, 1);
+    assert.match(summary.message, /refresh the queue later/i);
+    assert.ok(!summary.message.includes("reconciled with a fresh read"));
+  });
+
+  it("disconnected stop after dispatched mutation and failed reconcile emits refresh warning", async () => {
+    const { port, calls } = makePort({
+      async control() {
+        throw selectedControlPortFailure("notConnected");
+      },
+      async reconcile() {
+        throw new Error("no fresh read");
+      },
+    });
+    const summary = await runSelectedControl(
+      request({
+        selectedIds: ["a", "b"],
+        items: [
+          { id: "a", status: "active" },
+          { id: "b", status: "active" },
+        ],
+        port,
+      }),
+    );
+    assert.equal(summary.dispatched, true);
+    assert.equal(summary.stopReason, "disconnected");
+    assert.equal(summary.reconciled, "failed");
+    assert.equal(summary.results[0].status, "failed");
+    assert.equal(summary.results[1].status, "unattempted");
+    assert.equal(calls.filter((call) => call.kind === "control").length, 1);
+    assert.equal(calls.filter((call) => call.kind === "reconcile").length, 1);
+    assert.match(summary.message, /refresh the queue later/i);
+  });
+
+  it("late invalid ACK after timeout poisons the guard and never releases", async () => {
+    const hostileAck = {};
+    Object.defineProperty(hostileAck, "acknowledged", {
+      get() {
+        throw new Error("late ack getter exploded");
+      },
+    });
+    const lateInvalidAcks = [
+      { acknowledged: true, action: "pause", id: "other" },
+      { acknowledged: false, action: "pause", id: "a" },
+      hostileAck,
+    ];
+    for (const lateAck of lateInvalidAcks) {
+      const lock = makeGuard();
+      const gate = deferred();
+      const { port } = makePort({
+        control() {
+          return gate.promise;
+        },
+      });
+      const summary = await withRealWatchdog(
+        runSelectedControl(
+          request({
+            selectedIds: ["a"],
+            items: [{ id: "a", status: "active" }],
+            port,
+            guard: lock.guard,
+            controlTimeoutMs: 5,
+          }),
+        ),
+        "late invalid ack timeout summary",
+      );
+      assert.equal(summary.status, "unconfirmed");
+      assert.equal(summary.stopReason, "timeout");
+      assert.equal(lock.isHeld(), true);
+      gate.resolve(lateAck);
+      await flushAsync();
+      assert.equal(summary.acknowledged, 0);
+      assert.equal(lock.isHeld(), true, "late invalid ACK must poison the guard");
+      assert.equal(lock.releaseCount(), 0);
+    }
+  });
+
+  it("synchronous adapter throws and raw rejections are ambiguous and poison the guard", async () => {
+    const variants = [
+      {
+        name: "sync throw",
+        install(port) {
+          port.control = () => {
+            throw new Error("sync adapter failure");
+          };
+        },
+      },
+      {
+        name: "raw async rejection",
+        install(port) {
+          port.control = async () => {
+            throw new Error("raw adapter failure");
+          };
+        },
+      },
+      {
+        name: "raw string rejection",
+        install(port) {
+          port.control = async () => {
+            throw "raw string failure";
+          };
+        },
+      },
+    ];
+    for (const variant of variants) {
+      const lock = makeGuard();
+      const { port } = makePort({});
+      variant.install(port);
+      const summary = await withRealWatchdog(
+        runSelectedControl(
+          request({
+            selectedIds: ["a"],
+            items: [{ id: "a", status: "active" }],
+            port,
+            guard: lock.guard,
+          }),
+        ),
+        `${variant.name} summary`,
+      );
+      assert.equal(summary.status, "unconfirmed", variant.name);
+      assert.equal(summary.results[0].status, "unconfirmed", variant.name);
+      assert.equal(summary.results[0].code, "ambiguous", variant.name);
+      assert.ok(!summary.message.includes("adapter failure"), variant.name);
+      assert.ok(!summary.message.includes("string failure"), variant.name);
+      assert.equal(lock.isHeld(), true, `${variant.name} must poison the guard`);
+      assert.equal(lock.releaseCount(), 0, variant.name);
+    }
+  });
+
+  it("rejected reconcile is read-only and releases the guard exactly once after safe control settlement", async () => {
+    const lock = makeGuard();
+    const { port, calls } = makePort({
+      control(_connection, action, id) {
+        return Promise.resolve({ acknowledged: true, action, id });
+      },
+      reconcile() {
+        return Promise.reject(new Error("joined existing refresh"));
+      },
+    });
+    const summary = await runSelectedControl(
+      request({
+        selectedIds: ["a", "b"],
+        items: [
+          { id: "a", status: "active" },
+          { id: "b", status: "active" },
+        ],
+        port,
+        guard: lock.guard,
+      }),
+    );
+    assert.equal(summary.status, "done");
+    assert.equal(summary.acknowledged, 2);
+    assert.equal(summary.reconciled, "failed");
+    assert.match(summary.message, /refresh the queue later/i);
+    assert.equal(lock.acquireCount(), 1);
+    assert.equal(lock.releaseCount(), 1);
+    assert.equal(lock.isHeld(), false);
+    assert.equal(calls.filter((call) => call.kind === "control").length, 2);
+    assert.equal(calls.filter((call) => call.kind === "reconcile").length, 1);
+  });
+
+  it("typed timeout and superseded control rejections poison the guard while definitive rejections release exactly once", async () => {
+    for (const stage of ["timeout", "superseded"]) {
+      const lock = makeGuard();
+      const { port } = makePort({
+        async control() {
+          throw selectedControlPortFailure(stage);
+        },
+      });
+      const summary = await runSelectedControl(
+        request({
+          selectedIds: ["a"],
+          items: [{ id: "a", status: "active" }],
+          port,
+          guard: lock.guard,
+        }),
+      );
+      assert.equal(summary.status, "unconfirmed", stage);
+      assert.equal(summary.results[0].status, "unconfirmed", stage);
+      assert.equal(
+        summary.results[0].code,
+        stage === "timeout" ? "timeout" : "connectionChanged",
+        stage,
+      );
+      assert.equal(lock.isHeld(), true, `${stage} must poison the guard`);
+      assert.equal(lock.releaseCount(), 0, stage);
+    }
+
+    for (const stage of ["rejected", "notConnected"]) {
+      const lock = makeGuard();
+      const { port } = makePort({
+        async control() {
+          throw selectedControlPortFailure(stage);
+        },
+      });
+      const summary = await runSelectedControl(
+        request({
+          selectedIds: ["a"],
+          items: [{ id: "a", status: "active" }],
+          port,
+          guard: lock.guard,
+        }),
+      );
+      assert.equal(summary.results[0].status, "failed", stage);
+      assert.equal(summary.results[0].code, stage, stage);
+      assert.equal(lock.acquireCount(), 1, stage);
+      assert.equal(lock.releaseCount(), 1, `${stage} definitive rejection releases once`);
+      assert.equal(lock.isHeld(), false, stage);
+    }
+  });
+
+  it("adversarial throwing getters in ACK and failure parsing stay bounded, ambiguous, and poison the guard", async () => {
+    const ackLock = makeGuard();
+    const hostileAck = {};
+    Object.defineProperty(hostileAck, "acknowledged", {
+      get() {
+        throw new Error("ack getter exploded");
+      },
+    });
+    const { port: ackPort } = makePort({
+      control() {
+        return Promise.resolve(hostileAck);
+      },
+    });
+    const ackSummary = await withRealWatchdog(
+      runSelectedControl(
+        request({
+          selectedIds: ["a"],
+          items: [{ id: "a", status: "active" }],
+          port: ackPort,
+          guard: ackLock.guard,
+        }),
+      ),
+      "throwing ACK getter summary",
+    );
+    assert.equal(ackSummary.status, "unconfirmed");
+    assert.equal(ackSummary.results[0].status, "unconfirmed");
+    assert.equal(ackSummary.results[0].code, "missingAcknowledgement");
+    assert.ok(!ackSummary.message.includes("getter exploded"));
+    assert.equal(ackLock.isHeld(), true);
+    assert.equal(ackLock.releaseCount(), 0);
+
+    const failureFactories = [
+      () => {
+        const err = new SelectedControlPortFailure("timeout");
+        Object.defineProperty(err, "stage", {
+          get() {
+            throw new Error("stage getter exploded");
+          },
+        });
+        return err;
+      },
+      () =>
+        new Proxy(new SelectedControlPortFailure("rejected"), {
+          get() {
+            throw new Error("brand getter exploded");
+          },
+        }),
+    ];
+    for (const makeFailure of failureFactories) {
+      const lock = makeGuard();
+      const { port } = makePort({
+        async control() {
+          throw makeFailure();
+        },
+      });
+      const summary = await withRealWatchdog(
+        runSelectedControl(
+          request({
+            selectedIds: ["a"],
+            items: [{ id: "a", status: "active" }],
+            port,
+            guard: lock.guard,
+          }),
+        ),
+        "throwing failure getter summary",
+      );
+      assert.equal(summary.status, "unconfirmed");
+      assert.equal(summary.results[0].status, "unconfirmed");
+      assert.equal(summary.results[0].code, "ambiguous");
+      assert.ok(!summary.message.includes("getter exploded"));
+      assert.equal(lock.isHeld(), true);
+      assert.equal(lock.releaseCount(), 0);
     }
   });
 

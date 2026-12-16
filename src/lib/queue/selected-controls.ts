@@ -26,26 +26,62 @@ import type { DownloadStatus } from "./types.ts";
  *   reconnect. Dispatch therefore requires a backend-issued, connection-bound
  *   token (`SelectedControlBackendBinding`) that atomically binds the backend
  *   command to the frozen epoch/client. Missing or mismatched bindings reject
- *   the whole operation before any control/reconcile call.
+ *   the whole operation before any control/reconcile call. This module only
+ *   validates binding shape/identity; actual backend enforcement is not
+ *   verified here and must be validated by a future adapter.
  * - `NativeQueueController` cannot be used directly as a port: its `control`
  *   silently returns/catches errors instead of proving server acknowledgment,
- *   its refresh can join an existing read instead of starting a fresh one, and
- *   it has no atomic backend epoch/client binding. UI/controller wiring must
- *   wait until all three backend capabilities exist.
+ *   its refresh can join an existing read instead of starting a fresh one, it
+ *   has no atomic backend epoch/client binding, and it has no trusted typed
+ *   rejection discriminant or backend-enforced recovery/fencing capability.
+ *   UI/controller wiring must wait until those backend capabilities exist;
+ *   this module stays unwired rather than fabricating a port.
  * - A caller must hold a shared queue-mutation operation lock through an
  *   explicit `SelectedControlOperationGuard`; this module acquires it before
- *   dispatch and releases it after reconciliation or failure.
- * - Ids are bounded, deduped, dispatched sequentially with bounded deadlines,
- *   never retried, and every item settles as acknowledged/failed/unconfirmed
- *   (or unattempted after an early stop). Acknowledged requires an explicit
- *   server acknowledgment for the exact action/id. Reconcile requires an
- *   explicit fresh-read result; joining or failing a read is never labeled
- *   fresh. After abort/timeout/deadline, the affected item stays unconfirmed
- *   even if reconciliation returns early, and callers are told to refresh later.
+ *   dispatch. The summary is bounded by the dispatch, reconcile, and total
+ *   deadlines, but the guard is NOT released merely because the summary
+ *   returned: it remains held while any original underlying control or
+ *   reconcile Promise can still settle or cause side effects. A fresh
+ *   reconciliation read never releases a still-pending late mutation.
+ * - Once every tracked Promise has settled, the guard is released only when
+ *   control settlement is semantically safe (an exact acknowledgment, or a
+ *   trusted typed rejection that proves the request was not sent or was
+ *   rejected before applying). Any ambiguous, timeout, superseded, or invalid
+ *   control settlement poisons the guard fail closed. A non-empty
+ *   `recoveryToken`/`fencingToken` raw string is NOT a backend fence and never
+ *   authorizes release; this module has no concrete validated
+ *   backend-enforced recovery capability. Poisoned guards stay held fail
+ *   closed and require an app/service restart or explicit safe recovery
+ *   outside this module. Promise settlement alone does not prove the daemon
+ *   stopped a timed-out transport operation. Reconcile is read-only, so its
+ *   underlying Promise settlement removes only the pending-read hold.
+ * - Ids are bounded, deduped, dispatched sequentially with bounded per-item,
+ *   reconciliation, and total deadlines, never retried, and every item settles
+ *   as acknowledged/failed/unconfirmed (or unattempted after an early stop).
+ *   The total deadline is checked against a monotonic clock before each
+ *   dispatch and before reconciliation, and rechecked immediately before
+ *   invoking `port.control`/`port.reconcile` inside the scheduled microtask so
+ *   a deadline expiring during advisory `isCurrent` or while the microtask is
+ *   queued prevents the call (leaving the item unattempted without poisoning
+ *   when no side effect was possible), in addition to pending promise timers.
+ *   A synchronous adapter call that blocks the event loop cannot be preempted
+ *   by these timers or clock checks; adapters must yield promptly.
+ *   Acknowledged requires an explicit server acknowledgment for the exact
+ *   action/id. Reconcile requires an explicit fresh-read result; joining or
+ *   failing a read is never labeled fresh. After abort/timeout/deadline, the
+ *   affected item stays unconfirmed even if reconciliation returns early, and
+ *   callers are told to refresh later.
  * - When anything was dispatched and the binding is still current, the port
  *   performs a fresh reconciliation read before the summary is returned. If the
  *   binding changed, the summary is marked `stale` and the caller must not
  *   project it onto the replacement connection.
+ * - Port rejections are classified only from a trusted typed
+ *   `SelectedControlPortFailure`. Arbitrary strings, Error instances, and
+ *   structurally similar plain objects are ambiguous by default; text
+ *   substrings never prove "not sent" or "rejected". Each control settlement
+ *   (including its acknowledgment and failure stage) is read once into an
+ *   immutable validated record shared by guard safety and reporting; unknown
+ *   stages and throwing getters are ambiguous and poison the guard.
  */
 
 export type SelectedControlAction = "pause" | "removeRecord";
@@ -75,7 +111,9 @@ export interface SelectedControlConnection {
  * Backend-issued proof that command execution is atomically bound to the exact
  * frozen epoch/client. Frontend adapters must not synthesize this from their own
  * epoch/client checks; return null/undefined from `bind` until the backend can
- * enforce the binding at command execution.
+ * enforce the binding at command execution. This module validates only shape,
+ * connection identity, and token bounds; it cannot verify that the backend
+ * actually enforces the binding. Backend enforcement is not verified here.
  */
 export interface SelectedControlBackendBinding {
   readonly epoch: number;
@@ -102,12 +140,83 @@ export interface SelectedControlItemSnapshot {
 }
 
 /**
+ * A guarded acquisition returned by the shared operation lock. Any token-like
+ * fields a caller/implementer adds are ignored as recovery proof: only
+ * concrete backend-enforced recovery, which this module does not have, could
+ * authorize release after a poisoned control settlement.
+ */
+export interface SelectedControlGuardLease {
+  release(): void;
+}
+
+export type SelectedControlAcquiredGuard =
+  | (() => void)
+  | SelectedControlGuardLease;
+
+/**
  * Shared external lock contract for queue mutations. `acquire` must reject
- * (throw) when another operation holds the lock and return a release callback
- * that is called exactly once after dispatch/reconciliation completes.
+ * (throw) when another operation holds the lock and return either a release
+ * callback or a lease with a release method. Release is called at most once,
+ * only after the operation flow is done and every tracked underlying Promise
+ * has settled under safe settlement semantics. Any ambiguous, timeout,
+ * superseded, or invalid control settlement poisons the acquisition fail
+ * closed; no lease token bypass exists and this module has no validated
+ * backend-enforced recovery path.
  */
 export interface SelectedControlOperationGuard {
-  acquire(connection: SelectedControlConnection): () => void;
+  acquire(connection: SelectedControlConnection): SelectedControlAcquiredGuard;
+}
+
+export type SelectedControlFailureStage =
+  | "notConnected"
+  | "rejected"
+  | "superseded"
+  | "timeout"
+  | "ambiguous";
+
+const SELECTED_CONTROL_PORT_FAILURE_BRAND = Symbol(
+  "selectedControlPortFailure",
+);
+
+/**
+ * Trusted structured port rejection for a future adapter. Arbitrary strings,
+ * Error objects, and plain objects (even ones with code/message/stage fields)
+ * are deliberately ambiguous. An adapter may construct this only when the
+ * backend supplies provable stage information; default classification is
+ * always ambiguous.
+ */
+export class SelectedControlPortFailure extends Error {
+  readonly stage: SelectedControlFailureStage;
+  readonly [SELECTED_CONTROL_PORT_FAILURE_BRAND]: true;
+
+  constructor(
+    stage: SelectedControlFailureStage,
+    message = "Selected control port failure",
+  ) {
+    super(message);
+    this.name = "SelectedControlPortFailure";
+    this.stage = stage;
+    this[SELECTED_CONTROL_PORT_FAILURE_BRAND] = true;
+  }
+}
+
+export function selectedControlPortFailure(
+  stage: SelectedControlFailureStage,
+  message?: string,
+): SelectedControlPortFailure {
+  return new SelectedControlPortFailure(stage, message);
+}
+
+function isTrustedPortFailure(err: unknown): err is SelectedControlPortFailure {
+  try {
+    return (
+      err instanceof SelectedControlPortFailure &&
+      (err as SelectedControlPortFailure)[SELECTED_CONTROL_PORT_FAILURE_BRAND] ===
+        true
+    );
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -127,7 +236,11 @@ export interface SelectedControlPort {
   /**
    * Dispatch using the backend binding. Must resolve only with an explicit
    * server acknowledgment for the exact action/id; resolving `undefined` or a
-   * fabricated result is treated as unconfirmed, never acknowledged.
+   * fabricated result is treated as unconfirmed, never acknowledged. Rejections
+   * are classified only when they are trusted `SelectedControlPortFailure`
+   * instances; every other rejection is ambiguous and never retried. Adapter
+   * work must yield promptly: a synchronously blocking call cannot be
+   * preempted by the operation's timers or monotonic deadline checks.
    */
   control(
     binding: SelectedControlBackendBinding,
@@ -189,6 +302,24 @@ export interface SelectedControlRequest {
   readonly controlTimeoutMs?: number;
   /** Bounded reconciliation deadline in milliseconds. */
   readonly reconcileTimeoutMs?: number;
+  /**
+   * Bounded total elapsed deadline for dispatch plus reconciliation. The
+   * summary returns by this deadline even when underlying work remains pending.
+   * The deadline is also checked against a monotonic clock before each
+   * dispatch and before reconciliation, and rechecked inside the scheduled
+   * microtask immediately before calling `port.control`/`port.reconcile`. A
+   * synchronously blocking adapter call cannot be preempted by this check or
+   * by timers.
+   */
+  readonly totalTimeoutMs?: number;
+  /** Optional alias for `totalTimeoutMs`. */
+  readonly operationTimeoutMs?: number;
+  /**
+   * Optional deterministic monotonic clock in milliseconds for total-deadline
+   * checks. Defaults to `performance.now()`. Must return finite monotonic
+   * values; an adapter that blocks synchronously still cannot be preempted.
+   */
+  readonly monotonicNow?: () => number;
   readonly signal?: AbortSignal;
 }
 
@@ -246,6 +377,8 @@ export const DEFAULT_CONTROL_TIMEOUT_MS = 10_000;
 export const MAX_CONTROL_TIMEOUT_MS = 30_000;
 export const DEFAULT_RECONCILE_TIMEOUT_MS = 10_000;
 export const MAX_RECONCILE_TIMEOUT_MS = 30_000;
+export const DEFAULT_TOTAL_TIMEOUT_MS = 30_000;
+export const MAX_TOTAL_TIMEOUT_MS = 120_000;
 
 const MESSAGE_PAUSE_ACK = "Pause acknowledged. The daemon applies state changes asynchronously.";
 const MESSAGE_PAUSE_INELIGIBLE = "This download is not eligible for pause.";
@@ -293,55 +426,121 @@ const MESSAGE_STOPPED_UNCONFIRMED =
   "An item outcome could not be confirmed. The remaining selection was not attempted.";
 const MESSAGE_STOPPED_ABORTED =
   "The operation was cancelled. The remaining selection was not attempted.";
+const MESSAGE_STOPPED_TIMEOUT =
+  "The operation deadline expired. The remaining selection was not attempted.";
 
-function extractErrorText(err: unknown): string {
-  if (typeof err === "string") return err;
-  if (err !== null && typeof err === "object") {
-    const record = err as Record<string, unknown>;
-    if (typeof record.code === "string") return record.code;
-    if (typeof record.message === "string") return record.message;
-    try {
-      return JSON.stringify(record);
-    } catch {
-      return "";
+type TrackedSettlement<T = unknown> =
+  | { readonly kind: "fulfilled"; readonly value: T }
+  | { readonly kind: "rejected"; readonly error: unknown };
+
+type ControlSettlementRecord =
+  | { readonly kind: "acknowledged"; readonly safe: true }
+  | {
+      readonly kind: "failed";
+      readonly code: "notConnected" | "rejected";
+      readonly message: string;
+      readonly stopReason: SelectedControlStopReason | null;
+      readonly safe: true;
     }
-  }
-  try {
-    return String(err);
-  } catch {
-    return "";
-  }
-}
-
-type FailureKind = "disconnected" | "failed" | "unconfirmed";
-
-function classifyControlFailure(err: unknown): {
-  kind: FailureKind;
-  code: string;
-  message: string;
-} {
-  const text = extractErrorText(err).toLowerCase();
-  if (text.includes("notconnected")) {
-    return { kind: "disconnected", code: "notConnected", message: MESSAGE_FAILED_NOT_CONNECTED };
-  }
-  if (
-    text.includes("unauthorized") ||
-    text.includes("invalidendpoint") ||
-    text.includes("emptytoken")
-  ) {
-    return { kind: "failed", code: "rejected", message: MESSAGE_FAILED_REJECTED };
-  }
-  // `superseded` and any timeout/network/body/protocol/ambiguous failure may
-  // have crossed the request boundary. Treat them conservatively as
-  // unconfirmed and never retry.
-  if (text.includes("superseded")) {
-    return {
-      kind: "unconfirmed",
-      code: "connectionChanged",
-      message: MESSAGE_UNCONFIRMED_CONNECTION,
+  | {
+      readonly kind: "unconfirmed";
+      readonly code:
+        | "missingAcknowledgement"
+        | "connectionChanged"
+        | "timeout"
+        | "ambiguous";
+      readonly message: string;
+      readonly stopReason: SelectedControlStopReason;
+      readonly stale: boolean;
+      readonly safe: false;
     };
+
+const ACKNOWLEDGED_SETTLEMENT: ControlSettlementRecord = Object.freeze({
+  kind: "acknowledged",
+  safe: true,
+});
+
+const FAILED_NOT_CONNECTED_SETTLEMENT: ControlSettlementRecord = Object.freeze({
+  kind: "failed",
+  code: "notConnected",
+  message: MESSAGE_FAILED_NOT_CONNECTED,
+  stopReason: "disconnected",
+  safe: true,
+});
+
+const FAILED_REJECTED_SETTLEMENT: ControlSettlementRecord = Object.freeze({
+  kind: "failed",
+  code: "rejected",
+  message: MESSAGE_FAILED_REJECTED,
+  stopReason: "unconfirmed",
+  safe: true,
+});
+
+const UNCONFIRMED_MISSING_ACK_SETTLEMENT: ControlSettlementRecord = Object.freeze({
+  kind: "unconfirmed",
+  code: "missingAcknowledgement",
+  message: MESSAGE_UNCONFIRMED_NO_ACK,
+  stopReason: "unconfirmed",
+  stale: false,
+  safe: false,
+});
+
+const UNCONFIRMED_SUPERSEDED_SETTLEMENT: ControlSettlementRecord = Object.freeze({
+  kind: "unconfirmed",
+  code: "connectionChanged",
+  message: MESSAGE_UNCONFIRMED_CONNECTION,
+  stopReason: "connectionChanged",
+  stale: true,
+  safe: false,
+});
+
+const UNCONFIRMED_TIMEOUT_SETTLEMENT: ControlSettlementRecord = Object.freeze({
+  kind: "unconfirmed",
+  code: "timeout",
+  message: MESSAGE_UNCONFIRMED_TIMEOUT,
+  stopReason: "timeout",
+  stale: false,
+  safe: false,
+});
+
+const UNCONFIRMED_AMBIGUOUS_SETTLEMENT: ControlSettlementRecord = Object.freeze({
+  kind: "unconfirmed",
+  code: "ambiguous",
+  message: MESSAGE_UNCONFIRMED_AMBIGUOUS,
+  stopReason: "unconfirmed",
+  stale: false,
+  safe: false,
+});
+
+function parseControlSettlement(
+  settlement: TrackedSettlement,
+  action: SelectedControlAction,
+  id: string,
+): ControlSettlementRecord {
+  try {
+    if (settlement.kind === "fulfilled") {
+      return isValidAcknowledgement(settlement.value, action, id)
+        ? ACKNOWLEDGED_SETTLEMENT
+        : UNCONFIRMED_MISSING_ACK_SETTLEMENT;
+    }
+    const err = settlement.error;
+    if (!isTrustedPortFailure(err)) {
+      return UNCONFIRMED_AMBIGUOUS_SETTLEMENT;
+    }
+    let stage: unknown;
+    try {
+      stage = err.stage;
+    } catch {
+      return UNCONFIRMED_AMBIGUOUS_SETTLEMENT;
+    }
+    if (stage === "notConnected") return FAILED_NOT_CONNECTED_SETTLEMENT;
+    if (stage === "rejected") return FAILED_REJECTED_SETTLEMENT;
+    if (stage === "superseded") return UNCONFIRMED_SUPERSEDED_SETTLEMENT;
+    if (stage === "timeout") return UNCONFIRMED_TIMEOUT_SETTLEMENT;
+    return UNCONFIRMED_AMBIGUOUS_SETTLEMENT;
+  } catch {
+    return UNCONFIRMED_AMBIGUOUS_SETTLEMENT;
   }
-  return { kind: "unconfirmed", code: "ambiguous", message: MESSAGE_UNCONFIRMED_AMBIGUOUS };
 }
 
 function itemResult(
@@ -501,18 +700,26 @@ function isValidAcknowledgement(
   action: SelectedControlAction,
   id: string,
 ): value is SelectedControlAcknowledgement {
-  if (value === null || typeof value !== "object") return false;
-  const candidate = value as Record<string, unknown>;
-  return (
-    candidate.acknowledged === true &&
-    candidate.action === action &&
-    candidate.id === id
-  );
+  try {
+    if (value === null || typeof value !== "object") return false;
+    const candidate = value as Record<string, unknown>;
+    return (
+      candidate.acknowledged === true &&
+      candidate.action === action &&
+      candidate.id === id
+    );
+  } catch {
+    return false;
+  }
 }
 
 function isFreshReconcileOutcome(value: unknown): boolean {
-  if (value === null || typeof value !== "object") return false;
-  return (value as Record<string, unknown>).fresh === true;
+  try {
+    if (value === null || typeof value !== "object") return false;
+    return (value as Record<string, unknown>).fresh === true;
+  } catch {
+    return false;
+  }
 }
 
 function isValidAction(value: unknown): value is SelectedControlAction {
@@ -542,6 +749,10 @@ function finalMessageFor(
   unfinishedRemovalAcknowledged: boolean,
 ): string {
   const label = action === "pause" ? "Pause" : "Remove record";
+  const failedReconcileWarning =
+    reconciled === "failed"
+      ? " A fresh follow-up read was not confirmed; refresh the queue later."
+      : "";
   if (stale) {
     return `${MESSAGE_STOPPED_CONNECTION}${
       counts.acknowledged > 0
@@ -563,18 +774,20 @@ function finalMessageFor(
     return `${label} acknowledged for ${counts.acknowledged} download${counts.acknowledged === 1 ? "" : "s"}.${disclosure}${suffix}`;
   }
   if (status === "unconfirmed") {
-    return `${label} outcome could not be confirmed for ${counts.unconfirmed} download${counts.unconfirmed === 1 ? "" : "s"}. It was not retried automatically; refresh the queue later to reconcile.`;
+    return `${label} outcome could not be confirmed for ${counts.unconfirmed} download${counts.unconfirmed === 1 ? "" : "s"}. It was not retried automatically; refresh the queue later to reconcile.${failedReconcileWarning}`;
   }
   if (status === "stopped") {
-    if (stale) return MESSAGE_STOPPED_CONNECTION;
-    if (stopReason === "disconnected") return MESSAGE_STOPPED_DISCONNECTED;
-    if (stopReason === "aborted") return MESSAGE_STOPPED_ABORTED;
-    return MESSAGE_STOPPED_UNCONFIRMED;
+    let base = MESSAGE_STOPPED_UNCONFIRMED;
+    if (stale) base = MESSAGE_STOPPED_CONNECTION;
+    else if (stopReason === "disconnected") base = MESSAGE_STOPPED_DISCONNECTED;
+    else if (stopReason === "aborted") base = MESSAGE_STOPPED_ABORTED;
+    else if (stopReason === "timeout") base = MESSAGE_STOPPED_TIMEOUT;
+    return `${base}${failedReconcileWarning}`;
   }
   if (status === "partial") {
-    return `${label} finished partially: ${counts.acknowledged} acknowledged, ${counts.failed} failed, ${counts.unattempted} unattempted. Nothing was retried automatically.`;
+    return `${label} finished partially: ${counts.acknowledged} acknowledged, ${counts.failed} failed, ${counts.unattempted} unattempted. Nothing was retried automatically.${failedReconcileWarning}`;
   }
-  return `${label} failed: ${counts.failed} failed, ${counts.unattempted} unattempted. Nothing was retried automatically.`;
+  return `${label} failed: ${counts.failed} failed, ${counts.unattempted} unattempted. Nothing was retried automatically.${failedReconcileWarning}`;
 }
 
 function rejectedPreflight(
@@ -665,6 +878,11 @@ export async function runSelectedControl(
     request.reconcileTimeoutMs,
     DEFAULT_RECONCILE_TIMEOUT_MS,
     MAX_RECONCILE_TIMEOUT_MS,
+  );
+  const totalTimeoutMs = normalizeTimeout(
+    request.totalTimeoutMs ?? request.operationTimeoutMs,
+    DEFAULT_TOTAL_TIMEOUT_MS,
+    MAX_TOTAL_TIMEOUT_MS,
   );
 
   const normalized = normalizeIds(request.selectedIds, maxItems);
@@ -832,9 +1050,20 @@ export async function runSelectedControl(
   }
   let releaseGuard: (() => void) | null = null;
   try {
-    const release = (guardCandidate as SelectedControlOperationGuard).acquire(connection);
-    if (typeof release !== "function") throw new Error("missing release");
-    releaseGuard = release;
+    const acquired = (guardCandidate as SelectedControlOperationGuard).acquire(
+      connection,
+    ) as unknown;
+    if (typeof acquired === "function") {
+      releaseGuard = acquired as () => void;
+    } else if (acquired !== null && typeof acquired === "object") {
+      const lease = acquired as { release?: unknown };
+      if (typeof lease.release !== "function") {
+        throw new Error("missing release");
+      }
+      const leaseRelease = lease.release as () => void;
+      releaseGuard = () => leaseRelease.call(acquired);
+    }
+    if (releaseGuard === null) throw new Error("missing release");
   } catch {
     return rejectedPreflight(
       action,
@@ -852,6 +1081,71 @@ export async function runSelectedControl(
   let stopReason: SelectedControlStopReason | null = null;
   const results: SelectedControlItemResult[] = [];
   let unfinishedRemovalAcknowledged = false;
+
+  let guardReleased = false;
+  let guardUnsafe = false;
+  let pendingTracked = 0;
+  let operationSettled = false;
+
+  const releaseGuardSafely = (): void => {
+    if (guardReleased) return;
+    if (!operationSettled || pendingTracked > 0) return;
+    if (guardUnsafe) return;
+    guardReleased = true;
+    const release = releaseGuard;
+    releaseGuard = null;
+    if (release !== null) {
+      try {
+        release();
+      } catch {
+        // The guard contract owns release errors; summary safety is unaffected.
+      }
+    }
+  };
+
+  const trackSettlement = <T>(
+    promise: Promise<T>,
+    isSafe: (settlement: TrackedSettlement<T>) => boolean,
+  ): Promise<TrackedSettlement<T>> => {
+    pendingTracked += 1;
+    const finish = (settlement: TrackedSettlement<T>): TrackedSettlement<T> => {
+      let safe = false;
+      try {
+        safe = isSafe(settlement);
+      } catch {
+        safe = false;
+      }
+      if (!safe) guardUnsafe = true;
+      pendingTracked -= 1;
+      releaseGuardSafely();
+      return settlement;
+    };
+    return promise.then(
+      (value) => finish({ kind: "fulfilled", value }),
+      (error: unknown) => finish({ kind: "rejected", error }),
+    );
+  };
+
+  const trackControlSettlement = (
+    promise: Promise<SelectedControlAcknowledgement>,
+    action: SelectedControlAction,
+    id: string,
+  ): Promise<ControlSettlementRecord> => {
+    pendingTracked += 1;
+    const finish = (
+      settlement: TrackedSettlement<SelectedControlAcknowledgement>,
+    ): ControlSettlementRecord => {
+      const parsed = parseControlSettlement(settlement, action, id);
+      if (!parsed.safe) guardUnsafe = true;
+      pendingTracked -= 1;
+      releaseGuardSafely();
+      return parsed;
+    };
+    return promise.then(
+      (value) => finish({ kind: "fulfilled", value }),
+      (error: unknown) => finish({ kind: "rejected", error }),
+    );
+  };
 
   const safeIsCurrent = (): boolean => {
     try {
@@ -879,7 +1173,93 @@ export async function runSelectedControl(
 
   let reconciled: SelectedControlReconcileStatus = "skipped";
 
+  let clockProvider: (() => unknown) | null = null;
+  let clockInvalid = false;
+  let injectedClock: unknown;
   try {
+    injectedClock = request.monotonicNow;
+  } catch {
+    clockInvalid = true;
+  }
+  if (!clockInvalid) {
+    if (typeof injectedClock === "function") {
+      clockProvider = injectedClock as () => unknown;
+    } else if (injectedClock !== undefined && injectedClock !== null) {
+      clockInvalid = true;
+    } else if (
+      typeof performance !== "undefined" &&
+      typeof performance.now === "function"
+    ) {
+      const platformPerformance = performance;
+      clockProvider = () => platformPerformance.now();
+    } else {
+      clockProvider = () => Date.now();
+    }
+  }
+  let clockStarted = false;
+  let lastClockSample = 0;
+  let totalStartedAt = 0;
+  const sampleMonotonicNow = (): boolean => {
+    if (clockInvalid || clockProvider === null) {
+      clockInvalid = true;
+      return false;
+    }
+    let value: unknown;
+    try {
+      value = clockProvider();
+    } catch {
+      clockInvalid = true;
+      return false;
+    }
+    if (typeof value !== "number" || !Number.isFinite(value)) {
+      clockInvalid = true;
+      return false;
+    }
+    if (clockStarted && value < lastClockSample) {
+      clockInvalid = true;
+      return false;
+    }
+    if (!clockStarted) {
+      clockStarted = true;
+      totalStartedAt = value;
+    }
+    lastClockSample = value;
+    return true;
+  };
+
+  let totalTimer: ReturnType<typeof setTimeout> | null = null;
+  let totalExpired = false;
+  const totalDeadlineReached = (): boolean => {
+    if (totalExpired) return true;
+    if (clockInvalid) {
+      if (dispatched) guardUnsafe = true;
+      return true;
+    }
+    if (!sampleMonotonicNow()) {
+      if (dispatched) guardUnsafe = true;
+      return true;
+    }
+    const elapsed = lastClockSample - totalStartedAt;
+    if (!Number.isFinite(elapsed)) {
+      clockInvalid = true;
+      if (dispatched) guardUnsafe = true;
+      return true;
+    }
+    if (elapsed >= totalTimeoutMs) {
+      totalExpired = true;
+      return true;
+    }
+    return false;
+  };
+  const totalPromise = new Promise<{ kind: "timeout" }>((resolve) => {
+    totalTimer = setTimeout(() => {
+      totalExpired = true;
+      resolve({ kind: "timeout" });
+    }, totalTimeoutMs);
+  });
+
+  try {
+    sampleMonotonicNow();
     for (let index = 0; index < ids.length; index++) {
       const id = ids[index];
       const itemStatus = statusFor(id);
@@ -889,6 +1269,16 @@ export async function runSelectedControl(
         for (let rest = index; rest < ids.length; rest++) {
           results.push(
             itemResult(ids[rest], action, "unattempted", "aborted", MESSAGE_UNATTEMPTED_STOPPED),
+          );
+        }
+        break;
+      }
+
+      if (totalDeadlineReached()) {
+        stopReason = "timeout";
+        for (let rest = index; rest < ids.length; rest++) {
+          results.push(
+            itemResult(ids[rest], action, "unattempted", "timeout", MESSAGE_UNATTEMPTED_STOPPED),
           );
         }
         break;
@@ -918,36 +1308,73 @@ export async function runSelectedControl(
         continue;
       }
 
-      dispatched = true;
       let outcome:
-        | { kind: "ok"; ack: unknown }
-        | { kind: "error"; err: unknown }
+        | { kind: "settled"; parsed: ControlSettlementRecord }
+        | { kind: "deadline" }
         | { kind: "aborted" }
+        | { kind: "abortedUnsent" }
         | { kind: "timeout" };
+      let controlInvoked = false;
       let controlTimer: ReturnType<typeof setTimeout> | null = null;
       try {
-        const controlPromise = Promise.resolve().then(() =>
-          port.control(binding, action, id),
-        );
-        // If abort/timeout wins the race, prevent an unhandled rejection from
-        // the still-running request; its eventual result is deliberately
-        // ignored and the item remains unconfirmed.
-        controlPromise.catch(() => {});
+        const controlAttempt = Promise.resolve().then(() => {
+          if (totalDeadlineReached()) {
+            return { kind: "deadline" as const };
+          }
+          if (aborted) {
+            return { kind: "abortedUnsent" as const };
+          }
+          controlInvoked = true;
+          dispatched = true;
+          const controlPromise = new Promise<SelectedControlAcknowledgement>(
+            (resolve) => {
+              resolve(port.control(binding, action, id));
+            },
+          );
+          return trackControlSettlement(controlPromise, action, id).then(
+            (parsed) => ({ kind: "settled" as const, parsed }),
+          );
+        });
         const timeoutPromise = new Promise<{ kind: "timeout" }>((resolve) => {
           controlTimer = setTimeout(() => resolve({ kind: "timeout" }), controlTimeoutMs);
         });
         outcome = await Promise.race([
-          controlPromise.then(
-            (ack) => ({ kind: "ok" as const, ack }),
-            (err: unknown) => ({ kind: "error" as const, err }),
-          ),
+          controlAttempt,
           abortPromise.then(() => ({ kind: "aborted" as const })),
           timeoutPromise,
+          totalPromise,
         ]);
-      } catch (err) {
-        outcome = { kind: "error", err };
+      } catch {
+        guardUnsafe = true;
+        outcome = {
+          kind: "settled",
+          parsed: UNCONFIRMED_AMBIGUOUS_SETTLEMENT,
+        };
       } finally {
         if (controlTimer !== null) clearTimeout(controlTimer);
+      }
+
+      if (outcome.kind === "deadline") {
+        stopReason = "timeout";
+        for (let rest = index; rest < ids.length; rest++) {
+          results.push(
+            itemResult(ids[rest], action, "unattempted", "timeout", MESSAGE_UNATTEMPTED_STOPPED),
+          );
+        }
+        break;
+      }
+
+      if (
+        outcome.kind === "abortedUnsent" ||
+        (outcome.kind === "aborted" && !controlInvoked)
+      ) {
+        stopReason = "aborted";
+        for (let rest = index; rest < ids.length; rest++) {
+          results.push(
+            itemResult(ids[rest], action, "unattempted", "aborted", MESSAGE_UNATTEMPTED_STOPPED),
+          );
+        }
+        break;
       }
 
       if (outcome.kind === "aborted") {
@@ -1014,31 +1441,8 @@ export async function runSelectedControl(
         break;
       }
 
-      if (outcome.kind === "ok") {
-        if (!isValidAcknowledgement(outcome.ack, action, id)) {
-          results.push(
-            itemResult(
-              id,
-              action,
-              "unconfirmed",
-              "missingAcknowledgement",
-              MESSAGE_UNCONFIRMED_NO_ACK,
-            ),
-          );
-          stopReason = "unconfirmed";
-          for (let rest = index + 1; rest < ids.length; rest++) {
-            results.push(
-              itemResult(
-                ids[rest],
-                action,
-                "unattempted",
-                "unconfirmed",
-                MESSAGE_UNATTEMPTED_STOPPED,
-              ),
-            );
-          }
-          break;
-        }
+      const parsed = outcome.parsed;
+      if (parsed.kind === "acknowledged") {
         const message = resultMessageForAcknowledged(action, itemStatus);
         if (action === "removeRecord" && itemStatus !== "completed") {
           unfinishedRemovalAcknowledged = true;
@@ -1046,64 +1450,75 @@ export async function runSelectedControl(
         results.push(itemResult(id, action, "acknowledged", "acknowledged", message));
         continue;
       }
-
-      const classified = classifyControlFailure(outcome.err);
-      if (classified.kind === "disconnected") {
-        results.push(
-          itemResult(id, action, "failed", classified.code, classified.message),
-        );
-        stopReason = "disconnected";
-        for (let rest = index + 1; rest < ids.length; rest++) {
-          results.push(
-            itemResult(
-              ids[rest],
-              action,
-              "unattempted",
-              "disconnected",
-              MESSAGE_UNATTEMPTED_STOPPED,
-            ),
-          );
+      if (parsed.kind === "failed") {
+        results.push(itemResult(id, action, "failed", parsed.code, parsed.message));
+        if (parsed.code === "notConnected") {
+          stopReason = parsed.stopReason ?? "disconnected";
+          for (let rest = index + 1; rest < ids.length; rest++) {
+            results.push(
+              itemResult(
+                ids[rest],
+                action,
+                "unattempted",
+                "disconnected",
+                MESSAGE_UNATTEMPTED_STOPPED,
+              ),
+            );
+          }
+          break;
         }
-        break;
+        continue;
       }
-      if (classified.kind === "unconfirmed") {
+      guardUnsafe = true;
+      results.push(
+        itemResult(id, action, "unconfirmed", parsed.code, parsed.message),
+      );
+      stopReason = parsed.stopReason;
+      if (parsed.stale) stale = true;
+      for (let rest = index + 1; rest < ids.length; rest++) {
         results.push(
-          itemResult(id, action, "unconfirmed", classified.code, classified.message),
+          itemResult(
+            ids[rest],
+            action,
+            "unattempted",
+            stopReason,
+            MESSAGE_UNATTEMPTED_STOPPED,
+          ),
         );
-        stopReason =
-          classified.code === "connectionChanged" ? "connectionChanged" : "unconfirmed";
-        if (classified.code === "connectionChanged") stale = true;
-        for (let rest = index + 1; rest < ids.length; rest++) {
-          results.push(
-            itemResult(
-              ids[rest],
-              action,
-              "unattempted",
-              stopReason,
-              MESSAGE_UNATTEMPTED_STOPPED,
-            ),
-          );
-        }
-        break;
       }
-      results.push(itemResult(id, action, "failed", classified.code, classified.message));
+      break;
     }
 
     if (!stale && dispatched) {
-      if (!safeIsCurrent()) {
+      if (totalDeadlineReached()) {
+        if (stopReason === null) stopReason = "timeout";
+        reconciled = "failed";
+      } else if (!safeIsCurrent()) {
         stale = true;
         reconciled = "skipped";
       } else {
         try {
-          const reconcilePromise = Promise.resolve().then(() =>
-            port.reconcile(binding),
-          );
-          reconcilePromise.catch(() => {});
           let reconcileTimer: ReturnType<typeof setTimeout> | null = null;
+          const reconcileAttempt = Promise.resolve().then(() => {
+            if (totalDeadlineReached()) {
+              return { kind: "deadline" as const };
+            }
+            const reconcilePromise = new Promise<SelectedControlReconcileOutcome>(
+              (resolve) => {
+                resolve(port.reconcile(binding));
+              },
+            );
+            return trackSettlement(reconcilePromise, () => true).then((settlement) =>
+              settlement.kind === "fulfilled"
+                ? { kind: "ok" as const, value: settlement.value }
+                : { kind: "error" as const },
+            );
+          });
           let reconcileOutcome:
             | { kind: "ok"; value: unknown }
             | { kind: "error" }
-            | { kind: "timeout" } = { kind: "error" };
+            | { kind: "timeout" }
+            | { kind: "deadline" } = { kind: "error" };
           try {
             const timeoutPromise = new Promise<{ kind: "timeout" }>((resolve) => {
               reconcileTimer = setTimeout(
@@ -1112,16 +1527,17 @@ export async function runSelectedControl(
               );
             });
             reconcileOutcome = await Promise.race([
-              reconcilePromise.then(
-                (value) => ({ kind: "ok" as const, value }),
-                () => ({ kind: "error" as const }),
-              ),
+              reconcileAttempt,
               timeoutPromise,
+              totalPromise,
             ]);
           } finally {
             if (reconcileTimer !== null) clearTimeout(reconcileTimer);
           }
-          if (!safeIsCurrent()) {
+          if (reconcileOutcome.kind === "deadline") {
+            if (stopReason === null) stopReason = "timeout";
+            reconciled = "failed";
+          } else if (!safeIsCurrent()) {
             stale = true;
             reconciled = "skipped";
           } else if (
@@ -1146,13 +1562,9 @@ export async function runSelectedControl(
     if (signal !== undefined && abortListener !== null) {
       signal.removeEventListener("abort", abortListener);
     }
-    if (releaseGuard !== null) {
-      try {
-        releaseGuard();
-      } catch {
-        // The guard contract owns release errors; summary safety is unaffected.
-      }
-    }
+    if (totalTimer !== null) clearTimeout(totalTimer);
+    operationSettled = true;
+    releaseGuardSafely();
   }
 
   const counts = settleCounts(results);
