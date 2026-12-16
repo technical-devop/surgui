@@ -31,6 +31,25 @@ const BULK_ITEM_ERROR_MESSAGE: &str = "Daemon reported an error for this item.";
 /// Upper bound for the number of per-item results accepted from a bulk route.
 const MAX_BULK_RESULT_ITEMS: usize = 100_000;
 
+/// Fixed availability marker returned by the pinned `GET /collision-recovery`
+/// route. The local contract always carries this marker, never a wire value.
+const COLLISION_RECOVERY_STATUS: &str = "recovery_record_present";
+
+/// Upper bound for a collision recovery job id, matching the pinned daemon
+/// `validCollisionRecoveryJobID` contract.
+const MAX_COLLISION_RECOVERY_ID_BYTES: usize = 512;
+
+/// Upper bound for an untrusted `/collision-recovery` JSON body. The daemon's
+/// response is a tiny flat object; a narrow cap keeps hostile responses from
+/// forcing a large allocation.
+const MAX_COLLISION_RECOVERY_BODY_BYTES: u64 = 16 * 1024;
+
+/// UTF-8 byte bound for one structurally valid basename hint from a recovery
+/// lookup. A bound is not a secrecy claim: arbitrary filenames can be
+/// credential-like user content, and this module never treats a basename as
+/// proven secret-free or ownership-verified.
+const MAX_COLLISION_RECOVERY_NAME_BYTES: usize = 255;
+
 /// Largest integer exactly representable as a JavaScript `Number`.
 ///
 /// Rate values are kept within `[0, MAX_RATE_LIMIT_BPS]` so a global limit can
@@ -585,6 +604,160 @@ pub enum CollisionResolution {
     /// The daemon no longer recognizes the decision (expired, already used, or
     /// from another daemon). Nothing was queued or replaced.
     Stale,
+}
+
+/// Local, read-only collision recovery observation.
+///
+/// This is intentionally not the daemon wire shape: the daemon's flat JSON is
+/// projected into this local contract, dropping raw paths, job ids, markers,
+/// error bodies and credentials. `Observed` always carries the fixed
+/// availability marker and `ownership_verified == false`; optional names are
+/// structurally validated basenames or stripped. `Unavailable` is ambiguous
+/// (for example a 404) and is never proof that no record or no route exists.
+///
+/// Recovery basenames (`destination_name`, `working_name`, `candidate_name`)
+/// are intentionally sensitive user content and may themselves be secret-like.
+/// No basename character heuristic can prove a name contains no credential, so
+/// these names are never logged or printed by `Debug`. They are returned only
+/// by an explicit user-initiated lookup (the current app has no UI/Tauri
+/// wiring for this call). Serialization and display DO reveal these names:
+/// any future renderer/IPC consumer MUST treat them as sensitive (no logs,
+/// telemetry, crash reports, or background/automatic lookup; display only on
+/// explicit user action).
+///
+/// Access to an `Observed` value is construction-restricted: its payload has
+/// private fields and read-only accessors, so external callers cannot fabricate
+/// `ownership_verified == true` or an arbitrary status.
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub enum CollisionRecoveryLookup {
+    Observed(CollisionRecoveryObservation),
+    Unavailable,
+}
+
+/// Construction-restricted payload of [`CollisionRecoveryLookup::Observed`].
+///
+/// Fields are private and only constructed by the recovery response projection
+/// in this module. The fixed status marker and `ownership_verified == false`
+/// are invariants of every value. Names are sensitive user content: `Debug`
+/// never includes them, while `Serialize` intentionally does; consumers that
+/// serialize or display this value MUST treat those names as sensitive.
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub struct CollisionRecoveryObservation {
+    status: String,
+    manifest_present: bool,
+    destination_present: bool,
+    working_present: bool,
+    candidate_present: bool,
+    ownership_verified: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    destination_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    working_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    candidate_name: Option<String>,
+}
+
+impl CollisionRecoveryObservation {
+    pub fn status(&self) -> &str {
+        &self.status
+    }
+
+    pub fn manifest_present(&self) -> bool {
+        self.manifest_present
+    }
+
+    pub fn destination_present(&self) -> bool {
+        self.destination_present
+    }
+
+    pub fn working_present(&self) -> bool {
+        self.working_present
+    }
+
+    pub fn candidate_present(&self) -> bool {
+        self.candidate_present
+    }
+
+    /// Always `false` for the local contract; retained as an observation field
+    /// so callers can assert the daemon did not claim verified ownership.
+    pub fn ownership_verified(&self) -> bool {
+        self.ownership_verified
+    }
+
+    /// Sensitive user content: never log. Serialization/display reveals it.
+    pub fn destination_name(&self) -> Option<&str> {
+        self.destination_name.as_deref()
+    }
+
+    /// Sensitive user content: never log. Serialization/display reveals it.
+    pub fn working_name(&self) -> Option<&str> {
+        self.working_name.as_deref()
+    }
+
+    /// Sensitive user content: never log. Serialization/display reveals it.
+    ///
+    /// The pinned daemon names its replacement candidate with a
+    /// `.surge-backup-<digest>` suffix, but this client deliberately keeps a
+    /// generic unverified basename here: it neither requires that suffix nor
+    /// infers ownership from it (`ownership_verified` stays false).
+    pub fn candidate_name(&self) -> Option<&str> {
+        self.candidate_name.as_deref()
+    }
+}
+
+impl CollisionRecoveryLookup {
+    pub fn as_observed(&self) -> Option<&CollisionRecoveryObservation> {
+        match self {
+            Self::Observed(observation) => Some(observation),
+            Self::Unavailable => None,
+        }
+    }
+}
+
+impl fmt::Debug for CollisionRecoveryObservation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Observed")
+            .field("status", &self.status)
+            .field("manifest_present", &self.manifest_present)
+            .field("destination_present", &self.destination_present)
+            .field("working_present", &self.working_present)
+            .field("candidate_present", &self.candidate_present)
+            .field("ownership_verified", &self.ownership_verified)
+            .field("has_destination_name", &self.destination_name.is_some())
+            .field("has_working_name", &self.working_name.is_some())
+            .field("has_candidate_name", &self.candidate_name.is_some())
+            .finish()
+    }
+}
+
+impl fmt::Debug for CollisionRecoveryLookup {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Observed(observation) => fmt::Debug::fmt(observation, f),
+            Self::Unavailable => write!(f, "Unavailable"),
+        }
+    }
+}
+
+/// Pinned `GET /collision-recovery` wire shape.
+///
+/// Unknown fields are ignored for forward compatibility. The raw path,
+/// marker, job id and error injection fields are never modeled. `Debug` is not
+/// derived because optional basename fields must never be logged verbatim.
+#[derive(Deserialize)]
+struct CollisionRecoveryResponse {
+    status: String,
+    manifest_present: bool,
+    destination_present: bool,
+    working_present: bool,
+    candidate_present: bool,
+    ownership_verified: bool,
+    #[serde(default)]
+    destination_name: Option<String>,
+    #[serde(default)]
+    working_name: Option<String>,
+    #[serde(default)]
+    candidate_name: Option<String>,
 }
 
 /// Released control acknowledgment body: `{"status": ..., "id": ...}`.
@@ -1212,12 +1385,15 @@ fn validate_event_response(response: &reqwest::Response) -> Result<(), ConnectEr
     Ok(())
 }
 
-/// Read a `/list` body in chunks, enforcing `MAX_BODY_BYTES` even when the
-/// server omits `Content-Length` (chunked transfer). `bytes().await` would
-/// buffer an unbounded body first, so chunks are accumulated with a cap.
-async fn read_bounded_body(mut response: reqwest::Response) -> Result<Vec<u8>, ConnectError> {
+/// Read a response body in chunks, enforcing a byte cap even when the server
+/// omits `Content-Length` (chunked transfer). `bytes().await` would buffer an
+/// unbounded body first, so chunks are accumulated with a cap.
+async fn read_bounded_body_with_limit(
+    mut response: reqwest::Response,
+    max_bytes: u64,
+) -> Result<Vec<u8>, ConnectError> {
     if let Some(len) = response.content_length() {
-        if len > MAX_BODY_BYTES {
+        if len > max_bytes {
             return Err(ConnectError::BodyTooLarge);
         }
     }
@@ -1227,7 +1403,7 @@ async fn read_bounded_body(mut response: reqwest::Response) -> Result<Vec<u8>, C
             None => break,
             Some(chunk) => {
                 let used = buf.len() as u64;
-                if used.saturating_add(chunk.len() as u64) > MAX_BODY_BYTES {
+                if used.saturating_add(chunk.len() as u64) > max_bytes {
                     return Err(ConnectError::BodyTooLarge);
                 }
                 buf.extend_from_slice(&chunk);
@@ -1235,6 +1411,75 @@ async fn read_bounded_body(mut response: reqwest::Response) -> Result<Vec<u8>, C
         }
     }
     Ok(buf)
+}
+
+/// Read a `/list` body in chunks, enforcing `MAX_BODY_BYTES`.
+async fn read_bounded_body(response: reqwest::Response) -> Result<Vec<u8>, ConnectError> {
+    read_bounded_body_with_limit(response, MAX_BODY_BYTES).await
+}
+
+/// Bound and sanity-check an opaque collision recovery job id before it is
+/// placed in the query string. Mirrors the pinned daemon
+/// `validCollisionRecoveryJobID`: non-empty, at most 512 bytes, no path
+/// separators, no NUL and no ASCII control characters.
+fn valid_collision_recovery_job_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_COLLISION_RECOVERY_ID_BYTES
+        && !id.contains(['/', '\\', '\0'])
+        && !id
+            .chars()
+            .any(|ch| ch < '\u{20}' || ch == '\u{7f}')
+}
+
+/// Structural validation for an optional basename hint.
+///
+/// Recovery names are sensitive user content; a basename can itself be
+/// credential-like, so this check makes no claim that a retained name is
+/// secret-free and does not use an ASCII/dotted allowlist. It preserves valid
+/// Unicode, spaces, extensionless names, and dotfiles while matching the pinned
+/// daemon's single-component basename shape: non-empty, UTF-8 byte-bounded,
+/// not "." or "..", no path separators (`/` or `\`), no NUL/control characters,
+/// and no colon (Windows drive/UNC-adjacent path syntax; the daemon also strips
+/// `:`). Leading slash/backslash, UNC prefixes, drive prefixes, and traversal
+/// paths therefore fail as path syntax rather than becoming names. The daemon
+/// candidate shape includes a `.surge-backup-<digest>` suffix, but this client
+/// keeps a generic unverified basename and does not infer ownership.
+fn valid_collision_recovery_basename(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_COLLISION_RECOVERY_NAME_BYTES
+        && value != "."
+        && value != ".."
+        && !value.contains(['/', '\\', '\0', ':'])
+        && !value.chars().any(char::is_control)
+}
+
+fn sanitize_collision_recovery_name(value: Option<String>) -> Option<String> {
+    value.filter(|name| valid_collision_recovery_basename(name))
+}
+
+/// Strictly validate and project the daemon's flat recovery response into the
+/// local basename-only contract. The raw daemon status is accepted only when
+/// it is the fixed availability marker; the local status is always the fixed
+/// marker. `ownership_verified` is always false in the local contract.
+fn parse_collision_recovery(bytes: &[u8]) -> Result<CollisionRecoveryLookup, ConnectError> {
+    let parsed: CollisionRecoveryResponse =
+        serde_json::from_slice(bytes).map_err(|_| ConnectError::InvalidResponse)?;
+    if parsed.status != COLLISION_RECOVERY_STATUS || parsed.ownership_verified {
+        return Err(ConnectError::InvalidResponse);
+    }
+    Ok(CollisionRecoveryLookup::Observed(
+        CollisionRecoveryObservation {
+            status: COLLISION_RECOVERY_STATUS.to_string(),
+            manifest_present: parsed.manifest_present,
+            destination_present: parsed.destination_present,
+            working_present: parsed.working_present,
+            candidate_present: parsed.candidate_present,
+            ownership_verified: false,
+            destination_name: sanitize_collision_recovery_name(parsed.destination_name),
+            working_name: sanitize_collision_recovery_name(parsed.working_name),
+            candidate_name: sanitize_collision_recovery_name(parsed.candidate_name),
+        },
+    ))
 }
 
 /// Strictly validate a released bulk control body.
@@ -1762,6 +2007,58 @@ impl SurgeClient {
                 _ => Err(ConnectError::CollisionUnconfirmed),
             },
         }
+    }
+
+    /// Look up one collision recovery record through the pinned authenticated,
+    /// read-only `GET /collision-recovery?id=<job ID>` route.
+    ///
+    /// This is an explicit, future user-initiated lookup; there is currently no
+    /// UI/Tauri wiring and nothing polls or calls it automatically. The job id
+    /// is validated locally and serialized as the single `id` query parameter
+    /// via reqwest's query serializer. The same retained client (pinned
+    /// TLS/CA, no redirects, no proxy, existing timeout policy) and bearer token
+    /// are used. The response body is capped in a streaming manner before
+    /// strict projection into [`CollisionRecoveryLookup`]. `404` is ambiguous
+    /// [`CollisionRecoveryLookup::Unavailable`]; auth failures stay
+    /// [`ConnectError::Unauthorized`]; every other failure is a generic
+    /// sanitized error. Request URL, token, id and response content never
+    /// appear in an error or log.
+    ///
+    /// Returned `destination_name`/`working_name`/`candidate_name` values are
+    /// sensitive user content (arbitrary filenames can be credential-like).
+    /// They are never included in `Debug`, but serialization exposes them:
+    /// any future renderer MUST treat them as sensitive and must not log,
+    /// serialize off-device, or query automatically.
+    pub async fn get_collision_recovery(
+        &self,
+        id: &str,
+    ) -> Result<CollisionRecoveryLookup, ConnectError> {
+        if !valid_collision_recovery_job_id(id) {
+            return Err(ConnectError::InvalidResponse);
+        }
+        let mut url = Url::parse(&self.base_url).map_err(|_| ConnectError::InvalidResponse)?;
+        url.set_path("/collision-recovery");
+        url.query_pairs_mut().append_pair("id", id);
+        let response = self
+            .client
+            .get(url)
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .map_err(map_send_error)?;
+        let status = response.status();
+        if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+            return Err(ConnectError::Unauthorized);
+        }
+        if status == StatusCode::NOT_FOUND {
+            return Ok(CollisionRecoveryLookup::Unavailable);
+        }
+        if status != StatusCode::OK {
+            return Err(ConnectError::InvalidResponse);
+        }
+        let bytes =
+            read_bounded_body_with_limit(response, MAX_COLLISION_RECOVERY_BODY_BYTES).await?;
+        parse_collision_recovery(&bytes)
     }
 
     /// Read one authoritative queue record by its acknowledged id.
@@ -2614,5 +2911,110 @@ mod tests {
         assert!(matches!(err, ConnectError::InvalidResponse));
         assert!(!format!("{err:?}").contains(secret));
         assert!(!format!("{err}").contains(secret));
+    }
+
+    #[test]
+    fn collision_recovery_job_id_validation_is_bounded() {
+        assert!(valid_collision_recovery_job_id("recovery-job.fixture"));
+        assert!(!valid_collision_recovery_job_id(""));
+        assert!(!valid_collision_recovery_job_id(&"a".repeat(513)));
+        assert!(!valid_collision_recovery_job_id("a/b"));
+        assert!(!valid_collision_recovery_job_id("a\\b"));
+        assert!(!valid_collision_recovery_job_id("a\0b"));
+        assert!(!valid_collision_recovery_job_id("a\nb"));
+        assert!(!valid_collision_recovery_job_id("a\x7fb"));
+    }
+
+    #[test]
+    fn collision_recovery_basename_validation_preserves_valid_names_and_rejects_path_syntax() {
+        for valid in [
+            String::from("README"),
+            String::from(".env"),
+            String::from("..hidden"),
+            String::from("archive.tar.gz"),
+            String::from("space name.txt"),
+            String::from("clé-秘密-🚀.bin"),
+            String::from("two..dots"),
+            "a".repeat(MAX_COLLISION_RECOVERY_NAME_BYTES),
+        ] {
+            assert!(
+                valid_collision_recovery_basename(&valid),
+                "valid basename must be preserved (value withheld)"
+            );
+        }
+        for invalid in [
+            String::new(),
+            ".".to_string(),
+            "..".to_string(),
+            "/absolute".to_string(),
+            "dir/file".to_string(),
+            "dir\\file".to_string(),
+            "\\\\server\\share".to_string(),
+            "//server/share".to_string(),
+            "C:drive".to_string(),
+            "C:\\drive".to_string(),
+            "name\0rest".to_string(),
+            "name\nrest".to_string(),
+            "name\rrest".to_string(),
+            "name\u{7f}rest".to_string(),
+            "name\u{85}rest".to_string(),
+            "é".repeat(MAX_COLLISION_RECOVERY_NAME_BYTES / 2 + 1),
+        ] {
+            assert!(
+                !valid_collision_recovery_basename(&invalid),
+                "hostile basename must be rejected (value withheld)"
+            );
+        }
+    }
+
+    #[test]
+    fn collision_recovery_parse_rejects_malformed_and_strips_path_names() {
+        for malformed in [
+            &b"not json"[..],
+            &b"[]"[..],
+            &br#"{"status":"recovery_record_present","manifest_present":"true","destination_present":false,"working_present":false,"candidate_present":false,"ownership_verified":false}"#[..],
+            &br#"{"status":"other","manifest_present":true,"destination_present":false,"working_present":false,"candidate_present":false,"ownership_verified":false}"#[..],
+            &br#"{"status":"recovery_record_present","manifest_present":true,"destination_present":false,"working_present":false,"candidate_present":false,"ownership_verified":true}"#[..],
+        ] {
+            assert_eq!(
+                parse_collision_recovery(malformed),
+                Err(ConnectError::InvalidResponse)
+            );
+        }
+
+        // Semantic change: extensionless names are valid basenames, so a
+        // token-like/extensionless service value is retained as sensitive user
+        // content rather than rejected by an impossible secrecy heuristic.
+        let body = br#"{
+            "status": "recovery_record_present",
+            "manifest_present": true,
+            "destination_present": false,
+            "working_present": false,
+            "candidate_present": true,
+            "ownership_verified": false,
+            "destination_name": "/tmp/secret.bin",
+            "working_name": "token-without-dot",
+            "candidate_name": "artifact.bin.surge-backup-0123456789abcdef",
+            "error": "raw-error",
+            "job_id": "recovery-job.fixture"
+        }"#;
+        let lookup = parse_collision_recovery(body).expect("valid body");
+        let CollisionRecoveryLookup::Observed(observation) = lookup else {
+            panic!("expected Observed");
+        };
+        assert_eq!(observation.status(), COLLISION_RECOVERY_STATUS);
+        assert!(!observation.ownership_verified());
+        assert_eq!(observation.destination_name(), None);
+        assert_eq!(observation.working_name(), Some("token-without-dot"));
+        assert_eq!(
+            observation.candidate_name(),
+            Some("artifact.bin.surge-backup-0123456789abcdef")
+        );
+        // Names remain absent from Debug but are exposed by Serialize.
+        let debug = format!("{observation:?}");
+        assert!(!debug.contains("token-without-dot"));
+        assert!(!debug.contains("artifact.bin.surge-backup-0123456789abcdef"));
+        let serialized = serde_json::to_string(&observation).expect("observation serializes");
+        assert!(serialized.contains("token-without-dot"));
     }
 }

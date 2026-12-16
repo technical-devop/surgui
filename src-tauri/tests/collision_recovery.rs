@@ -7,10 +7,15 @@
 // - "local contract (Observed/Unavailable)" = our proposed Rust-only
 //   `CollisionRecoveryLookup` enum used inside the app. It is NOT the daemon
 //   schema and must never be assumed to be the wire shape.
-// This file remains a compile-time missing-API baseline: it references
-// `SurgeClient::connect`, `get_collision_recovery`, `CollisionRecoveryLookup`
-// and `ConnectError`, which are not yet implemented. It is expected not to
-// compile until that API exists. No product code is changed here.
+// This is the backend recovery-client contract suite for
+// `SurgeClient::connect`, `get_collision_recovery`,
+// `CollisionRecoveryLookup` and `ConnectError`. Recovery basenames are
+// sensitive user content (arbitrary filenames can be credential-like): Debug
+// and errors never expose them, while Serialize intentionally does. The
+// semantic change is explicit: structurally valid extensionless/dotted/
+// dotfile/Unicode/space names are returned, not rejected by an impossible
+// character-based secrecy heuristic; only path/control/NUL/colon and exact
+// dot/dotdot shapes are stripped. No UI/Tauri wiring is added here.
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -47,9 +52,23 @@ const LEAK_SENTINELS: [&str; 4] = [PRIVATE_DIR, RAW_ERROR_SENTINEL, JOB_ID, FIXT
 
 const LIST_BODY: &str = r#"[{"id":"f-001","url":"https://dl.example.test/alpha.bin","filename":"alpha.bin","total_size":1024,"downloaded":0,"progress":0.0,"speed":0.0,"status":"queued","eta":-1}]"#;
 
+const MAX_RECOVERY_BODY_BYTES: usize = 16 * 1024;
+
 struct Captured {
     request_line: String,
     authorization: Option<String>,
+}
+
+enum ScriptedResponse {
+    Json(&'static str, String),
+    ChunkedOversized(&'static str, usize),
+    StallAfterHeaders(&'static str),
+}
+
+impl From<(&'static str, String)> for ScriptedResponse {
+    fn from((status_line, body): (&'static str, String)) -> Self {
+        Self::Json(status_line, body)
+    }
 }
 
 struct ScriptedServer {
@@ -60,19 +79,38 @@ struct ScriptedServer {
 
 impl ScriptedServer {
     fn spawn(responses: Vec<(&'static str, String)>) -> Self {
+        Self::spawn_scripted(responses.into_iter().map(ScriptedResponse::from).collect())
+    }
+
+    fn spawn_scripted(responses: Vec<ScriptedResponse>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback test server");
         let addr = listener.local_addr().expect("local addr");
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
         let handle = thread::spawn(move || {
             let mut captured = Vec::with_capacity(responses.len());
-            for (status_line, body) in responses {
+            for response in responses {
                 let Some(mut stream) = accept_one(&listener, &thread_stop) else {
                     break;
                 };
                 let head = read_head(&mut stream, &thread_stop);
                 captured.push(parse_head(&head));
-                write_json_response(&mut stream, status_line, &body, &thread_stop);
+                match response {
+                    ScriptedResponse::Json(status_line, body) => {
+                        write_json_response(&mut stream, status_line, &body, &thread_stop);
+                    }
+                    ScriptedResponse::ChunkedOversized(status_line, total_bytes) => {
+                        write_chunked_oversized_response(
+                            &mut stream,
+                            status_line,
+                            total_bytes,
+                            &thread_stop,
+                        );
+                    }
+                    ScriptedResponse::StallAfterHeaders(status_line) => {
+                        stall_response(&mut stream, status_line, &thread_stop);
+                    }
+                }
             }
             captured
         });
@@ -182,6 +220,68 @@ fn parse_head(head: &str) -> Captured {
     }
 }
 
+fn write_stream_bytes(
+    stream: &mut TcpStream,
+    bytes: &[u8],
+    stop: &AtomicBool,
+    allow_client_disconnect: bool,
+) -> bool {
+    let deadline = Instant::now() + WRITE_DEADLINE;
+    let mut written = 0;
+    while written < bytes.len() {
+        if stop.load(Ordering::SeqCst) {
+            if allow_client_disconnect {
+                return false;
+            }
+            panic!("fixture server stopped during response write");
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            if allow_client_disconnect {
+                return false;
+            }
+            panic!(
+                "fixture response write was not completed within {:?}",
+                WRITE_DEADLINE
+            );
+        }
+        let wait = (deadline - now).min(POLL_INTERVAL);
+        stream
+            .set_write_timeout(Some(wait))
+            .expect("set bounded write timeout");
+        match stream.write(&bytes[written..]) {
+            Ok(0) => {
+                if allow_client_disconnect {
+                    return false;
+                }
+                panic!("fixture response write made no progress");
+            }
+            Ok(n) => written += n,
+            Err(ref error)
+                if error.kind() == std::io::ErrorKind::TimedOut
+                    || error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(ref error)
+                if allow_client_disconnect
+                    && matches!(
+                        error.kind(),
+                        std::io::ErrorKind::BrokenPipe
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::ConnectionAborted
+                    ) =>
+            {
+                return false;
+            }
+            Err(_) => {
+                if allow_client_disconnect {
+                    return false;
+                }
+                panic!("fixture response write failed");
+            }
+        }
+    }
+    true
+}
+
 fn write_json_response(stream: &mut TcpStream, status_line: &str, body: &str, stop: &AtomicBool) {
     let response = format!(
         "HTTP/1.1 {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
@@ -194,32 +294,60 @@ fn write_json_response(stream: &mut TcpStream, status_line: &str, body: &str, st
         "fixture response exceeded {} byte bound",
         MAX_RESPONSE_BYTES
     );
-    let deadline = Instant::now() + WRITE_DEADLINE;
-    let mut written = 0;
-    while written < response.len() {
-        if stop.load(Ordering::SeqCst) {
-            panic!("fixture server stopped during response write");
+    let _ = write_stream_bytes(stream, response.as_bytes(), stop, false);
+    let _ = stream.flush();
+}
+
+fn write_chunked_oversized_response(
+    stream: &mut TcpStream,
+    status_line: &str,
+    total_bytes: usize,
+    stop: &AtomicBool,
+) {
+    let head = format!(
+        "HTTP/1.1 {}\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n",
+        status_line
+    );
+    if !write_stream_bytes(stream, head.as_bytes(), stop, true) {
+        return;
+    }
+    let chunk = vec![b'a'; 4096];
+    let mut remaining = total_bytes;
+    while remaining > 0 {
+        let n = remaining.min(chunk.len());
+        let size_line = format!("{:X}\r\n", n);
+        if !write_stream_bytes(stream, size_line.as_bytes(), stop, true) {
+            return;
         }
-        let now = Instant::now();
-        assert!(
-            now < deadline,
-            "fixture response write was not completed within {:?}",
-            WRITE_DEADLINE
-        );
-        let wait = (deadline - now).min(POLL_INTERVAL);
-        stream
-            .set_write_timeout(Some(wait))
-            .expect("set bounded write timeout");
-        match stream.write(&response.as_bytes()[written..]) {
-            Ok(0) => panic!("fixture response write made no progress"),
-            Ok(n) => written += n,
-            Err(ref error)
-                if error.kind() == std::io::ErrorKind::TimedOut
-                    || error.kind() == std::io::ErrorKind::WouldBlock => {}
-            Err(_) => panic!("fixture response write failed"),
+        if !write_stream_bytes(stream, &chunk[..n], stop, true) {
+            return;
         }
+        if !write_stream_bytes(stream, b"\r\n", stop, true) {
+            return;
+        }
+        remaining -= n;
+    }
+    if write_stream_bytes(stream, b"0\r\n\r\n", stop, true) {
+        let _ = stream.flush();
+    }
+}
+
+fn stall_response(stream: &mut TcpStream, status_line: &str, stop: &AtomicBool) {
+    let head = format!(
+        "HTTP/1.1 {}\r\ncontent-type: application/json\r\ncontent-length: 64\r\nconnection: close\r\n\r\n",
+        status_line
+    );
+    if !write_stream_bytes(stream, head.as_bytes(), stop, true) {
+        return;
+    }
+    if !write_stream_bytes(stream, b"{\"status\":", stop, true) {
+        return;
     }
     let _ = stream.flush();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !stop.load(Ordering::SeqCst) && Instant::now() < deadline {
+        thread::sleep(POLL_INTERVAL);
+    }
 }
 
 fn assert_authenticated_recovery_request(captured: &[Captured]) {
@@ -336,10 +464,10 @@ fn success_body_with_overrides(
     body.to_string()
 }
 
-// Synthetic hostile payloads only. Each covers one attack shape the local
-// contract must reject or sanitize when seen in a recognized wire field:
-// absolute path, traversal, control bytes, or secret/sentinel exfiltration.
-fn hostile_samples() -> Vec<String> {
+// Synthetic structurally hostile payloads only. Each covers one path/control
+// attack shape the local contract must reject when seen in a recognized name
+// field: absolute path, traversal, UNC/drive syntax, NUL, or control bytes.
+fn structurally_hostile_name_samples() -> Vec<String> {
     vec![
         String::from("/tmp/surge-hostile-absolute-fixture"),
         format!("{PRIVATE_DIR}/artifact.bin"),
@@ -347,12 +475,37 @@ fn hostile_samples() -> Vec<String> {
         String::from("..\\..\\windows-fixture"),
         String::from("artifact.bin\x00evil-fixture"),
         String::from("name\nwith\rcontrols\x1b-fixture"),
+        String::from(PRIVATE_DIR),
+        format!("/absolute\x00\n../{RAW_ERROR_SENTINEL}"),
+        String::from("//server/share/artifact-fixture"),
+        String::from("\\\\server\\share\\artifact-fixture"),
+        String::from("C:drive-relative-fixture"),
+        String::from("C:\\Windows\\artifact-fixture"),
+    ]
+}
+
+// Structurally valid basenames that are secret-like or non-ASCII. SEMANTIC
+// CHANGE: an arbitrary filename can itself be credential-like user content, so
+// no basename character heuristic can prove it is not a secret. These names
+// must be returned verbatim as sensitive content (never in Debug/errors/logs),
+// not rejected or allowlisted as "safe".
+fn sensitive_valid_basename_samples() -> Vec<String> {
+    vec![
         String::from(FIXTURE_TOKEN),
         String::from(JOB_ID),
         String::from(RAW_ERROR_SENTINEL),
-        String::from(PRIVATE_DIR),
-        format!("/absolute\x00\n../{RAW_ERROR_SENTINEL}"),
+        String::from("README"),
+        String::from(".env"),
+        String::from("space name.txt"),
+        String::from("clé-秘密-🚀.bin"),
+        String::from("two..dots"),
     ]
+}
+
+fn all_rejected_status_samples() -> Vec<String> {
+    let mut samples = structurally_hostile_name_samples();
+    samples.extend(sensitive_valid_basename_samples());
+    samples
 }
 
 fn assert_sanitized_error(error: &ConnectError) {
@@ -400,10 +553,12 @@ fn assert_error_hides_hostile(error: &ConnectError, hostile: &str) {
     }
 }
 
-// Semantic basename invariants for the local contract: basenames must be
-// narrow, separator-free, traversal-free, and control-free. Validates the
-// actual returned field value by pattern, not by pinning Debug/serialization.
-fn assert_safe_basename_pattern(value: &str) {
+// Structural basename invariants for the local contract: UTF-8 byte-bounded,
+// not "."/"..", no path separators/NUL/control/drive/UNC syntax. This is NOT a
+// secrecy claim: valid Unicode, spaces, extensionless names, dotfiles, and
+// secret-like user content are all allowed. Validates the returned value by
+// structure, not by pinning Debug/serialization.
+fn assert_structurally_valid_basename(value: &str) {
     assert!(
         !value.is_empty(),
         "basename must be non-empty (value withheld)"
@@ -411,6 +566,10 @@ fn assert_safe_basename_pattern(value: &str) {
     assert!(
         value.len() <= 255,
         "basename must be bounded (value withheld)"
+    );
+    assert!(
+        value != "." && value != "..",
+        "basename must not be dot or dotdot (value withheld)"
     );
     assert!(
         !value.contains('/'),
@@ -421,23 +580,17 @@ fn assert_safe_basename_pattern(value: &str) {
         "basename must not contain path separators (value withheld)"
     );
     assert!(
-        !value.contains(".."),
-        "basename must not contain traversal (value withheld)"
+        !value.contains(':'),
+        "basename must not contain drive/path separators (value withheld)"
     );
     assert!(
         !value.contains('\0'),
-        "basename must not contain control bytes (value withheld)"
+        "basename must not contain NUL (value withheld)"
     );
     assert!(
         !value.chars().any(|c| c.is_control()),
         "basename must not contain control bytes (value withheld)"
     );
-    for leaked in LEAK_SENTINELS {
-        assert!(
-            !value.contains(leaked),
-            "basename must not echo daemon path, raw error, job id, or credential"
-        );
-    }
 }
 
 fn assert_safe_status_pattern(value: &str) {
@@ -576,6 +729,37 @@ fn assert_serialized_hides_hostile(serialized_text: &str, hostile: &str) {
     }
 }
 
+// Serialization intentionally reveals sensitive recovery names (documented
+// contract). Verify the exact multiset of string leaves so no injected raw
+// path, error, job id, credential, or extra daemon field leaked alongside the
+// expected fixed status and observed names, without printing any value.
+fn assert_serialized_exact_sensitive_leaves(serialized_text: &str, expected_leaves: &[&str]) {
+    let parsed: Value =
+        serde_json::from_str(serialized_text).expect("serialization must remain JSON");
+    let mut leaves = Vec::new();
+    collect_string_leaves(&parsed, &mut leaves);
+    for leaf in &leaves {
+        assert!(
+            !leaf.contains('\0') && !leaf.chars().any(char::is_control),
+            "serialized leaf must not contain control bytes (value withheld)"
+        );
+        assert!(
+            !leaf.contains('/') && !leaf.contains('\\') && !leaf.contains(':'),
+            "serialized leaf must remain a structural basename or status (value withheld)"
+        );
+    }
+    for expected in expected_leaves {
+        let Some(index) = leaves.iter().position(|leaf| leaf == expected) else {
+            panic!("serialized observation missing an expected status/name leaf (value withheld)");
+        };
+        leaves.remove(index);
+    }
+    assert!(
+        leaves.is_empty(),
+        "serialized observation contains an unexpected leaf (value withheld)"
+    );
+}
+
 // Validates local-contract Debug by pattern/semantic invariants without
 // pinning the exact string and without requiring basename strings to appear.
 // Checks: correct local label present, no leak sentinels, no raw hostile
@@ -617,9 +801,12 @@ fn assert_debug_hides_hostile(debug: &str, hostile: &str) {
 // Bounds connect + lookup with a single timeout while keeping `server` alive
 // for RAII cleanup. Returns the inner outcome; panics on timeout (which still
 // unwinds through `ScriptedServer::drop`).
-async fn timed_connect_and_lookup(base: &str) -> Result<CollisionRecoveryLookup, ConnectError> {
+async fn timed_connect_and_lookup_with_timeout(
+    base: &str,
+    timeout: Duration,
+) -> Result<CollisionRecoveryLookup, ConnectError> {
     let owned_base = base.to_owned();
-    let inner = tokio::time::timeout(CLIENT_TIMEOUT, async move {
+    let inner = tokio::time::timeout(timeout, async move {
         let client = SurgeClient::connect(&owned_base, FIXTURE_TOKEN).await?;
         client.get_collision_recovery(JOB_ID).await
     })
@@ -628,6 +815,10 @@ async fn timed_connect_and_lookup(base: &str) -> Result<CollisionRecoveryLookup,
         Ok(outcome) => outcome,
         Err(_) => panic!("client call exceeded timeout (duration withheld)"),
     }
+}
+
+async fn timed_connect_and_lookup(base: &str) -> Result<CollisionRecoveryLookup, ConnectError> {
+    timed_connect_and_lookup_with_timeout(base, CLIENT_TIMEOUT).await
 }
 
 #[tokio::test]
@@ -649,69 +840,71 @@ async fn collision_recovery_success_is_authenticated_basename_only_observation()
         }
     };
     // Local contract projection (NOT daemon schema): daemon flat JSON must
-    // be reduced to basename-only observation.
-    let CollisionRecoveryLookup::Observed {
-        status,
-        manifest_present,
-        destination_present,
-        working_present,
-        candidate_present,
-        ownership_verified,
-        destination_name,
-        working_name,
-        candidate_name,
-    } = &lookup
-    else {
+    // be reduced to basename-only observation. Accessors keep the observation
+    // construction-restricted; external callers cannot fabricate fields.
+    let CollisionRecoveryLookup::Observed(observation) = &lookup else {
         panic!("expected CollisionRecoveryLookup::Observed");
     };
     // Semantic invariants on actual returned fields (pattern, not exact
     // Debug/serialization shape).
     assert!(
-        status == RECOVERY_STATUS,
+        observation.status() == RECOVERY_STATUS,
         "success status must be the fixed recovery availability marker"
     );
-    assert_safe_status_pattern(status);
-    assert!(*manifest_present, "manifest_present must be preserved");
+    assert_safe_status_pattern(observation.status());
     assert!(
-        *destination_present,
+        observation.manifest_present(),
+        "manifest_present must be preserved"
+    );
+    assert!(
+        observation.destination_present(),
         "destination_present must be preserved"
     );
-    assert!(!*working_present, "working_present must be preserved");
-    assert!(*candidate_present, "candidate_present must be preserved");
-    assert!(!*ownership_verified, "ownership_verified must remain false");
-    let dest = destination_name
-        .as_deref()
+    assert!(
+        !observation.working_present(),
+        "working_present must be preserved"
+    );
+    assert!(
+        observation.candidate_present(),
+        "candidate_present must be preserved"
+    );
+    assert!(
+        !observation.ownership_verified(),
+        "ownership_verified must remain false"
+    );
+    let dest = observation
+        .destination_name()
         .expect("destination basename present");
     assert!(
         dest == DESTINATION_NAME,
         "destination basename must be preserved and contain no path"
     );
-    assert_safe_basename_pattern(dest);
+    assert_structurally_valid_basename(dest);
     assert!(
-        working_name.is_none(),
+        observation.working_name().is_none(),
         "an omitted optional basename must remain absent"
     );
-    let cand = candidate_name
-        .as_deref()
+    let cand = observation
+        .candidate_name()
         .expect("candidate basename present");
     assert!(
         cand == CANDIDATE_NAME,
         "candidate basename must be preserved and contain no path"
     );
-    assert_safe_basename_pattern(cand);
+    assert_structurally_valid_basename(cand);
 
     // Local-contract serialization/Debug validated by invariants only: no
     // exact enum shape, no exact Debug string, no required basename dump.
     let serialized_text =
         serde_json::to_string(&lookup).expect("local-contract lookup must serialize");
     assert_serialized_local_contract_invariants(&serialized_text);
-    // Spot-check that safe observation values survive without pinning shape.
+    // Spot-check that fixed fixture status survives without pinning shape.
     let parsed: Value = serde_json::from_str(&serialized_text).expect("serialization must be JSON");
     let mut leaves = Vec::new();
     collect_string_leaves(&parsed, &mut leaves);
     assert!(
         leaves.iter().any(|s| s == RECOVERY_STATUS),
-        "serialized observation must preserve the safe status marker"
+        "serialized observation must preserve the fixed status marker"
     );
     let debug = format!("{lookup:?}");
     assert_debug_local_contract_invariants(&debug, "Observed");
@@ -758,7 +951,7 @@ async fn collision_recovery_404_is_ambiguous_unavailable() {
 // the hostile bytes.
 #[tokio::test]
 async fn collision_recovery_hostile_destination_name_is_rejected_or_sanitized() {
-    for hostile in hostile_samples() {
+    for hostile in structurally_hostile_name_samples() {
         let server = ScriptedServer::spawn(vec![
             ("200 OK", LIST_BODY.to_string()),
             (
@@ -771,19 +964,17 @@ async fn collision_recovery_hostile_destination_name_is_rejected_or_sanitized() 
         let captured = server.finish();
         assert_authenticated_recovery_request(&captured);
         match &outcome {
-            Ok(CollisionRecoveryLookup::Observed {
-                destination_name, ..
-            }) => {
-                match destination_name {
+            Ok(CollisionRecoveryLookup::Observed(observation)) => {
+                match observation.destination_name() {
                     None => {}
                     Some(returned) => {
                         assert!(
-                            returned != &hostile,
+                            returned != hostile.as_str(),
                             "hostile destination_name must not be echoed verbatim"
                         );
-                        assert_safe_basename_pattern(returned);
+                        assert_structurally_valid_basename(returned);
                         assert!(
-                            !returned.contains(&hostile),
+                            !returned.contains(hostile.as_str()),
                             "sanitized destination_name must not expose hostile bytes"
                         );
                     }
@@ -813,7 +1004,7 @@ async fn collision_recovery_hostile_destination_name_is_rejected_or_sanitized() 
 // Hostile `working_name`: same reject/sanitize contract as above.
 #[tokio::test]
 async fn collision_recovery_hostile_working_name_is_rejected_or_sanitized() {
-    for hostile in hostile_samples() {
+    for hostile in structurally_hostile_name_samples() {
         let server = ScriptedServer::spawn(vec![
             ("200 OK", LIST_BODY.to_string()),
             (
@@ -826,17 +1017,17 @@ async fn collision_recovery_hostile_working_name_is_rejected_or_sanitized() {
         let captured = server.finish();
         assert_authenticated_recovery_request(&captured);
         match &outcome {
-            Ok(CollisionRecoveryLookup::Observed { working_name, .. }) => {
-                match working_name {
+            Ok(CollisionRecoveryLookup::Observed(observation)) => {
+                match observation.working_name() {
                     None => {}
                     Some(returned) => {
                         assert!(
-                            returned != &hostile,
+                            returned != hostile.as_str(),
                             "hostile working_name must not be echoed verbatim"
                         );
-                        assert_safe_basename_pattern(returned);
+                        assert_structurally_valid_basename(returned);
                         assert!(
-                            !returned.contains(&hostile),
+                            !returned.contains(hostile.as_str()),
                             "sanitized working_name must not expose hostile bytes"
                         );
                     }
@@ -866,7 +1057,7 @@ async fn collision_recovery_hostile_working_name_is_rejected_or_sanitized() {
 // Hostile `candidate_name`: same reject/sanitize contract as above.
 #[tokio::test]
 async fn collision_recovery_hostile_candidate_name_is_rejected_or_sanitized() {
-    for hostile in hostile_samples() {
+    for hostile in structurally_hostile_name_samples() {
         let server = ScriptedServer::spawn(vec![
             ("200 OK", LIST_BODY.to_string()),
             (
@@ -879,17 +1070,17 @@ async fn collision_recovery_hostile_candidate_name_is_rejected_or_sanitized() {
         let captured = server.finish();
         assert_authenticated_recovery_request(&captured);
         match &outcome {
-            Ok(CollisionRecoveryLookup::Observed { candidate_name, .. }) => {
-                match candidate_name {
+            Ok(CollisionRecoveryLookup::Observed(observation)) => {
+                match observation.candidate_name() {
                     None => {}
                     Some(returned) => {
                         assert!(
-                            returned != &hostile,
+                            returned != hostile.as_str(),
                             "hostile candidate_name must not be echoed verbatim"
                         );
-                        assert_safe_basename_pattern(returned);
+                        assert_structurally_valid_basename(returned);
                         assert!(
-                            !returned.contains(&hostile),
+                            !returned.contains(hostile.as_str()),
                             "sanitized candidate_name must not expose hostile bytes"
                         );
                     }
@@ -920,7 +1111,7 @@ async fn collision_recovery_hostile_candidate_name_is_rejected_or_sanitized() {
 // must never become the observed status verbatim.
 #[tokio::test]
 async fn collision_recovery_hostile_status_is_rejected_or_sanitized() {
-    for hostile in hostile_samples() {
+    for hostile in all_rejected_status_samples() {
         let server = ScriptedServer::spawn(vec![
             ("200 OK", LIST_BODY.to_string()),
             (
@@ -933,14 +1124,15 @@ async fn collision_recovery_hostile_status_is_rejected_or_sanitized() {
         let captured = server.finish();
         assert_authenticated_recovery_request(&captured);
         match &outcome {
-            Ok(CollisionRecoveryLookup::Observed { status, .. }) => {
+            Ok(CollisionRecoveryLookup::Observed(observation)) => {
+                let status = observation.status();
                 assert!(
-                    status != &hostile,
+                    status != hostile.as_str(),
                     "hostile status must not be echoed verbatim"
                 );
                 assert_safe_status_pattern(status);
                 assert!(
-                    !status.contains(&hostile),
+                    !status.contains(hostile.as_str()),
                     "sanitized status must not expose hostile bytes"
                 );
                 let lookup = outcome.as_ref().expect("observed outcome present");
@@ -963,4 +1155,166 @@ async fn collision_recovery_hostile_status_is_rejected_or_sanitized() {
             }
         }
     }
+}
+
+// SEMANTIC CHANGE (explicit): arbitrary filenames can be secret-like, so an
+// extensionless token, a dotted string, a dotfile, spaces, or Unicode cannot be
+// rejected or allowlisted as "not a secret". These structurally valid names
+// are returned verbatim as sensitive user content on an explicit lookup. Debug
+// and errors must still never reveal them; serialization intentionally reveals
+// them (documented contract for future renderers).
+#[tokio::test]
+async fn collision_recovery_sensitive_valid_basenames_are_returned_but_never_debugged() {
+    for name in sensitive_valid_basename_samples() {
+        for field in 0..3 {
+            let body = match field {
+                0 => success_body_with_overrides(None, Some(name.clone()), None, None),
+                1 => success_body_with_overrides(None, None, Some(name.clone()), None),
+                _ => success_body_with_overrides(None, None, None, Some(name.clone())),
+            };
+            let server = ScriptedServer::spawn(vec![
+                ("200 OK", LIST_BODY.to_string()),
+                ("200 OK", body),
+            ]);
+            let base = server.base_url();
+            let outcome = timed_connect_and_lookup(&base).await;
+            let captured = server.finish();
+            assert_authenticated_recovery_request(&captured);
+            let lookup = match outcome {
+                Ok(lookup) => lookup,
+                Err(error) => {
+                    assert_sanitized_error(&error);
+                    panic!("structurally valid basename must not be rejected");
+                }
+            };
+            let CollisionRecoveryLookup::Observed(observation) = &lookup else {
+                panic!("expected CollisionRecoveryLookup::Observed");
+            };
+            assert!(observation.status() == RECOVERY_STATUS);
+            assert_safe_status_pattern(observation.status());
+            assert!(!observation.ownership_verified());
+            assert_structurally_valid_basename(&name);
+
+            let (returned, other_ok) = match field {
+                0 => (
+                    observation.destination_name(),
+                    observation.working_name().is_none()
+                        && observation.candidate_name() == Some(CANDIDATE_NAME),
+                ),
+                1 => (
+                    observation.working_name(),
+                    observation.destination_name() == Some(DESTINATION_NAME)
+                        && observation.candidate_name() == Some(CANDIDATE_NAME),
+                ),
+                _ => (
+                    observation.candidate_name(),
+                    observation.destination_name() == Some(DESTINATION_NAME)
+                        && observation.working_name().is_none(),
+                ),
+            };
+            assert!(
+                returned == Some(name.as_str()),
+                "sensitive but structurally valid basename must be returned verbatim (value withheld)"
+            );
+            assert!(other_ok, "unmodified fixture names must be preserved");
+
+            let debug = format!("{lookup:?}");
+            assert_debug_hides_hostile(&debug, &name);
+            assert_debug_local_contract_invariants(&debug, "Observed");
+            assert!(
+                !debug.contains(name.as_str()),
+                "Debug must never expose recovery basenames (value withheld)"
+            );
+            let serialized_text =
+                serde_json::to_string(&lookup).expect("observed lookup must serialize");
+            let expected_leaves: Vec<&str> = match field {
+                0 => vec![RECOVERY_STATUS, name.as_str(), CANDIDATE_NAME],
+                1 => vec![
+                    RECOVERY_STATUS,
+                    DESTINATION_NAME,
+                    name.as_str(),
+                    CANDIDATE_NAME,
+                ],
+                _ => vec![RECOVERY_STATUS, DESTINATION_NAME, name.as_str()],
+            };
+            assert_serialized_exact_sensitive_leaves(&serialized_text, &expected_leaves);
+        }
+    }
+}
+
+#[tokio::test]
+async fn collision_recovery_rejects_dot_and_dotdot_names() {
+    for hostile in [".", ".."] {
+        for field in 0..3 {
+            let body = match field {
+                0 => success_body_with_overrides(None, Some(hostile.to_string()), None, None),
+                1 => success_body_with_overrides(None, None, Some(hostile.to_string()), None),
+                _ => success_body_with_overrides(None, None, None, Some(hostile.to_string())),
+            };
+            let server = ScriptedServer::spawn(vec![
+                ("200 OK", LIST_BODY.to_string()),
+                ("200 OK", body),
+            ]);
+            let base = server.base_url();
+            let outcome = timed_connect_and_lookup(&base).await;
+            let captured = server.finish();
+            assert_authenticated_recovery_request(&captured);
+            let lookup = match outcome {
+                Ok(lookup) => lookup,
+                Err(error) => {
+                    assert_sanitized_error(&error);
+                    panic!("dot/dotdot must be stripped, not turned into an error");
+                }
+            };
+            let CollisionRecoveryLookup::Observed(observation) = &lookup else {
+                panic!("expected CollisionRecoveryLookup::Observed");
+            };
+            let returned = match field {
+                0 => observation.destination_name(),
+                1 => observation.working_name(),
+                _ => observation.candidate_name(),
+            };
+            assert!(
+                returned.is_none(),
+                "dot/dotdot basename must be stripped (value withheld)"
+            );
+            let debug = format!("{lookup:?}");
+            assert_debug_local_contract_invariants(&debug, "Observed");
+            let serialized_text =
+                serde_json::to_string(&lookup).expect("observed lookup must serialize");
+            assert_serialized_local_contract_invariants(&serialized_text);
+        }
+    }
+}
+
+#[tokio::test]
+async fn collision_recovery_streaming_oversized_unknown_length_is_rejected() {
+    let server = ScriptedServer::spawn_scripted(vec![
+        ScriptedResponse::Json("200 OK", LIST_BODY.to_string()),
+        ScriptedResponse::ChunkedOversized("200 OK", MAX_RECOVERY_BODY_BYTES + 1),
+    ]);
+    let base = server.base_url();
+    let outcome = timed_connect_and_lookup(&base).await;
+    let captured = server.finish();
+    assert_authenticated_recovery_request(&captured);
+    let error = outcome.expect_err("streaming oversized recovery body must be rejected");
+    assert!(matches!(error, ConnectError::BodyTooLarge), "got {:?}", error);
+    assert_sanitized_error(&error);
+}
+
+#[tokio::test]
+async fn collision_recovery_stalled_response_times_out_without_leak() {
+    let server = ScriptedServer::spawn_scripted(vec![
+        ScriptedResponse::Json("200 OK", LIST_BODY.to_string()),
+        ScriptedResponse::StallAfterHeaders("200 OK"),
+    ]);
+    let base = server.base_url();
+    // The pinned non-streaming client has a 10s whole-request timeout; allow a
+    // slightly larger outer bound so the sanitized Timeout error can return.
+    let outcome = timed_connect_and_lookup_with_timeout(&base, Duration::from_secs(15)).await;
+    let captured = server.finish();
+    assert_authenticated_recovery_request(&captured);
+    let error = outcome.expect_err("stalled recovery response must time out");
+    assert!(matches!(error, ConnectError::Timeout), "got {:?}", error);
+    assert_sanitized_error(&error);
 }
