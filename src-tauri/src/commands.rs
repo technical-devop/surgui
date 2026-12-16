@@ -15738,3 +15738,1326 @@ mod tests {
         }
     }
 }
+
+/// Contract tests for the planned manager-owned queue mutation gate.
+///
+/// These tests intentionally target the first-milestone primitive and its
+/// private detached-worker harness, not any mutator wiring, UI, route, or
+/// fake local simulator. The production API they require is:
+///
+/// - `ConnectionManager::queue_mutation_snapshot(&self)
+///   -> Result<QueueMutationSnapshot, BridgeError>`
+/// - `ConnectionManager::queue_mutation_poisoned(&self) -> bool`
+/// - `ConnectionManager::spawn_detached_queue_mutation<T, F, Fut>(
+///       self: &Arc<Self>,
+///       snapshot: QueueMutationSnapshot,
+///       operation: F,
+///   ) -> (QueueMutationCaller<T>, QueueMutationWorker)`
+///   where `T: Send + 'static`,
+///         `F: FnOnce() -> Fut + Send + 'static`, and
+///         `Fut: Future<Output = QueueMutationCompletion<T>> + Send + 'static`.
+/// - `QueueMutationCaller<T>::wait(self)
+///   -> impl Future<Output = Result<T, BridgeError>> + Send + 'static`
+///   where `T: Send + 'static`.
+/// - `QueueMutationWorker::join(&mut self)
+///   -> impl Future<Output = Result<(), tokio::task::JoinError>> + '_`
+/// - `#[cfg(test)] QueueMutationWorker::abort(&self)`
+/// - `#[cfg(test)] QueueMutationWorker::worker_id(&self) -> u64`: a unique,
+///   stable identity for this detached worker, distinct from every other
+///   concurrently spawned worker (including an already-queued B).
+/// - `#[cfg(test)] QueueMutationWorker::wait_until_waiting_at_gate(&self)
+///   -> impl Future<Output = ()>`: resolves only AFTER this worker has actually
+///   polled its gate lock-acquisition future and observed it return `Pending`
+///   (the waiter is registered while the gate holder still owns the gate). It
+///   must not signal merely when the worker task starts or after a scheduler
+///   yield before attempting the lock.
+/// - `#[cfg(test)] QueueMutationWorker::arm_before_unlock_barrier(&self)`,
+///   `wait_until_at_before_unlock_barrier(&self)`, and
+///   `release_before_unlock_barrier(&self)`: test-only ASYNC barrier for
+///   ordinary worker completion only, immediately before gate unlock/release,
+///   after classification and any required poison. The test arms it before the
+///   worker can reach unlock. The wait future resolves only once that worker is
+///   paused at the barrier while still holding the gate; on a normally returned
+///   ambiguous classification poison must already be committed and observable
+///   before it resolves. The release method lets the worker proceed. It must
+///   NOT be awaited on panic, abort, or cancellation paths: an unwinding or
+///   cancelled task cannot await inside `Drop`. Panic/abort tests use the
+///   synchronous guard event recorder below. These methods exist only under
+///   `#[cfg(test)]`.
+/// - `#[cfg(test)] QueueMutationGuardEvent` (`Copy + Clone + Debug + PartialEq
+///   + Eq`) and `#[cfg(test)] QueueMutationGuardEventRecorder` (`Send + Sync`),
+///   installed via `#[cfg(test)]
+///   ConnectionManager::set_queue_mutation_guard_event_recorder(
+///       &self, recorder: Arc<QueueMutationGuardEventRecorder>)`: a
+///   synchronous, nonblocking event recorder emitted by the ACTUAL guard
+///   boundary, never by a fake simulator or test closure. Events carry the
+///   worker's `worker_id`:
+///   - `PoisonCommitted { worker_id }`: emitted when the actual guard commits
+///     poison and before it drops its owned permit;
+///   - `BeforePermitDrop { worker_id }`: emitted by the actual guard
+///     immediately before dropping its owned permit;
+///   - `AfterPermitDrop { worker_id }`: emitted by the actual guard
+///     immediately after dropping its owned permit.
+///   `QueueMutationGuardEventRecorder::new() -> Self` creates a recorder and
+///   `snapshot(&self) -> Vec<QueueMutationGuardEvent>` returns recorded events
+///   in order. Guard hooks append synchronously without `.await`, condition
+///   waits, or spawned/deferred tasks, including while unwinding on panic and
+///   during abort cancellation. Tests read the recorder by snapshot after
+///   joining, not by waiting on a condition.
+/// - Event observation is only evidence of the actual guard events observed in
+///   that execution; it cannot prove all schedules, thread interleavings, or
+///   timing windows. Stress/schedule exploration remains required when the real
+///   primitive lands.
+/// - `QueueMutationCompletion<T>` (production closure result contract):
+///   - `RequestResult(Result<T, BridgeError>)`: the ONLY result a production
+///     operation closure may return. It is an ordinary request/response
+///     outcome. Even `Ok` is only request acknowledgement, never proof that the
+///     daemon's queue effect is terminal.
+///   - Production builds MUST NOT expose any other variant or constructor that
+///     lets an operation closure manufacture explicit/proven terminality.
+/// - `#[cfg(test)]` synthetic completion/classification seam, compiled out of
+///   production and NOT part of the production closure contract:
+///   - `#[cfg(test)] QueueMutationCompletion::ExplicitProvenTerminal(
+///       Result<T, BridgeError>)`: fake explicit terminal classification used
+///     only by these tests through `fake_explicit_proven_terminal`. No real
+///     endpoint in this milestone guarantees daemon-side queue terminality from
+///     an HTTP acknowledgement; real adapters must use `RequestResult`.
+///   - `#[cfg(test)] QueueMutationTerminal::ExplicitProvenTerminal`: synthetic
+///     worker classification matching that test-only fake. Production worker
+///     classification uses `NotDispatched` and `Ambiguous`; `NotDispatched` is
+///     produced only by the manager/backend-owned revalidation before the
+///     dispatch boundary and is not representable in the operation closure's
+///     return type.
+///
+/// `QueueMutationSnapshot` is an opaque, `Copy` manager generation snapshot.
+/// The gate is per `ConnectionManager`, app-lifetime, and never cleared by a
+/// connection transition.
+///
+/// Ownership and poison contract:
+///
+/// - The manager registers the lifecycle ticket, waits for the owned gate,
+///   revalidates the snapshot after that wait, and hands the owned permit +
+///   lifecycle ticket + armed poison guard into the detached worker.
+/// - The detached worker ALONE owns that permit and armed poison guard through
+///   invoking and parsing the operation closure and through classification and
+///   poison-before-release. The closure receives no permit or other owning
+///   token and therefore cannot drop or transfer the permit early.
+/// - The dispatch boundary is backend-owned. Crossing it occurs when the worker
+///   invokes the closure after pre-dispatch revalidation. After that boundary,
+///   any `RequestResult` (acknowledged `Ok` or any `Err`, including
+///   `Superseded`) is `Ambiguous` and poisons before releasing the gate. An
+///   arbitrary closure result can never be `NotDispatched`, and the closure
+///   cannot forge `NotDispatched` after a send.
+/// - Only the `#[cfg(test)]` synthetic `ExplicitProvenTerminal(Ok(_))` result
+///   releases the gate unpoisoned. These tests fake that classification
+///   explicitly; production `RequestResult` never does, so ordinary HTTP
+///   acknowledgement must be `Ambiguous`/poison for queue mutations because it
+///   does not prove the daemon effect is terminal.
+/// - Panic or abort of an armed worker poisons before releasing (dropping) its
+///   owned permit; the actual guard emits its synchronous poison-commit and
+///   before/after permit-drop events along that path.
+///
+/// Test-harness notes:
+///
+/// - All async waits are bounded. Guards release oneshot waiters in `Drop`
+///   (finally-style during unwind) and best-effort abort tasks on drop. `Drop`
+///   only aborts tasks; it does NOT async-join them on panic/unwind. Explicit
+///   joins use bounded waits in async guard methods, and failure paths attempt
+///   abort/join before panicking. If a guard is dropped during unwind, aborted
+///   worker/caller tasks are not awaited to completion and their poison/unlock
+///   cleanup may not be observed.
+/// - A synchronous deadlock inside a blocking call, lock, or test-only barrier
+///   cannot be interrupted by an in-process async timeout, and a panicking test
+///   cannot async-join aborted tasks in `Drop`; a bounded process-level CI
+///   timeout remains required as the last-resort limit and must stay configured.
+///   Panic and abort tests therefore observe the actual guard's synchronous
+///   event recorder and join after task termination instead of awaiting the
+///   ordinary-completion async barrier.
+/// - Event observation records only the actual guard events seen on that run;
+///   it cannot prove all schedules, thread interleavings, or timing windows.
+///   Proving all schedules requires later stress/schedule exploration against
+///   the real primitive.
+/// - All test-only seams (the waiting-at-gate signal, ordinary-completion
+///   before-unlock barrier, synchronous guard event recorder, abort, fake
+///   completion/synthetic explicit-terminal variant, and simulated local state
+///   mutation) are models/fakes only. They MUST later be verified against the
+///   real queue gate primitive and real task/lock behaviour; no model or fake
+///   seam may pass as real-primitive verification.
+/// - Mutating `ConnectionState` directly is only a simulated stale local state
+///   change, NOT a real reconnect. Real reconnect behaviour must be required
+///   and tested separately with real listeners when available.
+///
+/// Missing types/methods here are an honest compile blocker for this milestone,
+/// not a behavioral RED.
+#[cfg(test)]
+mod queue_gate_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::sync::oneshot;
+
+    const QUEUE_GATE_TEST_WAIT: Duration = Duration::from_secs(5);
+
+    #[derive(Clone, Copy)]
+    enum CallerDropMode {
+        Drop,
+        Abort,
+    }
+
+    fn arm_queue_mutation_target(manager: &ConnectionManager, epoch: u64) {
+        let mut state = manager.state.lock().expect("queue gate test state lock");
+        state.epoch = epoch;
+        state.active = ActiveConnection::Manual;
+        state.shutting_down = false;
+    }
+
+    fn simulate_stale_local_epoch_change(manager: &ConnectionManager) {
+        let mut state = manager.state.lock().expect("queue gate test state lock");
+        state.epoch = state.epoch.wrapping_add(1);
+        state.active = ActiveConnection::Manual;
+        state.shutting_down = false;
+    }
+
+    #[cfg(test)]
+    fn fake_explicit_proven_terminal<T>(
+        result: Result<T, BridgeError>,
+    ) -> QueueMutationCompletion<T> {
+        // `#[cfg(test)]`-only synthetic completion/classification fake, NOT
+        // part of the production closure contract. Production closures may
+        // return only `RequestResult`, which poisons as ambiguous because no
+        // real daemon endpoint currently proves queue terminality from an HTTP
+        // acknowledgement. This fake seam must later be verified against the
+        // real primitive rather than treated as real verification.
+        QueueMutationCompletion::ExplicitProvenTerminal(result)
+    }
+
+    fn guard_event_worker_id(event: &QueueMutationGuardEvent) -> u64 {
+        match event {
+            QueueMutationGuardEvent::PoisonCommitted { worker_id }
+            | QueueMutationGuardEvent::BeforePermitDrop { worker_id }
+            | QueueMutationGuardEvent::AfterPermitDrop { worker_id } => *worker_id,
+        }
+    }
+
+    fn assert_exact_poison_before_permit_release(
+        recorder: &QueueMutationGuardEventRecorder,
+        worker_id: u64,
+        context: &str,
+    ) {
+        let observed: Vec<QueueMutationGuardEvent> = recorder
+            .snapshot()
+            .into_iter()
+            .filter(|event| guard_event_worker_id(event) == worker_id)
+            .collect();
+        assert_eq!(
+            observed,
+            vec![
+                QueueMutationGuardEvent::PoisonCommitted { worker_id },
+                QueueMutationGuardEvent::BeforePermitDrop { worker_id },
+                QueueMutationGuardEvent::AfterPermitDrop { worker_id },
+            ],
+            "{context}: actual guard must record poison commit before before/after owned-permit drop; event observation cannot prove all schedules"
+        );
+    }
+
+    struct ReleaseGuard {
+        sender: Option<oneshot::Sender<()>>,
+    }
+
+    impl ReleaseGuard {
+        fn new(sender: oneshot::Sender<()>) -> Self {
+            Self {
+                sender: Some(sender),
+            }
+        }
+
+        fn release(&mut self, context: &str) {
+            let sender = self
+                .sender
+                .take()
+                .unwrap_or_else(|| panic!("{context}: release already signalled"));
+            sender
+                .send(())
+                .unwrap_or_else(|_| panic!("{context}: release receiver was dropped"));
+        }
+    }
+
+    impl Drop for ReleaseGuard {
+        fn drop(&mut self) {
+            if let Some(sender) = self.sender.take() {
+                let _ = sender.send(());
+            }
+        }
+    }
+
+    struct WorkerGuard {
+        worker: Option<QueueMutationWorker>,
+        barrier_armed: bool,
+    }
+
+    impl WorkerGuard {
+        fn new(worker: QueueMutationWorker) -> Self {
+            Self {
+                worker: Some(worker),
+                barrier_armed: false,
+            }
+        }
+
+        fn get(&self) -> &QueueMutationWorker {
+            self.worker.as_ref().expect("worker already joined")
+        }
+
+        fn arm_before_unlock_barrier(&mut self) {
+            self.get().arm_before_unlock_barrier();
+            self.barrier_armed = true;
+        }
+
+        fn release_before_unlock_barrier(&mut self) {
+            if self.barrier_armed {
+                if let Some(worker) = self.worker.as_ref() {
+                    worker.release_before_unlock_barrier();
+                }
+                self.barrier_armed = false;
+            }
+        }
+
+        fn request_abort(&mut self) {
+            self.get().abort();
+        }
+
+        fn abort(&mut self) {
+            self.release_before_unlock_barrier();
+            if let Some(worker) = self.worker.as_ref() {
+                worker.abort();
+            }
+        }
+
+        async fn wait_at_gate(&mut self, context: &str) {
+            let waited = {
+                let worker = self.get();
+                tokio::time::timeout(
+                    QUEUE_GATE_TEST_WAIT,
+                    worker.wait_until_waiting_at_gate(),
+                )
+                .await
+            };
+            match waited {
+                Ok(()) => {}
+                Err(_) => {
+                    self.abort();
+                    let _ = self.join_after_abort(context).await;
+                    panic!(
+                        "{context}: worker did not signal after gate lock acquisition actually polled Pending"
+                    );
+                }
+            }
+        }
+
+        async fn wait_at_before_unlock_barrier(&mut self, context: &str) {
+            let waited = {
+                let worker = self.get();
+                tokio::time::timeout(
+                    QUEUE_GATE_TEST_WAIT,
+                    worker.wait_until_at_before_unlock_barrier(),
+                )
+                .await
+            };
+            match waited {
+                Ok(()) => {}
+                Err(_) => {
+                    self.release_before_unlock_barrier();
+                    self.abort();
+                    let _ = self.join_after_abort(context).await;
+                    panic!(
+                        "{context}: worker did not reach the test-only poison/classification before-unlock barrier"
+                    );
+                }
+            }
+        }
+
+        async fn join_after_abort(
+            &mut self,
+            context: &str,
+        ) -> Result<(), tokio::task::JoinError> {
+            self.release_before_unlock_barrier();
+            let waited = {
+                let worker = self.worker.as_mut().expect("worker already joined");
+                tokio::time::timeout(QUEUE_GATE_TEST_WAIT, worker.join()).await
+            };
+            match waited {
+                Ok(result) => {
+                    self.worker.take();
+                    result
+                }
+                Err(_) => {
+                    self.worker.take();
+                    panic!("{context}: aborted worker did not join within its bounded wait");
+                }
+            }
+        }
+
+        async fn join(&mut self, context: &str) -> Result<(), tokio::task::JoinError> {
+            self.release_before_unlock_barrier();
+            let waited = {
+                let worker = self.worker.as_mut().expect("worker already joined");
+                tokio::time::timeout(QUEUE_GATE_TEST_WAIT, worker.join()).await
+            };
+            match waited {
+                Ok(result) => {
+                    self.worker.take();
+                    result
+                }
+                Err(_) => {
+                    self.abort();
+                    let _ = self.join_after_abort(context).await;
+                    panic!("{context}: worker join exceeded its bounded wait");
+                }
+            }
+        }
+    }
+
+    impl Drop for WorkerGuard {
+        fn drop(&mut self) {
+            self.release_before_unlock_barrier();
+            if let Some(worker) = self.worker.as_ref() {
+                worker.abort();
+            }
+        }
+    }
+
+    struct CallerTaskGuard<T> {
+        handle: Option<tokio::task::JoinHandle<Result<T, BridgeError>>>,
+    }
+
+    impl<T> CallerTaskGuard<T> {
+        fn spawn(caller: QueueMutationCaller<T>) -> Self
+        where
+            T: Send + 'static,
+        {
+            Self {
+                handle: Some(tokio::spawn(caller.wait())),
+            }
+        }
+
+        fn is_finished(&self) -> bool {
+            self.handle
+                .as_ref()
+                .expect("caller already joined")
+                .is_finished()
+        }
+
+        async fn abort_and_join(&mut self, context: &str) -> tokio::task::JoinError {
+            if let Some(handle) = self.handle.as_ref() {
+                handle.abort();
+            }
+            let waited = {
+                let handle = self.handle.as_mut().expect("caller already joined");
+                tokio::time::timeout(QUEUE_GATE_TEST_WAIT, handle).await
+            };
+            self.handle.take();
+            match waited {
+                Ok(Err(error)) => error,
+                Ok(Ok(_)) => panic!("{context}: aborted caller task unexpectedly completed"),
+                Err(_) => panic!("{context}: aborted caller task did not finish within its bound"),
+            }
+        }
+
+        async fn wait(&mut self, context: &str) -> Result<T, BridgeError> {
+            let waited = {
+                let handle = self.handle.as_mut().expect("caller already joined");
+                tokio::time::timeout(QUEUE_GATE_TEST_WAIT, handle).await
+            };
+            match waited {
+                Ok(joined) => {
+                    self.handle.take();
+                    joined.unwrap_or_else(|error| {
+                        panic!("{context}: caller task failed: {error}")
+                    })
+                }
+                Err(_) => {
+                    if let Some(handle) = self.handle.as_ref() {
+                        handle.abort();
+                    }
+                    let _ = {
+                        let handle = self.handle.as_mut().expect("caller already joined");
+                        tokio::time::timeout(QUEUE_GATE_TEST_WAIT, handle).await
+                    };
+                    self.handle.take();
+                    panic!("{context}: caller exceeded its bounded wait");
+                }
+            }
+        }
+    }
+
+    impl<T> Drop for CallerTaskGuard<T> {
+        fn drop(&mut self) {
+            if let Some(handle) = self.handle.as_ref() {
+                handle.abort();
+            }
+        }
+    }
+
+    async fn signal_bounded(signal: oneshot::Receiver<()>, context: &str) {
+        tokio::time::timeout(QUEUE_GATE_TEST_WAIT, signal)
+            .await
+            .unwrap_or_else(|_| panic!("{context} exceeded its bounded wait"))
+            .unwrap_or_else(|_| panic!("{context} sender was dropped"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn caller_abort_or_drop_after_dispatch_does_not_release_until_worker_terminal() {
+        for mode in [CallerDropMode::Drop, CallerDropMode::Abort] {
+            let mode_name = match mode {
+                CallerDropMode::Drop => "drop",
+                CallerDropMode::Abort => "abort",
+            };
+            let manager = Arc::new(ConnectionManager::default());
+            arm_queue_mutation_target(&manager, 10);
+            let snapshot = manager
+                .queue_mutation_snapshot()
+                .expect("initial queue mutation snapshot");
+
+            let transport_calls = Arc::new(AtomicUsize::new(0));
+            let (a_entered_tx, a_entered_rx) = oneshot::channel();
+            let (a_release_tx, a_release_rx) = oneshot::channel();
+            let mut a_release = ReleaseGuard::new(a_release_tx);
+            let a_transport = Arc::clone(&transport_calls);
+            let (a_caller, a_worker) = manager.spawn_detached_queue_mutation(
+                snapshot,
+                move || async move {
+                    a_transport.fetch_add(1, Ordering::SeqCst);
+                    let _ = a_entered_tx.send(());
+                    let _ = a_release_rx.await;
+                    fake_explicit_proven_terminal(Ok("a"))
+                },
+            );
+            let mut a_worker = WorkerGuard::new(a_worker);
+            let (mut dropped_caller, mut a_caller_task) = match mode {
+                CallerDropMode::Drop => (Some(a_caller), None),
+                CallerDropMode::Abort => (None, Some(CallerTaskGuard::spawn(a_caller))),
+            };
+            signal_bounded(a_entered_rx, "A entering dispatch").await;
+
+            let b_transport = Arc::clone(&transport_calls);
+            let (b_caller, b_worker) = manager.spawn_detached_queue_mutation(
+                snapshot,
+                move || async move {
+                    b_transport.fetch_add(1, Ordering::SeqCst);
+                    fake_explicit_proven_terminal(Ok("b"))
+                },
+            );
+            let mut b_worker = WorkerGuard::new(b_worker);
+            let mut b_caller_task = CallerTaskGuard::spawn(b_caller);
+            b_worker.wait_at_gate(&format!("{mode_name}: B waiting behind A")).await;
+
+            assert_eq!(
+                transport_calls.load(Ordering::SeqCst),
+                1,
+                "{mode_name}: B must not invoke transport while A holds the gate"
+            );
+            assert!(
+                !b_caller_task.is_finished(),
+                "{mode_name}: B must still be waiting for A's explicit terminal result"
+            );
+
+            match mode {
+                CallerDropMode::Drop => {
+                    drop(dropped_caller.take());
+                }
+                CallerDropMode::Abort => {
+                    let joined = a_caller_task
+                        .as_mut()
+                        .expect("aborted caller task must exist")
+                        .abort_and_join(&format!("{mode_name}: aborted caller task"))
+                        .await;
+                    assert!(
+                        joined.is_cancelled(),
+                        "{mode_name}: caller task must be cancelled, got {joined}"
+                    );
+                }
+            }
+            assert_eq!(
+                transport_calls.load(Ordering::SeqCst),
+                1,
+                "{mode_name}: B must still not invoke transport after caller loss"
+            );
+            assert!(
+                !b_caller_task.is_finished(),
+                "{mode_name}: B stays blocked until A's worker terminal"
+            );
+
+            a_worker.arm_before_unlock_barrier();
+            a_release.release(&format!("{mode_name}: release A"));
+            a_worker
+                .wait_at_before_unlock_barrier(&format!(
+                    "{mode_name}: A blocked at before-unlock barrier"
+                ))
+                .await;
+            assert_eq!(
+                transport_calls.load(Ordering::SeqCst),
+                1,
+                "{mode_name}: B must not invoke transport while A is blocked at the before-unlock barrier"
+            );
+            assert!(
+                !b_caller_task.is_finished(),
+                "{mode_name}: B must remain waiting while A is blocked before unlock"
+            );
+            assert!(
+                !manager.queue_mutation_poisoned(),
+                "{mode_name}: fake explicit proven terminal classification must not poison before unlock"
+            );
+            a_worker.release_before_unlock_barrier();
+            let a_join = a_worker.join("A worker after caller loss").await;
+            assert!(
+                a_join.is_ok(),
+                "{mode_name}: A detached worker must finish after caller loss: {a_join:?}"
+            );
+
+            let b_value = b_caller_task
+                .wait("B caller after A explicit proven terminal")
+                .await
+                .expect("B must be admitted only after A's fake explicit proven terminal result");
+            assert_eq!(b_value, "b");
+            b_worker.join("B worker").await.expect("B worker");
+            assert_eq!(
+                transport_calls.load(Ordering::SeqCst),
+                2,
+                "{mode_name}: B must invoke transport only after A is terminal"
+            );
+            assert!(
+                !manager.queue_mutation_poisoned(),
+                "{mode_name}: fake explicit proven terminal result must not poison the gate"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ambiguous_outcomes_poison_before_unlock_and_simulated_state_change_does_not_clear() {
+        let cases = [
+            ("timeout", BridgeError::Timeout),
+            ("malformed", BridgeError::InvalidResponse),
+            ("unconfirmed", BridgeError::BulkUnconfirmed),
+        ];
+        for (case_name, error) in cases {
+            let manager = Arc::new(ConnectionManager::default());
+            arm_queue_mutation_target(&manager, 20);
+            let snapshot = manager
+                .queue_mutation_snapshot()
+                .expect("initial queue mutation snapshot");
+
+            let transport_calls = Arc::new(AtomicUsize::new(0));
+            let (a_entered_tx, a_entered_rx) = oneshot::channel();
+            let (a_release_tx, a_release_rx) = oneshot::channel();
+            let mut a_release = ReleaseGuard::new(a_release_tx);
+            let a_transport = Arc::clone(&transport_calls);
+            let (a_caller, a_worker) = manager.spawn_detached_queue_mutation(
+                snapshot,
+                move || async move {
+                    a_transport.fetch_add(1, Ordering::SeqCst);
+                    let _ = a_entered_tx.send(());
+                    let _ = a_release_rx.await;
+                    QueueMutationCompletion::RequestResult(Err::<&'static str, BridgeError>(
+                        error,
+                    ))
+                },
+            );
+            let mut a_worker = WorkerGuard::new(a_worker);
+            let mut a_caller_task = CallerTaskGuard::spawn(a_caller);
+            signal_bounded(a_entered_rx, "ambiguous A entering dispatch").await;
+
+            let b_transport = Arc::clone(&transport_calls);
+            let (b_caller, b_worker) = manager.spawn_detached_queue_mutation(
+                snapshot,
+                move || async move {
+                    b_transport.fetch_add(1, Ordering::SeqCst);
+                    fake_explicit_proven_terminal(Ok(()))
+                },
+            );
+            let mut b_worker = WorkerGuard::new(b_worker);
+            let mut b_caller_task = CallerTaskGuard::spawn(b_caller);
+            b_worker
+                .wait_at_gate(&format!("{case_name}: B waiting behind ambiguous A"))
+                .await;
+            assert_eq!(
+                transport_calls.load(Ordering::SeqCst),
+                1,
+                "case {case_name}: B must not dispatch while A holds the gate"
+            );
+            assert!(
+                !b_caller_task.is_finished(),
+                "case {case_name}: B must be actively waiting, not finished"
+            );
+
+            a_worker.arm_before_unlock_barrier();
+            a_release.release(&format!("{case_name}: release ambiguous A"));
+            a_worker
+                .wait_at_before_unlock_barrier(&format!(
+                    "{case_name}: ambiguous A blocked at poison-before-unlock barrier"
+                ))
+                .await;
+            assert!(
+                manager.queue_mutation_poisoned(),
+                "case {case_name}: ambiguous classification must commit poison before the before-unlock barrier"
+            );
+            assert_eq!(
+                transport_calls.load(Ordering::SeqCst),
+                1,
+                "case {case_name}: B must not invoke transport while A is blocked at the poison-before-unlock barrier"
+            );
+            assert!(
+                !b_caller_task.is_finished(),
+                "case {case_name}: B must remain waiting while A is blocked at the poison-before-unlock barrier"
+            );
+            a_worker.release_before_unlock_barrier();
+            let a_result = a_caller_task.wait("ambiguous A caller").await;
+            assert_eq!(
+                a_result,
+                Err::<&'static str, BridgeError>(error),
+                "case {case_name}: A's ambiguous failure must surface"
+            );
+            a_worker
+                .join("ambiguous A worker")
+                .await
+                .expect("ambiguous A worker");
+            assert!(
+                manager.queue_mutation_poisoned(),
+                "case {case_name}: ambiguous terminal outcome must poison before unlock"
+            );
+
+            let b_result = b_caller_task.wait("B caller after ambiguous A").await;
+            assert!(
+                b_result.is_err(),
+                "case {case_name}: B must be rejected by poison, not admitted"
+            );
+            b_worker
+                .join("B worker after poison")
+                .await
+                .expect("poisoned B worker");
+            assert_eq!(
+                transport_calls.load(Ordering::SeqCst),
+                1,
+                "case {case_name}: poisoned B must not invoke transport"
+            );
+
+            // This mutates local connection state only. It is a simulated stale
+            // epoch change, NOT a real reconnect; real reconnect must be
+            // covered separately with real listeners when available.
+            simulate_stale_local_epoch_change(&manager);
+            let simulated = manager
+                .queue_mutation_snapshot()
+                .expect("snapshot after simulated local epoch change");
+            assert!(
+                manager.queue_mutation_poisoned(),
+                "case {case_name}: simulated local state change must not clear poison"
+            );
+            let c_transport = Arc::clone(&transport_calls);
+            let (c_caller, c_worker) = manager.spawn_detached_queue_mutation(
+                simulated,
+                move || async move {
+                    c_transport.fetch_add(1, Ordering::SeqCst);
+                    fake_explicit_proven_terminal(Ok(()))
+                },
+            );
+            let mut c_worker = WorkerGuard::new(c_worker);
+            let mut c_caller_task = CallerTaskGuard::spawn(c_caller);
+            let c_result = c_caller_task.wait("C after simulated state change").await;
+            assert!(
+                c_result.is_err(),
+                "case {case_name}: poison must reject writes after simulated state change"
+            );
+            c_worker
+                .join("C worker after simulated state change")
+                .await
+                .expect("C worker");
+            assert_eq!(
+                transport_calls.load(Ordering::SeqCst),
+                1,
+                "case {case_name}: simulated state change must not clear poison or invoke transport"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn post_dispatch_closure_superseded_is_ambiguous_and_poisons() {
+        let manager = Arc::new(ConnectionManager::default());
+        arm_queue_mutation_target(&manager, 30);
+        let snapshot = manager
+            .queue_mutation_snapshot()
+            .expect("initial queue mutation snapshot");
+
+        let transport_calls = Arc::new(AtomicUsize::new(0));
+        let (a_entered_tx, a_entered_rx) = oneshot::channel();
+        let (a_release_tx, a_release_rx) = oneshot::channel();
+        let mut a_release = ReleaseGuard::new(a_release_tx);
+        let a_transport = Arc::clone(&transport_calls);
+        let (a_caller, a_worker) = manager.spawn_detached_queue_mutation(
+            snapshot,
+            move || async move {
+                // The closure simulates a send and then returns an error that
+                // looks like a local pre-dispatch refusal. The closure cannot
+                // return NotDispatched; the backend-owned boundary already
+                // crossed on invocation, so this must be Ambiguous and poison.
+                a_transport.fetch_add(1, Ordering::SeqCst);
+                let _ = a_entered_tx.send(());
+                let _ = a_release_rx.await;
+                QueueMutationCompletion::RequestResult(Err::<(), BridgeError>(
+                    BridgeError::Superseded,
+                ))
+            },
+        );
+        let mut a_worker = WorkerGuard::new(a_worker);
+        let mut a_caller_task = CallerTaskGuard::spawn(a_caller);
+        signal_bounded(a_entered_rx, "post-dispatch Superseded A entering dispatch").await;
+
+        let b_transport = Arc::clone(&transport_calls);
+        let (b_caller, b_worker) = manager.spawn_detached_queue_mutation(
+            snapshot,
+            move || async move {
+                b_transport.fetch_add(1, Ordering::SeqCst);
+                fake_explicit_proven_terminal(Ok("b"))
+            },
+        );
+        let mut b_worker = WorkerGuard::new(b_worker);
+        let mut b_caller_task = CallerTaskGuard::spawn(b_caller);
+        b_worker
+            .wait_at_gate("B waiting behind post-dispatch Superseded A")
+            .await;
+        assert_eq!(transport_calls.load(Ordering::SeqCst), 1);
+        assert!(!b_caller_task.is_finished());
+
+        a_worker.arm_before_unlock_barrier();
+        a_release.release("release post-dispatch Superseded A");
+        a_worker
+            .wait_at_before_unlock_barrier(
+                "post-dispatch Superseded A blocked at poison-before-unlock barrier",
+            )
+            .await;
+        assert!(
+            manager.queue_mutation_poisoned(),
+            "post-dispatch Superseded must commit poison before the before-unlock barrier"
+        );
+        assert_eq!(
+            transport_calls.load(Ordering::SeqCst),
+            1,
+            "B must not invoke transport while post-dispatch Superseded A is blocked at the poison-before-unlock barrier"
+        );
+        assert!(
+            !b_caller_task.is_finished(),
+            "B must remain waiting while post-dispatch Superseded A is blocked at the poison-before-unlock barrier"
+        );
+        a_worker.release_before_unlock_barrier();
+        let a_result = a_caller_task.wait("post-dispatch Superseded A caller").await;
+        assert!(
+            a_result.is_err(),
+            "post-dispatch Superseded must still fail the caller"
+        );
+        a_worker
+            .join("post-dispatch Superseded A worker")
+            .await
+            .expect("post-dispatch Superseded A worker");
+        assert!(
+            manager.queue_mutation_poisoned(),
+            "closure Superseded after dispatch must be Ambiguous and poison, never NotDispatched"
+        );
+
+        let b_result = b_caller_task.wait("B after post-dispatch Superseded A").await;
+        assert!(
+            b_result.is_err(),
+            "B must be rejected by poison, not admitted"
+        );
+        b_worker.join("B worker after poison").await.expect("B worker");
+        assert_eq!(
+            transport_calls.load(Ordering::SeqCst),
+            1,
+            "poisoned B must not invoke transport"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn simulated_stale_epoch_change_after_gate_wait_is_not_dispatched_without_poison() {
+        let manager = Arc::new(ConnectionManager::default());
+        arm_queue_mutation_target(&manager, 40);
+        let snapshot = manager
+            .queue_mutation_snapshot()
+            .expect("initial queue mutation snapshot");
+
+        let (a_entered_tx, a_entered_rx) = oneshot::channel();
+        let (a_release_tx, a_release_rx) = oneshot::channel();
+        let mut a_release = ReleaseGuard::new(a_release_tx);
+        let (a_caller, a_worker) = manager.spawn_detached_queue_mutation(
+            snapshot,
+            move || async move {
+                let _ = a_entered_tx.send(());
+                let _ = a_release_rx.await;
+                fake_explicit_proven_terminal(Ok("a"))
+            },
+        );
+        let mut a_worker = WorkerGuard::new(a_worker);
+        let mut a_caller_task = CallerTaskGuard::spawn(a_caller);
+        signal_bounded(a_entered_rx, "A entering dispatch for stale-snapshot test").await;
+
+        let transport_calls = Arc::new(AtomicUsize::new(0));
+        let b_transport = Arc::clone(&transport_calls);
+        let (b_caller, b_worker) = manager.spawn_detached_queue_mutation(
+            snapshot,
+            move || async move {
+                b_transport.fetch_add(1, Ordering::SeqCst);
+                fake_explicit_proven_terminal(Ok("b"))
+            },
+        );
+        let mut b_worker = WorkerGuard::new(b_worker);
+        let mut b_caller_task = CallerTaskGuard::spawn(b_caller);
+        b_worker.wait_at_gate("stale B waiting behind A").await;
+        assert_eq!(transport_calls.load(Ordering::SeqCst), 0);
+        assert!(!b_caller_task.is_finished());
+
+        // Simulated stale local epoch/state change only, NOT a real reconnect.
+        simulate_stale_local_epoch_change(&manager);
+        a_release.release("release A before stale B");
+        let a_result = a_caller_task.wait("A caller before stale B").await;
+        assert_eq!(a_result, Ok("a"));
+        a_worker
+            .join("A worker before stale B")
+            .await
+            .expect("A worker");
+
+        let b_result = b_caller_task.wait("stale B caller").await;
+        assert_eq!(
+            b_result,
+            Err(BridgeError::Superseded),
+            "B's pre-wait snapshot must be rejected after the simulated stale epoch change instead of retargeting"
+        );
+        b_worker
+            .join("stale B worker")
+            .await
+            .expect("stale B worker");
+        assert_eq!(
+            transport_calls.load(Ordering::SeqCst),
+            0,
+            "pre-dispatch rejection must occur before the closure/dispatch boundary"
+        );
+        assert!(
+            !manager.queue_mutation_poisoned(),
+            "backend pre-dispatch validation must not poison the gate"
+        );
+
+        let current = manager
+            .queue_mutation_snapshot()
+            .expect("fresh snapshot after simulated stale epoch change");
+        let c_transport = Arc::clone(&transport_calls);
+        let (c_caller, c_worker) = manager.spawn_detached_queue_mutation(
+            current,
+            move || async move {
+                c_transport.fetch_add(1, Ordering::SeqCst);
+                fake_explicit_proven_terminal(Ok("c"))
+            },
+        );
+        let mut c_worker = WorkerGuard::new(c_worker);
+        let mut c_caller_task = CallerTaskGuard::spawn(c_caller);
+        let c_result = c_caller_task
+            .wait("fresh C after stale B")
+            .await
+            .expect("fresh snapshot must be admitted");
+        assert_eq!(c_result, "c");
+        c_worker
+            .join("fresh C worker")
+            .await
+            .expect("fresh C worker");
+        assert_eq!(transport_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn panicking_worker_poisons_gate_before_unlock() {
+        let manager = Arc::new(ConnectionManager::default());
+        arm_queue_mutation_target(&manager, 50);
+        let snapshot = manager
+            .queue_mutation_snapshot()
+            .expect("initial queue mutation snapshot");
+        let guard_events = Arc::new(QueueMutationGuardEventRecorder::new());
+        manager.set_queue_mutation_guard_event_recorder(Arc::clone(&guard_events));
+
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let mut release = ReleaseGuard::new(release_tx);
+        let (caller, worker) = manager.spawn_detached_queue_mutation(
+            snapshot,
+            move || async move {
+                let _ = entered_tx.send(());
+                let _ = release_rx.await;
+                panic!("queue mutation worker panic");
+                #[allow(unreachable_code)]
+                {
+                    fake_explicit_proven_terminal(Ok::<(), BridgeError>(()))
+                }
+            },
+        );
+        let mut worker = WorkerGuard::new(worker);
+        let a_worker_id = worker.get().worker_id();
+        let mut caller_task = CallerTaskGuard::spawn(caller);
+        signal_bounded(entered_rx, "panicking worker entering dispatch").await;
+
+        let transport_calls = Arc::new(AtomicUsize::new(0));
+        let b_transport = Arc::clone(&transport_calls);
+        let (b_caller, b_worker) = manager.spawn_detached_queue_mutation(
+            snapshot,
+            move || async move {
+                b_transport.fetch_add(1, Ordering::SeqCst);
+                fake_explicit_proven_terminal(Ok(()))
+            },
+        );
+        let mut b_worker = WorkerGuard::new(b_worker);
+        let b_worker_id = b_worker.get().worker_id();
+        assert_ne!(
+            a_worker_id, b_worker_id,
+            "guard events must identify unique worker identities for A and already-queued B"
+        );
+        let mut b_caller_task = CallerTaskGuard::spawn(b_caller);
+        b_worker
+            .wait_at_gate("B actively waiting before A panic")
+            .await;
+        assert_eq!(
+            transport_calls.load(Ordering::SeqCst),
+            0,
+            "B must not invoke transport while waiting before A panic"
+        );
+        assert!(!b_caller_task.is_finished());
+
+        release.release("let A panic while B is waiting");
+        let join = worker.join("panicking worker").await;
+        let error = join.expect_err("panicking worker must not join successfully");
+        assert!(error.is_panic(), "worker join error must be panic: {error}");
+        assert_exact_poison_before_permit_release(
+            &guard_events,
+            a_worker_id,
+            "panicking worker",
+        );
+        let caller_result = caller_task.wait("panicking worker caller").await;
+        assert!(
+            caller_result.is_err(),
+            "panicking worker must fail the caller instead of reporting success"
+        );
+        assert!(
+            manager.queue_mutation_poisoned(),
+            "panicking armed worker must poison the gate before permit release"
+        );
+        assert_eq!(
+            transport_calls.load(Ordering::SeqCst),
+            0,
+            "B must not run after A panics before poison/permit release"
+        );
+
+        let b_result = b_caller_task.wait("B after worker panic").await;
+        assert!(b_result.is_err(), "poisoned gate must reject B after panic");
+        b_worker.join("B worker after panic").await.expect("B worker");
+        assert_eq!(transport_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn aborted_worker_poisons_gate_before_unlock() {
+        let manager = Arc::new(ConnectionManager::default());
+        arm_queue_mutation_target(&manager, 60);
+        let snapshot = manager
+            .queue_mutation_snapshot()
+            .expect("initial queue mutation snapshot");
+        let guard_events = Arc::new(QueueMutationGuardEventRecorder::new());
+        manager.set_queue_mutation_guard_event_recorder(Arc::clone(&guard_events));
+
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (caller, worker) = manager.spawn_detached_queue_mutation(
+            snapshot,
+            move || async move {
+                let _ = entered_tx.send(());
+                std::future::pending::<()>().await;
+                #[allow(unreachable_code)]
+                {
+                    fake_explicit_proven_terminal(Ok::<(), BridgeError>(()))
+                }
+            },
+        );
+        let mut worker = WorkerGuard::new(worker);
+        let a_worker_id = worker.get().worker_id();
+        let mut caller_task = CallerTaskGuard::spawn(caller);
+        signal_bounded(entered_rx, "aborted worker entering dispatch").await;
+
+        let transport_calls = Arc::new(AtomicUsize::new(0));
+        let b_transport = Arc::clone(&transport_calls);
+        let (b_caller, b_worker) = manager.spawn_detached_queue_mutation(
+            snapshot,
+            move || async move {
+                b_transport.fetch_add(1, Ordering::SeqCst);
+                fake_explicit_proven_terminal(Ok(()))
+            },
+        );
+        let mut b_worker = WorkerGuard::new(b_worker);
+        let b_worker_id = b_worker.get().worker_id();
+        assert_ne!(
+            a_worker_id, b_worker_id,
+            "guard events must identify unique worker identities for A and already-queued B"
+        );
+        let mut b_caller_task = CallerTaskGuard::spawn(b_caller);
+        b_worker
+            .wait_at_gate("B actively waiting before A abort")
+            .await;
+        assert_eq!(
+            transport_calls.load(Ordering::SeqCst),
+            0,
+            "B must not invoke transport while waiting before A abort"
+        );
+        assert!(!b_caller_task.is_finished());
+
+        worker.request_abort();
+        let join = worker.join("aborted worker").await;
+        let error = join.expect_err("aborted worker must not join successfully");
+        assert!(
+            error.is_cancelled(),
+            "worker join error must be cancellation: {error}"
+        );
+        assert_exact_poison_before_permit_release(
+            &guard_events,
+            a_worker_id,
+            "aborted worker",
+        );
+        let caller_result = caller_task.wait("aborted worker caller").await;
+        assert!(
+            caller_result.is_err(),
+            "aborted worker must fail the caller instead of reporting success"
+        );
+        assert!(
+            manager.queue_mutation_poisoned(),
+            "aborted armed worker must poison the gate before permit release"
+        );
+        assert_eq!(
+            transport_calls.load(Ordering::SeqCst),
+            0,
+            "B must not run after A abort before poison/permit release"
+        );
+
+        let b_result = b_caller_task.wait("B after worker abort").await;
+        assert!(b_result.is_err(), "poisoned gate must reject B after abort");
+        b_worker.join("B worker after abort").await.expect("B worker");
+        assert_eq!(transport_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn queue_mutation_gates_are_isolated_per_manager() {
+        let manager_a = Arc::new(ConnectionManager::default());
+        arm_queue_mutation_target(&manager_a, 70);
+        let snapshot_a = manager_a
+            .queue_mutation_snapshot()
+            .expect("manager A snapshot");
+        let manager_b = Arc::new(ConnectionManager::default());
+        arm_queue_mutation_target(&manager_b, 80);
+        let snapshot_b = manager_b
+            .queue_mutation_snapshot()
+            .expect("manager B snapshot");
+
+        let calls_a = Arc::new(AtomicUsize::new(0));
+        let (a_entered_tx, a_entered_rx) = oneshot::channel();
+        let (a_release_tx, a_release_rx) = oneshot::channel();
+        let mut a_release = ReleaseGuard::new(a_release_tx);
+        let a_calls = Arc::clone(&calls_a);
+        let (a_caller, a_worker) = manager_a.spawn_detached_queue_mutation(
+            snapshot_a,
+            move || async move {
+                a_calls.fetch_add(1, Ordering::SeqCst);
+                let _ = a_entered_tx.send(());
+                let _ = a_release_rx.await;
+                QueueMutationCompletion::RequestResult(Err::<&'static str, BridgeError>(
+                    BridgeError::BulkUnconfirmed,
+                ))
+            },
+        );
+        let mut a_worker = WorkerGuard::new(a_worker);
+        let mut a_caller_task = CallerTaskGuard::spawn(a_caller);
+        signal_bounded(a_entered_rx, "manager A entering dispatch").await;
+
+        let calls_b = Arc::new(AtomicUsize::new(0));
+        let b_calls = Arc::clone(&calls_b);
+        let (b_caller, b_worker) = manager_b.spawn_detached_queue_mutation(
+            snapshot_b,
+            move || async move {
+                b_calls.fetch_add(1, Ordering::SeqCst);
+                fake_explicit_proven_terminal(Ok("manager-b"))
+            },
+        );
+        let mut b_worker = WorkerGuard::new(b_worker);
+        let mut b_caller_task = CallerTaskGuard::spawn(b_caller);
+        let b_result = b_caller_task
+            .wait("manager B while manager A blocked")
+            .await
+            .expect("manager B gate must not be blocked by manager A");
+        assert_eq!(b_result, "manager-b");
+        b_worker
+            .join("manager B worker")
+            .await
+            .expect("manager B worker");
+        assert_eq!(
+            calls_a.load(Ordering::SeqCst),
+            1,
+            "manager A's worker must still be holding its own gate"
+        );
+        assert_eq!(calls_b.load(Ordering::SeqCst), 1);
+        assert!(
+            !a_caller_task.is_finished(),
+            "manager A's caller must remain blocked while manager B completes"
+        );
+
+        a_release.release("release manager A");
+        let a_result = a_caller_task.wait("manager A caller").await;
+        assert!(a_result.is_err());
+        a_worker
+            .join("manager A worker")
+            .await
+            .expect("manager A worker");
+        assert!(
+            manager_a.queue_mutation_poisoned(),
+            "ambiguous terminal must poison only manager A"
+        );
+        assert!(
+            !manager_b.queue_mutation_poisoned(),
+            "manager B must not inherit manager A's poison"
+        );
+
+        let rejected_calls = Arc::clone(&calls_a);
+        let (rejected_caller, rejected_worker) = manager_a.spawn_detached_queue_mutation(
+            snapshot_a,
+            move || async move {
+                rejected_calls.fetch_add(1, Ordering::SeqCst);
+                fake_explicit_proven_terminal(Ok(()))
+            },
+        );
+        let mut rejected_worker = WorkerGuard::new(rejected_worker);
+        let mut rejected_caller_task = CallerTaskGuard::spawn(rejected_caller);
+        assert!(
+            rejected_caller_task
+                .wait("manager A after poison")
+                .await
+                .is_err(),
+            "manager A must reject after its own poison"
+        );
+        rejected_worker
+            .join("manager A rejected worker")
+            .await
+            .expect("manager A rejected worker");
+        assert_eq!(calls_a.load(Ordering::SeqCst), 1);
+
+        let next_calls = Arc::clone(&calls_b);
+        let (next_caller, next_worker) = manager_b.spawn_detached_queue_mutation(
+            snapshot_b,
+            move || async move {
+                next_calls.fetch_add(1, Ordering::SeqCst);
+                fake_explicit_proven_terminal(Ok("still-open"))
+            },
+        );
+        let mut next_worker = WorkerGuard::new(next_worker);
+        let mut next_caller_task = CallerTaskGuard::spawn(next_caller);
+        let next_result = next_caller_task
+            .wait("manager B after manager A poison")
+            .await
+            .expect("manager B must remain usable after manager A is poisoned");
+        assert_eq!(next_result, "still-open");
+        next_worker
+            .join("manager B next worker")
+            .await
+            .expect("manager B next worker");
+        assert_eq!(calls_b.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn acknowledged_but_unterminated_request_is_ambiguous_and_poisons() {
+        let manager = Arc::new(ConnectionManager::default());
+        arm_queue_mutation_target(&manager, 90);
+        let snapshot = manager
+            .queue_mutation_snapshot()
+            .expect("initial queue mutation snapshot");
+
+        let transport_calls = Arc::new(AtomicUsize::new(0));
+        let (a_entered_tx, a_entered_rx) = oneshot::channel();
+        let (a_release_tx, a_release_rx) = oneshot::channel();
+        let mut a_release = ReleaseGuard::new(a_release_tx);
+        let a_transport = Arc::clone(&transport_calls);
+        let (a_caller, a_worker) = manager.spawn_detached_queue_mutation(
+            snapshot,
+            move || async move {
+                a_transport.fetch_add(1, Ordering::SeqCst);
+                let _ = a_entered_tx.send(());
+                let _ = a_release_rx.await;
+                // An ordinary HTTP request acknowledgement is not proof that
+                // the daemon's asynchronous queue mutation is terminal. It
+                // must be classified Ambiguous and poison, never release.
+                QueueMutationCompletion::RequestResult(Ok::<&'static str, BridgeError>(
+                    "accepted",
+                ))
+            },
+        );
+        let mut a_worker = WorkerGuard::new(a_worker);
+        let mut a_caller_task = CallerTaskGuard::spawn(a_caller);
+        signal_bounded(a_entered_rx, "acknowledged A entering dispatch").await;
+
+        let b_transport = Arc::clone(&transport_calls);
+        let (b_caller, b_worker) = manager.spawn_detached_queue_mutation(
+            snapshot,
+            move || async move {
+                b_transport.fetch_add(1, Ordering::SeqCst);
+                fake_explicit_proven_terminal(Ok("next"))
+            },
+        );
+        let mut b_worker = WorkerGuard::new(b_worker);
+        let mut b_caller_task = CallerTaskGuard::spawn(b_caller);
+        b_worker
+            .wait_at_gate("B waiting behind acknowledged-but-unterminated A")
+            .await;
+        assert_eq!(transport_calls.load(Ordering::SeqCst), 1);
+        assert!(!b_caller_task.is_finished());
+
+        a_worker.arm_before_unlock_barrier();
+        a_release.release("release acknowledged-but-unterminated A");
+        a_worker
+            .wait_at_before_unlock_barrier(
+                "acknowledged A blocked at poison-before-unlock barrier",
+            )
+            .await;
+        assert!(
+            manager.queue_mutation_poisoned(),
+            "acknowledged-but-unterminated A must commit poison before the before-unlock barrier"
+        );
+        assert_eq!(
+            transport_calls.load(Ordering::SeqCst),
+            1,
+            "B must not invoke transport while acknowledged A is blocked at the poison-before-unlock barrier"
+        );
+        assert!(
+            !b_caller_task.is_finished(),
+            "B must remain waiting while acknowledged A is blocked at the poison-before-unlock barrier"
+        );
+        a_worker.release_before_unlock_barrier();
+        let a_result = a_caller_task.wait("acknowledged A caller").await;
+        assert!(
+            !matches!(a_result, Ok(_)),
+            "ordinary request acknowledgement must not surface as a terminal success"
+        );
+        assert!(
+            !matches!(a_result, Err(BridgeError::Superseded)),
+            "acknowledged request is ambiguous after dispatch, not a pre-dispatch Superseded refusal"
+        );
+        a_worker
+            .join("acknowledged A worker")
+            .await
+            .expect("acknowledged A worker");
+        assert!(
+            manager.queue_mutation_poisoned(),
+            "acknowledged-but-unterminated queue mutation must poison before unlock"
+        );
+
+        let b_result = b_caller_task.wait("B after acknowledged-but-unterminated A").await;
+        assert!(
+            b_result.is_err(),
+            "poison must reject B instead of admitting it after an ordinary ack"
+        );
+        b_worker
+            .join("B after acknowledged-but-unterminated A")
+            .await
+            .expect("B worker");
+        assert_eq!(transport_calls.load(Ordering::SeqCst), 1);
+        assert!(manager.queue_mutation_poisoned());
+    }
+}
