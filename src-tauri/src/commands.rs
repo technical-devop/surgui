@@ -21,7 +21,8 @@ use crate::open_location::{
 use crate::progress_stream::ProgressStream;
 use crate::surge_client::{
     AddOutcome, BulkControlAction, BulkControlOutcome, CollisionAction, CollisionChallenge,
-    CollisionResolution, ConnectError, ControlAction, Download, SurgeClient,
+    CollisionRecoveryLookup, CollisionResolution, ConnectError, ControlAction, Download,
+    SurgeClient,
     MAX_CONCURRENT_DOWNLOADS_MAX, MAX_CONCURRENT_DOWNLOADS_MIN, MAX_DOWNLOAD_DIR_LEN,
     MAX_RATE_LIMIT_BPS,
 };
@@ -2970,6 +2971,35 @@ impl ConnectionManager {
         result.map_err(BridgeError::from)
     }
 
+    /// Look up one collision recovery record on the owned managed daemon.
+    ///
+    /// Manual and disconnected connections fail closed before any request.
+    /// The client and epoch are captured together under the state lock, the
+    /// network round trip runs without it, and a validated observation or
+    /// ambiguous unavailable result is published only if that epoch is still
+    /// current. Errors map only to stable sanitized codes and are never
+    /// retried.
+    pub async fn get_collision_recovery(
+        &self,
+        id: &str,
+    ) -> Result<CollisionRecoveryLookup, BridgeError> {
+        let snapshot = {
+            let state = self.state.lock().map_err(|_| BridgeError::State)?;
+            state.managed_location_snapshot()?
+        };
+        match snapshot.client.get_collision_recovery(id).await {
+            Ok(lookup) => {
+                let state = self.state.lock().map_err(|_| BridgeError::State)?;
+                if state.epoch != snapshot.epoch {
+                    return Err(BridgeError::Superseded);
+                }
+                drop(state);
+                Ok(lookup)
+            }
+            Err(error) => Err(BridgeError::from(error)),
+        }
+    }
+
     /// Enqueue a download on the active connection through the legacy route.
     ///
     /// This route cannot surface the managed daemon's destination collision
@@ -5082,6 +5112,7 @@ pub fn discard_collision(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::surge_client::CollisionRecoveryLookup;
     #[cfg(target_os = "linux")]
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -14402,5 +14433,708 @@ mod tests {
         assert_eq!(captured.len(), 5);
         manager.hashes.cancel_current();
         remove_all_best_effort(&root);
+    }
+
+    const RECOVERY_TEST_TOKEN: &str = "synthetic-recovery-token-fixture";
+    const RECOVERY_TEST_JOB_ID: &str = "recovery-job-command-fixture";
+    const RECOVERY_TEST_DESTINATION_NAME: &str = "synthetic-recovery-artifact.bin";
+    const RECOVERY_TEST_CANDIDATE_NAME: &str =
+        "synthetic-recovery-artifact.bin.surge-backup-fixture";
+    const RECOVERY_TEST_RAW_PATH: &str = "/private/daemon/recovery-command-fixture";
+    const RECOVERY_TEST_ERROR_SENTINEL: &str = "synthetic-raw-error-fixture";
+    const RECOVERY_TEST_ACCEPT_DEADLINE: Duration = Duration::from_secs(5);
+    const RECOVERY_TEST_READ_DEADLINE: Duration = Duration::from_secs(2);
+    const RECOVERY_TEST_WRITE_DEADLINE: Duration = Duration::from_secs(2);
+    const RECOVERY_TEST_POLL_INTERVAL: Duration = Duration::from_millis(10);
+    const RECOVERY_TEST_MAX_HEADER_BYTES: usize = 8 * 1024;
+    const RECOVERY_TEST_MAX_BODY_BYTES: usize = 16 * 1024;
+    const RECOVERY_TEST_MAX_RESPONSE_BYTES: usize = 16 * 1024;
+    const RECOVERY_TEST_WATCH_WINDOW: Duration = Duration::from_millis(300);
+
+    struct RecoveryTestCaptured {
+        request_line: String,
+        authorization: Option<String>,
+    }
+
+    enum RecoveryTestStep {
+        Reply {
+            status_line: &'static str,
+            body: String,
+        },
+        ReplyAfterRelease {
+            status_line: &'static str,
+            body: String,
+            started: mpsc::Sender<()>,
+            release: mpsc::Receiver<()>,
+        },
+        Watch {
+            signal: mpsc::Receiver<()>,
+            window: Duration,
+        },
+    }
+
+    struct RecoveryTestServer {
+        base_url: String,
+        stop: Arc<AtomicBool>,
+        handle: Option<thread::JoinHandle<Vec<RecoveryTestCaptured>>>,
+    }
+
+    impl RecoveryTestServer {
+        fn spawn(steps: Vec<RecoveryTestStep>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback test server");
+            let addr = listener.local_addr().expect("local addr");
+            let stop = Arc::new(AtomicBool::new(false));
+            let thread_stop = Arc::clone(&stop);
+            let handle = thread::spawn(move || {
+                let mut captured = Vec::new();
+                for step in steps {
+                    if thread_stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    match step {
+                        RecoveryTestStep::Reply { status_line, body } => {
+                            let Some(mut stream) =
+                                recovery_test_accept(&listener, &thread_stop)
+                            else {
+                                break;
+                            };
+                            captured.push(recovery_test_read_request(
+                                &mut stream,
+                                &thread_stop,
+                                Instant::now() + RECOVERY_TEST_READ_DEADLINE,
+                            ));
+                            recovery_test_write_json(
+                                &mut stream,
+                                status_line,
+                                &body,
+                                &thread_stop,
+                                Instant::now() + RECOVERY_TEST_WRITE_DEADLINE,
+                            );
+                        }
+                        RecoveryTestStep::ReplyAfterRelease {
+                            status_line,
+                            body,
+                            started,
+                            release,
+                        } => {
+                            let Some(mut stream) =
+                                recovery_test_accept(&listener, &thread_stop)
+                            else {
+                                break;
+                            };
+                            captured.push(recovery_test_read_request(
+                                &mut stream,
+                                &thread_stop,
+                                Instant::now() + RECOVERY_TEST_READ_DEADLINE,
+                            ));
+                            let _ = started.send(());
+                            if !recovery_test_wait_signal(
+                                &release,
+                                &thread_stop,
+                                "gated recovery response",
+                            ) {
+                                break;
+                            }
+                            recovery_test_write_json(
+                                &mut stream,
+                                status_line,
+                                &body,
+                                &thread_stop,
+                                Instant::now() + RECOVERY_TEST_WRITE_DEADLINE,
+                            );
+                        }
+                        RecoveryTestStep::Watch { signal, window } => {
+                            if !recovery_test_wait_signal(
+                                &signal,
+                                &thread_stop,
+                                "recovery watch start",
+                            ) {
+                                break;
+                            }
+                            recovery_test_watch_bounded(
+                                &listener,
+                                &mut captured,
+                                &thread_stop,
+                                window,
+                            );
+                        }
+                    }
+                }
+                captured
+            });
+            Self {
+                base_url: format!("http://{addr}"),
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn base_url(&self) -> String {
+            self.base_url.clone()
+        }
+
+        fn finish(mut self) -> Vec<RecoveryTestCaptured> {
+            self.handle
+                .take()
+                .expect("server handle present")
+                .join()
+                .expect("fixture server thread panicked")
+        }
+    }
+
+    impl Drop for RecoveryTestServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn recovery_test_accept(listener: &TcpListener, stop: &AtomicBool) -> Option<TcpStream> {
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let deadline = Instant::now() + RECOVERY_TEST_ACCEPT_DEADLINE;
+        loop {
+            if stop.load(Ordering::SeqCst) {
+                return None;
+            }
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).expect("blocking stream");
+                    return Some(stream);
+                }
+                Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "no loopback connection accepted within fixture deadline"
+                    );
+                    thread::sleep(RECOVERY_TEST_POLL_INTERVAL);
+                }
+                Err(_) => panic!("loopback accept failed"),
+            }
+        }
+    }
+
+    fn recovery_test_read_request(
+        stream: &mut TcpStream,
+        stop: &AtomicBool,
+        deadline: Instant,
+    ) -> RecoveryTestCaptured {
+        let mut head = Vec::new();
+        let mut buffer = [0u8; 512];
+        while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+            if stop.load(Ordering::SeqCst) {
+                panic!("fixture server stopped before request headers completed");
+            }
+            assert!(
+                head.len() < RECOVERY_TEST_MAX_HEADER_BYTES,
+                "request headers exceeded fixture bound"
+            );
+            let now = Instant::now();
+            assert!(
+                now < deadline,
+                "request headers were not completed within fixture deadline"
+            );
+            let wait = (deadline - now).min(RECOVERY_TEST_POLL_INTERVAL);
+            stream
+                .set_read_timeout(Some(wait))
+                .expect("set bounded read timeout");
+            let room = (RECOVERY_TEST_MAX_HEADER_BYTES - head.len()).min(buffer.len());
+            match stream.read(&mut buffer[..room]) {
+                Ok(0) => break,
+                Ok(count) => head.extend_from_slice(&buffer[..count]),
+                Err(ref error)
+                    if error.kind() == std::io::ErrorKind::TimedOut
+                        || error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(_) => panic!("request header read failed"),
+            }
+        }
+        let head_end = head
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .map(|index| index + 4)
+            .expect("fixture request headers were incomplete");
+        let head_text = String::from_utf8_lossy(&head[..head_end]);
+        let mut lines = head_text.split("\r\n");
+        let request_line = lines.next().unwrap_or_default().trim().to_string();
+        let authorization = lines
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+            .map(|(_, value)| value.trim().to_string());
+        let content_length: usize = head_text
+            .split("\r\n")
+            .skip(1)
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+            .and_then(|(_, value)| value.trim().parse().ok())
+            .unwrap_or(0);
+        assert!(
+            content_length <= RECOVERY_TEST_MAX_BODY_BYTES,
+            "request body exceeded fixture bound"
+        );
+        let mut body = head
+            .get(head_end..)
+            .map(|tail| tail.to_vec())
+            .unwrap_or_default();
+        if body.len() > content_length {
+            body.truncate(content_length);
+        }
+        while body.len() < content_length {
+            if stop.load(Ordering::SeqCst) {
+                panic!("fixture server stopped before request body completed");
+            }
+            let now = Instant::now();
+            assert!(
+                now < deadline,
+                "request body was not completed within fixture deadline"
+            );
+            let wait = (deadline - now).min(RECOVERY_TEST_POLL_INTERVAL);
+            stream
+                .set_read_timeout(Some(wait))
+                .expect("set bounded read timeout");
+            let remaining = content_length - body.len();
+            let room = remaining.min(buffer.len());
+            match stream.read(&mut buffer[..room]) {
+                Ok(0) => break,
+                Ok(count) => body.extend_from_slice(&buffer[..count]),
+                Err(ref error)
+                    if error.kind() == std::io::ErrorKind::TimedOut
+                        || error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(_) => panic!("request body read failed"),
+            }
+        }
+        assert_eq!(body.len(), content_length, "request body was incomplete");
+        RecoveryTestCaptured {
+            request_line,
+            authorization,
+        }
+    }
+
+    fn recovery_test_write_all(
+        stream: &mut TcpStream,
+        bytes: &[u8],
+        stop: &AtomicBool,
+        deadline: Instant,
+    ) {
+        let mut written = 0;
+        while written < bytes.len() {
+            if stop.load(Ordering::SeqCst) {
+                panic!("fixture server stopped during response write");
+            }
+            let now = Instant::now();
+            assert!(
+                now < deadline,
+                "fixture response write was not completed within deadline"
+            );
+            let wait = (deadline - now).min(RECOVERY_TEST_POLL_INTERVAL);
+            stream
+                .set_write_timeout(Some(wait))
+                .expect("set bounded write timeout");
+            match stream.write(&bytes[written..]) {
+                Ok(0) => panic!("fixture response write made no progress"),
+                Ok(count) => written += count,
+                Err(ref error)
+                    if error.kind() == std::io::ErrorKind::TimedOut
+                        || error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(_) => panic!("fixture response write failed"),
+            }
+        }
+    }
+
+    fn recovery_test_write_json(
+        stream: &mut TcpStream,
+        status_line: &str,
+        body: &str,
+        stop: &AtomicBool,
+        deadline: Instant,
+    ) {
+        let response = format!(
+            "HTTP/1.1 {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            status_line,
+            body.len(),
+            body
+        );
+        assert!(
+            response.len() <= RECOVERY_TEST_MAX_RESPONSE_BYTES,
+            "fixture response exceeded fixture bound"
+        );
+        recovery_test_write_all(stream, response.as_bytes(), stop, deadline);
+        stream.flush().expect("fixture response flush");
+    }
+
+    fn recovery_test_wait_signal(
+        receiver: &mpsc::Receiver<()>,
+        stop: &AtomicBool,
+        label: &str,
+    ) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if stop.load(Ordering::SeqCst) {
+                return false;
+            }
+            let now = Instant::now();
+            assert!(
+                now < deadline,
+                "fixture {label} was not signalled within fixture deadline"
+            );
+            let wait = (deadline - now).min(RECOVERY_TEST_POLL_INTERVAL);
+            match receiver.recv_timeout(wait) {
+                Ok(()) => return true,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    if stop.load(Ordering::SeqCst) {
+                        return false;
+                    }
+                    panic!("fixture {label} sender disconnected");
+                }
+            }
+        }
+    }
+
+    fn recovery_test_watch_bounded(
+        listener: &TcpListener,
+        captured: &mut Vec<RecoveryTestCaptured>,
+        stop: &AtomicBool,
+        window: Duration,
+    ) {
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let deadline = Instant::now() + window;
+        loop {
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    stream.set_nonblocking(false).expect("blocking stream");
+                    captured.push(recovery_test_read_request(&mut stream, stop, deadline));
+                    if Instant::now() < deadline {
+                        recovery_test_write_json(
+                            &mut stream,
+                            "500 Internal Server Error",
+                            "{}",
+                            stop,
+                            deadline,
+                        );
+                    }
+                }
+                Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    thread::sleep(remaining.min(RECOVERY_TEST_POLL_INTERVAL));
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn recovery_test_observation_body() -> String {
+        format!(
+            r#"{{"status":"recovery_record_present","manifest_present":true,"destination_present":true,"working_present":false,"candidate_present":true,"ownership_verified":false,"destination_name":"{RECOVERY_TEST_DESTINATION_NAME}","candidate_name":"{RECOVERY_TEST_CANDIDATE_NAME}","destination":"{RECOVERY_TEST_RAW_PATH}/artifact.bin","job_id":"{RECOVERY_TEST_JOB_ID}","error":"{RECOVERY_TEST_ERROR_SENTINEL}","authorization":"Bearer {RECOVERY_TEST_TOKEN}"}}"#
+        )
+    }
+
+    async fn recovery_test_install_managed(
+        manager: &ConnectionManager,
+        base: &str,
+        pid: u32,
+    ) -> (Arc<SurgeClient>, u64) {
+        let client = Arc::new(
+            SurgeClient::connect(base, RECOVERY_TEST_TOKEN)
+                .await
+                .expect("recovery loopback managed client"),
+        );
+        let epoch = manager.install_test_managed(Arc::clone(&client), pid);
+        (client, epoch)
+    }
+
+    fn recovery_test_assert_recovery_request(request: &RecoveryTestCaptured) {
+        assert!(
+            request.request_line.starts_with("GET "),
+            "recovery lookup must use GET"
+        );
+        let expected_authorization = format!("Bearer {RECOVERY_TEST_TOKEN}");
+        assert!(
+            request.authorization.as_deref() == Some(expected_authorization.as_str()),
+            "recovery authorization header did not match fixture credential (value withheld)"
+        );
+        let target = request
+            .request_line
+            .split_whitespace()
+            .nth(1)
+            .expect("recovery request target present");
+        let parsed = url::Url::parse(&format!("http://127.0.0.1{target}"))
+            .expect("recovery target must parse");
+        assert!(
+            parsed.path() == "/collision-recovery",
+            "recovery lookup must use the exact collision-recovery route"
+        );
+        let pairs: Vec<(String, String)> = parsed
+            .query_pairs()
+            .map(|(key, value)| (key.into_owned(), value.into_owned()))
+            .collect();
+        assert_eq!(
+            pairs.len(),
+            1,
+            "recovery lookup must send exactly one query parameter"
+        );
+        assert_eq!(pairs[0].0, "id", "recovery query parameter must be named id");
+        assert!(
+            pairs[0].1 == RECOVERY_TEST_JOB_ID,
+            "recovery lookup must round-trip the requested job id (value withheld)"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn recovery_lookup_authenticates_once_on_managed_connection() {
+        let (watch_tx, watch_rx) = mpsc::channel();
+        let server = RecoveryTestServer::spawn(vec![
+            RecoveryTestStep::Reply {
+                status_line: "200 OK",
+                body: RATE_TEST_LIST.to_string(),
+            },
+            RecoveryTestStep::Reply {
+                status_line: "200 OK",
+                body: recovery_test_observation_body(),
+            },
+            RecoveryTestStep::Watch {
+                signal: watch_rx,
+                window: RECOVERY_TEST_WATCH_WINDOW,
+            },
+        ]);
+        let manager = ConnectionManager::default();
+        let (_client, _epoch) =
+            recovery_test_install_managed(&manager, &server.base_url(), 4242).await;
+
+        let lookup = manager
+            .get_collision_recovery(RECOVERY_TEST_JOB_ID)
+            .await
+            .expect("recovery lookup must return an observed snapshot");
+        let CollisionRecoveryLookup::Observed(observation) = lookup else {
+            panic!("expected a validated recovery observation");
+        };
+        assert_eq!(observation.status(), "recovery_record_present");
+        assert!(observation.manifest_present());
+        assert!(observation.destination_present());
+        assert!(!observation.working_present());
+        assert!(observation.candidate_present());
+        assert!(!observation.ownership_verified());
+        assert!(
+            observation.destination_name() == Some(RECOVERY_TEST_DESTINATION_NAME),
+            "destination name did not match fixture observation (value withheld)"
+        );
+        assert_eq!(observation.working_name(), None);
+        assert!(
+            observation.candidate_name() == Some(RECOVERY_TEST_CANDIDATE_NAME),
+            "candidate name did not match fixture observation (value withheld)"
+        );
+        let debug = format!("{observation:?}");
+        for sentinel in [
+            RECOVERY_TEST_TOKEN,
+            RECOVERY_TEST_RAW_PATH,
+            RECOVERY_TEST_ERROR_SENTINEL,
+            RECOVERY_TEST_DESTINATION_NAME,
+        ] {
+            assert!(
+                !debug.contains(sentinel),
+                "recovery observation Debug must not expose response paths, names, or credentials"
+            );
+        }
+
+        watch_tx.send(()).expect("start recovery watch");
+        let captured = server.finish();
+        assert_eq!(
+            captured.len(),
+            2,
+            "recovery lookup must authenticate GET /collision-recovery exactly once"
+        );
+        assert!(captured[0].request_line.starts_with("GET /list "));
+        recovery_test_assert_recovery_request(&captured[1]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn recovery_lookup_rejects_manual_and_disconnected_connections_without_get() {
+        let disconnected = ConnectionManager::default();
+        assert_eq!(
+            disconnected
+                .get_collision_recovery(RECOVERY_TEST_JOB_ID)
+                .await,
+            Err(BridgeError::NotConnected)
+        );
+
+        let (watch_tx, watch_rx) = mpsc::channel();
+        let server = RecoveryTestServer::spawn(vec![
+            RecoveryTestStep::Reply {
+                status_line: "200 OK",
+                body: RATE_TEST_LIST.to_string(),
+            },
+            RecoveryTestStep::Watch {
+                signal: watch_rx,
+                window: RECOVERY_TEST_WATCH_WINDOW,
+            },
+        ]);
+        let manager = ConnectionManager::default();
+        manager
+            .connect(&server.base_url(), RECOVERY_TEST_TOKEN)
+            .await
+            .expect("manual loopback connection");
+        assert_eq!(
+            manager.get_collision_recovery(RECOVERY_TEST_JOB_ID).await,
+            Err(BridgeError::ManagedConnectionRequired)
+        );
+
+        watch_tx.send(()).expect("start manual watch");
+        let captured = server.finish();
+        assert_eq!(
+            captured.len(),
+            1,
+            "a manual connection must receive no recovery GET beyond connect"
+        );
+        assert!(captured[0].request_line.starts_with("GET /list "));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn delayed_recovery_response_after_reconnect_is_not_published_or_retried() {
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let server_a = RecoveryTestServer::spawn(vec![
+            RecoveryTestStep::Reply {
+                status_line: "200 OK",
+                body: RATE_TEST_LIST.to_string(),
+            },
+            RecoveryTestStep::ReplyAfterRelease {
+                status_line: "200 OK",
+                body: recovery_test_observation_body(),
+                started: started_tx,
+                release: release_rx,
+            },
+        ]);
+        let manager = Arc::new(ConnectionManager::default());
+        let (_client_a, _epoch_a) =
+            recovery_test_install_managed(&manager, &server_a.base_url(), 4242).await;
+
+        let lookup_manager = Arc::clone(&manager);
+        let lookup = tokio::spawn(async move {
+            lookup_manager
+                .get_collision_recovery(RECOVERY_TEST_JOB_ID)
+                .await
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("recovery GET must reach the delayed fixture");
+
+        let (watch_tx, watch_rx) = mpsc::channel();
+        let server_b = RecoveryTestServer::spawn(vec![
+            RecoveryTestStep::Reply {
+                status_line: "200 OK",
+                body: RATE_TEST_LIST.to_string(),
+            },
+            RecoveryTestStep::Watch {
+                signal: watch_rx,
+                window: RECOVERY_TEST_WATCH_WINDOW,
+            },
+        ]);
+        let (_client_b, _epoch_b) =
+            recovery_test_install_managed(&manager, &server_b.base_url(), 4243).await;
+
+        release_tx
+            .send(())
+            .expect("release delayed recovery response");
+        let result = tokio::time::timeout(Duration::from_secs(5), lookup)
+            .await
+            .expect("recovery lookup task must finish")
+            .expect("recovery lookup task");
+        assert_eq!(
+            result,
+            Err(BridgeError::Superseded),
+            "a stale recovery response must not be published"
+        );
+
+        watch_tx.send(()).expect("start replacement watch");
+        let captured_b = server_b.finish();
+        assert_eq!(
+            captured_b.len(),
+            1,
+            "a replacement connection must not receive a stale or retried recovery GET"
+        );
+        assert!(captured_b[0].request_line.starts_with("GET /list "));
+
+        let captured_a = server_a.finish();
+        assert_eq!(
+            captured_a.len(),
+            2,
+            "the original managed connection must receive exactly one recovery GET"
+        );
+        assert!(captured_a[0].request_line.starts_with("GET /list "));
+        recovery_test_assert_recovery_request(&captured_a[1]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn recovery_404_and_unavailable_status_stay_uncertain_not_no_backup() {
+        let not_found_server = RecoveryTestServer::spawn(vec![
+            RecoveryTestStep::Reply {
+                status_line: "200 OK",
+                body: RATE_TEST_LIST.to_string(),
+            },
+            RecoveryTestStep::Reply {
+                status_line: "404 Not Found",
+                body: "synthetic-recovery-not-found".to_string(),
+            },
+        ]);
+        let manager = ConnectionManager::default();
+        let (_client, _epoch) =
+            recovery_test_install_managed(&manager, &not_found_server.base_url(), 4242).await;
+        let lookup = manager
+            .get_collision_recovery(RECOVERY_TEST_JOB_ID)
+            .await
+            .expect("404 must map to an uncertain unavailable outcome");
+        assert!(matches!(&lookup, CollisionRecoveryLookup::Unavailable));
+        assert!(
+            lookup.as_observed().is_none(),
+            "404 must not become a definitive no-backup observation"
+        );
+        assert_eq!(format!("{lookup:?}"), "Unavailable");
+        let captured = not_found_server.finish();
+        assert_eq!(
+            captured.len(),
+            2,
+            "the 404 lookup must authenticate GET /collision-recovery exactly once"
+        );
+        recovery_test_assert_recovery_request(&captured[1]);
+
+        let unavailable_server = RecoveryTestServer::spawn(vec![
+            RecoveryTestStep::Reply {
+                status_line: "200 OK",
+                body: RATE_TEST_LIST.to_string(),
+            },
+            RecoveryTestStep::Reply {
+                status_line: "503 Service Unavailable",
+                body: "synthetic-recovery-unavailable".to_string(),
+            },
+        ]);
+        let manager = ConnectionManager::default();
+        let (_client, _epoch) =
+            recovery_test_install_managed(&manager, &unavailable_server.base_url(), 4243).await;
+        let result = manager.get_collision_recovery(RECOVERY_TEST_JOB_ID).await;
+        assert_eq!(result, Err(BridgeError::InvalidResponse));
+        let captured = unavailable_server.finish();
+        assert_eq!(
+            captured.len(),
+            2,
+            "the unavailable lookup must authenticate GET /collision-recovery exactly once"
+        );
+        recovery_test_assert_recovery_request(&captured[1]);
     }
 }
