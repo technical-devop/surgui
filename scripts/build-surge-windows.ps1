@@ -805,7 +805,7 @@ foreach ($name in $ConditionalRemoveTestNames) {
     $env:GOCACHE = $GoCache
     $env:GOMODCACHE = $GoModCache
     $env:GOPATH = $GoPathDir
-    $ConditionalRemoveTestArgs = @('test', '-p', '1', './cmd', '-run', ('^' + $name + '$'), '-count=1', '-timeout=' + $ConditionalRemoveTestTimeout, '-v')
+    $ConditionalRemoveTestArgs = @('test', '-p', '1', './cmd', '-run', ('^' + $name + '$'), '-count=1', ('-timeout=' + $ConditionalRemoveTestTimeout), '-v')
     & go @ConditionalRemoveTestArgs *> $ConditionalRemoveCaseLog
     $ConditionalRemoveTestExit = $LASTEXITCODE
   } finally {
