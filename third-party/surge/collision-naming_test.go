@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/gob"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -23,6 +24,7 @@ import (
 	"time"
 
 	"github.com/SurgeDM/Surge/internal/config"
+	"github.com/SurgeDM/Surge/internal/progress"
 	"github.com/SurgeDM/Surge/internal/scheduler"
 	"github.com/SurgeDM/Surge/internal/store"
 	"github.com/SurgeDM/Surge/internal/types"
@@ -1178,8 +1180,7 @@ func TestCollisionReplaceCancelRevokesAuthorizationOnce(t *testing.T) {
 		t.Fatalf("seed master list: %v", err)
 	}
 
-	mgr := NewLifecycleManager(nil, nil, config.DefaultSettings())
-	t.Cleanup(mgr.Shutdown)
+	mgr := newSurguiTestLifecycleWithWorker(t, nil, config.DefaultSettings())
 	if err := mgr.Cancel("cancel-job"); err != nil {
 		t.Fatalf("cancel: %v", err)
 	}
@@ -1603,14 +1604,23 @@ func TestCollisionReplaceCancelBeforeCompletionDoesNotResurrectRecord(t *testing
 		t.Fatalf("seed master list: %v", err)
 	}
 
-	mgr := NewLifecycleManager(nil, nil, config.DefaultSettings())
-	t.Cleanup(mgr.Shutdown)
+	mgr := newSurguiTestLifecycleWithWorker(t, nil, config.DefaultSettings())
 	if err := mgr.Cancel(id); err != nil {
 		t.Fatalf("cancel before completion: %v", err)
 	}
 	if !replacementPublicationWasCanceled(id) {
 		t.Fatal("Cancel did not record the cancellation decision")
 	}
+	if got := collisionDownloadStatus(id); got != "<deleted>" {
+		t.Fatalf("cancel did not durably remove the cancelled record, status=%s", got)
+	}
+	if data, err := os.ReadFile(target); err != nil || string(data) != oldContents {
+		t.Fatalf("target changed after cancellation: %q %v", data, err)
+	}
+	if data, err := os.ReadFile(working); err != nil || string(data) != newContents {
+		t.Fatalf("working artifact changed after cancellation: %q %v", data, err)
+	}
+	assertReplacementBackupsUnchanged(t, dir, backupSnapshot)
 
 	completion := types.DownloadEvent{
 		Type:       types.EventComplete,
@@ -1622,38 +1632,14 @@ func TestCollisionReplaceCancelBeforeCompletionDoesNotResurrectRecord(t *testing
 		Elapsed:    time.Millisecond,
 	}
 	dispatchLifecycleEvent(t, completion)
-	if got := collisionDownloadStatus(id); got != "downloading" {
-		t.Fatalf("cancelled completion persisted terminal state before removal, status=%s", got)
-	}
-	if data, err := os.ReadFile(target); err != nil || string(data) != oldContents {
-		t.Fatalf("target changed after cancellation: %q %v", data, err)
-	}
-	if data, err := os.ReadFile(working); err != nil || string(data) != newContents {
-		t.Fatalf("working artifact changed before removal: %q %v", data, err)
-	}
-	assertReplacementBackupsUnchanged(t, dir, backupSnapshot)
-
-	dispatchLifecycleEvent(t, types.DownloadEvent{
-		Type:       types.EventRemoved,
-		DownloadID: id,
-		Filename:   "artifact.bin",
-		DestPath:   target,
-	})
-	if got := collisionDownloadStatus(id); got != "<deleted>" {
-		t.Fatalf("removal did not delete the cancelled record, status=%s", got)
-	}
-	if _, err := os.Lstat(working); !os.IsNotExist(err) {
-		t.Fatalf("removal did not clean the cancelled working file: %v", err)
-	}
-
-	// A duplicate completion queued after removal must not resurrect the row or
-	// publish the retained working bytes.
-	dispatchLifecycleEvent(t, completion)
 	if got := collisionDownloadStatus(id); got != "<deleted>" {
 		t.Fatalf("late completion resurrected the cancelled record, status=%s", got)
 	}
 	if data, err := os.ReadFile(target); err != nil || string(data) != oldContents {
 		t.Fatalf("target changed after late completion: %q %v", data, err)
+	}
+	if data, err := os.ReadFile(working); err != nil || string(data) != newContents {
+		t.Fatalf("record removal must retain the incomplete working bytes: %q %v", data, err)
 	}
 	assertReplacementBackupsUnchanged(t, dir, backupSnapshot)
 }
@@ -1684,15 +1670,44 @@ func TestCollisionReplaceRemovalEventRevokesAuthorizationOnce(t *testing.T) {
 		t.Fatalf("bind authorization: %v", err)
 	}
 	policy := types.ArtifactPolicy{OnExists: "replace", ReplacementID: auth.markerID()}
+	url := "https://example.invalid/removed-job"
+	if err := store.AddToMasterList(types.DownloadRecord{
+		ID:       "removed-job",
+		URL:      url,
+		URLHash:  store.URLHash(url),
+		Filename: "artifact.bin",
+		DestPath: target,
+		Status:   "downloading",
+	}); err != nil {
+		t.Fatalf("seed record: %v", err)
+	}
 
+	// An externally injected removal event without a registered pending
+	// request has no per-attempt authorization and must be ignored fail-closed.
 	dispatchLifecycleEvent(t, types.DownloadEvent{Type: types.EventRemoved, DownloadID: "removed-job"})
+	if !replacementResumeAllowed("removed-job", policy) {
+		t.Fatal("unauthorized removal event revoked the live authorization")
+	}
+	if record, err := store.GetDownload("removed-job"); err != nil || record == nil {
+		t.Fatalf("unauthorized removal event deleted the record: %#v %v", record, err)
+	}
+
+	// An authorized cancellation revokes the authorization once and removes the
+	// record durably. A repeated stale removal event remains a no-op.
+	mgr := newSurguiTestLifecycleWithWorker(t, nil, config.DefaultSettings())
+	if err := mgr.Cancel("removed-job"); err != nil {
+		t.Fatalf("authorized cancel: %v", err)
+	}
 	if replacementResumeAllowed("removed-job", policy) {
-		t.Fatal("removal event must revoke the live authorization")
+		t.Fatal("authorized removal must revoke the live authorization")
 	}
 	if _, ok := claimReplacementAuthorization("removed-job", policy, target); ok {
 		t.Fatal("removed authorization must not be claimable")
 	}
 	dispatchLifecycleEvent(t, types.DownloadEvent{Type: types.EventRemoved, DownloadID: "removed-job"})
+	if record, err := store.GetDownload("removed-job"); err != nil || record != nil {
+		t.Fatalf("stale removal resurrected/retained record: %#v %v", record, err)
+	}
 	assertReplacementBackupsUnchanged(t, dir, backupSnapshot)
 }
 
@@ -3403,6 +3418,7 @@ func TestCollisionReplaceSchedulerHashMismatchRevokesAuthorization(t *testing.T)
 	if _, ok := claimReplacementAuthorization(id, policy, target); ok {
 		t.Fatal("integrity-failed authorization must not be claimable")
 	}
+	seedSurguiAttemptResumeDetail(t, id, fixture.URL+"/artifact.bin", target, "artifact.bin", record.Status)
 	if err := mgr.Resume(id); !errors.Is(err, errReplacementNotAuthorized) {
 		t.Fatalf("resume after integrity failure = %v, want errors.Is(err, errReplacementNotAuthorized)", err)
 	}
@@ -5037,8 +5053,7 @@ func TestCollisionReplaceLateEventErrorAfterRemovalDoesNotResurrectRecord(t *tes
 		t.Fatalf("seed master list: %v", err)
 	}
 
-	mgr := NewLifecycleManager(nil, nil, config.DefaultSettings())
-	t.Cleanup(mgr.Shutdown)
+	mgr := newSurguiTestLifecycleWithWorker(t, nil, config.DefaultSettings())
 	if err := mgr.Cancel(id); err != nil {
 		t.Fatalf("cancel replacement: %v", err)
 	}
@@ -5167,8 +5182,7 @@ func TestCollisionReplaceTerminalPersistenceFailureRetainsPublishedTarget(t *tes
 		t.Fatalf("expected stale pre-publication row after persistence fault, status=%s", got)
 	}
 
-	mgr := NewLifecycleManager(nil, nil, config.DefaultSettings())
-	t.Cleanup(mgr.Shutdown)
+	mgr := newSurguiTestLifecycleWithWorker(t, nil, config.DefaultSettings())
 	if err := mgr.Cancel(id); err != nil {
 		t.Fatalf("cancel after persistence fault: %v", err)
 	}
@@ -5383,7 +5397,10 @@ func TestCollisionReplacementCancelUnderEventBackpressureMakesProgress(t *testin
 	var fillerDones []<-chan struct{}
 	t.Cleanup(func() {
 		if !workerStarted.Load() {
-			go func() { for range core {} }()
+			go func() {
+				for range core {
+				}
+			}()
 		}
 		bus.Shutdown()
 		collisionWaitForFillers(t, fillerDones)
@@ -5548,7 +5565,10 @@ func TestCollisionEnqueueUnderEventBackpressureMakesProgress(t *testing.T) {
 		pool.Cancel(id)
 		releaseBlocker()
 		if !workerStarted.Load() {
-			go func() { for range core {} }()
+			go func() {
+				for range core {
+				}
+			}()
 		}
 		bus.Shutdown()
 		collisionWaitForFillers(t, fillerDones)
@@ -6195,5 +6215,3722 @@ func TestCollisionAskFinalizingSameURLAdmissionBlocked(t *testing.T) {
 	dupCompleted := CheckForDuplicate(requestURL, activeSnapshot)
 	if dupCompleted == nil || !dupCompleted.Exists || dupCompleted.IsActive {
 		t.Errorf("completed history was not retained after finalization: %#v (status=%s)", dupCompleted, collisionDownloadStatus(firstID))
+	}
+}
+
+func setupSurguiAttemptRuntime(t *testing.T) (*LifecycleManager, *scheduler.Scheduler, *EventBus) {
+	t.Helper()
+	settings := config.DefaultSettings()
+	settings.General.DownloadCompleteNotification.Value = false
+	bus := NewEventBus()
+	pool := scheduler.New(bus.InputCh, 1)
+	mgr := NewLifecycleManager(pool, bus, settings)
+	core, cleanupCore := bus.SubscribeLifecycle()
+	workerDone := make(chan struct{})
+	go func() {
+		defer close(workerDone)
+		mgr.StartEventWorker(core)
+	}()
+	t.Cleanup(func() {
+		cleanupCore()
+		pool.GracefulShutdown()
+		bus.Shutdown()
+		select {
+		case <-workerDone:
+		case <-time.After(5 * time.Second):
+			t.Log("lifecycle worker did not stop before cleanup timeout")
+		}
+		mgr.Shutdown()
+	})
+	return mgr, pool, bus
+}
+
+func newSurguiTestLifecycleWithWorker(t *testing.T, pool *scheduler.Scheduler, settings *config.Settings) *LifecycleManager {
+	t.Helper()
+	if settings == nil {
+		settings = config.DefaultSettings()
+	}
+	cloned := settings.Clone()
+	cloned.General.DownloadCompleteNotification.Value = false
+	bus := NewEventBus()
+	mgr := NewLifecycleManager(pool, bus, cloned)
+	core, _ := bus.SubscribeLifecycle()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		mgr.StartEventWorker(core)
+	}()
+	t.Cleanup(func() {
+		bus.Shutdown()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Log("lifecycle worker did not stop before cleanup timeout")
+		}
+		mgr.Shutdown()
+	})
+	return mgr
+}
+
+func waitSurguiAttemptCondition(t *testing.T, what string, condition func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for !condition() {
+		if !time.Now().Before(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func waitSurguiAttemptStoredRecordAbsent(t *testing.T, id string) {
+	t.Helper()
+	waitSurguiAttemptCondition(t, "attempt record absent", func() bool {
+		record, err := store.GetDownload(id)
+		return err == nil && record == nil
+	})
+}
+
+func waitSurguiAttemptIdentityState(t *testing.T, id, want string) {
+	t.Helper()
+	waitSurguiAttemptCondition(t, "attempt identity state "+want, func() bool {
+		state, err := store.AttemptIdentityState(id)
+		return err == nil && state == want
+	})
+}
+
+func seedSurguiAttemptResumeDetail(t *testing.T, id, url, target, filename, status string) {
+	t.Helper()
+	if err := store.SaveStateWithOptions(url, target, &types.DownloadRecord{
+		ID: id, URL: url, DestPath: target, Filename: filename, Status: status,
+	}, store.SaveStateOptions{SkipFileHash: true}); err != nil {
+		t.Fatalf("seed resume detail for %s: %v", id, err)
+	}
+}
+
+func waitSurguiAttemptFilePrefix(t *testing.T, path string, prefix []byte) []byte {
+	t.Helper()
+	var snapshot []byte
+	waitSurguiAttemptCondition(t, "working file prefix", func() bool {
+		data, err := os.ReadFile(path)
+		if err != nil || len(data) < len(prefix) || !bytes.Equal(data[:len(prefix)], prefix) {
+			return false
+		}
+		snapshot = append([]byte(nil), data...)
+		return true
+	})
+	return snapshot
+}
+
+func TestSurguiAttemptActiveCancelSettlesAndSuppressesRetry(t *testing.T) {
+	_ = setupEventStateDB(t)
+	mgr, pool, bus := setupSurguiAttemptRuntime(t)
+
+	const id = "surgui-attempt-active-cancel-retry"
+	const filename = "surgui-attempt-active-cancel-retry.bin"
+	payload := []byte("partial bytes before a retryable scheduler failure")
+	prefix := payload[:12]
+	var actualDownloads atomic.Int32
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") != "" {
+			w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(payload)
+			return
+		}
+		actualDownloads.Add(1)
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(prefix)
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		if hijacker, ok := w.(http.Hijacker); ok {
+			if conn, _, err := hijacker.Hijack(); err == nil {
+				_ = conn.Close()
+				return
+			}
+		}
+	}))
+	t.Cleanup(origin.Close)
+
+	outcomeParked := make(chan struct{})
+	releaseOutcome := make(chan struct{})
+	var parkOnce sync.Once
+	var releaseOnce sync.Once
+	releaseParked := func() { releaseOnce.Do(func() { close(releaseOutcome) }) }
+	t.Cleanup(releaseParked)
+	pool.SetWorkerDoneHookForTest(func() {
+		parkOnce.Do(func() {
+			pool.SetWorkerDoneHookForTest(nil)
+			close(outcomeParked)
+			<-releaseOutcome
+		})
+	})
+	t.Cleanup(func() { pool.SetWorkerDoneHookForTest(nil) })
+
+	observer, stopObserver := bus.Subscribe()
+	t.Cleanup(stopObserver)
+	events := make(chan types.DownloadEvent, 64)
+	go func() {
+		for event := range observer {
+			if event.DownloadID == id {
+				select {
+				case events <- event:
+				default:
+				}
+			}
+		}
+	}()
+
+	dir := t.TempDir()
+	if _, _, err := mgr.EnqueueWithID(context.Background(), &DownloadRequest{
+		URL:      origin.URL + "/retryable",
+		Path:     dir,
+		Filename: filename,
+	}, id); err != nil {
+		t.Fatalf("enqueue active retry attempt: %v", err)
+	}
+	select {
+	case <-outcomeParked:
+	case <-time.After(10 * time.Second):
+		t.Fatal("worker never reached the post-download outcome barrier")
+	}
+	workingPath := filepath.Join(dir, filename) + types.IncompleteSuffix
+	workingSnapshot := waitSurguiAttemptFilePrefix(t, workingPath, prefix)
+
+	cancelDone := make(chan error, 1)
+	go func() { cancelDone <- mgr.Cancel(id) }()
+	waitSurguiAttemptCondition(t, "scheduler cancellation authority", func() bool {
+		return pool.RemovalUnconfirmed(id)
+	})
+	select {
+	case err := <-cancelDone:
+		t.Fatalf("Cancel returned before worker outcome settlement: %v", err)
+	default:
+	}
+	if state := mgr.attemptSnapshot(id).phase; state != attemptPhaseRetiring {
+		t.Fatalf("attempt phase while cancel is parked = %v, want retiring", state)
+	}
+	if record, err := store.GetDownload(id); err != nil || record == nil {
+		t.Fatalf("record vanished before cancellation settled: %+v %v", record, err)
+	}
+	if _, _, err := mgr.EnqueueWithID(context.Background(), &DownloadRequest{
+		URL:      origin.URL + "/other-retry",
+		Path:     t.TempDir(),
+		Filename: "other-retry.bin",
+	}, id); !errors.Is(err, types.ErrIDExists) {
+		t.Fatalf("same-ID enqueue during unconfirmed cancellation = %v, want ErrIDExists", err)
+	}
+	if err := mgr.Resume(id); !errors.Is(err, types.ErrRemovalUnconfirmed) {
+		t.Fatalf("resume during unconfirmed cancellation = %v, want ErrRemovalUnconfirmed", err)
+	}
+
+	releaseParked()
+	select {
+	case err := <-cancelDone:
+		if err != nil {
+			t.Fatalf("Cancel after settlement returned %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Cancel did not return after worker settlement")
+	}
+	waitSurguiAttemptStoredRecordAbsent(t, id)
+	waitSurguiAttemptIdentityState(t, id, store.AttemptRetirementRetired)
+
+	if data, err := os.ReadFile(workingPath); err != nil || !bytes.Equal(data, workingSnapshot) {
+		t.Fatalf("record removal changed or removed incomplete working file: %q %v", data, err)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, filename)); !os.IsNotExist(err) {
+		t.Fatalf("cancelled retry published a final file: %v", err)
+	}
+	if !pool.RemovalSettled(id) {
+		t.Fatal("scheduler did not report full removal settlement")
+	}
+	if all := pool.GetAll(); len(all) != 0 {
+		t.Fatalf("cancelled attempt left pool entries: %#v", all)
+	}
+
+	queuedCount := 0
+	removalSeen := false
+	eventDeadline := time.After(5 * time.Second)
+	for !removalSeen {
+		select {
+		case event := <-events:
+			if event.Type == types.EventError || event.Type == types.EventComplete {
+				t.Fatalf("cancelled attempt emitted terminal event %v", event.Type)
+			}
+			if event.Type == types.EventQueued {
+				queuedCount++
+			}
+			if event.Type == types.EventRemoved {
+				removalSeen = true
+			}
+		case <-eventDeadline:
+			t.Fatal("never observed removal event for cancelled attempt")
+		}
+	}
+	if queuedCount != 1 {
+		t.Fatalf("cancelled attempt queued %d times, want 1 (retry suppressed)", queuedCount)
+	}
+
+	delayed := []types.DownloadEvent{
+		{Type: types.EventQueued, DownloadID: id, URL: origin.URL + "/retryable", Filename: filename, DestPath: filepath.Join(dir, filename)},
+		{Type: types.EventStarted, DownloadID: id, URL: origin.URL + "/retryable", Filename: filename, DestPath: filepath.Join(dir, filename)},
+		{Type: types.EventPaused, DownloadID: id, URL: origin.URL + "/retryable", Filename: filename, DestPath: filepath.Join(dir, filename)},
+		{Type: types.EventError, DownloadID: id, URL: origin.URL + "/retryable", Filename: filename, DestPath: filepath.Join(dir, filename), Err: errors.New("delayed stale failure")},
+		{Type: types.EventComplete, DownloadID: id, Filename: filename, DestPath: filepath.Join(dir, filename)},
+		{Type: types.EventRemoved, DownloadID: id, Filename: filename, DestPath: filepath.Join(dir, filename)},
+	}
+	for _, event := range delayed {
+		if err := bus.Publish(event); err != nil {
+			t.Fatalf("publish delayed stale event: %v", err)
+		}
+	}
+	const barrierID = "surgui-attempt-cancel-delayed-barrier"
+	const barrierURL = "https://example.invalid/delayed-barrier"
+	if err := bus.Publish(types.DownloadEvent{
+		Type:       types.EventQueued,
+		DownloadID: barrierID,
+		URL:        barrierURL,
+		Filename:   "barrier.bin",
+		DestPath:   filepath.Join(dir, "barrier.bin"),
+	}); err != nil {
+		t.Fatalf("publish delayed-event barrier: %v", err)
+	}
+	waitSurguiAttemptCondition(t, "delayed-event barrier persisted", func() bool {
+		record, err := store.GetDownload(barrierID)
+		return err == nil && record != nil
+	})
+
+	if record, err := store.GetDownload(id); err != nil || record != nil {
+		t.Fatalf("delayed stale event resurrected retired record: %#v %v", record, err)
+	}
+	if data, err := os.ReadFile(workingPath); err != nil || !bytes.Equal(data, workingSnapshot) {
+		t.Fatalf("delayed stale event changed incomplete working bytes: %q %v", data, err)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, filename)); !os.IsNotExist(err) {
+		t.Fatalf("delayed stale completion published a final file: %v", err)
+	}
+	if got := actualDownloads.Load(); got != 1 {
+		t.Fatalf("cancelled attempt issued %d origin downloads, want 1", got)
+	}
+}
+
+func TestSurguiAttemptRemovalRetainsFilesAndRetriesFailedDelete(t *testing.T) {
+	_ = setupEventStateDB(t)
+	mgr, pool, _ := setupSurguiAttemptRuntime(t)
+
+	const id = "surgui-attempt-delete-retry"
+	const filename = "surgui-attempt-delete-retry.bin"
+	const recordURL = "https://example.invalid/delete-retry"
+	dir := t.TempDir()
+	target := filepath.Join(dir, filename)
+	working := target + types.IncompleteSuffix
+	finalBytes := []byte("completed user file bytes must survive removal")
+	partialBytes := []byte("incomplete file bytes must survive removal")
+	if err := os.WriteFile(target, finalBytes, 0o600); err != nil {
+		t.Fatalf("seed final file: %v", err)
+	}
+	if err := os.WriteFile(working, partialBytes, 0o600); err != nil {
+		t.Fatalf("seed incomplete file: %v", err)
+	}
+	record := types.DownloadRecord{
+		ID:         id,
+		URL:        recordURL,
+		URLHash:    store.URLHash(recordURL),
+		Filename:   filename,
+		OutputPath: dir,
+		DestPath:   target,
+		Status:     "error",
+		Tasks:      []types.Task{{Offset: 0, Length: int64(len(partialBytes))}},
+	}
+	if err := store.AddToMasterList(record); err != nil {
+		t.Fatalf("seed attempt record: %v", err)
+	}
+	if err := store.SaveStateWithOptions(recordURL, target, &record, store.SaveStateOptions{SkipFileHash: true}); err != nil {
+		t.Fatalf("seed attempt detail state: %v", err)
+	}
+
+	firstDeleteAttempt := make(chan struct{})
+	var deleteCalls atomic.Int32
+	originalDelete := deleteAttemptRecordState
+	t.Cleanup(func() { deleteAttemptRecordState = originalDelete })
+	deleteAttemptRecordState = func(candidate string) error {
+		if candidate == id && deleteCalls.Add(1) == 1 {
+			close(firstDeleteAttempt)
+			return errors.New("injected durable delete failure")
+		}
+		return originalDelete(candidate)
+	}
+
+	if err := mgr.Cancel(id); !errors.Is(err, types.ErrRemovalUnconfirmed) {
+		t.Fatalf("cancel for failed delete = %v, want ErrRemovalUnconfirmed", err)
+	}
+	select {
+	case <-firstDeleteAttempt:
+	case <-time.After(10 * time.Second):
+		t.Fatal("removal never attempted the durable record delete")
+	}
+	waitSurguiAttemptIdentityState(t, id, store.AttemptRetirementPending)
+	if current, err := store.GetDownload(id); err != nil || current == nil || current.Status != "error" {
+		t.Fatalf("failed delete lost the pending record: %#v %v", current, err)
+	}
+	if data, err := os.ReadFile(target); err != nil || !bytes.Equal(data, finalBytes) {
+		t.Fatalf("failed delete changed final user file: %q %v", data, err)
+	}
+	if data, err := os.ReadFile(working); err != nil || !bytes.Equal(data, partialBytes) {
+		t.Fatalf("failed delete changed incomplete file: %q %v", data, err)
+	}
+
+	freshOrigin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "1")
+		w.WriteHeader(http.StatusOK)
+		if r.Method != http.MethodHead {
+			_, _ = w.Write([]byte("x"))
+		}
+	}))
+	t.Cleanup(freshOrigin.Close)
+	otherDir := t.TempDir()
+	if _, _, err := mgr.EnqueueWithID(context.Background(), &DownloadRequest{
+		URL:      freshOrigin.URL + "/reuse",
+		Path:     otherDir,
+		Filename: "reuse.bin",
+	}, id); !errors.Is(err, types.ErrIDExists) {
+		t.Fatalf("pending-retirement ID reuse = %v, want ErrIDExists", err)
+	}
+	if entries, err := os.ReadDir(otherDir); err != nil || len(entries) != 0 {
+		t.Fatalf("rejected pending-retirement reuse left artifacts: %v %v", entries, err)
+	}
+	if err := mgr.Resume(id); !errors.Is(err, types.ErrRemovalUnconfirmed) {
+		t.Fatalf("resume of pending-retirement ID = %v, want ErrRemovalUnconfirmed", err)
+	}
+
+	if err := mgr.Cancel(id); err != nil {
+		t.Fatalf("retry cancel for failed delete: %v", err)
+	}
+	waitSurguiAttemptStoredRecordAbsent(t, id)
+	waitSurguiAttemptIdentityState(t, id, store.AttemptRetirementRetired)
+	if states, err := store.LoadStates([]string{id}); err != nil || states[id] != nil {
+		t.Fatalf("removal retained detail resume state: %#v %v", states, err)
+	}
+	if data, err := os.ReadFile(target); err != nil || !bytes.Equal(data, finalBytes) {
+		t.Fatalf("record removal changed final user file: %q %v", data, err)
+	}
+	if data, err := os.ReadFile(working); err != nil || !bytes.Equal(data, partialBytes) {
+		t.Fatalf("record removal changed incomplete file: %q %v", data, err)
+	}
+	if !pool.RemovalSettled(id) || len(pool.GetAll()) != 0 {
+		t.Fatalf("retry removal left scheduler state: settled=%v pool=%#v", pool.RemovalSettled(id), pool.GetAll())
+	}
+}
+
+func TestSurguiAttemptResumeDeleteSerialized(t *testing.T) {
+	root := setupEventStateDB(t)
+	mgr, pool, _ := setupSurguiAttemptRuntime(t)
+
+	const id = "surgui-attempt-resume-delete-race"
+	const filename = "surgui-attempt-resume-delete-race.bin"
+	dir := t.TempDir()
+	target := filepath.Join(dir, filename)
+	working := target + types.IncompleteSuffix
+	partial := []byte("paused partial bytes must survive removal")
+	if err := os.WriteFile(working, partial, 0o600); err != nil {
+		t.Fatalf("seed paused working file: %v", err)
+	}
+	releaseDownload := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseServer := func() { releaseOnce.Do(func() { close(releaseDownload) }) }
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-releaseDownload:
+			w.Header().Set("Content-Length", strconv.Itoa(len(partial)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(partial)
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(func() {
+		releaseServer()
+		closeSurguiCollisionNamingTestServer(t, server)
+	})
+	resumeURL := server.URL + "/resume-race"
+	if err := store.AddToMasterList(types.DownloadRecord{
+		ID:         id,
+		URL:        resumeURL,
+		URLHash:    store.URLHash(resumeURL),
+		Filename:   filename,
+		OutputPath: dir,
+		DestPath:   target,
+		Status:     "paused",
+		Downloaded: int64(len(partial)),
+	}); err != nil {
+		t.Fatalf("seed paused record: %v", err)
+	}
+	seedSurguiAttemptResumeDetail(t, id, resumeURL, target, filename, "paused")
+
+	resumeEntered := make(chan struct{})
+	releaseResume := make(chan struct{})
+	var resumeOnce sync.Once
+	var resumeReleaseOnce sync.Once
+	releaseResumeGate := func() { resumeReleaseOnce.Do(func() { close(releaseResume) }) }
+	t.Cleanup(releaseResumeGate)
+	attemptResumeAfterCheckHook = func(candidate string) {
+		if candidate != id {
+			return
+		}
+		resumeOnce.Do(func() {
+			close(resumeEntered)
+			<-releaseResume
+		})
+	}
+	t.Cleanup(func() { attemptResumeAfterCheckHook = nil })
+
+	resumeDone := make(chan error, 1)
+	go func() { resumeDone <- mgr.Resume(id) }()
+	select {
+	case <-resumeEntered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("resume never reached the post-check authority barrier")
+	}
+
+	cancelDone := make(chan error, 1)
+	go func() { cancelDone <- mgr.Cancel(id) }()
+	waitSurguiAttemptCondition(t, "cancel waiting on resume authority", func() bool {
+		return collisionDownloadLockUsers(mgr, id) >= 2
+	})
+	select {
+	case err := <-cancelDone:
+		t.Fatalf("Cancel overtook in-progress Resume: %v", err)
+	default:
+	}
+	if record, err := store.GetDownload(id); err != nil || record == nil || record.Status != "paused" {
+		t.Fatalf("record changed before resume dispatch: %#v %v", record, err)
+	}
+	if pool.GetStatus(id) != nil {
+		t.Fatal("resume dispatched before releasing the authority barrier")
+	}
+
+	releaseResumeGate()
+	select {
+	case err := <-resumeDone:
+		if err != nil {
+			t.Fatalf("Resume after barrier returned %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Resume did not finish after releasing authority")
+	}
+	select {
+	case err := <-cancelDone:
+		if err != nil {
+			t.Fatalf("Cancel after serialized Resume returned %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Cancel did not finish after serialized Resume")
+	}
+	waitSurguiAttemptStoredRecordAbsent(t, id)
+	waitSurguiAttemptIdentityState(t, id, store.AttemptRetirementRetired)
+	if data, err := os.ReadFile(working); err != nil || !bytes.Equal(data, partial) {
+		t.Fatalf("serialized remove changed incomplete file: %q %v", data, err)
+	}
+	if _, err := os.Lstat(target); !os.IsNotExist(err) {
+		t.Fatalf("serialized remove published final file: %v", err)
+	}
+	if !pool.RemovalSettled(id) || len(pool.GetAll()) != 0 {
+		t.Fatalf("serialized remove left scheduler state: settled=%v pool=%#v", pool.RemovalSettled(id), pool.GetAll())
+	}
+	waitSurguiAttemptCondition(t, "manager removal state cleared", func() bool {
+		return mgr.attemptSnapshot(id).phase == attemptPhaseNone
+	})
+
+	store.CloseDB()
+	store.Configure(filepath.Join(root, "surge.db"))
+	if err := mgr.Resume(id); !errors.Is(err, types.ErrNotFound) {
+		t.Fatalf("stale resume of retired ID after restart = %v, want ErrNotFound", err)
+	}
+	if errs := mgr.ResumeBatch([]string{id}); len(errs) != 1 || !errors.Is(errs[0], types.ErrNotFound) {
+		t.Fatalf("stale batch resume of retired ID after restart = %v, want ErrNotFound", errs)
+	}
+	if record, err := store.GetDownload(id); err != nil || record != nil {
+		t.Fatalf("stale resume recreated retired record: %#v %v", record, err)
+	}
+	if len(pool.GetAll()) != 0 {
+		t.Fatalf("stale resume queued retired attempt: %#v", pool.GetAll())
+	}
+}
+
+func TestSurguiAttemptEnqueueIDRecheckUnderAuthority(t *testing.T) {
+	_ = setupEventStateDB(t)
+	mgr, pool, _ := setupSurguiAttemptRuntime(t)
+
+	const id = "surgui-attempt-enqueue-recheck"
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "1")
+		w.WriteHeader(http.StatusOK)
+		if r.Method != http.MethodHead {
+			_, _ = w.Write([]byte("x"))
+		}
+	}))
+	t.Cleanup(origin.Close)
+
+	recheckEntered := make(chan struct{})
+	releaseRecheck := make(chan struct{})
+	var recheckOnce sync.Once
+	var releaseOnce sync.Once
+	releaseGate := func() { releaseOnce.Do(func() { close(releaseRecheck) }) }
+	t.Cleanup(releaseGate)
+	attemptBeforeAdmissionHook = func(candidate string) {
+		if candidate != id {
+			return
+		}
+		recheckOnce.Do(func() {
+			close(recheckEntered)
+			<-releaseRecheck
+		})
+	}
+	t.Cleanup(func() { attemptBeforeAdmissionHook = nil })
+
+	dir := t.TempDir()
+	type enqueueResult struct {
+		id       string
+		filename string
+		err      error
+	}
+	enqueueDone := make(chan enqueueResult, 1)
+	go func() {
+		gotID, gotFilename, err := mgr.EnqueueWithID(context.Background(), &DownloadRequest{
+			URL:      origin.URL + "/fresh",
+			Path:     dir,
+			Filename: "fresh.bin",
+		}, id)
+		enqueueDone <- enqueueResult{id: gotID, filename: gotFilename, err: err}
+	}()
+	select {
+	case <-recheckEntered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("enqueue never reached the pre-admission recheck barrier")
+	}
+	existingURL := "https://example.invalid/already-persisted"
+	existingDir := t.TempDir()
+	existingPath := filepath.Join(existingDir, "existing.bin")
+	if err := store.AddToMasterList(types.DownloadRecord{
+		ID:         id,
+		URL:        existingURL,
+		URLHash:    store.URLHash(existingURL),
+		Filename:   "existing.bin",
+		OutputPath: existingDir,
+		DestPath:   existingPath,
+		Status:     "completed",
+	}); err != nil {
+		t.Fatalf("seed persisted identity during admission barrier: %v", err)
+	}
+	releaseGate()
+	select {
+	case result := <-enqueueDone:
+		if !errors.Is(result.err, types.ErrIDExists) {
+			t.Fatalf("enqueue after persisted ID recheck = %v, want ErrIDExists", result.err)
+		}
+		if result.id != "" || result.filename != "" {
+			t.Fatalf("rejected enqueue returned id=%q filename=%q", result.id, result.filename)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("enqueue did not finish after recheck barrier")
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+		t.Fatalf("rejected enqueue left destination artifacts: %v %v", entries, err)
+	}
+	if current, err := store.GetDownload(id); err != nil || current == nil || current.URL != existingURL || current.Status != "completed" {
+		t.Fatalf("recheck overwrote persisted record: %#v %v", current, err)
+	}
+	if len(pool.GetAll()) != 0 {
+		t.Fatalf("rejected enqueue entered pool: %#v", pool.GetAll())
+	}
+}
+
+func TestSurguiAttemptUnsupportedMasterPreservesHistoryAndRejectsAdmission(t *testing.T) {
+	root := setupEventStateDB(t)
+
+	const (
+		targetID  = "unsupported-master-target"
+		keepID    = "unsupported-master-keep"
+		targetURL = "https://example.invalid/unsupported-target"
+		keepURL   = "https://example.invalid/unsupported-keep"
+	)
+	dir := t.TempDir()
+	targetDest := filepath.Join(dir, "target.bin")
+	keepDest := filepath.Join(dir, "keep.bin")
+	target := types.DownloadRecord{
+		ID: targetID, URL: targetURL, URLHash: store.URLHash(targetURL),
+		Filename: "target.bin", OutputPath: dir, DestPath: targetDest, Status: "error",
+	}
+	keep := types.DownloadRecord{
+		ID: keepID, URL: keepURL, URLHash: store.URLHash(keepURL),
+		Filename: "keep.bin", OutputPath: dir, DestPath: keepDest, Status: "completed",
+	}
+	if err := store.AddToMasterList(target); err != nil {
+		t.Fatalf("seed target record: %v", err)
+	}
+	if err := store.AddToMasterList(keep); err != nil {
+		t.Fatalf("seed keep record: %v", err)
+	}
+	if err := store.SaveStateWithOptions(targetURL, targetDest, &target, store.SaveStateOptions{SkipFileHash: true}); err != nil {
+		t.Fatalf("seed target detail: %v", err)
+	}
+	if err := store.SaveStateWithOptions(keepURL, keepDest, &keep, store.SaveStateOptions{SkipFileHash: true}); err != nil {
+		t.Fatalf("seed keep detail: %v", err)
+	}
+
+	var encoded bytes.Buffer
+	if err := gob.NewEncoder(&encoded).Encode(store.MasterState{
+		Version:   99,
+		Downloads: []types.DownloadRecord{target, keep},
+	}); err != nil {
+		t.Fatalf("encode unsupported master: %v", err)
+	}
+	masterPath := filepath.Join(root, "master.gob")
+	if err := os.WriteFile(masterPath, encoded.Bytes(), 0o600); err != nil {
+		t.Fatalf("write unsupported master: %v", err)
+	}
+	targetDetailPath := filepath.Join(root, "details", targetID+".gob")
+	keepDetailPath := filepath.Join(root, "details", keepID+".gob")
+	targetDetailBefore, err := os.ReadFile(targetDetailPath)
+	if err != nil {
+		t.Fatalf("read target detail before: %v", err)
+	}
+	keepDetailBefore, err := os.ReadFile(keepDetailPath)
+	if err != nil {
+		t.Fatalf("read keep detail before: %v", err)
+	}
+	masterBefore, err := os.ReadFile(masterPath)
+	if err != nil {
+		t.Fatalf("read master before: %v", err)
+	}
+
+	if err := store.DeleteDownloadStateRecord(targetID); err == nil {
+		t.Fatal("delete metadata accepted unsupported master version")
+	}
+	if unavailable, err := store.AttemptIDUnavailable(targetID); err == nil || !unavailable {
+		t.Fatalf("admission availability = %t, %v; want fail-closed error", unavailable, err)
+	}
+
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "1")
+		if r.Method != http.MethodHead {
+			_, _ = w.Write([]byte("x"))
+		}
+	}))
+	t.Cleanup(func() { closeSurguiCollisionNamingTestServer(t, origin) })
+	pool := scheduler.New(make(chan types.DownloadEvent, 1), 1)
+	t.Cleanup(pool.GracefulShutdown)
+	mgr := NewLifecycleManager(pool, nil, config.DefaultSettings())
+	t.Cleanup(mgr.Shutdown)
+	workDir := t.TempDir()
+	if _, _, err := mgr.EnqueueWithID(context.Background(), &DownloadRequest{
+		URL: origin.URL + "/reject", Path: workDir, Filename: "reject.bin",
+	}, targetID); err == nil {
+		t.Fatal("admission accepted ID while master list was unsupported")
+	}
+	if entries, err := os.ReadDir(workDir); err != nil || len(entries) != 0 {
+		t.Fatalf("rejected admission left destination artifacts: %#v %v", entries, err)
+	}
+
+	masterAfter, err := os.ReadFile(masterPath)
+	if err != nil || !bytes.Equal(masterAfter, masterBefore) {
+		t.Fatalf("unsupported master bytes changed: %v", err)
+	}
+	targetDetailAfter, err := os.ReadFile(targetDetailPath)
+	if err != nil || !bytes.Equal(targetDetailAfter, targetDetailBefore) {
+		t.Fatalf("target detail bytes changed: %v", err)
+	}
+	keepDetailAfter, err := os.ReadFile(keepDetailPath)
+	if err != nil || !bytes.Equal(keepDetailAfter, keepDetailBefore) {
+		t.Fatalf("unrelated detail bytes changed: %v", err)
+	}
+}
+
+func TestSurguiAttemptRemovalUnconfirmedWhenBusUnavailable(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		bus  func() *EventBus
+	}{
+		{name: "nil_bus", bus: func() *EventBus { return nil }},
+		{name: "stopped_bus", bus: func() *EventBus {
+			bus := NewEventBus()
+			bus.Shutdown()
+			return bus
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_ = setupEventStateDB(t)
+			const id = "bus-unavailable-attempt"
+			const url = "https://example.invalid/bus-unavailable"
+			dir := t.TempDir()
+			dest := filepath.Join(dir, "unavailable.bin")
+			record := types.DownloadRecord{
+				ID: id, URL: url, URLHash: store.URLHash(url),
+				Filename: "unavailable.bin", OutputPath: dir, DestPath: dest, Status: "error",
+			}
+			if err := store.AddToMasterList(record); err != nil {
+				t.Fatalf("seed record: %v", err)
+			}
+			if err := store.SaveStateWithOptions(url, dest, &record, store.SaveStateOptions{SkipFileHash: true}); err != nil {
+				t.Fatalf("seed detail: %v", err)
+			}
+
+			bus := tc.bus()
+			mgr := NewLifecycleManager(nil, bus, config.DefaultSettings())
+			t.Cleanup(mgr.Shutdown)
+			done := make(chan error, 1)
+			go func() { done <- mgr.Cancel(id) }()
+			select {
+			case err := <-done:
+				if !errors.Is(err, types.ErrRemovalUnconfirmed) {
+					t.Fatalf("Cancel = %v, want ErrRemovalUnconfirmed", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("Cancel did not return unconfirmed when event bus was unavailable")
+			}
+			if current, err := store.GetDownloadStrict(id); err != nil || current == nil || current.Status != "error" {
+				t.Fatalf("unconfirmed Cancel changed/deleted record: %#v %v", current, err)
+			}
+			states, err := store.LoadStates([]string{id})
+			if err != nil || states[id] == nil {
+				t.Fatalf("unconfirmed Cancel removed detail state: %#v %v", states, err)
+			}
+			if state, err := store.AttemptIdentityState(id); err != nil || state != "" {
+				t.Fatalf("unconfirmed Cancel changed durable identity state: %q %v", state, err)
+			}
+		})
+	}
+}
+
+func TestSurguiAttemptPendingTombstoneRestartRecovery(t *testing.T) {
+	root := setupEventStateDB(t)
+
+	const (
+		targetID  = "pending-restart-target"
+		missingID = "pending-restart-missing"
+		keepID    = "pending-restart-keep"
+	)
+	targetURL := "https://example.invalid/pending-target"
+	keepURL := "https://example.invalid/pending-keep"
+	dir := t.TempDir()
+	targetDest := filepath.Join(dir, "target.bin")
+	keepDest := filepath.Join(dir, "keep.bin")
+	target := types.DownloadRecord{ID: targetID, URL: targetURL, URLHash: store.URLHash(targetURL), Filename: "target.bin", OutputPath: dir, DestPath: targetDest, Status: "error"}
+	keep := types.DownloadRecord{ID: keepID, URL: keepURL, URLHash: store.URLHash(keepURL), Filename: "keep.bin", OutputPath: dir, DestPath: keepDest, Status: "completed"}
+	if err := store.AddToMasterList(target); err != nil {
+		t.Fatalf("seed target: %v", err)
+	}
+	if err := store.AddToMasterList(keep); err != nil {
+		t.Fatalf("seed keep: %v", err)
+	}
+	if err := store.SaveStateWithOptions(targetURL, targetDest, &target, store.SaveStateOptions{SkipFileHash: true}); err != nil {
+		t.Fatalf("seed target detail: %v", err)
+	}
+	if err := store.SaveStateWithOptions(keepURL, keepDest, &keep, store.SaveStateOptions{SkipFileHash: true}); err != nil {
+		t.Fatalf("seed keep detail: %v", err)
+	}
+	keepDetailPath := filepath.Join(root, "details", keepID+".gob")
+	keepDetailBefore, err := os.ReadFile(keepDetailPath)
+	if err != nil {
+		t.Fatalf("read keep detail before: %v", err)
+	}
+
+	if err := store.BeginAttemptRetirement(targetID); err != nil {
+		t.Fatalf("begin target tombstone: %v", err)
+	}
+	if err := store.DeleteDownloadStateRecord(targetID); err != nil {
+		t.Fatalf("delete target metadata before crash: %v", err)
+	}
+	if err := store.BeginAttemptRetirement(missingID); err != nil {
+		t.Fatalf("begin missing-record tombstone: %v", err)
+	}
+	if state, err := store.AttemptIdentityState(targetID); err != nil || state != store.AttemptRetirementPending {
+		t.Fatalf("target state before recovery = %q %v, want pending", state, err)
+	}
+	if state, err := store.AttemptIdentityState(missingID); err != nil || state != store.AttemptRetirementPending {
+		t.Fatalf("missing state before recovery = %q %v, want pending", state, err)
+	}
+	if record, err := store.GetDownloadStrict(targetID); err != nil || record != nil {
+		t.Fatalf("target record not deleted before recovery: %#v %v", record, err)
+	}
+	if record, err := store.GetDownloadStrict(keepID); err != nil || record == nil {
+		t.Fatalf("unrelated record missing before recovery: %#v %v", record, err)
+	}
+
+	if err := store.RecoverAttemptRetirements(); err != nil {
+		t.Fatalf("recover pending tombstones: %v", err)
+	}
+	if err := store.RecoverAttemptRetirements(); err != nil {
+		t.Fatalf("idempotent recovery replay: %v", err)
+	}
+	for _, id := range []string{targetID, missingID} {
+		if state, err := store.AttemptIdentityState(id); err != nil || state != store.AttemptRetirementRetired {
+			t.Fatalf("%s state after recovery = %q %v, want retired", id, state, err)
+		}
+		if unavailable, err := store.AttemptIDUnavailable(id); err != nil || !unavailable {
+			t.Fatalf("%s availability after recovery = %t %v, want unavailable", id, unavailable, err)
+		}
+	}
+	if keepDetailAfter, err := os.ReadFile(keepDetailPath); err != nil || !bytes.Equal(keepDetailAfter, keepDetailBefore) {
+		t.Fatalf("recovery changed unrelated detail bytes: %v", err)
+	}
+	if record, err := store.GetDownloadStrict(keepID); err != nil || record == nil || record.URL != keepURL || record.Status != "completed" {
+		t.Fatalf("recovery changed unrelated record: %#v %v", record, err)
+	}
+	if unavailable, err := store.AttemptIDUnavailable("pending-restart-free"); err != nil || unavailable {
+		t.Fatalf("free identity availability after recovery = %t %v, want available", unavailable, err)
+	}
+
+	t.Run("corrupt_master_fails_closed", func(t *testing.T) {
+		root := setupEventStateDB(t)
+		const id = "pending-corrupt-master"
+		const url = "https://example.invalid/pending-corrupt"
+		dir := t.TempDir()
+		dest := filepath.Join(dir, "corrupt.bin")
+		record := types.DownloadRecord{ID: id, URL: url, URLHash: store.URLHash(url), Filename: "corrupt.bin", OutputPath: dir, DestPath: dest, Status: "error"}
+		if err := store.AddToMasterList(record); err != nil {
+			t.Fatalf("seed record: %v", err)
+		}
+		if err := store.SaveStateWithOptions(url, dest, &record, store.SaveStateOptions{SkipFileHash: true}); err != nil {
+			t.Fatalf("seed detail: %v", err)
+		}
+		if err := store.BeginAttemptRetirement(id); err != nil {
+			t.Fatalf("begin tombstone: %v", err)
+		}
+		detailPath := filepath.Join(root, "details", id+".gob")
+		detailBefore, err := os.ReadFile(detailPath)
+		if err != nil {
+			t.Fatalf("read detail: %v", err)
+		}
+		masterPath := filepath.Join(root, "master.gob")
+		corrupt := []byte{0xff, 0x00, 0xff, 0x13, 0x37}
+		if err := os.WriteFile(masterPath, corrupt, 0o600); err != nil {
+			t.Fatalf("corrupt master: %v", err)
+		}
+		if err := store.RecoverAttemptRetirements(); err == nil {
+			t.Fatal("recovery accepted corrupt master state")
+		}
+		if state, err := store.AttemptIdentityState(id); err != nil || state != store.AttemptRetirementPending {
+			t.Fatalf("state after failed recovery = %q %v, want pending", state, err)
+		}
+		if detailAfter, err := os.ReadFile(detailPath); err != nil || !bytes.Equal(detailAfter, detailBefore) {
+			t.Fatalf("failed recovery changed detail bytes: %v", err)
+		}
+		if masterAfter, err := os.ReadFile(masterPath); err != nil || !bytes.Equal(masterAfter, corrupt) {
+			t.Fatalf("failed recovery changed corrupt master bytes: %v", err)
+		}
+	})
+}
+
+func TestSurguiAttemptStaleRemovalRejectedAcrossRestart(t *testing.T) {
+	root := setupEventStateDB(t)
+	const id = "stale-removal-legacy"
+	const url = "https://example.invalid/stale-removal"
+	dir := t.TempDir()
+	dest := filepath.Join(dir, "stale.bin")
+	record := types.DownloadRecord{ID: id, URL: url, URLHash: store.URLHash(url), Filename: "stale.bin", OutputPath: dir, DestPath: dest, Status: "completed", Downloaded: 7, TotalSize: 7}
+	if err := store.AddToMasterList(record); err != nil {
+		t.Fatalf("seed record: %v", err)
+	}
+	if err := store.SaveStateWithOptions(url, dest, &record, store.SaveStateOptions{SkipFileHash: true}); err != nil {
+		t.Fatalf("seed detail: %v", err)
+	}
+	if err := os.WriteFile(dest, []byte("payload"), 0o600); err != nil {
+		t.Fatalf("seed final file: %v", err)
+	}
+	detailPath := filepath.Join(root, "details", id+".gob")
+	detailBefore, err := os.ReadFile(detailPath)
+	if err != nil {
+		t.Fatalf("read detail: %v", err)
+	}
+
+	mgr, _, bus := setupSurguiAttemptRuntime(t)
+	if err := bus.Publish(types.DownloadEvent{Type: types.EventRemoved, DownloadID: id, Filename: "stale.bin", DestPath: dest}); err != nil {
+		t.Fatalf("publish stale removal: %v", err)
+	}
+	if err := bus.Publish(types.DownloadEvent{Type: types.EventRemoved, DownloadID: id, RemovalToken: "forged-token"}); err != nil {
+		t.Fatalf("publish forged removal: %v", err)
+	}
+	const barrierID = "stale-removal-barrier"
+	const barrierURL = "https://example.invalid/stale-barrier"
+	if err := bus.Publish(types.DownloadEvent{Type: types.EventQueued, DownloadID: barrierID, URL: barrierURL, Filename: "barrier.bin", DestPath: filepath.Join(dir, "barrier.bin")}); err != nil {
+		t.Fatalf("publish barrier: %v", err)
+	}
+	waitSurguiAttemptCondition(t, "stale removal barrier persisted", func() bool {
+		rec, err := store.GetDownloadStrict(barrierID)
+		return err == nil && rec != nil
+	})
+	if current, err := store.GetDownloadStrict(id); err != nil || current == nil {
+		t.Fatalf("stale removal deleted legacy record: %#v %v", current, err)
+	}
+	if detailAfter, err := os.ReadFile(detailPath); err != nil || !bytes.Equal(detailAfter, detailBefore) {
+		t.Fatalf("stale removal changed detail bytes: %v", err)
+	}
+
+	// Simulate a restart: the in-memory manager has no registered request for
+	// the legacy ID, so an externally injected removal must still fail closed.
+	store.CloseDB()
+	store.Configure(filepath.Join(root, "surge.db"))
+	mgr.processAttemptRemoval(types.DownloadEvent{Type: types.EventRemoved, DownloadID: id, RemovalToken: "restart-forged"})
+	if current, err := store.GetDownloadStrict(id); err != nil || current == nil {
+		t.Fatalf("post-restart stale removal deleted legacy record: %#v %v", current, err)
+	}
+	if state, err := store.AttemptIdentityState(id); err != nil || state != "" {
+		t.Fatalf("stale removal changed legacy identity state: %q %v", state, err)
+	}
+	if data, err := os.ReadFile(dest); err != nil || string(data) != "payload" {
+		t.Fatalf("stale removal changed final file: %q %v", data, err)
+	}
+}
+
+func TestSurguiAttemptRetryPublishHeldCancelWaitsForSettlement(t *testing.T) {
+	_ = setupEventStateDB(t)
+
+	const id = "surgui-attempt-retry-publish-held"
+	const filename = "surgui-attempt-retry-publish-held.bin"
+	dir := t.TempDir()
+	dest := filepath.Join(dir, filename)
+	failedOrigin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	failedURL := failedOrigin.URL + "/retryable"
+	closeSurguiCollisionNamingTestServer(t, failedOrigin)
+	record := types.DownloadRecord{
+		ID: id, URL: failedURL, URLHash: store.URLHash(failedURL),
+		Filename: filename, OutputPath: dir, DestPath: dest, Status: "queued",
+	}
+	if err := store.AddToMasterList(record); err != nil {
+		t.Fatalf("seed queued record: %v", err)
+	}
+
+	heldProgress := make(chan types.DownloadEvent, 1)
+	pool := scheduler.New(make(chan types.DownloadEvent, 1), 1)
+	t.Cleanup(pool.GracefulShutdown)
+	mgr := newSurguiTestLifecycleWithWorker(t, pool, config.DefaultSettings())
+
+	state := progress.New(id, 0)
+	state.SetDestPath(dest)
+	if !pool.Add(types.DownloadRecord{
+		ID:            id,
+		URL:           failedURL,
+		OutputPath:    dir,
+		Filename:      filename,
+		ProgressCh:    heldProgress,
+		ProgressState: state,
+		Runtime:       &types.RuntimeConfig{},
+	}) {
+		t.Fatal("failed to queue retry transfer")
+	}
+	waitSurguiAttemptCondition(t, "retry queued in flight", func() bool {
+		status := pool.GetStatus(id)
+		return status != nil && status.Status == "queued" && len(heldProgress) == 1
+	})
+
+	cancelDone := make(chan error, 1)
+	go func() { cancelDone <- mgr.Cancel(id) }()
+	waitSurguiAttemptCondition(t, "cancel to observe in-flight retry queued worker", func() bool {
+		return pool.RemovalUnconfirmed(id)
+	})
+	select {
+	case err := <-cancelDone:
+		t.Fatalf("Cancel returned before the held retry EventQueued publish and settlement: %v", err)
+	default:
+	}
+	if pool.RemovalSettled(id) {
+		t.Fatal("scheduler reported full removal settlement while retry EventQueued publish was still held")
+	}
+
+	select {
+	case event := <-heldProgress:
+		if event.Type != types.EventStarted || event.DownloadID != id {
+			t.Fatalf("first held event = %+v, want EventStarted for %s", event, id)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("EventStarted was not held as expected")
+	}
+	select {
+	case event := <-heldProgress:
+		if event.Type != types.EventQueued || event.DownloadID != id {
+			t.Fatalf("retry event = %+v, want EventQueued for %s", event, id)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("held retry EventQueued did not finish publishing after release")
+	}
+	select {
+	case err := <-cancelDone:
+		if err != nil {
+			t.Fatalf("Cancel after retry settlement returned %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Cancel did not finish after retry settlement")
+	}
+	waitSurguiAttemptStoredRecordAbsent(t, id)
+	waitSurguiAttemptIdentityState(t, id, store.AttemptRetirementRetired)
+	if !pool.RemovalSettled(id) || len(pool.GetAll()) != 0 {
+		t.Fatalf("held retry cancel left scheduler state: settled=%v pool=%#v", pool.RemovalSettled(id), pool.GetAll())
+	}
+}
+
+func TestSurguiAttemptDurabilityReplayRequiresDirectorySync(t *testing.T) {
+	root := setupEventStateDB(t)
+	registryPath := filepath.Join(root, "attempt-retirement.gob")
+	masterPath := filepath.Join(root, "master.gob")
+	syncCounts := make(map[string]int)
+	failNext := make(map[string]int)
+	restoreSync := store.SetParentDirSyncHookForTest(func(path string, real func(string) error) error {
+		syncCounts[path]++
+		if failNext[path] > 0 {
+			failNext[path]--
+			return fmt.Errorf("%w: injected rename-then-sync failure", store.ErrParentSyncUncertain)
+		}
+		return real(path)
+	})
+	t.Cleanup(restoreSync)
+
+	const pendingID = "surgui-attempt-durability-pending"
+	failNext[registryPath] = 1
+	if err := store.BeginAttemptRetirement(pendingID); !errors.Is(err, store.ErrParentSyncUncertain) {
+		t.Fatalf("begin with injected rename-then-sync failure = %v, want ErrParentSyncUncertain", err)
+	}
+	if state, err := store.AttemptIdentityState(pendingID); err != nil || state != store.AttemptRetirementPending {
+		t.Fatalf("visible pending state after failed sync = %q %v, want pending", state, err)
+	}
+	before := syncCounts[registryPath]
+	if err := store.BeginAttemptRetirement(pendingID); err != nil {
+		t.Fatalf("idempotent begin retry did not re-establish sync: %v", err)
+	}
+	if syncCounts[registryPath] <= before {
+		t.Fatal("idempotent pending begin retry returned success without directory sync")
+	}
+
+	failNext[registryPath] = 1
+	if err := store.CompleteAttemptRetirement(pendingID); !errors.Is(err, store.ErrParentSyncUncertain) {
+		t.Fatalf("complete with injected rename-then-sync failure = %v, want ErrParentSyncUncertain", err)
+	}
+	if state, err := store.AttemptIdentityState(pendingID); err != nil || state != store.AttemptRetirementRetired {
+		t.Fatalf("visible retired state after failed sync = %q %v, want retired", state, err)
+	}
+	before = syncCounts[registryPath]
+	if err := store.CompleteAttemptRetirement(pendingID); err != nil {
+		t.Fatalf("idempotent complete retry did not re-establish sync: %v", err)
+	}
+	if syncCounts[registryPath] <= before {
+		t.Fatal("idempotent retired complete retry returned success without directory sync")
+	}
+
+	const recoverID = "surgui-attempt-durability-recover"
+	if err := store.BeginAttemptRetirement(recoverID); err != nil {
+		t.Fatalf("begin recovery fixture: %v", err)
+	}
+	failNext[registryPath] = 1
+	if err := store.CompleteAttemptRetirement(recoverID); !errors.Is(err, store.ErrParentSyncUncertain) {
+		t.Fatalf("complete recovery fixture = %v, want ErrParentSyncUncertain", err)
+	}
+	before = syncCounts[registryPath]
+	if err := store.RecoverAttemptRetirements(); err != nil {
+		t.Fatalf("recover with visible retired registry: %v", err)
+	}
+	if syncCounts[registryPath] <= before {
+		t.Fatal("recovery returned success for visible retired registry without directory sync")
+	}
+
+	seedRecord := func(id, filename string) (string, string) {
+		url := "https://example.invalid/" + id
+		dir := t.TempDir()
+		target := filepath.Join(dir, filename)
+		record := types.DownloadRecord{
+			ID: id, URL: url, URLHash: store.URLHash(url),
+			Filename: filename, OutputPath: dir, DestPath: target, Status: "error",
+		}
+		if err := store.AddToMasterList(record); err != nil {
+			t.Fatalf("seed master record for %s: %v", id, err)
+		}
+		if err := store.SaveStateWithOptions(url, target, &record, store.SaveStateOptions{SkipFileHash: true}); err != nil {
+			t.Fatalf("seed detail record for %s: %v", id, err)
+		}
+		return target, filepath.Join(root, "details", id+".gob")
+	}
+
+	const detailID = "surgui-attempt-durability-detail"
+	_, detailPath := seedRecord(detailID, "detail-retry.bin")
+	if err := store.BeginAttemptRetirement(detailID); err != nil {
+		t.Fatalf("begin detail removal fixture: %v", err)
+	}
+	failNext[detailPath] = 1
+	if err := store.DeleteDownloadStateRecord(detailID); !errors.Is(err, store.ErrParentSyncUncertain) {
+		t.Fatalf("detail unlink sync failure = %v, want ErrParentSyncUncertain", err)
+	}
+	if _, err := os.Lstat(detailPath); !os.IsNotExist(err) {
+		t.Fatalf("detail was not visibly removed after failed sync: %v", err)
+	}
+	if current, err := store.GetDownloadStrict(detailID); err != nil || current == nil {
+		t.Fatalf("master record changed before detail retry: %#v %v", current, err)
+	}
+	before = syncCounts[detailPath]
+	if err := store.DeleteDownloadStateRecord(detailID); err != nil {
+		t.Fatalf("detail removal retry: %v", err)
+	}
+	if syncCounts[detailPath] <= before {
+		t.Fatal("detail removal retry of already-absent detail returned success without directory sync")
+	}
+	if current, err := store.GetDownloadStrict(detailID); err != nil || current != nil {
+		t.Fatalf("master record retained after successful detail retry: %#v %v", current, err)
+	}
+
+	const masterID = "surgui-attempt-durability-master"
+	_, masterDetailPath := seedRecord(masterID, "master-retry.bin")
+	if err := store.BeginAttemptRetirement(masterID); err != nil {
+		t.Fatalf("begin master removal fixture: %v", err)
+	}
+	failNext[masterPath] = 1
+	if err := store.DeleteDownloadStateRecord(masterID); !errors.Is(err, store.ErrParentSyncUncertain) {
+		t.Fatalf("master rename sync failure = %v, want ErrParentSyncUncertain", err)
+	}
+	if current, err := store.GetDownloadStrict(masterID); err != nil || current != nil {
+		t.Fatalf("master record not visibly removed after failed sync: %#v %v", current, err)
+	}
+	if _, err := os.Lstat(masterDetailPath); !os.IsNotExist(err) {
+		t.Fatalf("detail not visibly removed before master retry: %v", err)
+	}
+	before = syncCounts[masterPath]
+	detailBefore := syncCounts[masterDetailPath]
+	if err := store.DeleteDownloadStateRecord(masterID); err != nil {
+		t.Fatalf("master removal retry: %v", err)
+	}
+	if syncCounts[masterPath] <= before {
+		t.Fatal("already-absent master retry returned success without master directory sync")
+	}
+	if syncCounts[masterDetailPath] <= detailBefore {
+		t.Fatal("already-absent detail retry returned success without detail directory sync")
+	}
+}
+
+func TestSurguiAttemptDetailOnlyRemovalRetiresMetadata(t *testing.T) {
+	t.Run("clears_detail_and_retires", func(t *testing.T) {
+		root := setupEventStateDB(t)
+		mgr, pool, _ := setupSurguiAttemptRuntime(t)
+		const id = "surgui-attempt-detail-only"
+		const filename = "detail-only.bin"
+		url := "https://example.invalid/detail-only"
+		dir := t.TempDir()
+		target := filepath.Join(dir, filename)
+		working := target + types.IncompleteSuffix
+		finalBytes := []byte("final bytes must survive detail-only removal")
+		partialBytes := []byte("partial bytes must survive detail-only removal")
+		if err := os.WriteFile(target, finalBytes, 0o600); err != nil {
+			t.Fatalf("seed final file: %v", err)
+		}
+		if err := os.WriteFile(working, partialBytes, 0o600); err != nil {
+			t.Fatalf("seed incomplete file: %v", err)
+		}
+		record := types.DownloadRecord{
+			ID: id, URL: url, URLHash: store.URLHash(url),
+			Filename: filename, OutputPath: dir, DestPath: target, Status: "paused",
+		}
+		if err := store.AddToMasterList(record); err != nil {
+			t.Fatalf("seed master record: %v", err)
+		}
+		if err := store.SaveStateWithOptions(url, target, &record, store.SaveStateOptions{SkipFileHash: true}); err != nil {
+			t.Fatalf("seed detail state: %v", err)
+		}
+		if err := store.RemoveFromMasterList(id); err != nil {
+			t.Fatalf("remove master record leaving detail: %v", err)
+		}
+		detailPath := filepath.Join(root, "details", id+".gob")
+		masterPath := filepath.Join(root, "master.gob")
+		if _, err := os.Stat(detailPath); err != nil {
+			t.Fatalf("detail fixture missing: %v", err)
+		}
+		if current, err := store.GetDownloadStrict(id); err != nil || current != nil {
+			t.Fatalf("master record still present: %#v %v", current, err)
+		}
+		masterBefore, err := os.ReadFile(masterPath)
+		if err != nil {
+			t.Fatalf("read master before: %v", err)
+		}
+
+		if err := mgr.Cancel(id); err != nil {
+			t.Fatalf("Cancel detail-only removal = %v, want nil", err)
+		}
+		waitSurguiAttemptIdentityState(t, id, store.AttemptRetirementRetired)
+		if _, err := os.Lstat(detailPath); !os.IsNotExist(err) {
+			t.Fatalf("detail-only removal retained detail bytes: %v", err)
+		}
+		if states, err := store.LoadStates([]string{id}); err != nil || states[id] != nil {
+			t.Fatalf("detail-only removal retained resume state: %#v %v", states, err)
+		}
+		masterAfter, err := os.ReadFile(masterPath)
+		if err != nil || !bytes.Equal(masterAfter, masterBefore) {
+			t.Fatalf("detail-only removal changed unrelated master bytes: %v", err)
+		}
+		if data, err := os.ReadFile(target); err != nil || !bytes.Equal(data, finalBytes) {
+			t.Fatalf("detail-only removal changed final user file: %q %v", data, err)
+		}
+		if data, err := os.ReadFile(working); err != nil || !bytes.Equal(data, partialBytes) {
+			t.Fatalf("detail-only removal changed incomplete file: %q %v", data, err)
+		}
+		if !pool.RemovalSettled(id) || len(pool.GetAll()) != 0 {
+			t.Fatalf("detail-only removal left scheduler state: settled=%v pool=%#v", pool.RemovalSettled(id), pool.GetAll())
+		}
+	})
+
+	t.Run("failed_delete_is_unconfirmed", func(t *testing.T) {
+		root := setupEventStateDB(t)
+		mgr, _, _ := setupSurguiAttemptRuntime(t)
+		const id = "surgui-attempt-detail-only-fail"
+		const filename = "detail-only-fail.bin"
+		url := "https://example.invalid/detail-only-fail"
+		dir := t.TempDir()
+		target := filepath.Join(dir, filename)
+		record := types.DownloadRecord{
+			ID: id, URL: url, URLHash: store.URLHash(url),
+			Filename: filename, OutputPath: dir, DestPath: target, Status: "paused",
+		}
+		if err := store.AddToMasterList(record); err != nil {
+			t.Fatalf("seed master record: %v", err)
+		}
+		if err := store.SaveStateWithOptions(url, target, &record, store.SaveStateOptions{SkipFileHash: true}); err != nil {
+			t.Fatalf("seed detail state: %v", err)
+		}
+		if err := store.RemoveFromMasterList(id); err != nil {
+			t.Fatalf("remove master record leaving detail: %v", err)
+		}
+		detailPath := filepath.Join(root, "details", id+".gob")
+		detailBefore, err := os.ReadFile(detailPath)
+		if err != nil {
+			t.Fatalf("read detail before: %v", err)
+		}
+
+		originalDelete := deleteAttemptRecordState
+		t.Cleanup(func() { deleteAttemptRecordState = originalDelete })
+		var calls atomic.Int32
+		deleteAttemptRecordState = func(candidate string) error {
+			if candidate == id && calls.Add(1) == 1 {
+				return errors.New("injected detail-only delete failure")
+			}
+			return originalDelete(candidate)
+		}
+		if err := mgr.Cancel(id); !errors.Is(err, types.ErrRemovalUnconfirmed) {
+			t.Fatalf("detail-only failed delete Cancel = %v, want ErrRemovalUnconfirmed", err)
+		}
+		waitSurguiAttemptIdentityState(t, id, store.AttemptRetirementPending)
+		detailAfter, err := os.ReadFile(detailPath)
+		if err != nil || !bytes.Equal(detailAfter, detailBefore) {
+			t.Fatalf("failed detail-only delete changed detail bytes: %v", err)
+		}
+		if states, err := store.LoadStates([]string{id}); err != nil || states[id] == nil {
+			t.Fatalf("failed detail-only delete lost detail state: %#v %v", states, err)
+		}
+		if err := mgr.Cancel(id); err != nil {
+			t.Fatalf("detail-only retry Cancel = %v, want nil", err)
+		}
+		waitSurguiAttemptIdentityState(t, id, store.AttemptRetirementRetired)
+		if _, err := os.Lstat(detailPath); !os.IsNotExist(err) {
+			t.Fatalf("detail-only retry retained detail: %v", err)
+		}
+	})
+}
+
+func TestSurguiAttemptQueuedCancelSettlesWithoutWorker(t *testing.T) {
+	_ = setupEventStateDB(t)
+	mgr, pool, _ := setupSurguiAttemptRuntime(t)
+
+	blockerRelease := make(chan struct{})
+	var blockerOnce sync.Once
+	releaseBlocker := func() { blockerOnce.Do(func() { close(blockerRelease) }) }
+	blockerOrigin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead || r.Header.Get("Range") != "" {
+			w.Header().Set("Content-Length", "1")
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				_, _ = w.Write([]byte("x"))
+			}
+			return
+		}
+		w.Header().Set("Content-Length", "1000000")
+		w.WriteHeader(http.StatusOK)
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		select {
+		case <-blockerRelease:
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(func() {
+		releaseBlocker()
+		blockerOrigin.Close()
+	})
+
+	targetOrigin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "1")
+		w.WriteHeader(http.StatusOK)
+		if r.Method != http.MethodHead {
+			_, _ = w.Write([]byte("x"))
+		}
+	}))
+	t.Cleanup(targetOrigin.Close)
+
+	blockerDir := t.TempDir()
+	if _, _, err := mgr.EnqueueWithID(context.Background(), &DownloadRequest{
+		URL: blockerOrigin.URL + "/blocker", Path: blockerDir, Filename: "blocker.bin",
+	}, "surgui-attempt-queued-blocker"); err != nil {
+		t.Fatalf("enqueue blocker: %v", err)
+	}
+	waitSurguiAttemptCondition(t, "blocker active", func() bool {
+		status := pool.GetStatus("surgui-attempt-queued-blocker")
+		return status != nil && status.Status == "downloading"
+	})
+
+	const id = "surgui-attempt-queued-cancel"
+	const filename = "queued-cancel.bin"
+	targetDir := t.TempDir()
+	if _, _, err := mgr.EnqueueWithID(context.Background(), &DownloadRequest{
+		URL: targetOrigin.URL + "/target", Path: targetDir, Filename: filename,
+	}, id); err != nil {
+		t.Fatalf("enqueue queued target: %v", err)
+	}
+	waitSurguiAttemptCondition(t, "target queued without worker", func() bool {
+		status := pool.GetStatus(id)
+		return status != nil && status.Status == "queued"
+	})
+
+	originalDelete := deleteAttemptRecordState
+	t.Cleanup(func() { deleteAttemptRecordState = originalDelete })
+	var deleteCalls atomic.Int32
+	deleteAttemptRecordState = func(candidate string) error {
+		if candidate == id {
+			deleteCalls.Add(1)
+		}
+		return originalDelete(candidate)
+	}
+
+	if err := mgr.Cancel(id); err != nil {
+		t.Fatalf("Cancel queued non-inflight task = %v, want settled success", err)
+	}
+	if got := deleteCalls.Load(); got != 1 {
+		t.Fatalf("first queued Cancel delete calls = %d, want 1", got)
+	}
+	waitSurguiAttemptStoredRecordAbsent(t, id)
+	waitSurguiAttemptIdentityState(t, id, store.AttemptRetirementRetired)
+	if !pool.RemovalSettled(id) {
+		t.Fatal("queued cancel left scheduler authority")
+	}
+	workingPath := filepath.Join(targetDir, filename) + types.IncompleteSuffix
+	if _, err := os.Stat(workingPath); err != nil {
+		t.Fatalf("queued cancel removed incomplete working file: %v", err)
+	}
+}
+
+func TestSurguiAttemptHeldRetryQueuedPauseCancel(t *testing.T) {
+	_ = setupEventStateDB(t)
+
+	const id = "surgui-attempt-pause-cancel-retry"
+	const filename = "pause-cancel-retry.bin"
+	dir := t.TempDir()
+	dest := filepath.Join(dir, filename)
+	failedOrigin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	failedURL := failedOrigin.URL + "/retryable"
+	failedOrigin.Close()
+	if err := store.AddToMasterList(types.DownloadRecord{
+		ID: id, URL: failedURL, URLHash: store.URLHash(failedURL),
+		Filename: filename, OutputPath: dir, DestPath: dest, Status: "queued",
+	}); err != nil {
+		t.Fatalf("seed queued record: %v", err)
+	}
+
+	heldProgress := make(chan types.DownloadEvent, 4)
+	pool := scheduler.New(make(chan types.DownloadEvent, 1), 1)
+	t.Cleanup(pool.GracefulShutdown)
+	mgr := newSurguiTestLifecycleWithWorker(t, pool, config.DefaultSettings())
+
+	retryEntered := make(chan struct{})
+	releaseRetry := make(chan struct{})
+	var enteredOnce sync.Once
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseRetry) }) }
+	t.Cleanup(release)
+	pool.SetRetryQueuedHookForTest(func() {
+		enteredOnce.Do(func() {
+			close(retryEntered)
+			<-releaseRetry
+		})
+	})
+	t.Cleanup(func() { pool.SetRetryQueuedHookForTest(nil) })
+
+	state := progress.New(id, 0)
+	state.SetDestPath(dest)
+	if !pool.Add(types.DownloadRecord{
+		ID:            id,
+		URL:           failedURL,
+		OutputPath:    dir,
+		Filename:      filename,
+		ProgressCh:    heldProgress,
+		ProgressState: state,
+		Runtime:       &types.RuntimeConfig{},
+	}) {
+		t.Fatal("failed to queue retry transfer")
+	}
+	select {
+	case <-retryEntered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("retry worker never reached held EventQueued publication")
+	}
+
+	if err := mgr.Pause(id); err != nil {
+		t.Fatalf("Pause in-flight retry queue = %v, want nil", err)
+	}
+	if !pool.RemovalUnconfirmed(id) {
+		t.Fatal("Pause removed in-flight retry entry without retaining worker authority")
+	}
+	if pool.RemovalSettled(id) {
+		t.Fatal("Pause reported settled while retry worker was still in flight")
+	}
+
+	cancelDone := make(chan error, 1)
+	go func() { cancelDone <- mgr.Cancel(id) }()
+	waitSurguiAttemptCondition(t, "cancel observing paused in-flight worker authority", func() bool {
+		return mgr.attemptSnapshot(id).phase == attemptPhaseRetiring
+	})
+	select {
+	case err := <-cancelDone:
+		t.Fatalf("Cancel returned before held retry EventQueued settlement: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	if record, err := store.GetDownloadStrict(id); err != nil || record == nil {
+		t.Fatalf("Cancel retired record before held retry outcome published: %#v %v", record, err)
+	}
+	if state, err := store.AttemptIdentityState(id); err != nil || state != "" {
+		t.Fatalf("identity retired before held retry settlement: %q %v", state, err)
+	}
+
+	release()
+	select {
+	case err := <-cancelDone:
+		if err != nil {
+			t.Fatalf("Cancel after held retry pause settlement = %v, want nil", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Cancel did not finish after releasing held retry EventQueued")
+	}
+	waitSurguiAttemptStoredRecordAbsent(t, id)
+	waitSurguiAttemptIdentityState(t, id, store.AttemptRetirementRetired)
+	if !pool.RemovalSettled(id) || len(pool.GetAll()) != 0 {
+		t.Fatalf("pause/cancel left scheduler state: settled=%v pool=%#v", pool.RemovalSettled(id), pool.GetAll())
+	}
+
+	queuedSeen := 0
+	for {
+		select {
+		case event := <-heldProgress:
+			if event.DownloadID == id && event.Type == types.EventQueued {
+				queuedSeen++
+			}
+		default:
+			goto drained
+		}
+	}
+drained:
+	if queuedSeen != 1 {
+		t.Fatalf("held retry EventQueued deliveries = %d, want 1", queuedSeen)
+	}
+
+	const barrierID = "surgui-attempt-pause-cancel-barrier"
+	const barrierURL = "https://example.invalid/pause-cancel-barrier"
+	if err := mgr.eventBus.Publish(types.DownloadEvent{
+		Type: types.EventQueued, DownloadID: barrierID, URL: barrierURL,
+		Filename: "barrier.bin", DestPath: filepath.Join(dir, "barrier.bin"),
+	}); err != nil {
+		t.Fatalf("publish settlement barrier: %v", err)
+	}
+	waitSurguiAttemptCondition(t, "pause/cancel barrier persisted", func() bool {
+		record, err := store.GetDownloadStrict(barrierID)
+		return err == nil && record != nil
+	})
+	if record, err := store.GetDownloadStrict(id); err != nil || record != nil {
+		t.Fatalf("stale retry mutation recreated retired record: %#v %v", record, err)
+	}
+	if state, err := store.AttemptIdentityState(id); err != nil || state != store.AttemptRetirementRetired {
+		t.Fatalf("retired identity changed after stale mutation barrier: %q %v", state, err)
+	}
+}
+
+func TestSurguiAttemptEventOrderingTerminalAware(t *testing.T) {
+	t.Run("queued", func(t *testing.T) {
+		_ = setupEventStateDB(t)
+		originRelease := make(chan struct{})
+		var originReleaseOnce sync.Once
+		releaseOrigin := func() { originReleaseOnce.Do(func() { close(originRelease) }) }
+		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodHead || r.Header.Get("Range") != "" {
+				w.Header().Set("Content-Length", "1")
+				w.WriteHeader(http.StatusOK)
+				if r.Method != http.MethodHead {
+					_, _ = w.Write([]byte("x"))
+				}
+				return
+			}
+			w.Header().Set("Content-Length", "100")
+			w.WriteHeader(http.StatusOK)
+			if flusher, ok := w.(http.Flusher); ok {
+				flusher.Flush()
+			}
+			select {
+			case <-originRelease:
+			case <-r.Context().Done():
+			}
+		}))
+		t.Cleanup(func() {
+			releaseOrigin()
+			origin.Close()
+		})
+
+		pool := scheduler.New(make(chan types.DownloadEvent, 1), 1)
+		t.Cleanup(pool.GracefulShutdown)
+		mgr := newSurguiTestLifecycleWithWorker(t, pool, config.DefaultSettings())
+		observer, stopObserver := mgr.eventBus.Subscribe()
+		t.Cleanup(stopObserver)
+
+		admitted := make(chan struct{})
+		releasePublish := make(chan struct{})
+		var admittedOnce sync.Once
+		var releaseOnce sync.Once
+		releasePublishOnce := func() { releaseOnce.Do(func() { close(releasePublish) }) }
+		t.Cleanup(releasePublishOnce)
+		mgr.beforeQueuedPublish = func() {
+			admittedOnce.Do(func() {
+				close(admitted)
+				<-releasePublish
+			})
+		}
+
+		const id = "surgui-attempt-event-order-queued"
+		const filename = "event-order-queued.bin"
+		dir := t.TempDir()
+		enqueued := make(chan error, 1)
+		go func() {
+			_, _, err := mgr.EnqueueWithID(context.Background(), &DownloadRequest{
+				URL: origin.URL + "/queued", Path: dir, Filename: filename,
+			}, id)
+			enqueued <- err
+		}()
+		select {
+		case <-admitted:
+		case <-time.After(10 * time.Second):
+			t.Fatal("enqueue never reached held queued publication")
+		}
+		cancelDone := make(chan error, 1)
+		go func() { cancelDone <- mgr.Cancel(id) }()
+		select {
+		case err := <-cancelDone:
+			t.Fatalf("Cancel overtook held EventQueued publication: %v", err)
+		case <-time.After(50 * time.Millisecond):
+		}
+		if record, err := store.GetDownloadStrict(id); err != nil || record == nil {
+			t.Fatalf("record vanished before queued publication finished: %#v %v", record, err)
+		}
+		releasePublishOnce()
+		select {
+		case err := <-enqueued:
+			if err != nil {
+				t.Fatalf("enqueue after held publication = %v", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("enqueue did not finish after releasing publication")
+		}
+		select {
+		case err := <-cancelDone:
+			if err != nil {
+				t.Fatalf("Cancel after ordering barrier = %v", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("Cancel did not finish after releasing publication")
+		}
+		waitSurguiAttemptStoredRecordAbsent(t, id)
+		waitSurguiAttemptIdentityState(t, id, store.AttemptRetirementRetired)
+
+		queuedBefore := false
+		removedSeen := false
+		deadline := time.After(10 * time.Second)
+		barrierPublished := false
+		orderingDone := false
+		for !orderingDone {
+			if removedSeen && !barrierPublished {
+				barrierPublished = true
+				if err := mgr.eventBus.Publish(types.DownloadEvent{
+					Type: types.EventSystem, Message: "event-order-queued-barrier",
+				}); err != nil {
+					t.Fatalf("publish ordering barrier: %v", err)
+				}
+			}
+			select {
+			case event := <-observer:
+				if event.DownloadID == id {
+					switch event.Type {
+					case types.EventQueued:
+						if removedSeen {
+							t.Fatal("observer received EventQueued after EventRemoved")
+						}
+						queuedBefore = true
+					case types.EventResumed:
+						if removedSeen {
+							t.Fatal("observer received EventResumed after EventRemoved")
+						}
+					case types.EventRemoved:
+						removedSeen = true
+					}
+				}
+				if barrierPublished && event.Type == types.EventSystem && event.Message == "event-order-queued-barrier" {
+					if !queuedBefore {
+						t.Fatal("observer never received EventQueued before EventRemoved")
+					}
+					if !removedSeen {
+						t.Fatal("observer barrier arrived before EventRemoved")
+					}
+					orderingDone = true
+				}
+			case <-deadline:
+				t.Fatal("timed out waiting for terminal-aware queued event ordering")
+			}
+		}
+	})
+
+	t.Run("resumed", func(t *testing.T) {
+		_ = setupEventStateDB(t)
+		originRelease := make(chan struct{})
+		var originReleaseOnce sync.Once
+		releaseOrigin := func() { originReleaseOnce.Do(func() { close(originRelease) }) }
+		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodHead || r.Header.Get("Range") != "" {
+				w.Header().Set("Content-Length", "1")
+				w.WriteHeader(http.StatusOK)
+				if r.Method != http.MethodHead {
+					_, _ = w.Write([]byte("x"))
+				}
+				return
+			}
+			w.Header().Set("Content-Length", "100")
+			w.WriteHeader(http.StatusOK)
+			if flusher, ok := w.(http.Flusher); ok {
+				flusher.Flush()
+			}
+			select {
+			case <-originRelease:
+			case <-r.Context().Done():
+			}
+		}))
+		t.Cleanup(func() {
+			releaseOrigin()
+			origin.Close()
+		})
+
+		const id = "surgui-attempt-event-order-resumed"
+		const filename = "event-order-resumed.bin"
+		url := origin.URL + "/resumed"
+		dir := t.TempDir()
+		target := filepath.Join(dir, filename)
+		if err := os.WriteFile(target+types.IncompleteSuffix, []byte("partial"), 0o600); err != nil {
+			t.Fatalf("seed incomplete file: %v", err)
+		}
+		if err := store.AddToMasterList(types.DownloadRecord{
+			ID: id, URL: url, URLHash: store.URLHash(url),
+			Filename: filename, OutputPath: dir, DestPath: target, Status: "paused",
+		}); err != nil {
+			t.Fatalf("seed paused record: %v", err)
+		}
+		seedSurguiAttemptResumeDetail(t, id, url, target, filename, "paused")
+
+		pool := scheduler.New(make(chan types.DownloadEvent, 1), 1)
+		t.Cleanup(pool.GracefulShutdown)
+		mgr := newSurguiTestLifecycleWithWorker(t, pool, config.DefaultSettings())
+		observer, stopObserver := mgr.eventBus.Subscribe()
+		t.Cleanup(stopObserver)
+
+		admitted := make(chan struct{})
+		releasePublish := make(chan struct{})
+		var admittedOnce sync.Once
+		var releaseOnce sync.Once
+		releasePublishOnce := func() { releaseOnce.Do(func() { close(releasePublish) }) }
+		t.Cleanup(releasePublishOnce)
+		mgr.beforeResumedPublish = func() {
+			admittedOnce.Do(func() {
+				close(admitted)
+				<-releasePublish
+			})
+		}
+
+		resumed := make(chan error, 1)
+		go func() { resumed <- mgr.Resume(id) }()
+		select {
+		case <-admitted:
+		case <-time.After(10 * time.Second):
+			t.Fatal("Resume never reached held resumed publication")
+		}
+		cancelDone := make(chan error, 1)
+		go func() { cancelDone <- mgr.Cancel(id) }()
+		select {
+		case err := <-cancelDone:
+			t.Fatalf("Cancel overtook held EventResumed publication: %v", err)
+		case <-time.After(50 * time.Millisecond):
+		}
+		if record, err := store.GetDownloadStrict(id); err != nil || record == nil {
+			t.Fatalf("record vanished before resumed publication finished: %#v %v", record, err)
+		}
+		if state, err := store.AttemptIdentityState(id); err != nil || state != "" {
+			t.Fatalf("identity retired before resumed publication finished: %q %v", state, err)
+		}
+		releasePublishOnce()
+		select {
+		case err := <-resumed:
+			if err != nil {
+				t.Fatalf("Resume after held publication = %v", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("Resume did not finish after releasing publication")
+		}
+		select {
+		case err := <-cancelDone:
+			if err != nil {
+				t.Fatalf("Cancel after ordering barrier = %v", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("Cancel did not finish after releasing publication")
+		}
+		waitSurguiAttemptStoredRecordAbsent(t, id)
+		waitSurguiAttemptIdentityState(t, id, store.AttemptRetirementRetired)
+
+		resumedBefore := false
+		removedSeen := false
+		deadline := time.After(10 * time.Second)
+		barrierPublished := false
+		orderingDone := false
+		for !orderingDone {
+			if removedSeen && !barrierPublished {
+				barrierPublished = true
+				if err := mgr.eventBus.Publish(types.DownloadEvent{
+					Type: types.EventSystem, Message: "event-order-resumed-barrier",
+				}); err != nil {
+					t.Fatalf("publish ordering barrier: %v", err)
+				}
+			}
+			select {
+			case event := <-observer:
+				if event.DownloadID == id {
+					switch event.Type {
+					case types.EventQueued:
+						if removedSeen {
+							t.Fatal("observer received EventQueued after EventRemoved")
+						}
+					case types.EventResumed:
+						if removedSeen {
+							t.Fatal("observer received EventResumed after EventRemoved")
+						}
+						resumedBefore = true
+					case types.EventRemoved:
+						removedSeen = true
+					}
+				}
+				if barrierPublished && event.Type == types.EventSystem && event.Message == "event-order-resumed-barrier" {
+					if !resumedBefore {
+						t.Fatal("observer never received EventResumed before EventRemoved")
+					}
+					if !removedSeen {
+						t.Fatal("observer barrier arrived before EventRemoved")
+					}
+					orderingDone = true
+				}
+			case <-deadline:
+				t.Fatal("timed out waiting for terminal-aware resumed event ordering")
+			}
+		}
+	})
+
+	t.Run("queued_publication_bus_shutdown", func(t *testing.T) {
+		_ = setupEventStateDB(t)
+		var actualGets atomic.Int32
+		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", "3")
+			if r.Method == http.MethodHead {
+				return
+			}
+			if r.Header.Get("Range") != "" {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("abc"))
+				return
+			}
+			actualGets.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("abc"))
+		}))
+		t.Cleanup(origin.Close)
+		const id = "surgui-attempt-queued-bus-shutdown"
+		const filename = "queued-bus-shutdown.bin"
+		dir := t.TempDir()
+		bus := NewEventBus()
+		bus.Shutdown()
+		pool := scheduler.New(bus.InputCh, 1)
+		t.Cleanup(pool.GracefulShutdown)
+		mgr := NewLifecycleManager(pool, bus, config.DefaultSettings())
+		t.Cleanup(mgr.Shutdown)
+		returnedID, returnedName, err := mgr.EnqueueWithID(context.Background(), &DownloadRequest{
+			URL: origin.URL + "/queued-shutdown", Path: dir, Filename: filename,
+		}, id)
+		if err == nil || !errors.Is(err, types.ErrLifecycleEventUnconfirmed) || !errors.Is(err, context.Canceled) {
+			t.Fatalf("enqueue with stopped bus = %q %q %v, want unconfirmed publication error", returnedID, returnedName, err)
+		}
+		if returnedID != "" || returnedName != "" {
+			t.Fatalf("failed admission returned id=%q filename=%q, want empty", returnedID, returnedName)
+		}
+		if got := actualGets.Load(); got != 0 {
+			t.Fatalf("failed queued admission started %d transfers", got)
+		}
+		if status := pool.GetStatus(id); status != nil || len(pool.GetAll()) != 0 {
+			t.Fatalf("failed queued admission left scheduler task: status=%#v all=%#v", status, pool.GetAll())
+		}
+		if record, err := store.GetDownloadStrict(id); err != nil || record != nil {
+			t.Fatalf("failed queued admission left persisted record: %#v %v", record, err)
+		}
+		if states, err := store.LoadStates([]string{id}); err != nil || states[id] != nil {
+			t.Fatalf("failed queued admission left detail state: %#v %v", states, err)
+		}
+		working := filepath.Join(dir, filename) + types.IncompleteSuffix
+		if _, err := os.Stat(working); !os.IsNotExist(err) {
+			t.Fatalf("failed queued admission left working reservation: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, filename)); !os.IsNotExist(err) {
+			t.Fatalf("failed queued admission created final destination: %v", err)
+		}
+	})
+
+	t.Run("queued_publication_bus_full_timeout", func(t *testing.T) {
+		_ = setupEventStateDB(t)
+		var actualGets atomic.Int32
+		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", "3")
+			if r.Method == http.MethodHead {
+				return
+			}
+			if r.Header.Get("Range") != "" {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("abc"))
+				return
+			}
+			actualGets.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("abc"))
+		}))
+		t.Cleanup(origin.Close)
+		const id = "surgui-attempt-queued-bus-full"
+		const filename = "queued-bus-full.bin"
+		dir := t.TempDir()
+		bus := NewEventBus()
+		pool := scheduler.New(bus.InputCh, 1)
+		mgr := NewLifecycleManager(pool, bus, config.DefaultSettings())
+		core, stopCore := bus.SubscribeLifecycle()
+		_ = core
+		sub := collisionReliableSubscription(bus)
+		if sub == nil {
+			t.Fatal("reliable lifecycle subscription was not registered")
+		}
+		fillerDones := collisionStartBackpressureFillers(bus, "attempt-queued-full", 1)
+		t.Cleanup(func() {
+			stopCore()
+			mgr.Shutdown()
+			collisionWaitForFillers(t, fillerDones)
+		})
+		if !collisionWaitForSaturatedBus(t, bus, sub, 3*time.Second) {
+			t.Fatalf("event ingress did not saturate (ingress=%d/%d reliable=%d/%d)", len(bus.InputCh), cap(bus.InputCh), len(sub.critical), cap(sub.critical))
+		}
+		returnedID, returnedName, err := mgr.EnqueueWithID(context.Background(), &DownloadRequest{
+			URL: origin.URL + "/queued-full", Path: dir, Filename: filename,
+		}, id)
+		if err == nil || !errors.Is(err, types.ErrLifecycleEventUnconfirmed) || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("enqueue with full bus = %q %q %v, want bounded unconfirmed publication timeout", returnedID, returnedName, err)
+		}
+		if returnedID != "" || returnedName != "" {
+			t.Fatalf("timed-out admission returned id=%q filename=%q, want empty", returnedID, returnedName)
+		}
+		if got := actualGets.Load(); got != 0 {
+			t.Fatalf("timed-out queued admission started %d transfers", got)
+		}
+		if status := pool.GetStatus(id); status != nil || len(pool.GetAll()) != 0 {
+			t.Fatalf("timed-out queued admission left scheduler task: status=%#v all=%#v", status, pool.GetAll())
+		}
+		if record, err := store.GetDownloadStrict(id); err != nil || record != nil {
+			t.Fatalf("timed-out queued admission left persisted record: %#v %v", record, err)
+		}
+		if states, err := store.LoadStates([]string{id}); err != nil || states[id] != nil {
+			t.Fatalf("timed-out queued admission left detail state: %#v %v", states, err)
+		}
+		working := filepath.Join(dir, filename) + types.IncompleteSuffix
+		if _, err := os.Stat(working); !os.IsNotExist(err) {
+			t.Fatalf("timed-out queued admission left working reservation: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, filename)); !os.IsNotExist(err) {
+			t.Fatalf("timed-out queued admission created final destination: %v", err)
+		}
+	})
+
+	t.Run("resumed_publication_bus_shutdown", func(t *testing.T) {
+		_ = setupEventStateDB(t)
+		var actualGets atomic.Int32
+		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", "3")
+			if r.Method == http.MethodHead {
+				return
+			}
+			if r.Header.Get("Range") != "" {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("abc"))
+				return
+			}
+			actualGets.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("abc"))
+		}))
+		t.Cleanup(origin.Close)
+		const id = "surgui-attempt-resumed-bus-shutdown"
+		const filename = "resumed-bus-shutdown.bin"
+		dir := t.TempDir()
+		target := filepath.Join(dir, filename)
+		working := target + types.IncompleteSuffix
+		partial := []byte("paused working bytes preserved across failed resume")
+		if err := os.WriteFile(working, partial, 0o600); err != nil {
+			t.Fatalf("seed paused working file: %v", err)
+		}
+		url := origin.URL + "/resumed-shutdown"
+		if err := store.AddToMasterList(types.DownloadRecord{
+			ID: id, URL: url, URLHash: store.URLHash(url),
+			Filename: filename, OutputPath: dir, DestPath: target, Status: "paused",
+		}); err != nil {
+			t.Fatalf("seed paused record: %v", err)
+		}
+		seedSurguiAttemptResumeDetail(t, id, url, target, filename, "paused")
+		bus := NewEventBus()
+		bus.Shutdown()
+		pool := scheduler.New(bus.InputCh, 1)
+		t.Cleanup(pool.GracefulShutdown)
+		mgr := NewLifecycleManager(pool, bus, config.DefaultSettings())
+		t.Cleanup(mgr.Shutdown)
+		err := mgr.Resume(id)
+		if err == nil || !errors.Is(err, types.ErrLifecycleEventUnconfirmed) || !errors.Is(err, context.Canceled) {
+			t.Fatalf("resume with stopped bus = %v, want unconfirmed publication error", err)
+		}
+		if got := actualGets.Load(); got != 0 {
+			t.Fatalf("failed resumed admission started %d transfers", got)
+		}
+		if status := pool.GetStatus(id); status != nil || len(pool.GetAll()) != 0 {
+			t.Fatalf("failed resumed admission left scheduler task: status=%#v all=%#v", status, pool.GetAll())
+		}
+		if record, err := store.GetDownloadStrict(id); err != nil || record == nil || record.Status != "paused" {
+			t.Fatalf("failed resumed admission changed paused record: %#v %v", record, err)
+		}
+		if data, err := os.ReadFile(working); err != nil || !bytes.Equal(data, partial) {
+			t.Fatalf("failed resumed admission changed working bytes: %q %v", data, err)
+		}
+		if _, err := os.Stat(target); !os.IsNotExist(err) {
+			t.Fatalf("failed resumed admission created final destination: %v", err)
+		}
+	})
+
+	t.Run("resumed_publication_bus_full_timeout", func(t *testing.T) {
+		_ = setupEventStateDB(t)
+		var actualGets atomic.Int32
+		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", "3")
+			if r.Method == http.MethodHead {
+				return
+			}
+			if r.Header.Get("Range") != "" {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("abc"))
+				return
+			}
+			actualGets.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("abc"))
+		}))
+		t.Cleanup(origin.Close)
+		const id = "surgui-attempt-resumed-bus-full"
+		const filename = "resumed-bus-full.bin"
+		dir := t.TempDir()
+		target := filepath.Join(dir, filename)
+		working := target + types.IncompleteSuffix
+		partial := []byte("paused working bytes preserved across timed-out resume")
+		if err := os.WriteFile(working, partial, 0o600); err != nil {
+			t.Fatalf("seed paused working file: %v", err)
+		}
+		url := origin.URL + "/resumed-full"
+		if err := store.AddToMasterList(types.DownloadRecord{
+			ID: id, URL: url, URLHash: store.URLHash(url),
+			Filename: filename, OutputPath: dir, DestPath: target, Status: "paused",
+		}); err != nil {
+			t.Fatalf("seed paused record: %v", err)
+		}
+		seedSurguiAttemptResumeDetail(t, id, url, target, filename, "paused")
+		bus := NewEventBus()
+		pool := scheduler.New(bus.InputCh, 1)
+		mgr := NewLifecycleManager(pool, bus, config.DefaultSettings())
+		core, stopCore := bus.SubscribeLifecycle()
+		_ = core
+		sub := collisionReliableSubscription(bus)
+		if sub == nil {
+			t.Fatal("reliable lifecycle subscription was not registered")
+		}
+		fillerDones := collisionStartBackpressureFillers(bus, "attempt-resumed-full", 1)
+		t.Cleanup(func() {
+			stopCore()
+			mgr.Shutdown()
+			collisionWaitForFillers(t, fillerDones)
+		})
+		if !collisionWaitForSaturatedBus(t, bus, sub, 3*time.Second) {
+			t.Fatalf("event ingress did not saturate (ingress=%d/%d reliable=%d/%d)", len(bus.InputCh), cap(bus.InputCh), len(sub.critical), cap(sub.critical))
+		}
+		err := mgr.Resume(id)
+		if err == nil || !errors.Is(err, types.ErrLifecycleEventUnconfirmed) || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("resume with full bus = %v, want bounded unconfirmed publication timeout", err)
+		}
+		if got := actualGets.Load(); got != 0 {
+			t.Fatalf("timed-out resumed admission started %d transfers", got)
+		}
+		if status := pool.GetStatus(id); status != nil || len(pool.GetAll()) != 0 {
+			t.Fatalf("timed-out resumed admission left scheduler task: status=%#v all=%#v", status, pool.GetAll())
+		}
+		if record, err := store.GetDownloadStrict(id); err != nil || record == nil || record.Status != "paused" {
+			t.Fatalf("timed-out resumed admission changed paused record: %#v %v", record, err)
+		}
+		if data, err := os.ReadFile(working); err != nil || !bytes.Equal(data, partial) {
+			t.Fatalf("timed-out resumed admission changed working bytes: %q %v", data, err)
+		}
+		if _, err := os.Stat(target); !os.IsNotExist(err) {
+			t.Fatalf("timed-out resumed admission created final destination: %v", err)
+		}
+	})
+}
+
+func TestSurguiAttemptRetiredShortcutRequiresDurableDirectorySync(t *testing.T) {
+	type registrySyncPlan struct {
+		mu     sync.Mutex
+		calls  map[string]int
+		failAt map[string]map[int]bool
+	}
+	newPlan := func() *registrySyncPlan {
+		return &registrySyncPlan{
+			calls:  make(map[string]int),
+			failAt: make(map[string]map[int]bool),
+		}
+	}
+	install := func(t *testing.T, plan *registrySyncPlan) {
+		t.Helper()
+		restore := store.SetParentDirSyncHookForTest(func(path string, real func(string) error) error {
+			plan.mu.Lock()
+			plan.calls[path]++
+			call := plan.calls[path]
+			fail := plan.failAt[path][call]
+			plan.mu.Unlock()
+			if fail {
+				return fmt.Errorf("%w: injected retired-shortcut post-rename sync failure", store.ErrParentSyncUncertain)
+			}
+			return real(path)
+		})
+		t.Cleanup(restore)
+	}
+	setFailure := func(plan *registrySyncPlan, path string, call int) {
+		plan.mu.Lock()
+		if plan.failAt[path] == nil {
+			plan.failAt[path] = make(map[int]bool)
+		}
+		plan.failAt[path][call] = true
+		plan.mu.Unlock()
+	}
+	callCount := func(plan *registrySyncPlan, path string) int {
+		plan.mu.Lock()
+		defer plan.mu.Unlock()
+		return plan.calls[path]
+	}
+
+	seed := func(t *testing.T, id, filename string) (string, string) {
+		t.Helper()
+		dir := t.TempDir()
+		target := filepath.Join(dir, filename)
+		url := "https://example.invalid/" + id
+		if err := os.WriteFile(target, []byte("final bytes"), 0o600); err != nil {
+			t.Fatalf("seed final file: %v", err)
+		}
+		if err := os.WriteFile(target+types.IncompleteSuffix, []byte("working bytes"), 0o600); err != nil {
+			t.Fatalf("seed working file: %v", err)
+		}
+		record := types.DownloadRecord{
+			ID: id, URL: url, URLHash: store.URLHash(url),
+			Filename: filename, OutputPath: dir, DestPath: target, Status: "paused",
+		}
+		if err := store.AddToMasterList(record); err != nil {
+			t.Fatalf("seed master record: %v", err)
+		}
+		if err := store.SaveStateWithOptions(url, target, &record, store.SaveStateOptions{SkipFileHash: true}); err != nil {
+			t.Fatalf("seed detail state: %v", err)
+		}
+		return target, filepath.Dir(target)
+	}
+
+	t.Run("cancel_retired_shortcut", func(t *testing.T) {
+		root := setupEventStateDB(t)
+		registryPath := filepath.Join(root, "attempt-retirement.gob")
+		plan := newPlan()
+		install(t, plan)
+		const id = "surgui-attempt-retired-cancel-shortcut"
+		const filename = "retired-cancel-shortcut.bin"
+		_, _ = seed(t, id, filename)
+		mgr, _, _ := setupSurguiAttemptRuntime(t)
+
+		// Pending write succeeds, metadata delete succeeds, then pending->retired
+		// rename succeeds but its directory sync fails.
+		setFailure(plan, registryPath, 2)
+		if err := mgr.Cancel(id); !errors.Is(err, types.ErrRemovalUnconfirmed) {
+			t.Fatalf("Cancel with post-rename registry sync failure = %v, want ErrRemovalUnconfirmed", err)
+		}
+		if state, err := store.AttemptIdentityState(id); err != nil || state != store.AttemptRetirementRetired {
+			t.Fatalf("visible retired state after failed sync = %q %v, want retired", state, err)
+		}
+		if !mgr.pool.RemovalSettled(id) {
+			t.Fatal("failed retirement did not settle scheduler authority")
+		}
+		firstSyncs := callCount(plan, registryPath)
+
+		// The retired shortcut must fail closed while the registry directory
+		// sync still fails, preserving retry.
+		setFailure(plan, registryPath, 3)
+		if err := mgr.Cancel(id); !errors.Is(err, types.ErrRemovalUnconfirmed) {
+			t.Fatalf("retired shortcut with repeated sync failure = %v, want ErrRemovalUnconfirmed", err)
+		}
+		if got := mgr.attemptSnapshot(id).phase; got != attemptPhaseRemovalPending {
+			t.Fatalf("retired shortcut sync failure cleared retry authority: phase=%v", got)
+		}
+		if got := callCount(plan, registryPath); got <= firstSyncs {
+			t.Fatalf("retired shortcut sync failure did not attempt directory sync: before=%d after=%d", firstSyncs, got)
+		}
+		failedSyncs := callCount(plan, registryPath)
+
+		if err := mgr.Cancel(id); err != nil {
+			t.Fatalf("retired shortcut retry after sync recovery = %v, want nil", err)
+		}
+		if got := callCount(plan, registryPath); got <= failedSyncs {
+			t.Fatalf("retired shortcut success did not re-establish directory sync: before=%d after=%d", failedSyncs, got)
+		}
+		if got := mgr.attemptSnapshot(id).phase; got != attemptPhaseNone {
+			t.Fatalf("retired shortcut success did not clear attempt state: phase=%v", got)
+		}
+	})
+
+	t.Run("process_removal_retired_shortcut", func(t *testing.T) {
+		root := setupEventStateDB(t)
+		registryPath := filepath.Join(root, "attempt-retirement.gob")
+		plan := newPlan()
+		install(t, plan)
+		const id = "surgui-attempt-retired-process-shortcut"
+		const filename = "retired-process-shortcut.bin"
+		_, _ = seed(t, id, filename)
+		mgr, _, _ := setupSurguiAttemptRuntime(t)
+
+		if err := store.BeginAttemptRetirement(id); err != nil {
+			t.Fatalf("begin pending retirement fixture: %v", err)
+		}
+		if err := store.DeleteDownloadStateRecord(id); err != nil {
+			t.Fatalf("delete metadata fixture: %v", err)
+		}
+		setFailure(plan, registryPath, 2)
+		if err := store.CompleteAttemptRetirement(id); !errors.Is(err, store.ErrParentSyncUncertain) {
+			t.Fatalf("complete fixture with injected sync failure = %v, want ErrParentSyncUncertain", err)
+		}
+		beforeRetiredShortcut := callCount(plan, registryPath)
+
+		setFailure(plan, registryPath, 3)
+		if err := mgr.publishAttemptRemoval(types.DownloadEvent{Type: types.EventRemoved, DownloadID: id}); !errors.Is(err, types.ErrRemovalUnconfirmed) {
+			t.Fatalf("process removal retired shortcut first sync failure = %v, want ErrRemovalUnconfirmed", err)
+		}
+		if got := callCount(plan, registryPath); got <= beforeRetiredShortcut {
+			t.Fatalf("process removal retired shortcut did not attempt directory sync: before=%d after=%d", beforeRetiredShortcut, got)
+		}
+		firstFailed := callCount(plan, registryPath)
+
+		setFailure(plan, registryPath, 4)
+		if err := mgr.publishAttemptRemoval(types.DownloadEvent{Type: types.EventRemoved, DownloadID: id}); !errors.Is(err, types.ErrRemovalUnconfirmed) {
+			t.Fatalf("process removal retired shortcut repeated sync failure = %v, want ErrRemovalUnconfirmed", err)
+		}
+		if got := callCount(plan, registryPath); got <= firstFailed {
+			t.Fatalf("process removal repeated retired shortcut did not reattempt sync: before=%d after=%d", firstFailed, got)
+		}
+		secondFailed := callCount(plan, registryPath)
+
+		if err := mgr.publishAttemptRemoval(types.DownloadEvent{Type: types.EventRemoved, DownloadID: id}); err != nil {
+			t.Fatalf("process removal retired shortcut retry after sync recovery = %v, want nil", err)
+		}
+		if got := callCount(plan, registryPath); got <= secondFailed {
+			t.Fatalf("process removal retired shortcut success did not establish directory sync: before=%d after=%d", secondFailed, got)
+		}
+		if state, err := store.AttemptIdentityState(id); err != nil || state != store.AttemptRetirementRetired {
+			t.Fatalf("retired identity changed after confirmed shortcut: %q %v", state, err)
+		}
+	})
+}
+
+func TestSurguiAttemptMetadataWriteUncertainPreservesBothCopies(t *testing.T) {
+	const payload = "source and target bytes must both remain byte-identical"
+	seedCompleted := func(t *testing.T, id, filename string) (string, string, string) {
+		t.Helper()
+		root := setupEventStateDB(t)
+		dir := t.TempDir()
+		source := filepath.Join(dir, filename)
+		if err := os.WriteFile(source, []byte(payload), 0o600); err != nil {
+			t.Fatalf("seed source file: %v", err)
+		}
+		url := "https://example.invalid/" + id
+		if err := store.AddToMasterList(types.DownloadRecord{
+			ID: id, URL: url, URLHash: store.URLHash(url),
+			Filename: filename, OutputPath: dir, DestPath: source,
+			Status: "completed", CompletedAt: time.Now().Unix(),
+		}); err != nil {
+			t.Fatalf("seed completed record: %v", err)
+		}
+		return root, source, filepath.Join(root, "master.gob")
+	}
+	checkBothCopies := func(t *testing.T, source, target string) {
+		t.Helper()
+		for _, path := range []string{source, target} {
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatalf("read retained file %s: %v", path, err)
+			}
+			if string(data) != payload {
+				t.Fatalf("retained file bytes changed at %s: %q", path, data)
+			}
+		}
+	}
+	installPostRenameFailure := func(t *testing.T, masterPath string) {
+		t.Helper()
+		var once sync.Once
+		restore := store.SetParentDirSyncHookForTest(func(path string, real func(string) error) error {
+			failed := false
+			if path == masterPath {
+				once.Do(func() { failed = true })
+			}
+			if failed {
+				return errors.New("injected post-rename metadata sync failure")
+			}
+			return real(path)
+		})
+		t.Cleanup(restore)
+	}
+
+	t.Run("add_to_master_list_uncertain", func(t *testing.T) {
+		const id = "surgui-attempt-add-master-uncertain"
+		const filename = "add-master-uncertain.bin"
+		root, source, masterPath := seedCompleted(t, id, filename)
+		_ = root
+		installPostRenameFailure(t, masterPath)
+		targetDir := t.TempDir()
+		target := filepath.Join(targetDir, filename)
+		url := "https://example.invalid/" + id
+		err := store.AddToMasterList(types.DownloadRecord{
+			ID: id, URL: url, URLHash: store.URLHash(url),
+			Filename: filename, OutputPath: filepath.Dir(source), DestPath: source,
+			Status: "completed", PendingCategoryMove: targetDir,
+		})
+		if err == nil || !errors.Is(err, store.ErrMetadataWriteUnconfirmed) || !errors.Is(err, store.ErrParentSyncUncertain) {
+			t.Fatalf("AddToMasterList post-rename sync failure = %v, want metadata-unconfirmed and parent-sync-uncertain", err)
+		}
+		record, readErr := store.GetDownloadStrict(id)
+		if readErr != nil || record == nil || record.DestPath != target || record.PendingCategoryMove != "" || record.Status != "completed" {
+			t.Fatalf("uncertain AddToMasterList metadata = %#v (err=%v), want completed target %s", record, readErr, target)
+		}
+		checkBothCopies(t, source, target)
+	})
+
+	t.Run("move_completed_category_uncertain", func(t *testing.T) {
+		const id = "surgui-attempt-move-category-uncertain"
+		const filename = "move-category-uncertain.bin"
+		_, source, masterPath := seedCompleted(t, id, filename)
+		installPostRenameFailure(t, masterPath)
+		targetDir := t.TempDir()
+		target := filepath.Join(targetDir, filename)
+		err := store.MoveCompletedCategory(id, "Videos", targetDir)
+		if err == nil || !errors.Is(err, store.ErrMetadataWriteUnconfirmed) || !errors.Is(err, store.ErrParentSyncUncertain) {
+			t.Fatalf("MoveCompletedCategory post-rename sync failure = %v, want metadata-unconfirmed and parent-sync-uncertain", err)
+		}
+		record, readErr := store.GetDownloadStrict(id)
+		if readErr != nil || record == nil || record.DestPath != target || record.CategoryOverride == nil || *record.CategoryOverride != "Videos" || record.PendingCategoryMove != "" {
+			t.Fatalf("uncertain MoveCompletedCategory metadata = %#v (err=%v), want Videos target %s", record, readErr, target)
+		}
+		checkBothCopies(t, source, target)
+	})
+
+	t.Run("success_paths_unchanged", func(t *testing.T) {
+		const id = "surgui-attempt-category-success"
+		const filename = "category-success.bin"
+		_, source, _ := seedCompleted(t, id, filename)
+		targetDir := t.TempDir()
+		target := filepath.Join(targetDir, filename)
+		if err := store.MoveCompletedCategory(id, "Videos", targetDir); err != nil {
+			t.Fatalf("successful MoveCompletedCategory = %v, want nil", err)
+		}
+		if _, err := os.Stat(source); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("successful category move retained source: %v", err)
+		}
+		if data, err := os.ReadFile(target); err != nil || string(data) != payload {
+			t.Fatalf("successful category move target = %q (err=%v)", data, err)
+		}
+		record, readErr := store.GetDownloadStrict(id)
+		if readErr != nil || record == nil || record.DestPath != target || record.CategoryOverride == nil || *record.CategoryOverride != "Videos" {
+			t.Fatalf("successful category metadata = %#v (err=%v)", record, readErr)
+		}
+
+		const addID = "surgui-attempt-add-success"
+		const addFilename = "add-success.bin"
+		_, addSource, _ := seedCompleted(t, addID, addFilename)
+		addTargetDir := t.TempDir()
+		addTarget := filepath.Join(addTargetDir, addFilename)
+		url := "https://example.invalid/" + addID
+		if err := store.AddToMasterList(types.DownloadRecord{
+			ID: addID, URL: url, URLHash: store.URLHash(url),
+			Filename: addFilename, OutputPath: filepath.Dir(addSource), DestPath: addSource,
+			Status: "completed", PendingCategoryMove: addTargetDir,
+		}); err != nil {
+			t.Fatalf("successful AddToMasterList pending move = %v, want nil", err)
+		}
+		if _, err := os.Stat(addSource); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("successful AddToMasterList move retained source: %v", err)
+		}
+		if data, err := os.ReadFile(addTarget); err != nil || string(data) != payload {
+			t.Fatalf("successful AddToMasterList target = %q (err=%v)", data, err)
+		}
+		addRecord, readErr := store.GetDownloadStrict(addID)
+		if readErr != nil || addRecord == nil || addRecord.DestPath != addTarget || addRecord.PendingCategoryMove != "" {
+			t.Fatalf("successful AddToMasterList metadata = %#v (err=%v)", addRecord, readErr)
+		}
+	})
+}
+
+func waitSurguiAttemptObserverSequence(t *testing.T, bus *EventBus, observer <-chan types.DownloadEvent, id string, terminal types.EventType, barrier string) []types.EventType {
+	t.Helper()
+	var seq []types.EventType
+	terminalSeen := false
+	barrierPublished := false
+	deadline := time.NewTimer(10 * time.Second)
+	defer deadline.Stop()
+	for {
+		select {
+		case event, ok := <-observer:
+			if !ok {
+				t.Fatal("observer closed before terminal ordering sequence completed")
+			}
+			if event.DownloadID == id {
+				seq = append(seq, event.Type)
+				if event.Type == terminal && !terminalSeen {
+					terminalSeen = true
+					if err := bus.Publish(types.DownloadEvent{Type: types.EventSystem, Message: barrier}); err != nil {
+						t.Fatalf("publish observer ordering barrier: %v", err)
+					}
+					barrierPublished = true
+				}
+			}
+			if barrierPublished && event.Type == types.EventSystem && event.Message == barrier {
+				return seq
+			}
+		case <-deadline.C:
+			t.Fatalf("timed out waiting for observer terminal %v and ordering barrier", terminal)
+		}
+	}
+}
+
+func TestSurguiAttemptEventOrderingFastCompletionAndPauseCancel(t *testing.T) {
+	t.Run("queued_fast_completion", func(t *testing.T) {
+		_ = setupEventStateDB(t)
+		payload := []byte("fast completion payload")
+		var actualGets atomic.Int32
+		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+			if r.Method == http.MethodHead || r.Header.Get("Range") != "" {
+				if r.Method != http.MethodHead {
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write(payload)
+				}
+				return
+			}
+			actualGets.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(payload)
+		}))
+		t.Cleanup(origin.Close)
+
+		pool := scheduler.New(make(chan types.DownloadEvent, 1), 1)
+		t.Cleanup(pool.GracefulShutdown)
+		mgr := newSurguiTestLifecycleWithWorker(t, pool, config.DefaultSettings())
+		observer, stopObserver := mgr.eventBus.Subscribe()
+		t.Cleanup(stopObserver)
+
+		admitted := make(chan struct{})
+		releasePublish := make(chan struct{})
+		var admittedOnce sync.Once
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(releasePublish) }) }
+		t.Cleanup(release)
+		mgr.beforeQueuedPublish = func() {
+			admittedOnce.Do(func() {
+				close(admitted)
+				<-releasePublish
+			})
+		}
+
+		const id = "surgui-attempt-fast-queued"
+		const filename = "fast-queued.bin"
+		dir := t.TempDir()
+		enqueued := make(chan error, 1)
+		go func() {
+			_, _, err := mgr.EnqueueWithID(context.Background(), &DownloadRequest{
+				URL: origin.URL + "/fast-queued", Path: dir, Filename: filename,
+			}, id)
+			enqueued <- err
+		}()
+		select {
+		case <-admitted:
+		case <-time.After(10 * time.Second):
+			t.Fatal("enqueue never reached held queued publication")
+		}
+		if status := pool.GetStatus(id); status == nil || status.Status != "queued" {
+			t.Fatalf("held publication status = %#v, want queued reservation", status)
+		}
+		time.Sleep(50 * time.Millisecond)
+		if got := actualGets.Load(); got != 0 {
+			t.Fatalf("task became runnable before queued announcement: actual GETs=%d", got)
+		}
+		if err := mgr.eventBus.Publish(types.DownloadEvent{Type: types.EventProgress, DownloadID: "unrelated-progress", Message: "progress-before-release"}); err != nil {
+			t.Fatalf("publish unrelated progress: %v", err)
+		}
+		progressDeadline := time.NewTimer(5 * time.Second)
+		progressSeen := false
+		for !progressSeen {
+			select {
+			case event := <-observer:
+				if event.Type == types.EventProgress && event.DownloadID == "unrelated-progress" && event.Message == "progress-before-release" {
+					progressSeen = true
+				}
+			case <-progressDeadline.C:
+				t.Fatal("unrelated progress was blocked by held queued publication")
+			}
+		}
+		progressDeadline.Stop()
+		if got := actualGets.Load(); got != 0 {
+			t.Fatalf("task ran while queued publication was held: actual GETs=%d", got)
+		}
+
+		release()
+		select {
+		case err := <-enqueued:
+			if err != nil {
+				t.Fatalf("enqueue after held publication = %v", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("enqueue did not finish after releasing publication")
+		}
+		waitSurguiAttemptCondition(t, "fast queued completion", func() bool {
+			return collisionDownloadStatus(id) == "completed"
+		})
+		seq := waitSurguiAttemptObserverSequence(t, mgr.eventBus, observer, id, types.EventComplete, "attempt-order-fast-queued-barrier")
+		queuedIndex, completeIndex := -1, -1
+		for i, typ := range seq {
+			if typ == types.EventQueued && queuedIndex == -1 {
+				queuedIndex = i
+			}
+			if typ == types.EventComplete && completeIndex == -1 {
+				completeIndex = i
+			}
+			if completeIndex != -1 && (typ == types.EventQueued || typ == types.EventResumed) {
+				t.Fatalf("queued fast-completion observer sequence = %v, queued/resumed observable after EventComplete", seq)
+			}
+		}
+		if queuedIndex == -1 || completeIndex == -1 || queuedIndex > completeIndex {
+			t.Fatalf("queued fast-completion observer sequence = %v, want EventQueued before EventComplete", seq)
+		}
+		if shutdownSurguiCollisionNamingManager(t, mgr) != true {
+			t.Fatal("manager teardown hung after fast completion")
+		}
+	})
+
+	t.Run("resumed_fast_completion", func(t *testing.T) {
+		_ = setupEventStateDB(t)
+		payload := []byte("fast resumed completion payload")
+		var actualGets atomic.Int32
+		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+			if r.Method == http.MethodHead || r.Header.Get("Range") != "" {
+				if r.Method != http.MethodHead {
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write(payload)
+				}
+				return
+			}
+			actualGets.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(payload)
+		}))
+		t.Cleanup(origin.Close)
+
+		const id = "surgui-attempt-fast-resumed"
+		const filename = "fast-resumed.bin"
+		url := origin.URL + "/fast-resumed"
+		dir := t.TempDir()
+		target := filepath.Join(dir, filename)
+		if err := os.WriteFile(target+types.IncompleteSuffix, []byte{}, 0o600); err != nil {
+			t.Fatalf("seed empty working file: %v", err)
+		}
+		if err := store.AddToMasterList(types.DownloadRecord{
+			ID: id, URL: url, URLHash: store.URLHash(url),
+			Filename: filename, OutputPath: dir, DestPath: target, Status: "paused",
+		}); err != nil {
+			t.Fatalf("seed paused record: %v", err)
+		}
+		seedSurguiAttemptResumeDetail(t, id, url, target, filename, "paused")
+
+		pool := scheduler.New(make(chan types.DownloadEvent, 1), 1)
+		t.Cleanup(pool.GracefulShutdown)
+		mgr := newSurguiTestLifecycleWithWorker(t, pool, config.DefaultSettings())
+		observer, stopObserver := mgr.eventBus.Subscribe()
+		t.Cleanup(stopObserver)
+
+		admitted := make(chan struct{})
+		releasePublish := make(chan struct{})
+		var admittedOnce sync.Once
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(releasePublish) }) }
+		t.Cleanup(release)
+		mgr.beforeResumedPublish = func() {
+			admittedOnce.Do(func() {
+				close(admitted)
+				<-releasePublish
+			})
+		}
+
+		resumed := make(chan error, 1)
+		go func() { resumed <- mgr.Resume(id) }()
+		select {
+		case <-admitted:
+		case <-time.After(10 * time.Second):
+			t.Fatal("Resume never reached held resumed publication")
+		}
+		if status := pool.GetStatus(id); status == nil || status.Status != "queued" {
+			t.Fatalf("held resumed publication status = %#v, want queued reservation", status)
+		}
+		time.Sleep(50 * time.Millisecond)
+		if got := actualGets.Load(); got != 0 {
+			t.Fatalf("resumed task became runnable before resumed announcement: actual GETs=%d", got)
+		}
+		release()
+		select {
+		case err := <-resumed:
+			if err != nil {
+				t.Fatalf("Resume after held publication = %v", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("Resume did not finish after releasing publication")
+		}
+		waitSurguiAttemptCondition(t, "fast resumed completion", func() bool {
+			return collisionDownloadStatus(id) == "completed"
+		})
+		seq := waitSurguiAttemptObserverSequence(t, mgr.eventBus, observer, id, types.EventComplete, "attempt-order-fast-resumed-barrier")
+		resumedIndex, completeIndex := -1, -1
+		for i, typ := range seq {
+			if typ == types.EventResumed && resumedIndex == -1 {
+				resumedIndex = i
+			}
+			if typ == types.EventComplete && completeIndex == -1 {
+				completeIndex = i
+			}
+			if completeIndex != -1 && (typ == types.EventQueued || typ == types.EventResumed) {
+				t.Fatalf("resumed fast-completion observer sequence = %v, queued/resumed observable after EventComplete", seq)
+			}
+		}
+		if resumedIndex == -1 || completeIndex == -1 || resumedIndex > completeIndex {
+			t.Fatalf("resumed fast-completion observer sequence = %v, want EventResumed before EventComplete", seq)
+		}
+	})
+
+	t.Run("pause_vs_cancel", func(t *testing.T) {
+		_ = setupEventStateDB(t)
+		blockerRelease := make(chan struct{})
+		var blockerOnce sync.Once
+		releaseBlocker := func() { blockerOnce.Do(func() { close(blockerRelease) }) }
+		blockerOrigin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodHead || r.Header.Get("Range") != "" {
+				w.Header().Set("Content-Length", "1")
+				w.WriteHeader(http.StatusOK)
+				if r.Method != http.MethodHead {
+					_, _ = w.Write([]byte("x"))
+				}
+				return
+			}
+			w.Header().Set("Content-Length", "1000000")
+			w.WriteHeader(http.StatusOK)
+			if flusher, ok := w.(http.Flusher); ok {
+				flusher.Flush()
+			}
+			select {
+			case <-blockerRelease:
+			case <-r.Context().Done():
+			}
+		}))
+		t.Cleanup(func() {
+			releaseBlocker()
+			blockerOrigin.Close()
+		})
+		payload := []byte("queued target payload")
+		targetOrigin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				_, _ = w.Write(payload)
+			}
+		}))
+		t.Cleanup(targetOrigin.Close)
+
+		pool := scheduler.New(make(chan types.DownloadEvent, 1), 1)
+		t.Cleanup(pool.GracefulShutdown)
+		mgr := newSurguiTestLifecycleWithWorker(t, pool, config.DefaultSettings())
+		observer, stopObserver := mgr.eventBus.Subscribe()
+		t.Cleanup(stopObserver)
+
+		if _, _, err := mgr.EnqueueWithID(context.Background(), &DownloadRequest{
+			URL: blockerOrigin.URL + "/blocker", Path: t.TempDir(), Filename: "blocker.bin",
+		}, "surgui-attempt-pause-cancel-blocker"); err != nil {
+			t.Fatalf("enqueue blocker: %v", err)
+		}
+		waitSurguiAttemptCondition(t, "blocker active", func() bool {
+			status := pool.GetStatus("surgui-attempt-pause-cancel-blocker")
+			return status != nil && status.Status == "downloading"
+		})
+
+		const id = "surgui-attempt-pause-cancel-target"
+		const filename = "pause-cancel-target.bin"
+		if _, _, err := mgr.EnqueueWithID(context.Background(), &DownloadRequest{
+			URL: targetOrigin.URL + "/target", Path: t.TempDir(), Filename: filename,
+		}, id); err != nil {
+			t.Fatalf("enqueue queued target: %v", err)
+		}
+		waitSurguiAttemptCondition(t, "target queued behind blocker", func() bool {
+			status := pool.GetStatus(id)
+			return status != nil && status.Status == "queued"
+		})
+
+		pausedAdmitted := make(chan struct{})
+		releasePaused := make(chan struct{})
+		var pausedOnce sync.Once
+		var releasePausedOnce sync.Once
+		releasePausedPublish := func() { releasePausedOnce.Do(func() { close(releasePaused) }) }
+		t.Cleanup(releasePausedPublish)
+		mgr.beforePausedPublish = func() {
+			pausedOnce.Do(func() {
+				close(pausedAdmitted)
+				<-releasePaused
+			})
+		}
+
+		pauseDone := make(chan error, 1)
+		go func() { pauseDone <- mgr.Pause(id) }()
+		select {
+		case <-pausedAdmitted:
+		case <-time.After(10 * time.Second):
+			t.Fatal("Pause never reached held EventPaused publication")
+		}
+		cancelDone := make(chan error, 1)
+		go func() { cancelDone <- mgr.Cancel(id) }()
+		select {
+		case err := <-cancelDone:
+			t.Fatalf("Cancel overtook held Pause publication: %v", err)
+		case <-time.After(50 * time.Millisecond):
+		}
+		if record, err := store.GetDownloadStrict(id); err != nil || record == nil {
+			t.Fatalf("record vanished before paused publication finished: %#v %v", record, err)
+		}
+		if state, err := store.AttemptIdentityState(id); err != nil || state != "" {
+			t.Fatalf("identity changed before paused publication finished: %q %v", state, err)
+		}
+
+		var seq []types.EventType
+		if err := mgr.eventBus.Publish(types.DownloadEvent{Type: types.EventProgress, DownloadID: "unrelated-progress", Message: "progress-during-pause"}); err != nil {
+			t.Fatalf("publish unrelated progress during held Pause: %v", err)
+		}
+		progressDeadline := time.NewTimer(5 * time.Second)
+		progressSeen := false
+		for !progressSeen {
+			select {
+			case event := <-observer:
+				if event.DownloadID == id {
+					seq = append(seq, event.Type)
+				}
+				if event.Type == types.EventProgress && event.DownloadID == "unrelated-progress" && event.Message == "progress-during-pause" {
+					progressSeen = true
+				}
+			case <-progressDeadline.C:
+				t.Fatal("unrelated progress was blocked by held Pause publication")
+			}
+		}
+		progressDeadline.Stop()
+
+		releasePausedPublish()
+		select {
+		case err := <-pauseDone:
+			if err != nil {
+				t.Fatalf("Pause after held publication = %v", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("Pause did not finish after releasing publication")
+		}
+		select {
+		case err := <-cancelDone:
+			if err != nil {
+				t.Fatalf("Cancel after Pause publication barrier = %v", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("Cancel did not finish after Pause publication barrier")
+		}
+		waitSurguiAttemptStoredRecordAbsent(t, id)
+		waitSurguiAttemptIdentityState(t, id, store.AttemptRetirementRetired)
+
+		removedDeadline := time.NewTimer(10 * time.Second)
+		removedSeen := false
+		for !removedSeen {
+			select {
+			case event := <-observer:
+				if event.DownloadID == id {
+					seq = append(seq, event.Type)
+					if event.Type == types.EventRemoved {
+						removedSeen = true
+					}
+				}
+			case <-removedDeadline.C:
+				t.Fatal("timed out waiting for EventRemoved observer delivery")
+			}
+		}
+		removedDeadline.Stop()
+		if err := mgr.eventBus.Publish(types.DownloadEvent{Type: types.EventSystem, Message: "attempt-order-pause-cancel-barrier"}); err != nil {
+			t.Fatalf("publish pause/cancel ordering barrier: %v", err)
+		}
+		barrierDeadline := time.NewTimer(10 * time.Second)
+		barrierSeen := false
+		for !barrierSeen {
+			select {
+			case event := <-observer:
+				if event.DownloadID == id {
+					seq = append(seq, event.Type)
+				}
+				if event.Type == types.EventSystem && event.Message == "attempt-order-pause-cancel-barrier" {
+					barrierSeen = true
+				}
+			case <-barrierDeadline.C:
+				t.Fatal("timed out waiting for pause/cancel ordering barrier")
+			}
+		}
+		barrierDeadline.Stop()
+		pausedIndex, removedIndex := -1, -1
+		for i, typ := range seq {
+			if typ == types.EventPaused && pausedIndex == -1 {
+				pausedIndex = i
+			}
+			if typ == types.EventRemoved {
+				if removedIndex == -1 {
+					removedIndex = i
+				} else if i > removedIndex {
+					t.Fatalf("observer sequence = %v, duplicate EventRemoved", seq)
+				}
+			}
+			if typ == types.EventPaused && removedIndex != -1 {
+				t.Fatalf("observer sequence = %v, EventPaused observed after EventRemoved", seq)
+			}
+		}
+		if pausedIndex == -1 || removedIndex == -1 || pausedIndex > removedIndex {
+			t.Fatalf("observer sequence = %v, want EventPaused before EventRemoved", seq)
+		}
+		if err := mgr.Pause(id); !errors.Is(err, types.ErrNotFound) {
+			t.Fatalf("Pause after removal = %v, want ErrNotFound", err)
+		}
+		if !pool.RemovalSettled(id) {
+			t.Fatal("Pause/Cancel removal left scheduler authority")
+		}
+		releaseBlocker()
+	})
+
+	t.Run("pause_then_resume_waits_for_paused_publication", func(t *testing.T) {
+		_ = setupEventStateDB(t)
+		blockerRelease := make(chan struct{})
+		var blockerOnce sync.Once
+		releaseBlocker := func() { blockerOnce.Do(func() { close(blockerRelease) }) }
+		blockerOrigin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodHead || r.Header.Get("Range") != "" {
+				w.Header().Set("Content-Length", "1")
+				w.WriteHeader(http.StatusOK)
+				if r.Method != http.MethodHead {
+					_, _ = w.Write([]byte("x"))
+				}
+				return
+			}
+			w.Header().Set("Content-Length", "1000000")
+			w.WriteHeader(http.StatusOK)
+			if flusher, ok := w.(http.Flusher); ok {
+				flusher.Flush()
+			}
+			select {
+			case <-blockerRelease:
+			case <-r.Context().Done():
+			}
+		}))
+		t.Cleanup(func() {
+			releaseBlocker()
+			blockerOrigin.Close()
+		})
+		targetOrigin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", "3")
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				_, _ = w.Write([]byte("abc"))
+			}
+		}))
+		t.Cleanup(targetOrigin.Close)
+
+		pool := scheduler.New(make(chan types.DownloadEvent, 1), 1)
+		t.Cleanup(pool.GracefulShutdown)
+		mgr := newSurguiTestLifecycleWithWorker(t, pool, config.DefaultSettings())
+		observer, stopObserver := mgr.eventBus.Subscribe()
+		t.Cleanup(stopObserver)
+
+		if _, _, err := mgr.EnqueueWithID(context.Background(), &DownloadRequest{
+			URL: blockerOrigin.URL + "/blocker", Path: t.TempDir(), Filename: "blocker.bin",
+		}, "surgui-attempt-pause-resume-blocker"); err != nil {
+			t.Fatalf("enqueue blocker: %v", err)
+		}
+		waitSurguiAttemptCondition(t, "blocker active", func() bool {
+			status := pool.GetStatus("surgui-attempt-pause-resume-blocker")
+			return status != nil && status.Status == "downloading"
+		})
+
+		const id = "surgui-attempt-pause-resume-target"
+		const filename = "pause-resume-target.bin"
+		targetDir := t.TempDir()
+		targetPath := filepath.Join(targetDir, filename)
+		if _, _, err := mgr.EnqueueWithID(context.Background(), &DownloadRequest{
+			URL: targetOrigin.URL + "/target", Path: targetDir, Filename: filename,
+		}, id); err != nil {
+			t.Fatalf("enqueue queued target: %v", err)
+		}
+		waitSurguiAttemptCondition(t, "target queued behind blocker", func() bool {
+			status := pool.GetStatus(id)
+			return status != nil && status.Status == "queued"
+		})
+		seedSurguiAttemptResumeDetail(t, id, targetOrigin.URL+"/target", targetPath, filename, "queued")
+
+		pausedAdmitted := make(chan struct{})
+		releasePaused := make(chan struct{})
+		var pausedOnce sync.Once
+		var releasePausedOnce sync.Once
+		releasePausedPublish := func() { releasePausedOnce.Do(func() { close(releasePaused) }) }
+		t.Cleanup(releasePausedPublish)
+		mgr.beforePausedPublish = func() {
+			pausedOnce.Do(func() {
+				close(pausedAdmitted)
+				<-releasePaused
+			})
+		}
+
+		pauseDone := make(chan error, 1)
+		go func() { pauseDone <- mgr.Pause(id) }()
+		select {
+		case <-pausedAdmitted:
+		case <-time.After(10 * time.Second):
+			t.Fatal("Pause never reached held EventPaused publication")
+		}
+
+		resumeDone := make(chan error, 1)
+		go func() { resumeDone <- mgr.Resume(id) }()
+		select {
+		case err := <-resumeDone:
+			t.Fatalf("Resume returned while EventPaused publication still pending: %v", err)
+		case <-time.After(50 * time.Millisecond):
+		}
+		if !mgr.attemptPublicationPending(id) {
+			t.Fatal("paused publication was not pending at resume barrier")
+		}
+		var seq []types.EventType
+		if err := mgr.eventBus.Publish(types.DownloadEvent{
+			Type: types.EventProgress, DownloadID: "unrelated-progress", Message: "progress-during-pause-resume",
+		}); err != nil {
+			t.Fatalf("publish unrelated progress during held pause/resume: %v", err)
+		}
+		progressDeadline := time.NewTimer(5 * time.Second)
+		progressSeen := false
+		for !progressSeen {
+			select {
+			case event := <-observer:
+				if event.DownloadID == id {
+					seq = append(seq, event.Type)
+				}
+				if event.Type == types.EventProgress && event.DownloadID == "unrelated-progress" && event.Message == "progress-during-pause-resume" {
+					progressSeen = true
+				}
+			case <-progressDeadline.C:
+				t.Fatal("unrelated progress was blocked while Resume waited for paused publication")
+			}
+		}
+		progressDeadline.Stop()
+		for _, typ := range seq {
+			if typ == types.EventResumed {
+				t.Fatal("EventResumed was observed before paused publication settled")
+			}
+		}
+
+		releasePausedPublish()
+		select {
+		case err := <-pauseDone:
+			if err != nil {
+				t.Fatalf("Pause after held publication = %v", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("Pause did not finish after releasing publication")
+		}
+		select {
+		case err := <-resumeDone:
+			if err != nil {
+				t.Fatalf("Resume after paused publication = %v", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("Resume did not finish after paused publication settled")
+		}
+		if err := mgr.eventBus.Publish(types.DownloadEvent{Type: types.EventSystem, Message: "attempt-order-pause-resume-barrier"}); err != nil {
+			t.Fatalf("publish pause/resume ordering barrier: %v", err)
+		}
+		barrierDeadline := time.NewTimer(10 * time.Second)
+		barrierSeen := false
+		for !barrierSeen {
+			select {
+			case event := <-observer:
+				if event.DownloadID == id {
+					seq = append(seq, event.Type)
+				}
+				if event.Type == types.EventSystem && event.Message == "attempt-order-pause-resume-barrier" {
+					barrierSeen = true
+				}
+			case <-barrierDeadline.C:
+				t.Fatal("timed out waiting for pause/resume ordering barrier")
+			}
+		}
+		barrierDeadline.Stop()
+		want := []types.EventType{types.EventQueued, types.EventPaused, types.EventResumed}
+		if len(seq) != len(want) {
+			t.Fatalf("target observer sequence = %v, want exact %v", seq, want)
+		}
+		for i := range want {
+			if seq[i] != want[i] {
+				t.Fatalf("target observer sequence = %v, want exact %v", seq, want)
+			}
+		}
+		releaseBlocker()
+	})
+
+	t.Run("pause_publication_timeout_records_unconfirmed_resume_failure", func(t *testing.T) {
+		_ = setupEventStateDB(t)
+		var actualGets atomic.Int32
+		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", "3")
+			if r.Method == http.MethodHead {
+				return
+			}
+			if r.Header.Get("Range") != "" {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("abc"))
+				return
+			}
+			actualGets.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("abc"))
+		}))
+		t.Cleanup(origin.Close)
+		const id = "surgui-attempt-pause-timeout"
+		const filename = "pause-timeout.bin"
+		dir := t.TempDir()
+		target := filepath.Join(dir, filename)
+		working := target + types.IncompleteSuffix
+		partial := []byte("queued working bytes preserved across unconfirmed pause")
+		if err := os.WriteFile(working, partial, 0o600); err != nil {
+			t.Fatalf("seed queued working file: %v", err)
+		}
+		url := origin.URL + "/pause-timeout"
+		if err := store.AddToMasterList(types.DownloadRecord{
+			ID: id, URL: url, URLHash: store.URLHash(url),
+			Filename: filename, OutputPath: dir, DestPath: target, Status: "queued",
+		}); err != nil {
+			t.Fatalf("seed queued record: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		bus := &EventBus{InputCh: make(chan types.DownloadEvent, 1), ctx: ctx, cancel: cancel, listeners: make(map[*eventSubscription]struct{})}
+		bus.InputCh <- types.DownloadEvent{Type: types.EventSystem, Message: "fill-paused-timeout"}
+		pool := scheduler.New(make(chan types.DownloadEvent, 1), 1)
+		mgr := NewLifecycleManager(pool, bus, config.DefaultSettings())
+		t.Cleanup(mgr.Shutdown)
+
+		if err := mgr.Pause(id); err == nil || !errors.Is(err, types.ErrLifecycleEventUnconfirmed) || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Pause with full bus = %v, want bounded unconfirmed publication timeout", err)
+		}
+		if record, err := store.GetDownloadStrict(id); err != nil || record == nil || record.Status != "queued" {
+			t.Fatalf("failed Pause changed queued record: %#v %v", record, err)
+		}
+		if data, err := os.ReadFile(working); err != nil || !bytes.Equal(data, partial) {
+			t.Fatalf("failed Pause changed working bytes: %q %v", data, err)
+		}
+		select {
+		case <-bus.InputCh:
+		default:
+			t.Fatal("timed-out Pause unexpectedly enqueued a paused event")
+		}
+		if err := mgr.Resume(id); err == nil || !errors.Is(err, types.ErrLifecycleEventUnconfirmed) {
+			t.Fatalf("Resume after failed Pause = %v, want explicit unconfirmed failure", err)
+		}
+		if got := actualGets.Load(); got != 0 {
+			t.Fatalf("Resume after failed Pause started %d transfers", got)
+		}
+		if status := pool.GetStatus(id); status != nil || len(pool.GetAll()) != 0 {
+			t.Fatalf("Resume after failed Pause left scheduler task: status=%#v all=%#v", status, pool.GetAll())
+		}
+		if record, err := store.GetDownloadStrict(id); err != nil || record == nil || record.Status != "queued" {
+			t.Fatalf("Resume after failed Pause changed record: %#v %v", record, err)
+		}
+		if data, err := os.ReadFile(working); err != nil || !bytes.Equal(data, partial) {
+			t.Fatalf("Resume after failed Pause changed working bytes: %q %v", data, err)
+		}
+		if _, err := os.Stat(target); !os.IsNotExist(err) {
+			t.Fatalf("Resume after failed Pause created final destination: %v", err)
+		}
+	})
+
+	t.Run("pause_publication_bus_shutdown_returns_unconfirmed", func(t *testing.T) {
+		_ = setupEventStateDB(t)
+		const id = "surgui-attempt-pause-bus-shutdown"
+		const filename = "pause-bus-shutdown.bin"
+		dir := t.TempDir()
+		target := filepath.Join(dir, filename)
+		working := target + types.IncompleteSuffix
+		partial := []byte("queued bytes preserved across shutdown pause")
+		if err := os.WriteFile(working, partial, 0o600); err != nil {
+			t.Fatalf("seed queued working file: %v", err)
+		}
+		url := "https://example.invalid/pause-bus-shutdown"
+		if err := store.AddToMasterList(types.DownloadRecord{
+			ID: id, URL: url, URLHash: store.URLHash(url),
+			Filename: filename, OutputPath: dir, DestPath: target, Status: "queued",
+		}); err != nil {
+			t.Fatalf("seed queued record: %v", err)
+		}
+		bus := NewEventBus()
+		bus.Shutdown()
+		pool := scheduler.New(make(chan types.DownloadEvent, 1), 1)
+		mgr := NewLifecycleManager(pool, bus, config.DefaultSettings())
+		t.Cleanup(mgr.Shutdown)
+		if err := mgr.Pause(id); err == nil || !errors.Is(err, types.ErrLifecycleEventUnconfirmed) || !errors.Is(err, context.Canceled) {
+			t.Fatalf("Pause with stopped bus = %v, want unconfirmed publication error", err)
+		}
+		if record, err := store.GetDownloadStrict(id); err != nil || record == nil || record.Status != "queued" {
+			t.Fatalf("failed Pause changed queued record: %#v %v", record, err)
+		}
+		if data, err := os.ReadFile(working); err != nil || !bytes.Equal(data, partial) {
+			t.Fatalf("failed Pause changed working bytes: %q %v", data, err)
+		}
+		if err := mgr.Resume(id); err == nil || !errors.Is(err, types.ErrLifecycleEventUnconfirmed) {
+			t.Fatalf("Resume after failed Pause = %v, want explicit unconfirmed failure", err)
+		}
+		if status := pool.GetStatus(id); status != nil || len(pool.GetAll()) != 0 {
+			t.Fatalf("Resume after failed Pause left scheduler task: status=%#v all=%#v", status, pool.GetAll())
+		}
+	})
+
+	t.Run("queued_announcement_failure_rollback_serialized", func(t *testing.T) {
+		_ = setupEventStateDB(t)
+		const id = "surgui-attempt-queued-rollback-race"
+		const filename = "queued-rollback-race.bin"
+		dir := t.TempDir()
+		target := filepath.Join(dir, filename)
+		working := target + types.IncompleteSuffix
+		reservationBytes := []byte("owned working reservation bytes must survive until cleanup")
+		unrelatedWorking := filepath.Join(dir, "other-owned.bin") + types.IncompleteSuffix
+		ownedBytes := []byte("other attempt owned bytes must stay intact")
+		if err := os.WriteFile(unrelatedWorking, ownedBytes, 0o600); err != nil {
+			t.Fatalf("seed unrelated owned working bytes: %v", err)
+		}
+		var actualGets atomic.Int32
+		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", "3")
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				actualGets.Add(1)
+				_, _ = w.Write([]byte("abc"))
+			}
+		}))
+		t.Cleanup(origin.Close)
+
+		bus := NewEventBus()
+		healthyBus := NewEventBus()
+		pool := scheduler.New(bus.InputCh, 1)
+		mgr := NewLifecycleManager(pool, bus, config.DefaultSettings())
+		rollbackEntered := make(chan struct{})
+		releaseRollback := make(chan struct{})
+		var rollbackOnce sync.Once
+		var releaseOnce sync.Once
+		releaseCleanup := func() { releaseOnce.Do(func() { close(releaseRollback) }) }
+		origReserve := reserveWorkingFile
+		t.Cleanup(func() {
+			releaseCleanup()
+			attemptBeforeQueuedRollbackHook = nil
+			reserveWorkingFile = origReserve
+			mgr.Shutdown()
+			healthyBus.Shutdown()
+			bus.Shutdown()
+		})
+
+		reserveWorkingFile = func(destPath, name string) error {
+			if err := origReserve(destPath, name); err != nil {
+				return err
+			}
+			return os.WriteFile(filepath.Join(destPath, name)+types.IncompleteSuffix, reservationBytes, 0o600)
+		}
+		attemptBeforeQueuedRollbackHook = func(candidate string) {
+			if candidate != id {
+				return
+			}
+			rollbackOnce.Do(func() {
+				// Make later Resume publication healthy so an incorrectly
+				// admitted Resume can actually start and touch working bytes.
+				mgr.eventBus = healthyBus
+				close(rollbackEntered)
+				<-releaseRollback
+			})
+		}
+		var publishFailOnce sync.Once
+		mgr.beforeQueuedPublish = func() {
+			publishFailOnce.Do(func() { bus.cancel() })
+		}
+
+		enqueued := make(chan error, 1)
+		go func() {
+			_, _, err := mgr.EnqueueWithID(context.Background(), &DownloadRequest{
+				URL: origin.URL + "/queued-rollback", Path: dir, Filename: filename,
+			}, id)
+			enqueued <- err
+		}()
+		select {
+		case <-rollbackEntered:
+		case <-time.After(10 * time.Second):
+			t.Fatal("enqueue never reached the queued rollback barrier")
+		}
+		if data, err := os.ReadFile(working); err != nil || !bytes.Equal(data, reservationBytes) {
+			t.Fatalf("owned reservation bytes changed before rollback cleanup: %q %v", data, err)
+		}
+		if record, err := store.GetDownloadStrict(id); err != nil || record == nil || record.Status != "queued" {
+			t.Fatalf("queued record missing at rollback barrier: %#v %v", record, err)
+		}
+
+		resumed := make(chan error, 1)
+		go func() { resumed <- mgr.Resume(id) }()
+		deadline := time.Now().Add(5 * time.Second)
+		for collisionDownloadLockUsers(mgr, id) < 2 {
+			select {
+			case err := <-resumed:
+				t.Fatalf("Resume completed before rollback cleanup: %v", err)
+			default:
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("concurrent Resume never reached rollback authority (users=%d)", collisionDownloadLockUsers(mgr, id))
+			}
+			time.Sleep(time.Millisecond)
+		}
+		time.Sleep(50 * time.Millisecond)
+		select {
+		case err := <-resumed:
+			t.Fatalf("Resume completed during rollback barrier: %v", err)
+		default:
+		}
+		if got := actualGets.Load(); got != 0 {
+			t.Fatalf("resumed task ran during rollback barrier: actual GETs=%d", got)
+		}
+		if status := pool.GetStatus(id); status != nil {
+			t.Fatalf("Resume admitted task during rollback barrier: %+v", status)
+		}
+		if data, err := os.ReadFile(working); err != nil || !bytes.Equal(data, reservationBytes) {
+			t.Fatalf("rollback barrier changed owned reservation bytes: %q %v", data, err)
+		}
+		if data, err := os.ReadFile(unrelatedWorking); err != nil || !bytes.Equal(data, ownedBytes) {
+			t.Fatalf("rollback barrier changed unrelated owned bytes: %q %v", data, err)
+		}
+
+		releaseCleanup()
+		select {
+		case err := <-enqueued:
+			if !errors.Is(err, types.ErrLifecycleEventUnconfirmed) {
+				t.Fatalf("queued announcement failure = %v, want ErrLifecycleEventUnconfirmed", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("enqueue did not finish rollback")
+		}
+		select {
+		case err := <-resumed:
+			if err == nil {
+				t.Fatal("Resume was admitted after failed queued announcement rollback")
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("Resume did not finish after rollback")
+		}
+		if _, err := os.Lstat(working); !os.IsNotExist(err) {
+			t.Fatalf("failed enqueue left its working reservation: %v", err)
+		}
+		if record, err := store.GetDownloadStrict(id); err != nil || record != nil {
+			t.Fatalf("failed enqueue left persisted queued record: %#v %v", record, err)
+		}
+		if data, err := os.ReadFile(unrelatedWorking); err != nil || !bytes.Equal(data, ownedBytes) {
+			t.Fatalf("rollback changed unrelated owned bytes: %q %v", data, err)
+		}
+		if _, err := os.Lstat(target); !os.IsNotExist(err) {
+			t.Fatalf("failed enqueue rollback created final destination: %v", err)
+		}
+		if got := actualGets.Load(); got != 0 {
+			t.Fatalf("failed enqueue rollback admitted download: actual GETs=%d", got)
+		}
+		if status := pool.GetStatus(id); status != nil || len(pool.GetAll()) != 0 {
+			t.Fatalf("failed enqueue rollback left scheduler task: status=%#v all=%#v", status, pool.GetAll())
+		}
+	})
+}
+
+func TestSurguiAttemptResumeRejectsUnreadableOrCorruptDetail(t *testing.T) {
+	seedPaused := func(t *testing.T, id, url, target string, downloaded int64) {
+		t.Helper()
+		if err := store.AddToMasterList(types.DownloadRecord{
+			ID: id, URL: url, URLHash: store.URLHash(url),
+			Filename: filepath.Base(target), OutputPath: filepath.Dir(target),
+			DestPath: target, Status: "paused", Downloaded: downloaded,
+		}); err != nil {
+			t.Fatalf("seed paused record: %v", err)
+		}
+	}
+	newRuntime := func(t *testing.T, actualGets *atomic.Int32) (*LifecycleManager, *scheduler.Scheduler) {
+		t.Helper()
+		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", "3")
+			if r.Method == http.MethodHead {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			actualGets.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("abc"))
+		}))
+		t.Cleanup(origin.Close)
+		pool := scheduler.New(make(chan types.DownloadEvent, 1), 1)
+		t.Cleanup(pool.GracefulShutdown)
+		mgr := newSurguiTestLifecycleWithWorker(t, pool, config.DefaultSettings())
+		return mgr, pool
+	}
+
+	t.Run("corrupt_detail_preserved", func(t *testing.T) {
+		root := setupEventStateDB(t)
+		const id = "surgui-attempt-corrupt-detail"
+		const filename = "corrupt-detail.bin"
+		dir := t.TempDir()
+		target := filepath.Join(dir, filename)
+		working := target + types.IncompleteSuffix
+		workingBytes := []byte("corrupt detail must not resume or change working bytes")
+		if err := os.WriteFile(working, workingBytes, 0o600); err != nil {
+			t.Fatalf("seed working bytes: %v", err)
+		}
+		var actualGets atomic.Int32
+		mgr, pool := newRuntime(t, &actualGets)
+		url := "https://example.invalid/corrupt-detail"
+		seedPaused(t, id, url, target, int64(len(workingBytes)))
+		detailPath := filepath.Join(root, "details", id+".gob")
+		if err := os.MkdirAll(filepath.Dir(detailPath), 0o755); err != nil {
+			t.Fatalf("create detail dir: %v", err)
+		}
+		corrupt := []byte("not-a-gob-corrupt-detail-bytes")
+		if err := os.WriteFile(detailPath, corrupt, 0o600); err != nil {
+			t.Fatalf("seed corrupt detail: %v", err)
+		}
+
+		if err := store.ValidateResumeState(id, target); !errors.Is(err, types.ErrIntegrityMismatch) {
+			t.Fatalf("ValidateResumeState corrupt detail = %v, want ErrIntegrityMismatch", err)
+		}
+		if err := mgr.Resume(id); !errors.Is(err, types.ErrIntegrityMismatch) {
+			t.Fatalf("Resume corrupt detail = %v, want ErrIntegrityMismatch", err)
+		}
+		time.Sleep(50 * time.Millisecond)
+		if got := actualGets.Load(); got != 0 {
+			t.Fatalf("corrupt detail resume started %d transfers", got)
+		}
+		if status := pool.GetStatus(id); status != nil || len(pool.GetAll()) != 0 {
+			t.Fatalf("corrupt detail admitted task: status=%#v all=%#v", status, pool.GetAll())
+		}
+		if data, err := os.ReadFile(detailPath); err != nil || !bytes.Equal(data, corrupt) {
+			t.Fatalf("corrupt detail bytes changed: %q %v", data, err)
+		}
+		if data, err := os.ReadFile(working); err != nil || !bytes.Equal(data, workingBytes) {
+			t.Fatalf("corrupt detail changed working bytes: %q %v", data, err)
+		}
+		if _, err := os.Stat(target); !os.IsNotExist(err) {
+			t.Fatalf("corrupt detail created final destination: %v", err)
+		}
+	})
+
+	t.Run("unreadable_preserved_detail", func(t *testing.T) {
+		root := setupEventStateDB(t)
+		const id = "surgui-attempt-unreadable-detail"
+		const filename = "unreadable-detail.bin"
+		dir := t.TempDir()
+		target := filepath.Join(dir, filename)
+		working := target + types.IncompleteSuffix
+		workingBytes := []byte("unreadable detail must not resume or change working bytes")
+		if err := os.WriteFile(working, workingBytes, 0o600); err != nil {
+			t.Fatalf("seed working bytes: %v", err)
+		}
+		var actualGets atomic.Int32
+		mgr, pool := newRuntime(t, &actualGets)
+		url := "https://example.invalid/unreadable-detail"
+		seedPaused(t, id, url, target, int64(len(workingBytes)))
+		detailPath := filepath.Join(root, "details", id+".gob")
+		if err := os.MkdirAll(detailPath, 0o700); err != nil {
+			t.Fatalf("seed unreadable detail directory: %v", err)
+		}
+		sentinelPath := filepath.Join(detailPath, "sentinel")
+		sentinel := []byte("preserved unreadable detail sentinel")
+		if err := os.WriteFile(sentinelPath, sentinel, 0o600); err != nil {
+			t.Fatalf("seed detail sentinel: %v", err)
+		}
+
+		if err := store.ValidateResumeState(id, target); !errors.Is(err, types.ErrIntegrityMismatch) {
+			t.Fatalf("ValidateResumeState unreadable detail = %v, want ErrIntegrityMismatch", err)
+		}
+		if err := mgr.Resume(id); !errors.Is(err, types.ErrIntegrityMismatch) {
+			t.Fatalf("Resume unreadable detail = %v, want ErrIntegrityMismatch", err)
+		}
+		time.Sleep(50 * time.Millisecond)
+		if got := actualGets.Load(); got != 0 {
+			t.Fatalf("unreadable detail resume started %d transfers", got)
+		}
+		if status := pool.GetStatus(id); status != nil || len(pool.GetAll()) != 0 {
+			t.Fatalf("unreadable detail admitted task: status=%#v all=%#v", status, pool.GetAll())
+		}
+		if data, err := os.ReadFile(sentinelPath); err != nil || !bytes.Equal(data, sentinel) {
+			t.Fatalf("unreadable detail sentinel changed: %q %v", data, err)
+		}
+		if data, err := os.ReadFile(working); err != nil || !bytes.Equal(data, workingBytes) {
+			t.Fatalf("unreadable detail changed working bytes: %q %v", data, err)
+		}
+		if _, err := os.Stat(target); !os.IsNotExist(err) {
+			t.Fatalf("unreadable detail created final destination: %v", err)
+		}
+	})
+
+	t.Run("missing_detail_with_existing_working_file", func(t *testing.T) {
+		root := setupEventStateDB(t)
+		const id = "surgui-attempt-missing-detail-working"
+		const filename = "missing-detail-working.bin"
+		dir := t.TempDir()
+		target := filepath.Join(dir, filename)
+		working := target + types.IncompleteSuffix
+		workingBytes := []byte("working bytes without detail ownership must be retained")
+		if err := os.WriteFile(working, workingBytes, 0o600); err != nil {
+			t.Fatalf("seed working bytes: %v", err)
+		}
+		var actualGets atomic.Int32
+		mgr, pool := newRuntime(t, &actualGets)
+		url := "https://example.invalid/missing-detail-working"
+		seedPaused(t, id, url, target, int64(len(workingBytes)))
+		detailPath := filepath.Join(root, "details", id+".gob")
+
+		if err := store.ValidateResumeState(id, target); !errors.Is(err, types.ErrIntegrityMismatch) {
+			t.Fatalf("ValidateResumeState missing detail with working file = %v, want ErrIntegrityMismatch", err)
+		}
+		if err := mgr.Resume(id); !errors.Is(err, types.ErrIntegrityMismatch) {
+			t.Fatalf("Resume missing detail with working file = %v, want ErrIntegrityMismatch", err)
+		}
+		time.Sleep(50 * time.Millisecond)
+		if got := actualGets.Load(); got != 0 {
+			t.Fatalf("missing-detail resume started %d transfers", got)
+		}
+		if status := pool.GetStatus(id); status != nil || len(pool.GetAll()) != 0 {
+			t.Fatalf("missing-detail resume admitted task: status=%#v all=%#v", status, pool.GetAll())
+		}
+		if _, err := os.Lstat(detailPath); !os.IsNotExist(err) {
+			t.Fatalf("missing detail was recreated: %v", err)
+		}
+		if data, err := os.ReadFile(working); err != nil || !bytes.Equal(data, workingBytes) {
+			t.Fatalf("missing-detail resume changed working bytes: %q %v", data, err)
+		}
+		if _, err := os.Stat(target); !os.IsNotExist(err) {
+			t.Fatalf("missing-detail resume created final destination: %v", err)
+		}
+	})
+
+	t.Run("missing_detail_fresh_record_without_working_bytes", func(t *testing.T) {
+		root := setupEventStateDB(t)
+		const id = "surgui-attempt-missing-detail-fresh"
+		dir := t.TempDir()
+		target := filepath.Join(dir, "fresh.bin")
+		url := "https://example.invalid/missing-detail-fresh"
+		seedPaused(t, id, url, target, 0)
+		if err := store.ValidateResumeState(id, target); err != nil {
+			t.Fatalf("missing detail fresh record without working bytes = %v, want nil", err)
+		}
+	})
+}
+
+func TestSurguiAttemptQueuedRollbackFailureRetainsFileAndRestartFence(t *testing.T) {
+	root := setupEventStateDB(t)
+	const id = "surgui-attempt-queued-rollback-failure"
+	const filename = "queued-rollback-failure.bin"
+	dir := t.TempDir()
+	target := filepath.Join(dir, filename)
+	working := target + types.IncompleteSuffix
+	reservationBytes := []byte("owned working bytes must survive incomplete rollback cleanup")
+	var actualGets atomic.Int32
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "3")
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		actualGets.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("abc"))
+	}))
+	t.Cleanup(origin.Close)
+
+	bus := NewEventBus()
+	healthyBus := NewEventBus()
+	pool := scheduler.New(bus.InputCh, 1)
+	mgr := NewLifecycleManager(pool, bus, config.DefaultSettings())
+
+	origReserve := reserveWorkingFile
+	originalDelete := deleteAttemptRecordState
+	rollbackEntered := make(chan struct{})
+	releaseRollback := make(chan struct{})
+	var rollbackOnce sync.Once
+	var releaseOnce sync.Once
+	releaseCleanup := func() { releaseOnce.Do(func() { close(releaseRollback) }) }
+	var publishFailOnce sync.Once
+	t.Cleanup(func() {
+		releaseCleanup()
+		attemptBeforeQueuedRollbackHook = nil
+		reserveWorkingFile = origReserve
+		deleteAttemptRecordState = originalDelete
+		mgr.Shutdown()
+		healthyBus.Shutdown()
+		bus.Shutdown()
+		pool.GracefulShutdown()
+	})
+
+	reserveWorkingFile = func(destPath, name string) error {
+		if err := origReserve(destPath, name); err != nil {
+			return err
+		}
+		return os.WriteFile(filepath.Join(destPath, name)+types.IncompleteSuffix, reservationBytes, 0o600)
+	}
+	deleteAttemptRecordState = func(candidate string) error {
+		if candidate == id {
+			return errors.New("injected queued rollback metadata delete failure")
+		}
+		return originalDelete(candidate)
+	}
+	attemptBeforeQueuedRollbackHook = func(candidate string) {
+		if candidate != id {
+			return
+		}
+		rollbackOnce.Do(func() {
+			mgr.eventBus = healthyBus
+			close(rollbackEntered)
+			<-releaseRollback
+		})
+	}
+	mgr.beforeQueuedPublish = func() {
+		publishFailOnce.Do(func() { bus.cancel() })
+	}
+
+	type enqueueResult struct {
+		id       string
+		filename string
+		err      error
+	}
+	enqueued := make(chan enqueueResult, 1)
+	go func() {
+		gotID, gotFilename, err := mgr.EnqueueWithID(context.Background(), &DownloadRequest{
+			URL:      origin.URL + "/queued-rollback-failure",
+			Path:     dir,
+			Filename: filename,
+			Headers:  map[string]string{"Authorization": "Bearer queued-rollback-test"},
+		}, id)
+		enqueued <- enqueueResult{id: gotID, filename: gotFilename, err: err}
+	}()
+	select {
+	case <-rollbackEntered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("enqueue never reached the queued rollback barrier")
+	}
+	if data, err := os.ReadFile(working); err != nil || !bytes.Equal(data, reservationBytes) {
+		t.Fatalf("owned reservation bytes changed before rollback: %q %v", data, err)
+	}
+	if record, err := store.GetDownloadStrict(id); err != nil || record == nil || record.Status != "queued" {
+		t.Fatalf("queued record missing at rollback barrier: %#v %v", record, err)
+	}
+	detailPath := filepath.Join(root, "details", id+".gob")
+	detailBefore, err := os.ReadFile(detailPath)
+	if err != nil {
+		t.Fatalf("read queued detail before failed rollback: %v", err)
+	}
+
+	resumed := make(chan error, 1)
+	go func() { resumed <- mgr.Resume(id) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for collisionDownloadLockUsers(mgr, id) < 2 {
+		select {
+		case err := <-resumed:
+			t.Fatalf("Resume completed before rollback cleanup: %v", err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("concurrent Resume never reached rollback authority (users=%d)", collisionDownloadLockUsers(mgr, id))
+		}
+		time.Sleep(time.Millisecond)
+	}
+	releaseCleanup()
+	select {
+	case result := <-enqueued:
+		if result.id != "" || result.filename != "" {
+			t.Fatalf("failed rollback returned id=%q filename=%q, want empty", result.id, result.filename)
+		}
+		if !errors.Is(result.err, types.ErrLifecycleEventUnconfirmed) {
+			t.Fatalf("queued announcement failure = %v, want ErrLifecycleEventUnconfirmed", result.err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("enqueue did not finish failed rollback")
+	}
+	select {
+	case err := <-resumed:
+		if !errors.Is(err, types.ErrRemovalUnconfirmed) {
+			t.Fatalf("concurrent Resume after incomplete rollback = %v, want ErrRemovalUnconfirmed", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("concurrent Resume did not finish after failed rollback")
+	}
+	if mgr.attemptPublicationPending(id) {
+		t.Fatal("failed rollback left publication gate registered")
+	}
+	if state, err := store.AttemptIdentityState(id); err != nil || state != store.AttemptRetirementPending {
+		t.Fatalf("failed rollback identity state = %q (%v), want pending", state, err)
+	}
+	if record, err := store.GetDownloadStrict(id); err != nil || record == nil || record.Status != "queued" {
+		t.Fatalf("failed rollback lost hidden queued record: %#v %v", record, err)
+	}
+	if data, err := os.ReadFile(detailPath); err != nil || !bytes.Equal(data, detailBefore) {
+		t.Fatalf("failed rollback changed queued detail bytes: %q %v", data, err)
+	}
+	if data, err := os.ReadFile(working); err != nil || !bytes.Equal(data, reservationBytes) {
+		t.Fatalf("failed rollback removed or changed working bytes: %q %v", data, err)
+	}
+	if _, err := os.Lstat(target); !os.IsNotExist(err) {
+		t.Fatalf("failed rollback created final destination: %v", err)
+	}
+	if got := actualGets.Load(); got != 0 {
+		t.Fatalf("failed rollback admitted %d transfers", got)
+	}
+	if status := pool.GetStatus(id); status != nil || len(pool.GetAll()) != 0 {
+		t.Fatalf("failed rollback left scheduler task: status=%#v all=%#v", status, pool.GetAll())
+	}
+
+	store.CloseDB()
+	store.Configure(filepath.Join(root, "surge.db"))
+	if state, err := store.AttemptIdentityState(id); err != nil || state != store.AttemptRetirementPending {
+		t.Fatalf("pending rollback fence did not survive restart: %q %v", state, err)
+	}
+	restartPool := scheduler.New(make(chan types.DownloadEvent, 4), 1)
+	t.Cleanup(restartPool.GracefulShutdown)
+	restartMgr := newSurguiTestLifecycleWithWorker(t, restartPool, config.DefaultSettings())
+	if err := restartMgr.Resume(id); !errors.Is(err, types.ErrRemovalUnconfirmed) {
+		t.Fatalf("Resume after restart of pending rollback = %v, want ErrRemovalUnconfirmed", err)
+	}
+	reuseDir := t.TempDir()
+	if _, _, err := restartMgr.EnqueueWithID(context.Background(), &DownloadRequest{
+		URL: origin.URL + "/reuse-after-rollback", Path: reuseDir, Filename: "reuse.bin",
+	}, id); !errors.Is(err, types.ErrIDExists) {
+		t.Fatalf("admission of pending rollback ID after restart = %v, want ErrIDExists", err)
+	}
+	if entries, err := os.ReadDir(reuseDir); err != nil || len(entries) != 0 {
+		t.Fatalf("rejected pending rollback admission left artifacts: %v %v", entries, err)
+	}
+	if data, err := os.ReadFile(working); err != nil || !bytes.Equal(data, reservationBytes) {
+		t.Fatalf("restart before recovery changed working bytes: %q %v", data, err)
+	}
+	if status := restartPool.GetStatus(id); status != nil || len(restartPool.GetAll()) != 0 {
+		t.Fatalf("restart before recovery admitted task: status=%#v all=%#v", status, restartPool.GetAll())
+	}
+
+	restoreSync := store.SetParentDirSyncHookForTest(func(path string, real func(string) error) error {
+		if path == detailPath {
+			return errors.New("injected restart recovery detail sync failure")
+		}
+		return real(path)
+	})
+	recoveryErr := store.RecoverAttemptRetirements()
+	restoreSync()
+	if recoveryErr == nil {
+		t.Fatal("restart recovery with injected sync failure succeeded")
+	}
+	if state, err := store.AttemptIdentityState(id); err != nil || state != store.AttemptRetirementPending {
+		t.Fatalf("failed restart recovery lost pending fence: %q %v", state, err)
+	}
+	if record, err := store.GetDownloadStrict(id); err != nil || record == nil || record.Status != "queued" {
+		t.Fatalf("failed restart recovery lost hidden queued record: %#v %v", record, err)
+	}
+	if err := restartMgr.Resume(id); !errors.Is(err, types.ErrRemovalUnconfirmed) {
+		t.Fatalf("Resume after failed restart recovery = %v, want ErrRemovalUnconfirmed", err)
+	}
+	if data, err := os.ReadFile(working); err != nil || !bytes.Equal(data, reservationBytes) {
+		t.Fatalf("failed restart recovery changed working bytes: %q %v", data, err)
+	}
+
+	if err := store.RecoverAttemptRetirements(); err != nil {
+		t.Fatalf("restart recovery retry = %v, want nil", err)
+	}
+	if state, err := store.AttemptIdentityState(id); err != nil || state != store.AttemptRetirementRetired {
+		t.Fatalf("recovered rollback identity state = %q (%v), want retired", state, err)
+	}
+	if record, err := store.GetDownloadStrict(id); err != nil || record != nil {
+		t.Fatalf("recovered rollback retained hidden queued record: %#v %v", record, err)
+	}
+	if _, err := os.Lstat(detailPath); !os.IsNotExist(err) {
+		t.Fatalf("recovered rollback retained detail: %v", err)
+	}
+	if data, err := os.ReadFile(working); err != nil || !bytes.Equal(data, reservationBytes) {
+		t.Fatalf("restart recovery changed working bytes: %q %v", data, err)
+	}
+	if err := restartMgr.Resume(id); !errors.Is(err, types.ErrNotFound) {
+		t.Fatalf("Resume after recovered rollback = %v, want ErrNotFound", err)
+	}
+	reuseAfterDir := t.TempDir()
+	if _, _, err := restartMgr.EnqueueWithID(context.Background(), &DownloadRequest{
+		URL: origin.URL + "/reuse-after-recovery", Path: reuseAfterDir, Filename: "reuse.bin",
+	}, id); !errors.Is(err, types.ErrIDExists) {
+		t.Fatalf("admission after recovered rollback = %v, want ErrIDExists", err)
+	}
+	if entries, err := os.ReadDir(reuseAfterDir); err != nil || len(entries) != 0 {
+		t.Fatalf("recovered rollback admission left artifacts: %v %v", entries, err)
+	}
+	if got := actualGets.Load(); got != 0 {
+		t.Fatalf("queued rollback failure recovery started %d transfers", got)
+	}
+	if status := restartPool.GetStatus(id); status != nil || len(restartPool.GetAll()) != 0 {
+		t.Fatalf("queued rollback failure recovery left scheduler task: status=%#v all=%#v", status, restartPool.GetAll())
 	}
 }

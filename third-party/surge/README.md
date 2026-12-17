@@ -100,11 +100,103 @@ and `cmd/fetch_session.go`:
   filesystem writers are not fenced by this lock. It does not add a
   Pause/Remove endpoint or UI/routes and does not claim whole-queue safety.
 
-Both build scripts apply this patch strictly after the prompt patch, assert
-the implementation markers and the absence of explicit daemon/foreground
-state-lock release calls, keep all existing gates, and stage
-`state_lock_test.go`. Child fixture environments use a minimal explicit
-allowlist (no `os.Environ` inheritance); they include the true trusted
+`surge-attempt-lifecycle.patch` is applied strictly after the state-lock patch.
+It adds common per-attempt authority across enqueue, resume/batch, cancel, and
+removal (without changing the UUID format or `?id=` response contract for fresh
+IDs), pre-admission ID rechecks against the scheduler, persisted store, and a
+durable pending/retired attempt identity registry that survives restart and
+fails closed when unavailable. Cancellation keeps retiring authority from
+before scheduler slot removal through post-outcome settlement (including an
+in-flight queued retry announcement), suppresses retries and late error
+persistence for canceled workers, and removal requires full scheduler
+settlement. Cancel returns success only after the lifecycle worker confirms
+durable retirement; event publication is not persistence, and a nil/stopped
+bus, publish failure, unsettled worker, or failed delete returns an explicit
+unconfirmed error instead of reporting terminal removal. The master list is
+validated with a strict non-destructive parser before metadata deletion:
+unsupported/corrupt versions fail closed before any mutation, preserve
+history/detail bytes, and are rejected by admission instead of treated as empty.
+Pending retirement is durable across delete failure and retryable, and owner
+startup re-replays pending tombstones idempotently (including missing records)
+only upgrading to retired after durable metadata deletion, failing closed on
+read/write/durability errors. Parent-directory sync is attempted where
+supported and reported as uncertain/fail-closed where it cannot be guaranteed;
+this is a process-crash aid, not a power-loss ordering claim. Delayed events for
+pending/retired IDs are ignored. EventRemoved requires the per-attempt token of
+a registered pending removal request; external/stale/legacy removal events are
+ignored fail-closed across restart, and arbitrary old clients are not treated
+as generation-authorized. Record removal deletes only persisted record/detail
+metadata and never unlinks completed final files or incomplete/user files; the
+explicit purge/file-delete path fails closed without removing the record or
+files. Parent-directory sync is re-established on idempotent retries,
+already-absent metadata paths, and retired-shortcut success paths; a visible
+retired marker whose directory sync previously failed still fails closed and
+remains retryable for both cancel and process-removal shortcuts. Any uncertainty
+(including unsupported directory flush behavior on Windows) is reported
+fail-closed without a power-loss ordering guarantee. Startup integrity never
+deletes `.surge` files or infers ownership from pathname, including retained
+files beside another record in the same directory and hash mismatches for a
+shared pathname; a mismatched paused/queued record becomes unavailable instead
+of resuming while the working bytes stay unchanged.
+Category-move metadata writes that may have renamed before directory-sync
+failure preserve both source and target bytes and report unconfirmed failure
+instead of deleting a possibly referenced copy. Queue and resume announcements
+publish from a non-lock-holding scheduler pre-start reservation under the
+per-attempt publication authority before the task is runnable, with a bounded
+ingress wait. Failed queued or resumed publication propagates through admission:
+the task never starts and queued admission rolls back persisted record metadata
+and its working reservation. Queued rollback durably records a pending
+retirement before deleting metadata; an incomplete or ambiguous rollback retains
+the working file and fences later admission/resume/restart until recovery proves
+metadata deletion safe, otherwise startup fails closed with the pending marker
+preserved. Resume validates persisted detail before admission: unreadable,
+permission/I/O, corrupt, empty, or misidentified detail fails closed; missing
+detail is accepted only for a strict master record with no recorded hash or
+progress and no existing working file, while any existing working file without
+readable detail/hash is rejected with its bytes retained. Resume waits boundedly without holding the lock for
+an in-flight pause announcement and fails explicitly when pause publication is
+still pending past the bound or previously failed; Pause returns an explicit
+unconfirmed event error on failed publication and keeps resume unconfirmed until
+a later pause publication succeeds. Cancellation and pause share that authority
+so queued/resumed events are not observed after completion and EventPaused is
+observed before EventResumed or EventRemoved, without blocking unrelated
+progress or teardown. New non-replacement
+downloads use no-replace finalization instead of silently overwriting a
+competing destination; approved replacement keeps backup/no-replace publication. It is in-process/cooperating-daemon coordination only:
+the state lock remains advisory, no pathname check proves object identity, and
+older binaries, direct file writers, path aliases, and external filesystem
+writers remain out of scope and are disclosed in the top-level README.
+
+Both build scripts apply the state-lock patch strictly after the prompt patch
+and the attempt-lifecycle patch strictly after the state lock, assert the
+implementation markers and the absence of explicit daemon/foreground state-lock
+release calls, keep all existing gates, and stage `state_lock_test.go` plus the
+collision/attempt regression tests with exact single-`RUN`/`PASS`/no-`SKIP`
+checks for the attempt lifecycle selection, including direct regressions for
+unsupported-master preservation/admission, nil/stopped-bus unconfirmed removal,
+pending-tombstone restart replay, stale/forged removal rejection, idempotent
+directory-sync retry after rename-then-sync failure, detail-only removal,
+queued non-inflight cancel settlement, held retry EventQueued pause/cancel
+authority, terminal-aware queued/resumed event ordering, deterministic fast
+completion and Pause-vs-Cancel/Pause-vs-Resume publication barriers with
+unrelated progress and teardown, exact pause-before-resume event order,
+bus-full/shutdown/timeout queued and resumed admission failures with no started
+task or hidden effects, explicit unconfirmed Pause/Resume failures,
+retired-shortcut directory-sync failure/retry, startup integrity retaining
+removed `.surge` bytes beside another record and preserving shared-pathname
+retained bytes while retiring a hash-mismatched record, metadata rename-then-
+sync uncertainty preserving both copies, disabled purge fail-closed behavior,
+rm help consistency, and held retry-publication cancellation settlement. Windows stages all collision-containment, collision
+API, and state-lock Go tests before its gofmt gate and the gate covers all new
+or modified Go sources plus those staged tests. Linux bounds every Go test,
+state-lock compile/test-binary, and final build process with a per-process
+wall-clock deadline, isolated-session process-group timeout/kill cleanup, and
+strictly capped private capture; no raw logs are emitted. Managed/collision/
+scheduler Go test processes use a minimal explicit clean environment allowlist
+(no inherited CI secrets) and a fixed capped in-memory/private output bound
+parsed for markers; raw logs are not emitted. Child fixture environments
+likewise use a minimal
+explicit allowlist (no `os.Environ` inheritance); they include the true trusted
 `SystemRoot` on Windows and confine HOME/APPDATA/USERPROFILE/TEMP and all XDG
 cache/config/data/runtime directories to the per-run directory before child
 startup, and never print env. The test file covers exclusive/independent store
@@ -124,10 +216,14 @@ For the state-lock fixture, both production build gates run only bounded
 in-process unit tests with an explicit clean child-environment allowlist (no
 inherited CI secrets), required toolchain paths preserved, isolated
 HOME/APPDATA/USERPROFILE/TEMP and XDG config/state/data/cache/runtime
-directories set before the Go process starts, an outer wall-clock timeout that
-includes Go compilation, process-group/process-tree termination, strictly
-capped private output that is never emitted as raw logs, fixed failure enum
-output only, and exact `RUN`/`PASS`/no-`SKIP` checks. Success tokens use the
+directories set before the Go process starts, strictly capped private output
+that is never emitted as raw logs, fixed failure enum output only, and exact
+`RUN`/`PASS`/no-`SKIP` checks. On Linux every Go test, state-lock compile, direct
+test binary, and final build process has its own wall-clock deadline,
+isolated-session process-group timeout/kill cleanup, and private bounded log.
+On Windows the direct state-lock test binary has that wall-clock kill/wait
+bound; its compile step still relies on the job-level Actions timeout and its
+process-tree teardown is not independently verified. Success tokens use the
 fixed `SURGUI_STATE_LOCK_TEST` schema with `platform` and
 `mode=in_process_only`. The Linux gate keeps its existing six in-process tests
 (including canonical/symlink/hardlink cases; no subprocess fixture). The

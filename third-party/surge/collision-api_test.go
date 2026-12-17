@@ -3435,16 +3435,16 @@ func setupSurguiCollisionStaleHistoryFixture(t *testing.T, includeCompleted, war
 	}
 	staleID := "surgui-stale-history-downloading-" + strconv.FormatBool(warnOnDuplicate)
 	if err := store.AddToMasterList(types.DownloadRecord{
-		ID:          staleID,
-		URL:         requestURL,
-		URLHash:     store.URLHash(requestURL),
-		Filename:    filename,
-		OutputPath:  dir,
-		DestPath:    originalPath,
-		Status:      "downloading",
-		Downloaded:  17,
-		TotalSize:   4096,
-		CreatedAt:   1700000200,
+		ID:         staleID,
+		URL:        requestURL,
+		URLHash:    store.URLHash(requestURL),
+		Filename:   filename,
+		OutputPath: dir,
+		DestPath:   originalPath,
+		Status:     "downloading",
+		Downloaded: 17,
+		TotalSize:  4096,
+		CreatedAt:  1700000200,
 	}); err != nil {
 		t.Fatalf("seed stale persisted downloading record: %v", err)
 	}
@@ -3659,8 +3659,8 @@ func newSurguiCollisionHeldOrigin(t *testing.T, filename string, payload []byte)
 
 func TestSurguiCollisionCompletedHistoryDownloadAnyway(t *testing.T) {
 	cases := []struct {
-		name           string
-		sameURL        bool
+		name            string
+		sameURL         bool
 		warnOnDuplicate bool
 	}{
 		{name: "same_url_warn_on_duplicate_true", sameURL: true, warnOnDuplicate: true},
@@ -3893,8 +3893,8 @@ func TestSurguiCollisionStalePersistedDownloadingRowDownloadAnyway(t *testing.T)
 
 func TestSurguiCollisionCompletedHistoryReplace(t *testing.T) {
 	cases := []struct {
-		name           string
-		sameURL        bool
+		name            string
+		sameURL         bool
 		warnOnDuplicate bool
 	}{
 		{name: "same_url_warn_on_duplicate_true", sameURL: true, warnOnDuplicate: true},
@@ -4004,8 +4004,8 @@ func TestSurguiCollisionCompletedHistoryReplace(t *testing.T) {
 
 func TestSurguiCollisionCompletedHistoryCancel(t *testing.T) {
 	cases := []struct {
-		name           string
-		sameURL        bool
+		name            string
+		sameURL         bool
 		warnOnDuplicate bool
 	}{
 		{name: "same_url_warn_on_duplicate_true", sameURL: true, warnOnDuplicate: true},
@@ -4435,4 +4435,1069 @@ func TestSurguiCollisionDecisionReplayActiveDuplicateBlocked(t *testing.T) {
 	if err != nil || !bytes.Equal(afterOriginal, originalBytes) {
 		t.Errorf("original collision destination changed after replay: got %q (err=%v), want %q", afterOriginal, err, originalBytes)
 	}
+}
+
+func postSurguiAttemptDownload(t *testing.T, daemon *httptest.Server, authToken, requestID string, fields map[string]interface{}) (int, []byte) {
+	t.Helper()
+	body, err := json.Marshal(fields)
+	if err != nil {
+		t.Fatalf("marshal attempt request failed")
+	}
+	target := daemon.URL + "/download"
+	if requestID != "" {
+		target += "?id=" + requestID
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("build attempt request failed")
+	}
+	request.Header.Set("Content-Type", "application/json")
+	if authToken != "" {
+		request.Header.Set("Authorization", "Bearer "+authToken)
+	}
+	client := &http.Client{Timeout: 10 * time.Second}
+	response, err := client.Do(request)
+	if err != nil {
+		t.Fatalf("POST attempt request failed")
+	}
+	defer func() { _ = response.Body.Close() }()
+	raw, err := io.ReadAll(io.LimitReader(response.Body, 1<<20))
+	if err != nil {
+		t.Fatalf("read attempt response failed")
+	}
+	return response.StatusCode, raw
+}
+
+func deleteSurguiAttemptRecord(t *testing.T, daemon *httptest.Server, authToken, id string) (int, []byte) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	request, err := http.NewRequestWithContext(ctx, http.MethodDelete, daemon.URL+"/delete?id="+id, nil)
+	if err != nil {
+		t.Fatalf("build delete request failed")
+	}
+	if authToken != "" {
+		request.Header.Set("Authorization", "Bearer "+authToken)
+	}
+	client := &http.Client{Timeout: 10 * time.Second}
+	response, err := client.Do(request)
+	if err != nil {
+		t.Fatalf("DELETE attempt request failed")
+	}
+	defer func() { _ = response.Body.Close() }()
+	raw, err := io.ReadAll(io.LimitReader(response.Body, 1<<20))
+	if err != nil {
+		t.Fatalf("read delete response failed")
+	}
+	return response.StatusCode, raw
+}
+
+func waitSurguiAttemptRecordAbsent(t *testing.T, id string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		record, err := store.GetDownload(id)
+		if err == nil && record == nil {
+			return
+		}
+		if !time.Now().Before(deadline) {
+			t.Fatalf("timed out waiting for retired record to be absent")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func decodeSurguiAttemptQueued(t *testing.T, raw []byte) (string, string) {
+	t.Helper()
+	var queued struct {
+		Status   string `json:"status"`
+		ID       string `json:"id"`
+		Filename string `json:"filename"`
+	}
+	if err := json.Unmarshal(raw, &queued); err != nil {
+		t.Fatalf("decode queued response failed")
+	}
+	if queued.Status != "queued" || strings.TrimSpace(queued.ID) == "" {
+		t.Fatalf("queued response missing id/status")
+	}
+	return queued.ID, queued.Filename
+}
+
+func TestSurguiAttemptSameURLUniqueIDsAndSafeRemoval(t *testing.T) {
+	const authToken = "surgui-test-token-attempt-unique-0123456789abcdef"
+	const filename = "surgui-attempt-repeat.bin"
+	dir := t.TempDir()
+	setup := setupSurguiCollisionAPI(t, dir, func(settings *config.Settings) {
+		settings.General.WarnOnDuplicate.Value = true
+		settings.Extension.ExtensionPrompt.Value = false
+	})
+	previousProgram := serverProgram
+	serverProgram = nil
+	t.Cleanup(func() { serverProgram = previousProgram })
+
+	payload := []byte("unique attempt payload after same URL completed history")
+	origin, _ := newSurguiCollisionBoundedOrigin(t, filename, payload)
+	requestURL := origin.URL + "/same-url"
+	daemon := httptest.NewServer(corsMiddleware(authMiddleware(authToken, limitAPIRequestBody(setup.mux))))
+	t.Cleanup(func() { closeSurguiCollisionTestServer(t, daemon) })
+
+	fields := map[string]interface{}{
+		"url":                    requestURL,
+		"skip_approval":          false,
+		"collision_policy":       "ask",
+		"skip_duplicate_warning": true,
+	}
+	code, raw := postSurguiAttemptDownload(t, daemon, authToken, "", fields)
+	if code != http.StatusOK {
+		t.Fatalf("first add returned %d, want 200", code)
+	}
+	firstID, firstFilename := decodeSurguiAttemptQueued(t, raw)
+	if firstFilename != filename {
+		t.Fatalf("first filename = %q, want %q", firstFilename, filename)
+	}
+	waitSurguiCollisionDownloadStatus(t, firstID, "completed")
+	firstPath := filepath.Join(dir, filename)
+	if data, err := os.ReadFile(firstPath); err != nil || !bytes.Equal(data, payload) {
+		t.Fatalf("first completed file missing or changed")
+	}
+
+	// Same URL after completed history must queue a new attempt with a new id.
+	promptCode, promptRaw := postSurguiAttemptDownload(t, daemon, authToken, "", fields)
+	if promptCode != http.StatusConflict {
+		t.Fatalf("same-URL second add returned %d, want 409 collision prompt", promptCode)
+	}
+	decisionID, promptName := decodeSurguiCollisionPrompt(t, promptRaw)
+	t.Cleanup(func() { deletePendingCollisionDecisionForTest(t, decisionID) })
+	if promptName != filename {
+		t.Fatalf("collision prompt filename = %q, want %q", promptName, filename)
+	}
+	decisionCode, decisionRaw := postSurguiCollisionDecisionAction(t, daemon, authToken, decisionID, "download_anyway")
+	if decisionCode != http.StatusOK {
+		t.Fatalf("download_anyway returned %d, want 200", decisionCode)
+	}
+	secondID, secondFilename := decodeSurguiAttemptQueued(t, decisionRaw)
+	if secondID == firstID {
+		t.Fatal("repeat same URL reused the completed history id")
+	}
+	if secondFilename == firstFilename {
+		t.Fatalf("repeat same URL reused completed filename %q; want distinct file", firstFilename)
+	}
+	waitSurguiCollisionDownloadStatus(t, secondID, "completed")
+	secondPath := filepath.Join(dir, secondFilename)
+	if data, err := os.ReadFile(secondPath); err != nil || !bytes.Equal(data, payload) {
+		t.Fatalf("second completed file missing or changed")
+	}
+	if data, err := os.ReadFile(firstPath); err != nil || !bytes.Equal(data, payload) {
+		t.Fatalf("first completed file changed after second same-URL attempt")
+	}
+
+	// Removing the completed history record must retain its final user file and
+	// leave the newer attempt's record/file untouched.
+	deleteCode, _ := deleteSurguiAttemptRecord(t, daemon, authToken, firstID)
+	if deleteCode != http.StatusOK {
+		t.Fatalf("delete completed record returned %d, want 200", deleteCode)
+	}
+	waitSurguiAttemptRecordAbsent(t, firstID)
+	if data, err := os.ReadFile(firstPath); err != nil || !bytes.Equal(data, payload) {
+		t.Fatalf("delete removed or changed completed user file")
+	}
+	if record, err := store.GetDownload(secondID); err != nil || record == nil || record.Status != "completed" {
+		t.Fatalf("delete affected newer completed record")
+	}
+	if data, err := os.ReadFile(secondPath); err != nil || !bytes.Equal(data, payload) {
+		t.Fatalf("delete affected newer completed file")
+	}
+
+	// Fresh caller-provided ids remain API-compatible, but reusing an existing
+	// provided id fails closed without overwriting the existing attempt.
+	customID := "surgui-attempt-custom-fresh"
+	customDir := t.TempDir()
+	customFields := map[string]interface{}{
+		"url":                    requestURL,
+		"path":                   customDir,
+		"skip_approval":          false,
+		"skip_duplicate_warning": true,
+	}
+	customCode, customRaw := postSurguiAttemptDownload(t, daemon, authToken, customID, customFields)
+	if customCode != http.StatusOK {
+		t.Fatalf("fresh provided id add returned %d, want 200", customCode)
+	}
+	gotCustomID, _ := decodeSurguiAttemptQueued(t, customRaw)
+	if gotCustomID != customID {
+		t.Fatal("fresh provided id was not preserved")
+	}
+	waitSurguiCollisionDownloadStatus(t, customID, "completed")
+	customPath := filepath.Join(customDir, filename)
+	if data, err := os.ReadFile(customPath); err != nil || !bytes.Equal(data, payload) {
+		t.Fatalf("fresh provided id completed file missing or changed")
+	}
+	reuseDir := t.TempDir()
+	reuseFields := map[string]interface{}{
+		"url":                    requestURL,
+		"path":                   reuseDir,
+		"skip_approval":          false,
+		"skip_duplicate_warning": true,
+	}
+	reuseCode, _ := postSurguiAttemptDownload(t, daemon, authToken, customID, reuseFields)
+	if reuseCode != http.StatusConflict {
+		t.Fatalf("reused provided id returned %d, want 409", reuseCode)
+	}
+	if record, err := store.GetDownload(customID); err != nil || record == nil || record.Status != "completed" || record.DestPath != customPath {
+		t.Fatalf("reused provided id overwrote existing attempt record")
+	}
+	if data, err := os.ReadFile(customPath); err != nil || !bytes.Equal(data, payload) {
+		t.Fatalf("reused provided id changed existing completed file")
+	}
+	entries, err := os.ReadDir(reuseDir)
+	if err != nil {
+		t.Fatalf("enumerate rejected reuse directory failed")
+	}
+	if len(entries) != 0 {
+		t.Fatalf("reused provided id left artifacts in rejected destination")
+	}
+}
+
+func TestSurguiAttemptRetirementFenceAndNewerArtifactProtection(t *testing.T) {
+	const authToken = "surgui-test-token-attempt-retire-0123456789abcdef"
+	const filename = "surgui-attempt-retire.bin"
+	const oldID = "surgui-attempt-old-retired"
+	const oldURL = "https://example.invalid/old-attempt"
+	dir := t.TempDir()
+	setup := setupSurguiCollisionAPI(t, dir, func(settings *config.Settings) {
+		settings.General.WarnOnDuplicate.Value = false
+		settings.Extension.ExtensionPrompt.Value = false
+	})
+	previousProgram := serverProgram
+	serverProgram = nil
+	t.Cleanup(func() { serverProgram = previousProgram })
+
+	target := filepath.Join(dir, filename)
+	working := target + types.IncompleteSuffix
+	if err := store.AddToMasterList(types.DownloadRecord{
+		ID:         oldID,
+		URL:        oldURL,
+		URLHash:    store.URLHash(oldURL),
+		Filename:   filename,
+		OutputPath: dir,
+		DestPath:   target,
+		Status:     "error",
+	}); err != nil {
+		t.Fatalf("seed old attempt record failed")
+	}
+
+	payload := []byte("new attempt held payload that delayed stale events must not touch")
+	origin := newSurguiCollisionHeldOrigin(t, filename, payload)
+	daemon := httptest.NewServer(corsMiddleware(authMiddleware(authToken, limitAPIRequestBody(setup.mux))))
+	t.Cleanup(func() { closeSurguiCollisionTestServer(t, daemon) })
+
+	fields := map[string]interface{}{
+		"url":                    origin.server.URL + "/new-attempt",
+		"skip_approval":          false,
+		"collision_policy":       "ask",
+		"skip_duplicate_warning": true,
+	}
+	code, raw := postSurguiAttemptDownload(t, daemon, authToken, "", fields)
+	if code != http.StatusOK {
+		t.Fatalf("new attempt add returned %d, want 200", code)
+	}
+	newID, _ := decodeSurguiAttemptQueued(t, raw)
+	if newID == oldID {
+		t.Fatal("new attempt reused old attempt id")
+	}
+	select {
+	case <-origin.started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for new attempt transfer to start")
+	}
+	workingSnapshot := waitSurguiCollisionWorkingPrefix(t, working, origin.prefix)
+	waitSurguiCollisionDownloadStatus(t, newID, "downloading")
+
+	// Active duplicate blocking remains intact for the same URL.
+	dupCode, dupRaw := postSurguiAttemptDownload(t, daemon, authToken, "", fields)
+	if dupCode != http.StatusConflict {
+		t.Fatalf("active duplicate returned %d, want 409", dupCode)
+	}
+	if !bytes.Contains(dupRaw, []byte("Download rejected: Duplicate download detected (Headless mode)")) {
+		t.Fatal("active duplicate did not return the exact duplicate rejection")
+	}
+	if bytes.Contains(dupRaw, []byte("decision_id")) {
+		t.Fatal("active duplicate incorrectly created a collision decision")
+	}
+	if data, err := os.ReadFile(working); err != nil || !bytes.Equal(data, workingSnapshot) {
+		t.Fatalf("active duplicate changed working artifact")
+	}
+
+	// A removal event for an active attempt must fail closed.
+	if err := setup.service.Publish(types.DownloadEvent{
+		Type:       types.EventRemoved,
+		DownloadID: newID,
+		Filename:   filename,
+		DestPath:   target,
+		Completed:  false,
+	}); err != nil {
+		t.Fatalf("publish active removal event failed")
+	}
+	// Removing the old record while the newer path owner is active must delete
+	// only the old row, not the new attempt's working artifact.
+	if err := setup.service.Delete(oldID); err != nil {
+		t.Fatalf("delete old attempt failed")
+	}
+	waitSurguiAttemptRecordAbsent(t, oldID)
+	if record, err := store.GetDownload(newID); err != nil || record == nil || record.Status != "downloading" {
+		t.Fatalf("removal event affected active newer attempt record")
+	}
+	if data, err := os.ReadFile(working); err != nil || !bytes.Equal(data, workingSnapshot) {
+		t.Fatalf("removal event deleted or changed newer working artifact")
+	}
+
+	// Delayed queued/start/error/pause/completion/removal events for the retired
+	// attempt must neither recreate its row nor affect the later attempt.
+	delayed := []types.DownloadEvent{
+		{Type: types.EventQueued, DownloadID: oldID, URL: oldURL, Filename: filename, DestPath: target},
+		{Type: types.EventStarted, DownloadID: oldID, URL: oldURL, Filename: filename, DestPath: target},
+		{Type: types.EventError, DownloadID: oldID, URL: oldURL, Filename: filename, DestPath: target, Err: errors.New("delayed stale failure")},
+		{Type: types.EventPaused, DownloadID: oldID, URL: oldURL, Filename: filename, DestPath: target, State: &types.DownloadRecord{
+			ID: oldID, URL: oldURL, DestPath: target, Filename: filename, TotalSize: int64(len(payload)), Downloaded: 1,
+		}},
+		{Type: types.EventComplete, DownloadID: oldID, Filename: filename, DestPath: target, Total: int64(len(payload))},
+		{Type: types.EventRemoved, DownloadID: oldID, Filename: filename, DestPath: target, Completed: false},
+	}
+	for _, event := range delayed {
+		if err := setup.service.Publish(event); err != nil {
+			t.Fatalf("publish delayed stale event failed")
+		}
+	}
+	origin.release()
+
+	// The new attempt may complete immediately after release; wait for its
+	// authoritative persisted completion and verify the delayed events were
+	// drained before it.
+	completed := waitSurguiCollisionDownloadStatus(t, newID, "completed")
+	if completed.DestPath != target || completed.Downloaded != int64(len(payload)) {
+		t.Fatalf("new attempt completed record has wrong destination/size")
+	}
+	if data, err := os.ReadFile(target); err != nil || !bytes.Equal(data, payload) {
+		t.Fatalf("new attempt final file missing or changed")
+	}
+	if _, err := os.Stat(working); !os.IsNotExist(err) {
+		t.Fatalf("new attempt working file remained after completion")
+	}
+	if old, err := store.GetDownload(oldID); err != nil || old != nil {
+		t.Fatalf("delayed stale event recreated retired record")
+	}
+
+	// Reusing the retired id in this process fails closed and leaves no artifacts.
+	reuseDir := t.TempDir()
+	reuseFields := map[string]interface{}{
+		"url":                    origin.server.URL + "/new-attempt",
+		"path":                   reuseDir,
+		"skip_approval":          false,
+		"skip_duplicate_warning": true,
+	}
+	reuseCode, _ := postSurguiAttemptDownload(t, daemon, authToken, oldID, reuseFields)
+	if reuseCode != http.StatusConflict {
+		t.Fatalf("retired id reuse returned %d, want 409", reuseCode)
+	}
+	if old, err := store.GetDownload(oldID); err != nil || old != nil {
+		t.Fatalf("retired id reuse recreated retired record")
+	}
+	entries, err := os.ReadDir(reuseDir)
+	if err != nil {
+		t.Fatalf("enumerate retired id reuse directory failed")
+	}
+	if len(entries) != 0 {
+		t.Fatalf("retired id reuse left artifacts in rejected destination")
+	}
+}
+
+func TestSurguiAttemptLegacyRestartAndSafeRemoval(t *testing.T) {
+	const authToken = "surgui-test-token-attempt-legacy-0123456789abcdef"
+	const filename = "surgui-attempt-legacy.bin"
+	const legacyID = "surgui-attempt-legacy-completed"
+	const legacyURL = "https://example.invalid/legacy-completed"
+	dir := t.TempDir()
+	setup := setupSurguiCollisionAPI(t, dir, func(settings *config.Settings) {
+		settings.General.WarnOnDuplicate.Value = true
+		settings.Extension.ExtensionPrompt.Value = false
+	})
+	previousProgram := serverProgram
+	serverProgram = nil
+	t.Cleanup(func() { serverProgram = previousProgram })
+
+	legacyPath := filepath.Join(dir, filename)
+	legacyBytes := []byte("legacy completed user file bytes")
+	if err := os.WriteFile(legacyPath, legacyBytes, 0o600); err != nil {
+		t.Fatalf("seed legacy file failed")
+	}
+	if err := store.AddToMasterList(types.DownloadRecord{
+		ID:          legacyID,
+		URL:         legacyURL,
+		URLHash:     store.URLHash(legacyURL),
+		Filename:    filename,
+		OutputPath:  dir,
+		DestPath:    legacyPath,
+		Status:      "completed",
+		Downloaded:  int64(len(legacyBytes)),
+		TotalSize:   int64(len(legacyBytes)),
+		CompletedAt: time.Now().Unix(),
+	}); err != nil {
+		t.Fatalf("seed legacy record failed")
+	}
+
+	stateDir := config.GetStateDir()
+	store.CloseDB()
+	store.Configure(filepath.Join(stateDir, "surge.db"))
+	legacy, err := store.GetDownload(legacyID)
+	if err != nil || legacy == nil || legacy.Status != "completed" || legacy.DestPath != legacyPath {
+		t.Fatalf("legacy completed record did not survive store reload")
+	}
+	statuses, err := setup.service.List()
+	if err != nil {
+		t.Fatalf("list after simulated restart failed")
+	}
+	foundLegacy := false
+	for _, status := range statuses {
+		if status.ID == legacyID && status.Status == "completed" && status.DestPath == legacyPath {
+			foundLegacy = true
+			break
+		}
+	}
+	if !foundLegacy {
+		t.Fatal("legacy completed record was not listed after simulated restart")
+	}
+
+	payload := []byte("new attempt payload beside legacy record")
+	origin, _ := newSurguiCollisionBoundedOrigin(t, filename, payload)
+	daemon := httptest.NewServer(corsMiddleware(authMiddleware(authToken, limitAPIRequestBody(setup.mux))))
+	t.Cleanup(func() { closeSurguiCollisionTestServer(t, daemon) })
+	newDir := t.TempDir()
+	fields := map[string]interface{}{
+		"url":                    origin.URL + "/legacy-new",
+		"path":                   newDir,
+		"skip_approval":          false,
+		"skip_duplicate_warning": true,
+	}
+	collisionCode, _ := postSurguiAttemptDownload(t, daemon, authToken, legacyID, fields)
+	if collisionCode != http.StatusConflict {
+		t.Fatalf("provided id colliding with legacy record returned %d, want 409", collisionCode)
+	}
+	if record, err := store.GetDownload(legacyID); err != nil || record == nil || record.Status != "completed" || record.DestPath != legacyPath {
+		t.Fatalf("legacy record changed after provided id collision")
+	}
+	if data, err := os.ReadFile(legacyPath); err != nil || !bytes.Equal(data, legacyBytes) {
+		t.Fatalf("legacy file changed after provided id collision")
+	}
+
+	newCode, newRaw := postSurguiAttemptDownload(t, daemon, authToken, "", fields)
+	if newCode != http.StatusOK {
+		t.Fatalf("new attempt beside legacy record returned %d, want 200", newCode)
+	}
+	newID, _ := decodeSurguiAttemptQueued(t, newRaw)
+	if newID == legacyID {
+		t.Fatal("new attempt reused legacy record id")
+	}
+	waitSurguiCollisionDownloadStatus(t, newID, "completed")
+	if data, err := os.ReadFile(filepath.Join(newDir, filename)); err != nil || !bytes.Equal(data, payload) {
+		t.Fatalf("new attempt beside legacy record did not complete correctly")
+	}
+
+	deleteCode, _ := deleteSurguiAttemptRecord(t, daemon, authToken, legacyID)
+	if deleteCode != http.StatusOK {
+		t.Fatalf("delete legacy completed record returned %d, want 200", deleteCode)
+	}
+	waitSurguiAttemptRecordAbsent(t, legacyID)
+	if data, err := os.ReadFile(legacyPath); err != nil || !bytes.Equal(data, legacyBytes) {
+		t.Fatalf("delete removed or changed legacy completed user file")
+	}
+	if record, err := store.GetDownload(newID); err != nil || record == nil || record.Status != "completed" {
+		t.Fatalf("delete legacy record affected newer attempt record")
+	}
+
+	store.CloseDB()
+	store.Configure(filepath.Join(stateDir, "surge.db"))
+	if old, err := store.GetDownload(legacyID); err != nil || old != nil {
+		t.Fatalf("deleted legacy record reappeared after store reload")
+	}
+	if state, err := store.AttemptIdentityState(legacyID); err != nil || state != store.AttemptRetirementRetired {
+		t.Fatalf("retired legacy identity after reload = %q (%v), want retired", state, err)
+	}
+	if current, err := store.GetDownload(newID); err != nil || current == nil || current.Status != "completed" {
+		t.Fatalf("new attempt did not survive store reload")
+	}
+	staleDir := t.TempDir()
+	staleFields := map[string]interface{}{
+		"url":                    origin.URL + "/legacy-new",
+		"path":                   staleDir,
+		"skip_approval":          false,
+		"skip_duplicate_warning": true,
+	}
+	staleCode, _ := postSurguiAttemptDownload(t, daemon, authToken, legacyID, staleFields)
+	if staleCode != http.StatusConflict {
+		t.Fatalf("stale request reusing retired legacy id after restart returned %d, want 409", staleCode)
+	}
+	if entries, err := os.ReadDir(staleDir); err != nil || len(entries) != 0 {
+		t.Fatalf("stale retired-id request left artifacts after restart: %v %v", entries, err)
+	}
+	if old, err := store.GetDownload(legacyID); err != nil || old != nil {
+		t.Fatalf("stale retired-id request recreated legacy record")
+	}
+
+	customID := "surgui-attempt-fresh-provided"
+	customDir := t.TempDir()
+	customFields := map[string]interface{}{
+		"url":                    origin.URL + "/fresh-provided",
+		"path":                   customDir,
+		"skip_approval":          false,
+		"skip_duplicate_warning": true,
+	}
+	customCode, customRaw := postSurguiAttemptDownload(t, daemon, authToken, customID, customFields)
+	if customCode != http.StatusOK {
+		t.Fatalf("fresh provided id beside legacy returned %d, want 200", customCode)
+	}
+	gotCustomID, _ := decodeSurguiAttemptQueued(t, customRaw)
+	if gotCustomID != customID {
+		t.Fatal("fresh provided id was not preserved after reload")
+	}
+	waitSurguiCollisionDownloadStatus(t, customID, "completed")
+	if data, err := os.ReadFile(filepath.Join(customDir, filename)); err != nil || !bytes.Equal(data, payload) {
+		t.Fatalf("fresh provided id did not complete correctly after reload")
+	}
+}
+
+func TestSurguiAttemptDefaultFinalizationRejectsLateDestinationAndRetainsFiles(t *testing.T) {
+	const authToken = "surgui-test-token-attempt-default-finalize-0123456789abcdef"
+	const filename = "surgui-attempt-default-finalize.bin"
+	dir := t.TempDir()
+	setup := setupSurguiCollisionAPI(t, dir)
+	previousProgram := serverProgram
+	serverProgram = nil
+	t.Cleanup(func() { serverProgram = previousProgram })
+
+	payload := []byte("default finalization payload that must not replace a late destination")
+	origin := newSurguiCollisionHeldOrigin(t, filename, payload)
+	daemon := httptest.NewServer(corsMiddleware(authMiddleware(authToken, limitAPIRequestBody(setup.mux))))
+	t.Cleanup(func() { closeSurguiCollisionTestServer(t, daemon) })
+
+	fields := map[string]interface{}{
+		"url":                    origin.server.URL + "/default-finalize",
+		"skip_approval":          false,
+		"skip_duplicate_warning": true,
+	}
+	code, raw := postSurguiAttemptDownload(t, daemon, authToken, "", fields)
+	if code != http.StatusOK {
+		t.Fatalf("default add returned %d, want 200: %s", code, raw)
+	}
+	id, gotFilename := decodeSurguiAttemptQueued(t, raw)
+	if gotFilename != filename {
+		t.Fatalf("default add filename = %q, want %q", gotFilename, filename)
+	}
+	select {
+	case <-origin.started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for default transfer to start")
+	}
+	targetPath := filepath.Join(dir, filename)
+	workingPath := targetPath + types.IncompleteSuffix
+	waitSurguiCollisionWorkingPrefix(t, workingPath, origin.prefix)
+	waitSurguiCollisionDownloadStatus(t, id, "downloading")
+
+	lateUserBytes := []byte("late user destination bytes must never be overwritten")
+	if err := os.WriteFile(targetPath, lateUserBytes, 0o600); err != nil {
+		t.Fatalf("seed late destination: %v", err)
+	}
+	origin.release()
+
+	record := waitSurguiCollisionDownloadStatus(t, id, "error")
+	if record.ErrorCode != "destination_exists" {
+		t.Fatalf("default finalization error code = %q, want destination_exists", record.ErrorCode)
+	}
+	if record.DestPath != targetPath {
+		t.Fatalf("failed finalization destPath = %q, want %q", record.DestPath, targetPath)
+	}
+	if data, err := os.ReadFile(targetPath); err != nil || !bytes.Equal(data, lateUserBytes) {
+		t.Fatalf("default finalization overwrote late user destination: %q %v", data, err)
+	}
+	if data, err := os.ReadFile(workingPath); err != nil || !bytes.Equal(data, payload) {
+		t.Fatalf("failed default finalization changed working bytes: %q %v", data, err)
+	}
+
+	deleteCode, _ := deleteSurguiAttemptRecord(t, daemon, authToken, id)
+	if deleteCode != http.StatusOK {
+		t.Fatalf("delete after failed finalization returned %d, want 200", deleteCode)
+	}
+	waitSurguiAttemptRecordAbsent(t, id)
+	if data, err := os.ReadFile(targetPath); err != nil || !bytes.Equal(data, lateUserBytes) {
+		t.Fatalf("record removal changed the completed/user destination: %q %v", data, err)
+	}
+	if data, err := os.ReadFile(workingPath); err != nil || !bytes.Equal(data, payload) {
+		t.Fatalf("record removal removed or changed the incomplete working file: %q %v", data, err)
+	}
+	if state, err := store.AttemptIdentityState(id); err != nil || state != store.AttemptRetirementRetired {
+		t.Fatalf("retired identity after failed-finalization removal = %q (%v), want retired", state, err)
+	}
+}
+
+func TestSurguiAttemptPurgeFailsClosedWithoutDeleting(t *testing.T) {
+	dir := t.TempDir()
+	setup := setupSurguiCollisionAPI(t, dir)
+
+	const id = "surgui-attempt-purge-closed"
+	const filename = "purge-closed.bin"
+	url := "https://example.invalid/purge-closed"
+	finalPath := filepath.Join(dir, filename)
+	workingPath := finalPath + types.IncompleteSuffix
+	finalBytes := []byte("completed final bytes must survive purge rejection")
+	workingBytes := []byte("incomplete working bytes must survive purge rejection")
+	if err := os.WriteFile(finalPath, finalBytes, 0o600); err != nil {
+		t.Fatalf("seed final file: %v", err)
+	}
+	if err := os.WriteFile(workingPath, workingBytes, 0o600); err != nil {
+		t.Fatalf("seed incomplete file: %v", err)
+	}
+	record := types.DownloadRecord{
+		ID: id, URL: url, URLHash: store.URLHash(url),
+		Filename: filename, OutputPath: dir, DestPath: finalPath, Status: "completed",
+	}
+	if err := store.AddToMasterList(record); err != nil {
+		t.Fatalf("seed record: %v", err)
+	}
+	if err := store.SaveStateWithOptions(url, finalPath, &record, store.SaveStateOptions{SkipFileHash: true}); err != nil {
+		t.Fatalf("seed detail: %v", err)
+	}
+	if states, err := store.LoadStates([]string{id}); err != nil || states[id] == nil {
+		t.Fatalf("detail fixture missing: %#v %v", states, err)
+	}
+
+	if err := setup.service.Purge(id); !errors.Is(err, types.ErrFileDeleteUnsupported) {
+		t.Fatalf("Purge = %v, want ErrFileDeleteUnsupported", err)
+	}
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, "/purge?id="+id, nil)
+	setup.mux.ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusConflict {
+		t.Fatalf("/purge status = %d, want 409", recorder.Code)
+	}
+	if current, err := store.GetDownloadStrict(id); err != nil || current == nil || current.Status != "completed" {
+		t.Fatalf("rejected Purge changed record: %#v %v", current, err)
+	}
+	if states, err := store.LoadStates([]string{id}); err != nil || states[id] == nil {
+		t.Fatalf("rejected Purge removed detail state: %#v %v", states, err)
+	}
+	if state, err := store.AttemptIdentityState(id); err != nil || state != "" {
+		t.Fatalf("rejected Purge changed identity state: %q %v", state, err)
+	}
+	if data, err := os.ReadFile(finalPath); err != nil || !bytes.Equal(data, finalBytes) {
+		t.Fatalf("rejected Purge changed final file: %q %v", data, err)
+	}
+	if data, err := os.ReadFile(workingPath); err != nil || !bytes.Equal(data, workingBytes) {
+		t.Fatalf("rejected Purge changed incomplete file: %q %v", data, err)
+	}
+
+	if err := setup.service.Delete(id); err != nil {
+		t.Fatalf("record-only Delete after rejected Purge = %v", err)
+	}
+	waitSurguiAttemptRecordAbsent(t, id)
+	if data, err := os.ReadFile(finalPath); err != nil || !bytes.Equal(data, finalBytes) {
+		t.Fatalf("record-only Delete changed final user file: %q %v", data, err)
+	}
+	if data, err := os.ReadFile(workingPath); err != nil || !bytes.Equal(data, workingBytes) {
+		t.Fatalf("record-only Delete changed incomplete file: %q %v", data, err)
+	}
+	if states, err := store.LoadStates([]string{id}); err != nil || states[id] != nil {
+		t.Fatalf("record-only Delete retained detail state: %#v %v", states, err)
+	}
+}
+
+func TestSurguiAttemptRecordRemovalHelpRetainsIncompleteFile(t *testing.T) {
+	text := rmCmd.Short + "\n" + rmCmd.Long
+	if !strings.Contains(rmCmd.Short, "without deleting") {
+		t.Fatalf("rm Short does not state files are preserved: %q", rmCmd.Short)
+	}
+	if !strings.Contains(text, "incomplete .surge working files are preserved") {
+		t.Fatalf("rm help does not state incomplete working files are preserved: %q", text)
+	}
+	if !strings.Contains(text, "--purge is disabled") {
+		t.Fatalf("rm help does not state --purge is disabled: %q", text)
+	}
+	if strings.Contains(text, "unfinished working file") {
+		t.Fatalf("rm help still claims unfinished working file deletion: %q", text)
+	}
+	purgeFlag := rmCmd.Flags().Lookup("purge")
+	if purgeFlag == nil || !strings.Contains(purgeFlag.Usage, "Disabled") || !strings.Contains(purgeFlag.Usage, "preserves") {
+		t.Fatalf("rm --purge flag help is inconsistent: %+v", purgeFlag)
+	}
+}
+
+func TestSurguiAttemptStartupIntegrityRetainsRemovedWorkingFileBesideActive(t *testing.T) {
+	t.Run("beside_active", func(t *testing.T) {
+		const activeID = "surgui-attempt-startup-integrity-active"
+		const removedID = "surgui-attempt-startup-integrity-removed"
+		const activeName = "startup-integrity-active.bin"
+		const removedName = "startup-integrity-removed.bin"
+		dir := t.TempDir()
+		setup := setupSurguiCollisionAPI(t, dir)
+		activeTarget := filepath.Join(dir, activeName)
+		removedTarget := filepath.Join(dir, removedName)
+		activeWorking := activeTarget + types.IncompleteSuffix
+		removedWorking := removedTarget + types.IncompleteSuffix
+		activeBytes := []byte("active working bytes that startup integrity must retain")
+		removedBytes := []byte("removed record working bytes retained intentionally beside another record")
+		if err := os.WriteFile(activeWorking, activeBytes, 0o600); err != nil {
+			t.Fatalf("seed active working file: %v", err)
+		}
+		if err := os.WriteFile(removedWorking, removedBytes, 0o600); err != nil {
+			t.Fatalf("seed intentionally retained working file: %v", err)
+		}
+		activeURL := "https://example.invalid/startup-active"
+		removedURL := "https://example.invalid/startup-removed"
+		if err := store.AddToMasterList(types.DownloadRecord{
+			ID: activeID, URL: activeURL, URLHash: store.URLHash(activeURL),
+			Filename: activeName, OutputPath: dir, DestPath: activeTarget, Status: "paused",
+		}); err != nil {
+			t.Fatalf("seed active record: %v", err)
+		}
+		if err := store.AddToMasterList(types.DownloadRecord{
+			ID: removedID, URL: removedURL, URLHash: store.URLHash(removedURL),
+			Filename: removedName, OutputPath: dir, DestPath: removedTarget, Status: "paused",
+		}); err != nil {
+			t.Fatalf("seed removed record: %v", err)
+		}
+
+		if err := setup.service.Delete(removedID); err != nil {
+			t.Fatalf("record-only Delete of removed record = %v", err)
+		}
+		waitSurguiAttemptRecordAbsent(t, removedID)
+		if record, err := store.GetDownloadStrict(activeID); err != nil || record == nil || record.Status != "paused" {
+			t.Fatalf("active record changed before startup integrity: %#v %v", record, err)
+		}
+		if data, err := os.ReadFile(removedWorking); err != nil || !bytes.Equal(data, removedBytes) {
+			t.Fatalf("record removal changed intentionally retained .surge bytes: %q %v", data, err)
+		}
+
+		msg := runStartupIntegrityCheck()
+		if msg != "" {
+			t.Fatalf("startup integrity with healthy active record = %q, want no removal message", msg)
+		}
+		if record, err := store.GetDownloadStrict(activeID); err != nil || record == nil || record.Status != "paused" {
+			t.Fatalf("startup integrity changed active record: %#v %v", record, err)
+		}
+		if record, err := store.GetDownloadStrict(removedID); err != nil || record != nil {
+			t.Fatalf("startup integrity recreated removed record: %#v %v", record, err)
+		}
+		if data, err := os.ReadFile(activeWorking); err != nil || !bytes.Equal(data, activeBytes) {
+			t.Fatalf("startup integrity changed active working bytes: %q %v", data, err)
+		}
+		if data, err := os.ReadFile(removedWorking); err != nil || !bytes.Equal(data, removedBytes) {
+			t.Fatalf("startup integrity deleted or changed retained removed-record working bytes: %q %v", data, err)
+		}
+	})
+
+	t.Run("shared_path_retained_partial", func(t *testing.T) {
+		const activeID = "surgui-attempt-startup-shared-active"
+		const removedID = "surgui-attempt-startup-shared-removed"
+		const sharedName = "startup-shared-pathname.bin"
+		dir := t.TempDir()
+		setup := setupSurguiCollisionAPI(t, dir)
+		sharedTarget := filepath.Join(dir, sharedName)
+		sharedWorking := sharedTarget + types.IncompleteSuffix
+		activeOriginal := []byte("active record bytes before another attempt retained the path")
+		retainedBytes := []byte("removed attempt partial bytes intentionally retained at the same pathname")
+		if err := os.WriteFile(sharedWorking, activeOriginal, 0o600); err != nil {
+			t.Fatalf("seed active working file: %v", err)
+		}
+		activeURL := "https://example.invalid/startup-shared-active"
+		removedURL := "https://example.invalid/startup-shared-removed"
+		if err := store.AddToMasterList(types.DownloadRecord{
+			ID: activeID, URL: activeURL, URLHash: store.URLHash(activeURL),
+			Filename: sharedName, OutputPath: dir, DestPath: sharedTarget, Status: "paused",
+		}); err != nil {
+			t.Fatalf("seed active record: %v", err)
+		}
+		activeRecord := &types.DownloadRecord{
+			ID: activeID, URL: activeURL, DestPath: sharedTarget,
+			Filename: sharedName, Status: "paused",
+		}
+		if err := store.SaveState(activeURL, sharedTarget, activeRecord); err != nil {
+			t.Fatalf("seed active detail hash: %v", err)
+		}
+		removedRecord := &types.DownloadRecord{
+			ID: removedID, URL: removedURL, DestPath: sharedTarget,
+			Filename: sharedName, Status: "paused",
+		}
+		if err := store.AddToMasterList(types.DownloadRecord{
+			ID: removedID, URL: removedURL, URLHash: store.URLHash(removedURL),
+			Filename: sharedName, OutputPath: dir, DestPath: sharedTarget, Status: "paused",
+		}); err != nil {
+			t.Fatalf("seed removed record: %v", err)
+		}
+		if err := store.SaveStateWithOptions(removedURL, sharedTarget, removedRecord, store.SaveStateOptions{SkipFileHash: true}); err != nil {
+			t.Fatalf("seed removed detail: %v", err)
+		}
+		// The removed attempt's retained partial occupies the same pathname
+		// after its record is gone, so the active record's stored hash differs.
+		if err := os.WriteFile(sharedWorking, retainedBytes, 0o600); err != nil {
+			t.Fatalf("write retained partial bytes: %v", err)
+		}
+		if err := setup.service.Delete(removedID); err != nil {
+			t.Fatalf("record-only Delete of shared-path removed record = %v", err)
+		}
+		waitSurguiAttemptRecordAbsent(t, removedID)
+		if record, err := store.GetDownloadStrict(activeID); err != nil || record == nil || record.Status != "paused" {
+			t.Fatalf("active record changed before shared-path integrity check: %#v %v", record, err)
+		}
+		if data, err := os.ReadFile(sharedWorking); err != nil || !bytes.Equal(data, retainedBytes) {
+			t.Fatalf("record removal changed retained shared-path bytes: %q %v", data, err)
+		}
+
+		msg := runStartupIntegrityCheck()
+		if !strings.Contains(msg, "removed 1 corrupted downloads") {
+			t.Fatalf("startup integrity message = %q, want one corrupted download removed", msg)
+		}
+		if record, err := store.GetDownloadStrict(activeID); err != nil || record != nil {
+			t.Fatalf("hash-mismatched active record remained resumable: %#v %v", record, err)
+		}
+		if record, err := store.GetDownloadStrict(removedID); err != nil || record != nil {
+			t.Fatalf("startup integrity recreated removed shared-path record: %#v %v", record, err)
+		}
+		if data, err := os.ReadFile(sharedWorking); err != nil || !bytes.Equal(data, retainedBytes) {
+			t.Fatalf("startup integrity deleted or changed shared-path retained partial: %q %v", data, err)
+		}
+		if _, err := os.Stat(sharedTarget); !os.IsNotExist(err) {
+			t.Fatalf("startup integrity published a final artifact after hash mismatch: %v", err)
+		}
+	})
+
+	t.Run("hash_mismatch_later_error_preserves_detail_until_durable", func(t *testing.T) {
+		const firstID = "surgui-attempt-integrity-fail-closed"
+		const secondID = "surgui-attempt-integrity-later-error"
+		const firstName = "integrity-fail-closed.bin"
+		const secondName = "integrity-later-error.bin"
+		dir := t.TempDir()
+		setup := setupSurguiCollisionAPI(t, dir)
+		root := store.StateDirectory()
+		firstTarget := filepath.Join(dir, firstName)
+		secondTarget := filepath.Join(dir, secondName)
+		firstWorking := firstTarget + types.IncompleteSuffix
+		secondWorking := secondTarget + types.IncompleteSuffix
+		original := []byte("original working bytes hashed at pause")
+		tampered := []byte("retained working bytes differing from recorded hash")
+		secondBytes := []byte("second record working bytes")
+		if err := os.WriteFile(firstWorking, original, 0o600); err != nil {
+			t.Fatalf("seed first working file: %v", err)
+		}
+		if err := os.WriteFile(secondWorking, secondBytes, 0o600); err != nil {
+			t.Fatalf("seed second working file: %v", err)
+		}
+		var actualGets atomic.Int32
+		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", "1")
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				actualGets.Add(1)
+				_, _ = w.Write([]byte("x"))
+			}
+		}))
+		t.Cleanup(origin.Close)
+		firstURL := origin.URL + "/first"
+		secondURL := origin.URL + "/second"
+		if err := store.AddToMasterList(types.DownloadRecord{
+			ID: firstID, URL: firstURL, URLHash: store.URLHash(firstURL),
+			Filename: firstName, OutputPath: dir, DestPath: firstTarget, Status: "paused",
+		}); err != nil {
+			t.Fatalf("seed first master record: %v", err)
+		}
+		firstRecord := &types.DownloadRecord{ID: firstID, URL: firstURL, DestPath: firstTarget, Filename: firstName, Status: "paused"}
+		if err := store.SaveState(firstURL, firstTarget, firstRecord); err != nil {
+			t.Fatalf("seed first detail hash: %v", err)
+		}
+		if err := os.WriteFile(firstWorking, tampered, 0o600); err != nil {
+			t.Fatalf("tamper first working file: %v", err)
+		}
+		if err := store.AddToMasterList(types.DownloadRecord{
+			ID: secondID, URL: secondURL, URLHash: store.URLHash(secondURL),
+			Filename: secondName, OutputPath: dir, DestPath: secondTarget, Status: "paused",
+		}); err != nil {
+			t.Fatalf("seed second master record: %v", err)
+		}
+		secondRecord := &types.DownloadRecord{ID: secondID, URL: secondURL, DestPath: secondTarget, Filename: secondName, Status: "paused"}
+		if err := store.SaveState(secondURL, secondTarget, secondRecord); err != nil {
+			t.Fatalf("seed second detail hash: %v", err)
+		}
+		// Replace the second working file with a directory so hash verification
+		// returns an error after the first mismatch and before master mutation.
+		if err := os.Remove(secondWorking); err != nil {
+			t.Fatalf("remove second working file: %v", err)
+		}
+		if err := os.Mkdir(secondWorking, 0o700); err != nil {
+			t.Fatalf("block second working file: %v", err)
+		}
+		firstDetail := filepath.Join(root, "details", firstID+".gob")
+		firstDetailBefore, err := os.ReadFile(firstDetail)
+		if err != nil {
+			t.Fatalf("read first detail before integrity check: %v", err)
+		}
+
+		msg := runStartupIntegrityCheck()
+		if !strings.Contains(msg, "Startup integrity check failed") {
+			t.Fatalf("startup integrity with later error = %q, want fail-closed warning", msg)
+		}
+		if record, err := store.GetDownloadStrict(firstID); err != nil || record == nil || record.Status != "paused" {
+			t.Fatalf("first master record changed before durable invalidation: %#v %v", record, err)
+		}
+		if record, err := store.GetDownloadStrict(secondID); err != nil || record == nil || record.Status != "paused" {
+			t.Fatalf("second master record changed before durable invalidation: %#v %v", record, err)
+		}
+		if data, err := os.ReadFile(firstDetail); err != nil || !bytes.Equal(data, firstDetailBefore) {
+			t.Fatalf("first detail/hash was not preserved before durable invalidation: %q %v", data, err)
+		}
+		if data, err := os.ReadFile(firstWorking); err != nil || !bytes.Equal(data, tampered) {
+			t.Fatalf("first .surge bytes changed before durable invalidation: %q %v", data, err)
+		}
+
+		if msg := runStartupIntegrityCheck(); !strings.Contains(msg, "Startup integrity check failed") {
+			t.Fatalf("repeated startup integrity with later error = %q, want fail-closed warning", msg)
+		}
+		if record, err := store.GetDownloadStrict(firstID); err != nil || record == nil || record.Status != "paused" {
+			t.Fatalf("repeated integrity check changed surviving master record: %#v %v", record, err)
+		}
+		if data, err := os.ReadFile(firstDetail); err != nil || !bytes.Equal(data, firstDetailBefore) {
+			t.Fatalf("repeated integrity check changed preserved detail/hash: %q %v", data, err)
+		}
+
+		store.CloseDB()
+		store.Configure(filepath.Join(root, "surge.db"))
+		if err := setup.service.Resume(firstID); !errors.Is(err, types.ErrIntegrityMismatch) {
+			t.Fatalf("Resume with preserved mismatched hash after restart = %v, want ErrIntegrityMismatch", err)
+		}
+		time.Sleep(50 * time.Millisecond)
+		if got := actualGets.Load(); got != 0 {
+			t.Fatalf("Resume after failed integrity check started %d transfers", got)
+		}
+		if status := setup.pool.GetStatus(firstID); status != nil {
+			t.Fatalf("Resume after failed integrity check admitted task: %+v", status)
+		}
+
+		if err := os.Remove(secondWorking); err != nil {
+			t.Fatalf("remove second blocking directory: %v", err)
+		}
+		if err := os.WriteFile(secondWorking, secondBytes, 0o600); err != nil {
+			t.Fatalf("restore second working bytes: %v", err)
+		}
+		msg = runStartupIntegrityCheck()
+		if !strings.Contains(msg, "removed 1 corrupted downloads") {
+			t.Fatalf("startup integrity after repair = %q, want durable removal of mismatched record", msg)
+		}
+		if record, err := store.GetDownloadStrict(firstID); err != nil || record != nil {
+			t.Fatalf("hash-mismatched record survived durable invalidation: %#v %v", record, err)
+		}
+		if record, err := store.GetDownloadStrict(secondID); err != nil || record == nil || record.Status != "paused" {
+			t.Fatalf("repair changed healthy second record: %#v %v", record, err)
+		}
+		if _, err := os.Stat(firstDetail); !os.IsNotExist(err) {
+			t.Fatalf("mismatched detail survived durable invalidation: %v", err)
+		}
+		if data, err := os.ReadFile(firstWorking); err != nil || !bytes.Equal(data, tampered) {
+			t.Fatalf("durable invalidation changed .surge bytes: %q %v", data, err)
+		}
+		if data, err := os.ReadFile(secondWorking); err != nil || !bytes.Equal(data, secondBytes) {
+			t.Fatalf("durable invalidation changed second working bytes: %q %v", data, err)
+		}
+
+		store.CloseDB()
+		store.Configure(filepath.Join(root, "surge.db"))
+		if err := setup.service.Resume(firstID); !errors.Is(err, types.ErrNotFound) {
+			t.Fatalf("Resume after durable invalidation = %v, want ErrNotFound", err)
+		}
+		time.Sleep(50 * time.Millisecond)
+		if got := actualGets.Load(); got != 0 {
+			t.Fatalf("Resume after durable invalidation started %d transfers", got)
+		}
+		if status := setup.pool.GetStatus(firstID); status != nil {
+			t.Fatalf("Resume after durable invalidation admitted task: %+v", status)
+		}
+	})
+
+	t.Run("hash_mismatch_master_uncertain_preserves_detail", func(t *testing.T) {
+		const id = "surgui-attempt-integrity-master-uncertain"
+		const filename = "integrity-master-uncertain.bin"
+		dir := t.TempDir()
+		setup := setupSurguiCollisionAPI(t, dir)
+		root := store.StateDirectory()
+		target := filepath.Join(dir, filename)
+		working := target + types.IncompleteSuffix
+		original := []byte("original bytes hashed before tampering")
+		tampered := []byte("tampered bytes that must remain unchanged")
+		if err := os.WriteFile(working, original, 0o600); err != nil {
+			t.Fatalf("seed working file: %v", err)
+		}
+		var actualGets atomic.Int32
+		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", "1")
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				actualGets.Add(1)
+				_, _ = w.Write([]byte("x"))
+			}
+		}))
+		t.Cleanup(origin.Close)
+		url := origin.URL + "/master-uncertain"
+		if err := store.AddToMasterList(types.DownloadRecord{
+			ID: id, URL: url, URLHash: store.URLHash(url),
+			Filename: filename, OutputPath: dir, DestPath: target, Status: "paused",
+		}); err != nil {
+			t.Fatalf("seed master record: %v", err)
+		}
+		record := &types.DownloadRecord{ID: id, URL: url, DestPath: target, Filename: filename, Status: "paused"}
+		if err := store.SaveState(url, target, record); err != nil {
+			t.Fatalf("seed detail hash: %v", err)
+		}
+		if err := os.WriteFile(working, tampered, 0o600); err != nil {
+			t.Fatalf("tamper working file: %v", err)
+		}
+		detailPath := filepath.Join(root, "details", id+".gob")
+		detailBefore, err := os.ReadFile(detailPath)
+		if err != nil {
+			t.Fatalf("read detail before write failure: %v", err)
+		}
+		masterPath := filepath.Join(root, "master.gob")
+		restoreSync := store.SetParentDirSyncHookForTest(func(path string, real func(string) error) error {
+			if path == masterPath {
+				return errors.New("injected master write failure")
+			}
+			return real(path)
+		})
+		t.Cleanup(restoreSync)
+		msg := runStartupIntegrityCheck()
+		restoreSync()
+		if !strings.Contains(msg, "Startup integrity check failed") {
+			t.Fatalf("startup integrity with master write failure = %q, want fail-closed warning", msg)
+		}
+		if data, err := os.ReadFile(detailPath); err != nil || !bytes.Equal(data, detailBefore) {
+			t.Fatalf("master write failure lost or changed detail/hash: %q %v", data, err)
+		}
+		if data, err := os.ReadFile(working); err != nil || !bytes.Equal(data, tampered) {
+			t.Fatalf("master write failure changed .surge bytes: %q %v", data, err)
+		}
+		if record, err := store.GetDownloadStrict(id); err != nil || record != nil {
+			t.Fatalf("visible master after rename-then-sync failure = %#v %v, want absent record", record, err)
+		}
+
+		store.CloseDB()
+		store.Configure(filepath.Join(root, "surge.db"))
+		if err := setup.service.Resume(id); !errors.Is(err, types.ErrNotFound) {
+			t.Fatalf("Resume after master rename-then-sync failure = %v, want ErrNotFound", err)
+		}
+		if unavailable, err := store.AttemptIDUnavailable(id); err != nil || !unavailable {
+			t.Fatalf("preserved detail did not keep identity unavailable: %v %v", unavailable, err)
+		}
+		time.Sleep(50 * time.Millisecond)
+		if got := actualGets.Load(); got != 0 {
+			t.Fatalf("Resume after master write failure started %d transfers", got)
+		}
+		if status := setup.pool.GetStatus(id); status != nil {
+			t.Fatalf("Resume after master write failure admitted task: %+v", status)
+		}
+	})
 }

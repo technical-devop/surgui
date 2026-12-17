@@ -58,6 +58,98 @@ affiliated with it. It targets the Surge v0.13.1 API. The app bundles a patched 
   folder**. Typing or pasting the daemon-side path remains available as a
   fallback.
 
+## Attempt identity, retirement, and safe removal
+
+Every new daemon add attempt receives a fresh immutable job ID (the existing
+UUID format) even when the same URL already has completed, paused, failed, or
+legacy history. Caller-provided `?id=` values remain API-compatible for fresh
+IDs. Enqueue, resume, batch resume, cancel, and removal serialize through a
+common per-attempt authority; immediately before scheduler admission the daemon
+rechecks the ID against the live scheduler, persisted master/detail state, and
+a durable create-only attempt retirement registry. An ID that is live, already
+persisted (including legacy rows), pending retirement, or retired is rejected
+with HTTP 409 instead of overwriting or recreating a record. If the identity
+registry or persisted store cannot be read or durably updated, admission and
+resume fail closed. Resume keeps the existing attempt ID (it is not a new
+attempt) and is rejected when the record is gone, retiring, pending removal, or
+retired. Pending and retired identities survive daemon restart, so a stale
+request after restart cannot target a recreated ID.
+
+Cancellation marks retiring authority before removing the scheduler slot and
+keeps that authority until the worker completes its post-outcome processing
+(including retry decisions and event delivery, including an in-flight queued
+retry announcement). A canceled worker does not requeue a retry or persist a
+late error event, and worker completion alone is never treated as terminal
+settlement. Removal requires full scheduler settlement (no active, queued,
+canceling/unconfirmed, or finalizing work). Cancel returns success only after
+the lifecycle worker confirms durable retirement; successful event publication
+is not treated as persistence. A nil/stopped event bus, publish failure,
+unsettled worker, or failed durable delete returns an explicit unconfirmed error
+(HTTP 409) and leaves the record/identity for safe retry. The lifecycle worker
+first durably records a pending retirement marker, then validates the master
+list with a strict non-destructive parser before deleting only the persisted
+queue record and resume metadata. Unsupported/corrupt master versions fail
+closed before any mutation and preserve history/detail bytes; admission rejects
+them rather than treating them as empty. If the delete fails, the pending
+marker and record remain and a later removal retry is allowed; only a durable
+delete upgrades the identity to retired. On owner startup, pending tombstones
+are replayed idempotently (including tombstones whose record/detail is already
+missing) and upgrade to retired only after the metadata delete is confirmed;
+read/write/durability errors fail startup closed and preserve the pending
+marker. Parent-directory sync is attempted where supported and reported as
+uncertain/fail-closed where it cannot be guaranteed; this is a process-crash
+aid, not a power-loss ordering claim. Delayed queued/started/paused/error/
+completion events for retiring or retired attempts are ignored. Queue and
+resume announcements are published from the scheduler's non-lock-holding
+pre-start reservation under the bounded per-attempt publication authority before
+the task is runnable. A failed queued or resumed publication propagates out of
+the admission callback: the scheduler removes the reservation without starting
+the task, and queued admission rolls back its persisted record metadata and
+working reservation so no hidden job remains. Queued rollback durably records a
+pending retirement before deleting metadata; an incomplete or ambiguous rollback
+retains the working file and fences later admission, resume, and restart until
+recovery confirms metadata deletion, otherwise startup fails closed with the
+pending marker preserved. Resume validates persisted detail before admission:
+unreadable, permission/I/O, corrupt, empty, or misidentified detail fails
+closed; missing detail is accepted only for a strict master record with no
+recorded hash or progress and no existing working file, while any existing
+working file without readable detail or a recorded hash is rejected with its
+bytes retained. Resume waits boundedly, without
+holding the per-download lock, for an in-flight pause announcement to settle and
+fails explicitly if pause publication is pending past the bound or previously
+failed, so EventPaused is observed before EventResumed or no resume is admitted.
+Pause returns an explicit unconfirmed event error on failed publication and
+keeps resume unconfirmed until a later pause publication succeeds. Queued and
+resumed events are not observed after completion and EventPaused is observed
+before removal, without blocking unrelated progress or teardown. EventRemoved is
+accepted only when it carries the per-attempt token of a pending removal request
+registered by the current manager; external/stale/legacy removal events are
+ignored fail-closed, including after restart, and arbitrary old clients are not
+treated as generation-authorized.
+
+Record removal never unlinks completed final files or incomplete/user files,
+including `.surge` working files. Startup integrity checks likewise never unlink
+`.surge` files, including on a stored hash mismatch: another removed attempt may
+have intentionally retained the same pathname. A hash-mismatched paused/queued
+record is made unavailable instead of resumed, while the working bytes remain
+unchanged; this also covers retained files sharing a directory or pathname with
+another record.
+`/delete` intentionally leaves file contents on disk; `/purge` (`surge rm
+--purge`) fails closed without removing the record or files because a separate
+explicit file-deletion operation is not implemented by this change and no
+pathname or ownership check is claimed to prove object identity. Category-move
+metadata writes that may have renamed before failing directory sync preserve
+both source and copied target files and report an unconfirmed failure instead of
+deleting the possibly referenced target.
+New non-replacement downloads publish with fail-if-exists/no-replace semantics
+rather than silently overwriting an existing destination; the approved
+replacement path keeps its backup-and-no-replace publication. This is
+in-process cooperating-daemon coordination only: the state lock remains
+advisory, and older binaries, direct state-file writers, external filesystem
+writers, path alias races, and uncooperative writers recreating or replacing
+paths remain out of scope and are not prevented. Multi-select UI removal remains
+disabled and unchanged.
+
 ## Replacement backup recovery (local admin only)
 
 An explicitly authorized replacement keeps the original destination as a
@@ -310,8 +402,8 @@ connection before starting a broadly-listening server.
   turns a still-confirmed request into an uncertainty warning. Server ids and
   raw per-item error strings are never rendered.
 - **Remove**: asks for confirmation, then calls `/delete`. It never calls `/purge`.
-  Removing may delete the incomplete working file of a transfer still in progress;
-  a completed final file is left on disk.
+  Record removal deletes only the queue record and resume metadata; completed
+  final files and incomplete working files remain on disk.
 - **Disconnect**: stops the bundled managed daemon and clears the connection. An externally managed daemon is not stopped.
 - **Open download location**: offered on completed rows. Sends only the row id;
   the backend refreshes `/list` on the owned bundled daemon, requires exactly one
@@ -587,7 +679,33 @@ the daemon's own configuration as the source of truth.
   during hashing, cancellation, and identity/descriptor stability. The Windows
   link tests explicitly skip only when the test account lacks symlink/junction
   creation privilege.
-- Pinned Surge recovery tests cover marker retention for a short/partial write,
+- Pinned Surge attempt-lifecycle tests use the real scheduler and one actual
+  lifecycle worker with deterministic barriers to cover repeat same-URL
+  attempts with distinct IDs/files, active duplicate blocking, active cancel
+  settlement and retry suppression, failed-delete retry with pending durable
+  retirement, idempotent directory-sync replay after rename-then-sync failure,
+  retired-shortcut repeated directory-sync failure then successful retry for
+  both cancel and process removal, detail-only metadata removal, queued
+  non-inflight cancel settlement, held retry EventQueued pause-to-cancel
+  authority, terminal-aware queued/resumed event ordering across removal,
+  deterministic fast-completion queued/resumed ordering, Pause-vs-Cancel and
+  Pause-then-Resume publication barrier ordering with unrelated progress and
+  teardown, exact observed pause-before-resume event sequence, queued/resumed
+  publication failure and timeout propagation through real admission with no
+  started task or hidden record/working reservation, explicit unconfirmed Pause
+  and Resume failures for full/shut-down buses, resume versus removal
+  serialization and stale resume after restart, pre-admission ID recheck, record
+  removal retaining completed and incomplete/user files, startup integrity
+  retaining an intentionally retained `.surge` file beside an active record and
+  preserving shared-pathname retained bytes on a hash mismatch while retiring
+  the mismatched record, category metadata rename-then-
+  sync uncertainty preserving both byte-identical copies with successful-path
+  coverage, disabled purge fail-closed behavior, rm help consistency, default
+  finalization no-replace behavior, delayed retired-attempt events,
+  newer-attempt artifact protection, caller-provided ID collisions, and legacy
+  record reload. The build scripts verify exact
+  single-`RUN`/`PASS`/no-`SKIP` selection for these attempt tests. Pinned Surge
+  recovery tests cover marker retention for a short/partial write,
   sync failure, close failure, restrictive mode-`000` umask, reopen-validation
   failure, and a deterministic cleanup-point substitution (the substituted file
   must survive byte-identical). Mapping retention and inspectability are covered

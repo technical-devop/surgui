@@ -27,16 +27,15 @@
 #   test binary for only the six selected no-child in-process tests. The
 #   compile and test processes both use an explicit minimal environment
 #   allowlist (toolchain paths plus isolated HOME/XDG/cache/temp, no inherited
-#   CI secrets); raw output is never emitted or uploaded. The test binary is
-#   supervised directly with a wall-clock deadline, kill/wait of the actual
-#   process handle, and strictly capped private capture (cap+1 read, fail
-#   closed above cap) with fixed failure enums. Compile may spawn tools, so it
-#   relies on the existing per-job Actions timeout as its outer fallback; the
-#   compile process-tree teardown is NOT independently verified. The
-#   subprocess fixture is retained in the test file but excluded from build
-#   gates. Linux keeps its existing canonical/symlink in-process state-lock
-#   coverage. Real cross-process ownership and actual TUI restart are
-#   UNVERIFIED, not a full safety pass.
+#   CI secrets); raw output is never emitted or uploaded. Every Go test,
+#   state-lock compile/test-binary, and final build process runs in its own
+#   session under a per-process wall-clock deadline with process-group
+#   timeout/kill teardown and strictly capped private capture (cap+1 read,
+#   fail closed above cap) with fixed failure enums. The subprocess fixture is
+#   retained in the test file but excluded from build gates. Linux keeps its
+#   existing canonical/symlink in-process state-lock coverage. Real
+#   cross-process ownership and actual TUI restart are UNVERIFIED, not a full
+#   safety pass.
 # - All temporary files stay inside a unique, exclusively created per-run
 #   directory under ./.surge-stage/ (gitignored), e.g.
 #   ./.surge-stage/run-XXXXXX/. The script never deletes or overwrites any
@@ -59,6 +58,7 @@ PATCH_COLLISION="$REPO_ROOT/third-party/surge/surge-collision-naming.patch"
 PATCH_REPLACE="$REPO_ROOT/third-party/surge/surge-collision-replace.patch"
 PATCH_PROMPT="$REPO_ROOT/third-party/surge/surge-collision-prompt.patch"
 PATCH_STATE_LOCK="$REPO_ROOT/third-party/surge/surge-state-lock.patch"
+PATCH_ATTEMPT="$REPO_ROOT/third-party/surge/surge-attempt-lifecycle.patch"
 OUT="$REPO_ROOT/src-tauri/resources/surge-x86_64-unknown-linux-gnu"
 UPSTREAM_LICENSE_NAME="LICENSE"
 COLLISION_TEST="$REPO_ROOT/third-party/surge/collision-naming_test.go"
@@ -116,6 +116,13 @@ COLLISION_API_TEST_NAMES=(
   "TestSurguiCollisionRecoveryLookupMissingOrTamperedIsGeneric"
   "TestSurguiCollisionRecoveryLookupAfterRestart"
   "TestSurguiCollisionDecisionReplayActiveDuplicateBlocked"
+  "TestSurguiAttemptSameURLUniqueIDsAndSafeRemoval"
+  "TestSurguiAttemptRetirementFenceAndNewerArtifactProtection"
+  "TestSurguiAttemptLegacyRestartAndSafeRemoval"
+  "TestSurguiAttemptDefaultFinalizationRejectsLateDestinationAndRetainsFiles"
+  "TestSurguiAttemptPurgeFailsClosedWithoutDeleting"
+  "TestSurguiAttemptRecordRemovalHelpRetainsIncompleteFile"
+  "TestSurguiAttemptStartupIntegrityRetainsRemovedWorkingFileBesideActive"
 )
 COLLISION_TEST_NAME="TestCollisionNamingBrowserSuffixPreservesExistingFile"
 REPLACEMENT_TEST_NAME="TestCollisionNamingReplacePolicyPreservesOriginalAsBackup"
@@ -191,6 +198,55 @@ COLLISION_TEST_NAMES=(
   "TestCollisionEnqueueUnderEventBackpressureMakesProgress"
   "TestCollisionMixedPolicyConcurrentSameURLAdmissionBlocked"
   "TestCollisionAskFinalizingSameURLAdmissionBlocked"
+  "TestSurguiAttemptActiveCancelSettlesAndSuppressesRetry"
+  "TestSurguiAttemptRemovalRetainsFilesAndRetriesFailedDelete"
+  "TestSurguiAttemptResumeDeleteSerialized"
+  "TestSurguiAttemptEnqueueIDRecheckUnderAuthority"
+  "TestSurguiAttemptUnsupportedMasterPreservesHistoryAndRejectsAdmission"
+  "TestSurguiAttemptRemovalUnconfirmedWhenBusUnavailable"
+  "TestSurguiAttemptPendingTombstoneRestartRecovery"
+  "TestSurguiAttemptStaleRemovalRejectedAcrossRestart"
+  "TestSurguiAttemptRetryPublishHeldCancelWaitsForSettlement"
+  "TestSurguiAttemptDurabilityReplayRequiresDirectorySync"
+  "TestSurguiAttemptDetailOnlyRemovalRetiresMetadata"
+  "TestSurguiAttemptQueuedCancelSettlesWithoutWorker"
+  "TestSurguiAttemptHeldRetryQueuedPauseCancel"
+  "TestSurguiAttemptEventOrderingTerminalAware"
+  "TestSurguiAttemptRetiredShortcutRequiresDurableDirectorySync"
+  "TestSurguiAttemptMetadataWriteUncertainPreservesBothCopies"
+  "TestSurguiAttemptEventOrderingFastCompletionAndPauseCancel"
+  "TestSurguiAttemptResumeRejectsUnreadableOrCorruptDetail"
+  "TestSurguiAttemptQueuedRollbackFailureRetainsFileAndRestartFence"
+)
+ATTEMPT_API_TEST_NAMES=(
+  "TestSurguiAttemptSameURLUniqueIDsAndSafeRemoval"
+  "TestSurguiAttemptRetirementFenceAndNewerArtifactProtection"
+  "TestSurguiAttemptLegacyRestartAndSafeRemoval"
+  "TestSurguiAttemptDefaultFinalizationRejectsLateDestinationAndRetainsFiles"
+  "TestSurguiAttemptPurgeFailsClosedWithoutDeleting"
+  "TestSurguiAttemptRecordRemovalHelpRetainsIncompleteFile"
+  "TestSurguiAttemptStartupIntegrityRetainsRemovedWorkingFileBesideActive"
+)
+ATTEMPT_ORCH_TEST_NAMES=(
+  "TestSurguiAttemptActiveCancelSettlesAndSuppressesRetry"
+  "TestSurguiAttemptRemovalRetainsFilesAndRetriesFailedDelete"
+  "TestSurguiAttemptResumeDeleteSerialized"
+  "TestSurguiAttemptEnqueueIDRecheckUnderAuthority"
+  "TestSurguiAttemptUnsupportedMasterPreservesHistoryAndRejectsAdmission"
+  "TestSurguiAttemptRemovalUnconfirmedWhenBusUnavailable"
+  "TestSurguiAttemptPendingTombstoneRestartRecovery"
+  "TestSurguiAttemptStaleRemovalRejectedAcrossRestart"
+  "TestSurguiAttemptRetryPublishHeldCancelWaitsForSettlement"
+  "TestSurguiAttemptDurabilityReplayRequiresDirectorySync"
+  "TestSurguiAttemptDetailOnlyRemovalRetiresMetadata"
+  "TestSurguiAttemptQueuedCancelSettlesWithoutWorker"
+  "TestSurguiAttemptHeldRetryQueuedPauseCancel"
+  "TestSurguiAttemptEventOrderingTerminalAware"
+  "TestSurguiAttemptRetiredShortcutRequiresDurableDirectorySync"
+  "TestSurguiAttemptMetadataWriteUncertainPreservesBothCopies"
+  "TestSurguiAttemptEventOrderingFastCompletionAndPauseCancel"
+  "TestSurguiAttemptResumeRejectsUnreadableOrCorruptDetail"
+  "TestSurguiAttemptQueuedRollbackFailureRetainsFileAndRestartFence"
 )
 
 echo "Surge pinned build: version=${VERSION}"
@@ -240,6 +296,9 @@ RUN_XDG_CONFIG_DIRS="$RUN_USER_HOME/xdg-config-dirs"
 RUN_XDG_DATA_DIRS="$RUN_USER_HOME/xdg-data-dirs"
 RUN_APPDATA="$RUN_USER_HOME/appdata"
 RUN_LOCALAPPDATA="$RUN_USER_HOME/localappdata"
+MANAGED_TEST_LOG="$RUN_DIR/managed-test.log"
+STATE_LOCK_COMPILE_LOG="$RUN_DIR/state-lock-compile.log"
+BUILD_LOG="$RUN_DIR/surge-build.log"
 COLLISION_TEST_LOG="$RUN_DIR/collision-naming-test.log"
 COLLISION_API_TEST_LOG="$RUN_DIR/collision-api-test.log"
 STATE_LOCK_TEST_LOG="$RUN_DIR/state-lock-test.log"
@@ -248,7 +307,7 @@ SCHEDULER_TEST_LOG="$RUN_DIR/scheduler-filename-test.log"
 
 # Never overwrite preexisting data: every per-run path must be absent
 # (mktemp guarantees a fresh $RUN_DIR, so presence means a bug or collision).
-for p in "$ARCHIVE" "$SRC_PARENT" "$SRC_DIR" "$COLLISION_TEST_DEST" "$COLLISION_API_TEST_DEST" "$STATE_LOCK_TEST_DEST" "$RUN_TMP" "$RUN_GOTMP" "$RUN_GOCACHE" "$RUN_GOMODCACHE" "$RUN_GOPATH" "$RUN_USER_HOME" "$RUN_XDG_CONFIG" "$RUN_XDG_STATE" "$RUN_XDG_DATA" "$RUN_XDG_CACHE" "$RUN_XDG_RUNTIME" "$RUN_XDG_CONFIG_DIRS" "$RUN_XDG_DATA_DIRS" "$RUN_APPDATA" "$RUN_LOCALAPPDATA" "$COLLISION_TEST_LOG" "$COLLISION_API_TEST_LOG" "$STATE_LOCK_TEST_LOG" "$STATE_LOCK_TEST_BIN" "$SCHEDULER_TEST_LOG"; do
+for p in "$ARCHIVE" "$SRC_PARENT" "$SRC_DIR" "$COLLISION_TEST_DEST" "$COLLISION_API_TEST_DEST" "$STATE_LOCK_TEST_DEST" "$RUN_TMP" "$RUN_GOTMP" "$RUN_GOCACHE" "$RUN_GOMODCACHE" "$RUN_GOPATH" "$RUN_USER_HOME" "$RUN_XDG_CONFIG" "$RUN_XDG_STATE" "$RUN_XDG_DATA" "$RUN_XDG_CACHE" "$RUN_XDG_RUNTIME" "$RUN_XDG_CONFIG_DIRS" "$RUN_XDG_DATA_DIRS" "$RUN_APPDATA" "$RUN_LOCALAPPDATA" "$MANAGED_TEST_LOG" "$STATE_LOCK_COMPILE_LOG" "$BUILD_LOG" "$COLLISION_TEST_LOG" "$COLLISION_API_TEST_LOG" "$STATE_LOCK_TEST_LOG" "$STATE_LOCK_TEST_BIN" "$SCHEDULER_TEST_LOG"; do
   case "$p" in
     "$RUN_DIR"/*) ;;
     *) echo "ERROR: per-run path escaped confinement: $p" >&2; exit 1 ;;
@@ -302,6 +361,83 @@ STATE_LOCK_CLEAN_ENV=(
 if [ -n "${GOROOT:-}" ]; then
   STATE_LOCK_CLEAN_ENV+=("GOROOT=${GOROOT}")
 fi
+# Also used by the managed/collision/scheduler test invocations. Go's default
+# module proxy/sumdb values apply because those runs may need to populate the
+# isolated per-run module cache; no host environment/secrets are inherited.
+TEST_CLEAN_ENV=()
+for entry in "${STATE_LOCK_CLEAN_ENV[@]}"; do
+  case "$entry" in
+    GOPROXY=*|GOSUMDB=*) ;;
+    *) TEST_CLEAN_ENV+=("$entry") ;;
+  esac
+done
+TEST_CLEAN_ENV+=("LANG=C" "LC_ALL=C")
+TEST_LOG_CAP=1048576
+TEST_PROCESS_DEADLINE="600s"
+STATE_LOCK_COMPILE_DEADLINE="300s"
+STATE_LOCK_TEST_DEADLINE="240s"
+BUILD_PROCESS_DEADLINE="900s"
+BOUNDED_PROCESS_ERROR=""
+RUN_BOUNDED_CLEAN_ENV=()
+# Run one command in a fresh session with a per-process wall-clock deadline.
+# GNU timeout (without --foreground) signals the command process group, and
+# --kill-after bounds teardown if a descendant ignores TERM; setsid keeps the
+# group isolated from the build script. Output is captured privately with a
+# hard byte cap and never emitted raw.
+run_clean_bounded_process() {
+  local log_path="$1"
+  local cap="$2"
+  local deadline="$3"
+  shift 3
+  BOUNDED_PROCESS_ERROR=""
+  local -a pipe_status
+  set +e
+  (
+    set -e
+    cd "$SRC_DIR"
+    umask 077
+    exec setsid --wait timeout --kill-after=5s --signal=TERM "$deadline" \
+      env -i "${RUN_BOUNDED_CLEAN_ENV[@]}" "$@"
+  ) 2>&1 | {
+    set -e
+    umask 077
+    head -c "$((cap + 1))" > "$log_path"
+    cat > /dev/null
+  }
+  pipe_status=("${PIPESTATUS[@]}")
+  set -e
+  local command_status="${pipe_status[0]:-1}"
+  local capture_status="${pipe_status[1]:-1}"
+  if [ "$capture_status" -ne 0 ]; then
+    BOUNDED_PROCESS_ERROR="capture_failed"
+    return 1
+  fi
+  if [ ! -f "$log_path" ]; then
+    BOUNDED_PROCESS_ERROR="log_missing"
+    return 1
+  fi
+  if [ "$(wc -c < "$log_path")" -gt "$cap" ]; then
+    BOUNDED_PROCESS_ERROR="log_cap_exceeded"
+    return 1
+  fi
+  if [ "$command_status" -eq 124 ] || [ "$command_status" -eq 137 ]; then
+    BOUNDED_PROCESS_ERROR="timeout"
+    return 1
+  fi
+  return "$command_status"
+}
+run_clean_bounded_test() {
+  local log_path="$1"
+  shift
+  RUN_BOUNDED_CLEAN_ENV=("${TEST_CLEAN_ENV[@]}")
+  local test_status=0
+  run_clean_bounded_process "$log_path" "$TEST_LOG_CAP" "$TEST_PROCESS_DEADLINE" "$@" || test_status=$?
+  if [ -n "$BOUNDED_PROCESS_ERROR" ]; then
+    echo "ERROR: bounded test process failure (reason=${BOUNDED_PROCESS_ERROR}; output retained privately)" >&2
+    return 1
+  fi
+  return "$test_status"
+}
 
 echo "Downloading pinned Surge source archive (in-repo staging only)..."
 curl -sSL --fail --retry 3 --max-time 300 -o "$ARCHIVE" "$CODELOAD_URL"
@@ -325,7 +461,7 @@ if ! cmp -s "$SRC_DIR/$UPSTREAM_LICENSE_NAME" "$REPO_ROOT/src-tauri/resources/Su
 fi
 
 echo "Verifying patches have no diff --git headers (silently skipped under staging)..."
-for patch_file in "$PATCH" "$PATCH_COLLISION" "$PATCH_REPLACE" "$PATCH_PROMPT" "$PATCH_STATE_LOCK"; do
+for patch_file in "$PATCH" "$PATCH_COLLISION" "$PATCH_REPLACE" "$PATCH_PROMPT" "$PATCH_STATE_LOCK" "$PATCH_ATTEMPT"; do
   if grep -q '^diff --git' "$patch_file"; then
     echo "ERROR: $patch_file contains 'diff --git' headers, which git apply silently skips" >&2
     echo "when run from the gitignored staging subdir. Use traditional headers only." >&2
@@ -388,6 +524,19 @@ echo "Applying store-scoped advisory state lock patch strictly after prompt (fai
   fi
   if ! git apply --verbose "$PATCH_STATE_LOCK"; then
     echo "ERROR: store state lock patch apply failed" >&2
+    exit 1
+  fi
+)
+
+echo "Applying attempt lifecycle fence patch strictly after state lock (fail closed on mismatch)..."
+(
+  cd "$SRC_DIR"
+  if ! git apply --check --verbose "$PATCH_ATTEMPT"; then
+    echo "ERROR: attempt lifecycle patch check failed" >&2
+    exit 1
+  fi
+  if ! git apply --verbose "$PATCH_ATTEMPT"; then
+    echo "ERROR: attempt lifecycle patch apply failed" >&2
     exit 1
   fi
 )
@@ -647,10 +796,144 @@ if grep -Fq 'storeLock.Release' "$SRC_DIR/cmd/fetch_session.go"; then
   exit 1
 fi
 
+echo "Verifying attempt lifecycle fence patch content..."
+ATTEMPT_LIFECYCLE_GO="$SRC_DIR/internal/orchestrator/attempt_lifecycle.go"
+ATTEMPT_IDENTITY_GO="$SRC_DIR/internal/store/attempt_identity.go"
+for required_file in "$ATTEMPT_LIFECYCLE_GO" "$ATTEMPT_IDENTITY_GO"; do
+  if [ ! -f "$required_file" ]; then
+    echo "ERROR: attempt lifecycle patch file missing: $required_file" >&2
+    exit 1
+  fi
+done
+for required in \
+  'func (mgr *LifecycleManager) attemptIDUnavailable' \
+  'func (mgr *LifecycleManager) acquireAttemptAdmission' \
+  'func (mgr *LifecycleManager) attemptCheckResume' \
+  'func (mgr *LifecycleManager) processAttemptRemoval'; do
+  if ! grep -Fq "$required" "$ATTEMPT_LIFECYCLE_GO"; then
+    echo "ERROR: attempt lifecycle patch lacks required marker: $required" >&2
+    exit 1
+  fi
+done
+for required in \
+  'func AttemptIdentityState' \
+  'func AttemptIDUnavailable' \
+  'func BeginAttemptRetirement' \
+  'func DeleteDownloadStateRecord' \
+  'func CompleteAttemptRetirement' \
+  'func ConfirmAttemptRetirement'; do
+  if ! grep -Fq "$required" "$ATTEMPT_IDENTITY_GO"; then
+    echo "ERROR: durable attempt identity store lacks required marker: $required" >&2
+    exit 1
+  fi
+done
+for required in \
+  'mgr.attemptEventIsStale' \
+  'mgr.processAttemptRemoval' \
+  'renameArtifactNoReplace'; do
+  if ! grep -Fq "$required" "$SRC_DIR/internal/orchestrator/events.go"; then
+    echo "ERROR: lifecycle event worker lacks required marker: $required" >&2
+    exit 1
+  fi
+done
+for forbidden in 'RemoveIncompleteFile' 'finalizeCompletedFile' 'renameCompletedFile'; do
+  if grep -Fq "$forbidden" "$SRC_DIR/internal/orchestrator/events.go"; then
+    echo "ERROR: lifecycle event worker retains forbidden file-removal marker: $forbidden" >&2
+    exit 1
+  fi
+done
+for forbidden in 'RemoveIncompleteFile' 'os.Remove'; do
+  if grep -Fq "$forbidden" "$ATTEMPT_LIFECYCLE_GO"; then
+    echo "ERROR: attempt lifecycle removal path retains file-unlink marker: $forbidden" >&2
+    exit 1
+  fi
+done
+if ! grep -Fq 'func (bus *EventBus) PublishContext' "$SRC_DIR/internal/orchestrator/event_bus.go" || ! grep -Fq 'AddWithPreparationAndBeforeStart' "$SRC_DIR/internal/orchestrator/manager.go"; then
+  echo "ERROR: bounded attempt event ordering or publication markers missing" >&2
+  exit 1
+fi
+if ! grep -Fq 'ErrMetadataWriteUnconfirmed' "$SRC_DIR/internal/store/state.go"; then
+  echo "ERROR: metadata-write uncertainty marker missing" >&2
+  exit 1
+fi
+if ! grep -Fq 'func (p *Scheduler) RemovalSettled' "$SRC_DIR/internal/scheduler/scheduler.go" || ! grep -Fq 'func (p *Scheduler) SetWorkerDoneHookForTest' "$SRC_DIR/internal/scheduler/scheduler.go" || ! grep -Fq 'func (p *Scheduler) AddWithPreparationAndBeforeStart' "$SRC_DIR/internal/scheduler/scheduler.go"; then
+  echo "ERROR: scheduler lacks full settlement or deterministic outcome fence" >&2
+  exit 1
+fi
+for required in 'StopUnconfirmed' 'RemovalUnconfirmed'; do
+  if ! grep -Fq "$required" "$SRC_DIR/internal/scheduler/scheduler.go" || ! grep -Fq "$required" "$SRC_DIR/internal/orchestrator/pause_resume.go"; then
+    echo "ERROR: scheduler/orchestrator lacks unconfirmed active removal marker: $required" >&2
+    exit 1
+  fi
+done
+for required in \
+  'acquireAttemptAdmission' \
+  'attemptBeforeAdmissionHook' \
+  'attemptIDUnavailable(cfg.ID)'; do
+  if ! grep -Fq "$required" "$SRC_DIR/internal/orchestrator/manager.go"; then
+    echo "ERROR: enqueue admission lacks required marker: $required" >&2
+    exit 1
+  fi
+done
+for required in \
+  'attemptCheckResume' \
+  'attemptResumeAfterCheckHook' \
+  'attemptPhaseRetiring' \
+  'attemptPhaseRemovalPending' \
+  'store.ConfirmAttemptRetirement'; do
+  if ! grep -Fq "$required" "$SRC_DIR/internal/orchestrator/pause_resume.go"; then
+    echo "ERROR: resume/cancel lifecycle lacks required marker: $required" >&2
+    exit 1
+  fi
+done
+
 echo "Checking gofmt on patched files..."
 GOFMT_OUT=""
 GOFMT_STATUS=0
-GOFMT_OUT="$(gofmt -l "$HTTP_SERVER_GO" "$CMD_TEST_GO" "$SETTINGS_GO" "$STATE_LOCK_GO" "$SRC_DIR/cmd/state_store_lock_unix.go" "$SRC_DIR/cmd/state_store_lock_windows.go" "$STATE_OWNERSHIP_GO" "$RESTART_HANDOFF_UNIX_GO" "$RESTART_HANDOFF_WINDOWS_GO" "$SRC_DIR/cmd/root.go" "$SRC_DIR/cmd/server.go" "$SRC_DIR/cmd/fetch_session.go")" || GOFMT_STATUS=$?
+GOFMT_FILES=(
+  "$HTTP_SERVER_GO"
+  "$CMD_TEST_GO"
+  "$SETTINGS_GO"
+  "$STATE_LOCK_GO"
+  "$SRC_DIR/cmd/state_store_lock_unix.go"
+  "$SRC_DIR/cmd/state_store_lock_windows.go"
+  "$STATE_OWNERSHIP_GO"
+  "$RESTART_HANDOFF_UNIX_GO"
+  "$RESTART_HANDOFF_WINDOWS_GO"
+  "$SRC_DIR/cmd/root.go"
+  "$SRC_DIR/cmd/server.go"
+  "$SRC_DIR/cmd/fetch_session.go"
+  "$SRC_DIR/cmd/http_api.go"
+  "$SRC_DIR/cmd/root_downloads.go"
+  "$SRC_DIR/cmd/root_startup.go"
+  "$SRC_DIR/cmd/rm.go"
+  "$ATTEMPT_LIFECYCLE_GO"
+  "$ATTEMPT_IDENTITY_GO"
+  "$SRC_DIR/internal/orchestrator/event_bus.go"
+  "$SRC_DIR/internal/orchestrator/events.go"
+  "$SRC_DIR/internal/orchestrator/manager.go"
+  "$SRC_DIR/internal/orchestrator/pause_resume.go"
+  "$SRC_DIR/internal/orchestrator/removal_publication_test.go"
+  "$SRC_DIR/internal/scheduler/scheduler.go"
+  "$SRC_DIR/internal/store/db.go"
+  "$SRC_DIR/internal/store/state.go"
+  "$SRC_DIR/internal/store/sync_dir_unix.go"
+  "$SRC_DIR/internal/store/sync_dir_windows.go"
+  "$SRC_DIR/internal/types/errors.go"
+  "$SRC_DIR/internal/types/events.go"
+  "$SRC_DIR/internal/types/models.go"
+  "$SRC_DIR/internal/service/interface.go"
+  "$SRC_DIR/internal/service/local_service.go"
+  "$SRC_DIR/internal/service/local_service_test.go"
+  "$SRC_DIR/internal/service/remote_service.go"
+)
+for gofmt_file in "${GOFMT_FILES[@]}"; do
+  if [ ! -f "$gofmt_file" ]; then
+    echo "ERROR: gofmt target missing after patching: $gofmt_file" >&2
+    exit 1
+  fi
+done
+GOFMT_OUT="$(gofmt -l "${GOFMT_FILES[@]}")" || GOFMT_STATUS=$?
 if [ "$GOFMT_STATUS" -ne 0 ]; then
   echo "ERROR: gofmt execution failed with exit code ${GOFMT_STATUS}." >&2
   exit 1
@@ -659,15 +942,26 @@ if [ -n "$GOFMT_OUT" ]; then
   echo "ERROR: patched files not gofmt-clean: $GOFMT_OUT" >&2
   exit 1
 fi
+check_staged_gofmt() {
+  local staged_file="$1"
+  local staged_out=""
+  local staged_status=0
+  staged_out="$(gofmt -l "$staged_file")" || staged_status=$?
+  if [ "$staged_status" -ne 0 ]; then
+    echo "ERROR: gofmt execution failed for staged file: $staged_file" >&2
+    exit 1
+  fi
+  if [ -n "$staged_out" ]; then
+    echo "ERROR: staged file not gofmt-clean: $staged_file" >&2
+    exit 1
+  fi
+}
 
-echo "Running managed + related Go tests (fail closed)..."
-(
-  cd "$SRC_DIR"
-  CGO_ENABLED=0 GOTOOLCHAIN=local GOMAXPROCS=2 GOMEMLIMIT=2GiB GOFLAGS=-trimpath \
-    TMPDIR="$RUN_TMP" TMP="$RUN_TMP" TEMP="$RUN_TMP" GOTMPDIR="$RUN_GOTMP" \
-    GOCACHE="$RUN_GOCACHE" GOMODCACHE="$RUN_GOMODCACHE" GOPATH="$RUN_GOPATH" \
-    go test -p 1 ./cmd/ -run 'TestSurguiManaged|TestFindAvailablePort|TestStartHTTPServer|TestBindServerListener' -count=1 -v
-)
+echo "Running managed + related Go tests (fail closed, clean env, bounded log)..."
+if ! run_clean_bounded_test "$MANAGED_TEST_LOG" go test -p 1 ./cmd/ -run 'TestSurguiManaged|TestFindAvailablePort|TestStartHTTPServer|TestBindServerListener' -count=1 -v; then
+  echo "ERROR: managed/related go test failed (bounded output retained privately)" >&2
+  exit 1
+fi
 
 echo "Copying collision naming regression test into staged orchestrator (no overwrite)..."
 if [ ! -f "$COLLISION_TEST" ]; then
@@ -683,6 +977,7 @@ if ! cmp -s "$COLLISION_TEST" "$COLLISION_TEST_DEST"; then
   echo "ERROR: staged collision naming test differs from source: $COLLISION_TEST_DEST" >&2
   exit 1
 fi
+check_staged_gofmt "$COLLISION_TEST_DEST"
 COLLISION_RUN_PATTERN=""
 for name in "${COLLISION_TEST_NAMES[@]}"; do
   if ! grep -Fq "func ${name}(t *testing.T)" "$COLLISION_TEST_DEST"; then
@@ -696,16 +991,9 @@ for name in "${COLLISION_TEST_NAMES[@]}"; do
   fi
 done
 
-echo "Running collision naming regression tests (fail closed)..."
+echo "Running collision naming regression tests (fail closed, clean env, bounded log)..."
 COLLISION_TEST_STATUS=0
-(
-  cd "$SRC_DIR"
-  CGO_ENABLED=0 GOTOOLCHAIN=local GOMAXPROCS=2 GOMEMLIMIT=2GiB GOFLAGS=-trimpath \
-    TMPDIR="$RUN_TMP" TMP="$RUN_TMP" TEMP="$RUN_TMP" GOTMPDIR="$RUN_GOTMP" \
-    GOCACHE="$RUN_GOCACHE" GOMODCACHE="$RUN_GOMODCACHE" GOPATH="$RUN_GOPATH" \
-    go test -p 1 ./internal/orchestrator -run "^(${COLLISION_RUN_PATTERN})$" -count=1 -v
-) >"$COLLISION_TEST_LOG" 2>&1 || COLLISION_TEST_STATUS=$?
-cat -- "$COLLISION_TEST_LOG"
+run_clean_bounded_test "$COLLISION_TEST_LOG" go test -p 1 ./internal/orchestrator -run "^(${COLLISION_RUN_PATTERN})$" -count=1 -v || COLLISION_TEST_STATUS=$?
 for name in "${COLLISION_TEST_NAMES[@]}"; do
   if ! grep -Fq "=== RUN   ${name}" "$COLLISION_TEST_LOG"; then
     echo "ERROR: go test did not run expected collision naming test: $name (zero-match guard)." >&2
@@ -716,6 +1004,16 @@ if [ "$COLLISION_TEST_STATUS" -ne 0 ]; then
   echo "ERROR: collision naming go test failed with exit code ${COLLISION_TEST_STATUS}." >&2
   exit 1
 fi
+for name in "${ATTEMPT_ORCH_TEST_NAMES[@]}"; do
+  RUN_COUNT="$(grep -Fxc -- "=== RUN   ${name}" "$COLLISION_TEST_LOG" 2>/dev/null || true)"
+  PASS_COUNT="$(grep -Ec -- "^--- PASS: ${name} \([0-9]+\.[0-9]+s\)$" "$COLLISION_TEST_LOG" 2>/dev/null || true)"
+  SKIP_COUNT="$(grep -Ec -- "^[[:space:]]*--- SKIP: ${name}( |$)" "$COLLISION_TEST_LOG" 2>/dev/null || true)"
+  if [ "${RUN_COUNT:-0}" -ne 1 ] || [ "${PASS_COUNT:-0}" -ne 1 ] || [ "${SKIP_COUNT:-0}" -ne 0 ]; then
+    echo "ERROR: attempt lifecycle test selection mismatch for $name (run=${RUN_COUNT:-0} pass=${PASS_COUNT:-0} skip=${SKIP_COUNT:-0})." >&2
+    exit 1
+  fi
+  printf 'SURGUI_ATTEMPT_TEST package=internal/orchestrator name=%s run=RUN pass=PASS skip=NONE\n' "$name"
+done
 
 echo "Copying collision API regression test into staged cmd (no overwrite)..."
 if [ ! -f "$COLLISION_API_TEST" ]; then
@@ -731,6 +1029,7 @@ if ! cmp -s "$COLLISION_API_TEST" "$COLLISION_API_TEST_DEST"; then
   echo "ERROR: staged collision API test differs from source: $COLLISION_API_TEST_DEST" >&2
   exit 1
 fi
+check_staged_gofmt "$COLLISION_API_TEST_DEST"
 COLLISION_API_RUN_PATTERN=""
 for name in "${COLLISION_API_TEST_NAMES[@]}"; do
   if ! grep -Fq "func ${name}(t *testing.T)" "$COLLISION_API_TEST_DEST"; then
@@ -744,16 +1043,9 @@ for name in "${COLLISION_API_TEST_NAMES[@]}"; do
   fi
 done
 
-echo "Running collision API regression tests (fail closed)..."
+echo "Running collision API regression tests (fail closed, clean env, bounded log)..."
 COLLISION_API_TEST_STATUS=0
-(
-  cd "$SRC_DIR"
-  CGO_ENABLED=0 GOTOOLCHAIN=local GOMAXPROCS=2 GOMEMLIMIT=2GiB GOFLAGS=-trimpath \
-    TMPDIR="$RUN_TMP" TMP="$RUN_TMP" TEMP="$RUN_TMP" GOTMPDIR="$RUN_GOTMP" \
-    GOCACHE="$RUN_GOCACHE" GOMODCACHE="$RUN_GOMODCACHE" GOPATH="$RUN_GOPATH" \
-    go test -p 1 ./cmd -run "^(${COLLISION_API_RUN_PATTERN})$" -count=1 -v
-) >"$COLLISION_API_TEST_LOG" 2>&1 || COLLISION_API_TEST_STATUS=$?
-cat -- "$COLLISION_API_TEST_LOG"
+run_clean_bounded_test "$COLLISION_API_TEST_LOG" go test -p 1 ./cmd -run "^(${COLLISION_API_RUN_PATTERN})$" -count=1 -v || COLLISION_API_TEST_STATUS=$?
 for name in "${COLLISION_API_TEST_NAMES[@]}"; do
   if ! grep -Fq "=== RUN   ${name}" "$COLLISION_API_TEST_LOG"; then
     echo "ERROR: go test did not run expected collision API test: $name (zero-match guard)." >&2
@@ -764,6 +1056,16 @@ if [ "$COLLISION_API_TEST_STATUS" -ne 0 ]; then
   echo "ERROR: collision API go test failed with exit code ${COLLISION_API_TEST_STATUS}." >&2
   exit 1
 fi
+for name in "${ATTEMPT_API_TEST_NAMES[@]}"; do
+  RUN_COUNT="$(grep -Fxc -- "=== RUN   ${name}" "$COLLISION_API_TEST_LOG" 2>/dev/null || true)"
+  PASS_COUNT="$(grep -Ec -- "^--- PASS: ${name} \([0-9]+\.[0-9]+s\)$" "$COLLISION_API_TEST_LOG" 2>/dev/null || true)"
+  SKIP_COUNT="$(grep -Ec -- "^[[:space:]]*--- SKIP: ${name}( |$)" "$COLLISION_API_TEST_LOG" 2>/dev/null || true)"
+  if [ "${RUN_COUNT:-0}" -ne 1 ] || [ "${PASS_COUNT:-0}" -ne 1 ] || [ "${SKIP_COUNT:-0}" -ne 0 ]; then
+    echo "ERROR: attempt lifecycle API selection mismatch for $name (run=${RUN_COUNT:-0} pass=${PASS_COUNT:-0} skip=${SKIP_COUNT:-0})." >&2
+    exit 1
+  fi
+  printf 'SURGUI_ATTEMPT_TEST package=cmd name=%s run=RUN pass=PASS skip=NONE\n' "$name"
+done
 
 state_lock_fail() {
   echo "ERROR: SURGUI_STATE_LOCK_TEST_FAIL enum=$1" >&2
@@ -783,6 +1085,7 @@ fi
 if ! cmp -s "$STATE_LOCK_TEST" "$STATE_LOCK_TEST_DEST"; then
   state_lock_fail staging_copy_mismatch
 fi
+check_staged_gofmt "$STATE_LOCK_TEST_DEST"
 if [ "${#STATE_LOCK_TEST_NAMES[@]}" -ne 6 ]; then
   state_lock_fail test_count_mismatch
 fi
@@ -798,15 +1101,18 @@ for name in "${STATE_LOCK_TEST_NAMES[@]}"; do
   fi
 done
 
-echo "Compiling store-scoped advisory state lock test binary (private staged executable; Actions job timeout is outer fallback)..."
+echo "Compiling store-scoped advisory state lock test binary (private staged executable; bounded per-process deadline and process-group cleanup)..."
+RUN_BOUNDED_CLEAN_ENV=("${STATE_LOCK_CLEAN_ENV[@]}")
 STATE_LOCK_COMPILE_STATUS=0
-(
-  set -e
-  cd "$SRC_DIR"
-  umask 077
-  env -i "${STATE_LOCK_CLEAN_ENV[@]}" \
-    go test -c -o "$STATE_LOCK_TEST_BIN" ./cmd
-) >/dev/null 2>&1 || STATE_LOCK_COMPILE_STATUS=$?
+run_clean_bounded_process "$STATE_LOCK_COMPILE_LOG" "$STATE_LOCK_TEST_LOG_CAP" "$STATE_LOCK_COMPILE_DEADLINE" \
+  go test -c -o "$STATE_LOCK_TEST_BIN" ./cmd || STATE_LOCK_COMPILE_STATUS=$?
+if [ -n "$BOUNDED_PROCESS_ERROR" ]; then
+  case "$BOUNDED_PROCESS_ERROR" in
+    timeout) state_lock_fail compile_timeout ;;
+    log_cap_exceeded) state_lock_fail compile_output_cap_exceeded ;;
+    *) state_lock_fail compile_failed ;;
+  esac
+fi
 if [ "$STATE_LOCK_COMPILE_STATUS" -ne 0 ]; then
   state_lock_fail compile_failed
 fi
@@ -815,25 +1121,18 @@ if [ ! -f "$STATE_LOCK_TEST_BIN" ] || [ ! -x "$STATE_LOCK_TEST_BIN" ]; then
 fi
 
 echo "Running store-scoped advisory state lock in-process tests (direct test binary, bounded, fail closed)..."
-set +e
-(
-  set -e
-  cd "$SRC_DIR"
-  env -i "${STATE_LOCK_CLEAN_ENV[@]}" \
-    timeout --kill-after=5s 240s "$STATE_LOCK_TEST_BIN" \
-      -test.run "^(${STATE_LOCK_RUN_PATTERN})$" -test.v -test.count=1 -test.timeout=180s
-) 2>&1 | {
-  set -e
-  umask 077
-  head -c "$((STATE_LOCK_TEST_LOG_CAP + 1))" > "$STATE_LOCK_TEST_LOG"
-  cat > /dev/null
-}
-PIPE_STATUS=("${PIPESTATUS[@]}")
-set -e
-STATE_LOCK_TEST_STATUS="${PIPE_STATUS[0]:-1}"
-STATE_LOCK_CAPTURE_STATUS="${PIPE_STATUS[1]:-1}"
-if [ "$STATE_LOCK_CAPTURE_STATUS" -ne 0 ]; then
-  state_lock_fail capture_failed
+RUN_BOUNDED_CLEAN_ENV=("${STATE_LOCK_CLEAN_ENV[@]}")
+STATE_LOCK_TEST_STATUS=0
+run_clean_bounded_process "$STATE_LOCK_TEST_LOG" "$STATE_LOCK_TEST_LOG_CAP" "$STATE_LOCK_TEST_DEADLINE" \
+  "$STATE_LOCK_TEST_BIN" \
+    -test.run "^(${STATE_LOCK_RUN_PATTERN})$" -test.v -test.count=1 -test.timeout=180s || STATE_LOCK_TEST_STATUS=$?
+if [ -n "$BOUNDED_PROCESS_ERROR" ]; then
+  case "$BOUNDED_PROCESS_ERROR" in
+    timeout) state_lock_fail timeout ;;
+    log_cap_exceeded) state_lock_fail log_cap_exceeded ;;
+    log_missing|capture_failed) state_lock_fail capture_failed ;;
+    *) state_lock_fail test_failed ;;
+  esac
 fi
 if [ ! -f "$STATE_LOCK_TEST_LOG" ]; then
   state_lock_fail capture_missing
@@ -875,7 +1174,7 @@ fi
 for name in "${STATE_LOCK_TEST_NAMES[@]}"; do
   printf 'SURGUI_STATE_LOCK_TEST platform=linux mode=in_process_only name=%s run=RUN pass=PASS skip=NONE\n' "$name"
 done
-printf 'SURGUI_STATE_LOCK_TEST_UNVERIFIED platform=linux scope=in_process_only real_cross_process_ownership=UNVERIFIED actual_tui_restart=UNVERIFIED compile_process_tree_teardown=NOT_INDEPENDENTLY_VERIFIED compile_outer_fallback=actions_job_timeout full_safety_pass=NO reason=real_process_fixture_excluded\n'
+printf 'SURGUI_STATE_LOCK_TEST_UNVERIFIED platform=linux scope=in_process_only real_cross_process_ownership=UNVERIFIED actual_tui_restart=UNVERIFIED compile_process_tree_teardown=timeout_process_group_cleanup compile_outer_fallback=per_process_deadline full_safety_pass=NO reason=real_process_fixture_excluded\n'
 
 echo "Verifying scheduler filename resolution test is present..."
 SCHEDULER_FILENAME_TEST="$SRC_DIR/internal/scheduler/filename_test.go"
@@ -896,16 +1195,9 @@ for name in "${SCHEDULER_TEST_NAMES[@]}"; do
   fi
 done
 
-echo "Running scheduler filename resolution regression tests (fail closed)..."
+echo "Running scheduler filename resolution regression tests (fail closed, clean env, bounded log)..."
 SCHEDULER_TEST_STATUS=0
-(
-  cd "$SRC_DIR"
-  CGO_ENABLED=0 GOTOOLCHAIN=local GOMAXPROCS=2 GOMEMLIMIT=2GiB GOFLAGS=-trimpath \
-    TMPDIR="$RUN_TMP" TMP="$RUN_TMP" TEMP="$RUN_TMP" GOTMPDIR="$RUN_GOTMP" \
-    GOCACHE="$RUN_GOCACHE" GOMODCACHE="$RUN_GOMODCACHE" GOPATH="$RUN_GOPATH" \
-    go test -p 1 ./internal/scheduler -run "^(${SCHEDULER_RUN_PATTERN})$" -count=1 -v
-) >"$SCHEDULER_TEST_LOG" 2>&1 || SCHEDULER_TEST_STATUS=$?
-cat -- "$SCHEDULER_TEST_LOG"
+run_clean_bounded_test "$SCHEDULER_TEST_LOG" go test -p 1 ./internal/scheduler -run "^(${SCHEDULER_RUN_PATTERN})$" -count=1 -v || SCHEDULER_TEST_STATUS=$?
 for name in "${SCHEDULER_TEST_NAMES[@]}"; do
   if ! grep -Fq "=== RUN   ${name}" "$SCHEDULER_TEST_LOG"; then
     echo "ERROR: go test did not run expected scheduler filename test: $name (zero-match guard)." >&2
@@ -917,14 +1209,15 @@ if [ "$SCHEDULER_TEST_STATUS" -ne 0 ]; then
   exit 1
 fi
 
-echo "Compiling Surge for linux/amd64 (reproducible flags)..."
-(
-  cd "$SRC_DIR"
-  CGO_ENABLED=0 GOTOOLCHAIN=local GOMAXPROCS=2 GOMEMLIMIT=2GiB GOFLAGS=-trimpath GOOS=linux GOARCH=amd64 \
-    TMPDIR="$RUN_TMP" TMP="$RUN_TMP" TEMP="$RUN_TMP" GOTMPDIR="$RUN_GOTMP" \
-    GOCACHE="$RUN_GOCACHE" GOMODCACHE="$RUN_GOMODCACHE" GOPATH="$RUN_GOPATH" \
-    go build -trimpath -ldflags="-s -w" -o "$OUT" .
-)
+echo "Compiling Surge for linux/amd64 (reproducible flags, clean env, bounded non-public log)..."
+RUN_BOUNDED_CLEAN_ENV=("${TEST_CLEAN_ENV[@]}" "GOOS=linux" "GOARCH=amd64")
+BUILD_STATUS=0
+run_clean_bounded_process "$BUILD_LOG" "$TEST_LOG_CAP" "$BUILD_PROCESS_DEADLINE" \
+  go build -trimpath -ldflags="-s -w" -o "$OUT" . || BUILD_STATUS=$?
+if [ -n "$BOUNDED_PROCESS_ERROR" ] || [ "$BUILD_STATUS" -ne 0 ]; then
+  echo "ERROR: Surge linux build failed (reason=${BOUNDED_PROCESS_ERROR:-command_failed}; private bounded output retained)" >&2
+  exit 1
+fi
 
 chmod 0755 "$OUT"
 
