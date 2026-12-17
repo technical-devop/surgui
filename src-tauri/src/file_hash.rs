@@ -1794,11 +1794,7 @@ mod tests {
             .open(&file)
             .expect("open pre-existing writer");
         assert_eq!(
-            hash_file(
-                &file.to_string_lossy(),
-                Some(data.len() as u64),
-                &cancel()
-            ),
+            hash_file(&file.to_string_lossy(), Some(data.len() as u64), &cancel()),
             Err(FileHashError::Io),
             "a pre-existing writable handle must fail closed without a digest"
         );
@@ -1832,22 +1828,14 @@ mod tests {
             .open(&file)
             .expect("open existing writer");
         assert_eq!(
-            hash_file(
-                &file.to_string_lossy(),
-                Some(data.len() as u64),
-                &cancel()
-            ),
+            hash_file(&file.to_string_lossy(), Some(data.len() as u64), &cancel()),
             Err(FileHashError::Io),
             "an already-open writer must fail hashing closed without a digest"
         );
         drop(writer);
 
-        let digests = hash_file(
-            &file.to_string_lossy(),
-            Some(data.len() as u64),
-            &cancel(),
-        )
-        .expect("hash must succeed after the writer closes");
+        let digests = hash_file(&file.to_string_lossy(), Some(data.len() as u64), &cancel())
+            .expect("hash must succeed after the writer closes");
         assert_eq!(digests.size, data.len() as u64);
         assert_eq!(digests.md5, "900150983cd24fb0d6963f7d28e17f72");
         assert_eq!(
