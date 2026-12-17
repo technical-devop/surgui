@@ -2177,6 +2177,22 @@ impl SurgeClient {
             downloads,
         })
     }
+
+    /// Test-only synthetic client fixture for unit tests that need a retained
+    /// `SurgeClient` handle without opening a listener. This is only a
+    /// synthetic fixture, not a claim that network activity is impossible if
+    /// its methods are invoked; tests that exercise requests still use real
+    /// loopback listeners through `connect`.
+    #[cfg(test)]
+    pub(crate) fn test_stub(base_url: &str) -> Self {
+        Self {
+            client: build_manual_client(false).expect("test stub manual client"),
+            stream_client: build_manual_client(true).expect("test stub manual stream client"),
+            base_url: base_url.to_string(),
+            token: "test-token".to_string(),
+            downloads: Vec::new(),
+        }
+    }
 }
 
 #[cfg(test)]

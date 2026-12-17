@@ -1978,6 +1978,8 @@ const MAX_PENDING_COLLISIONS: usize = 128;
 /// captured client. A switch after capture may still send to the old daemon;
 /// callers must revalidate the epoch after a successful reply and must preserve
 /// ambiguous transport/response failures instead of claiming nothing happened.
+/// Passing this binding to an operation does not enforce that the operation
+/// uses it; see [`QueueMutationSnapshot`] for the unenforced caller contract.
 #[allow(dead_code)]
 struct QueueSnapshotBinding {
     mode: ActiveConnection,
@@ -2458,17 +2460,103 @@ impl QueuePauseSeam {
     }
 }
 
+/// Test-only ordering seam on the queue-mutation reservation path.
+///
+/// Armed after the worker owns the queue gate permit and before it takes the
+/// connection-state and lifecycle locks to reserve the snapshot binding. This
+/// lets a test deterministically let a reconnect, disconnect, or shutdown win
+/// before that reservation. The wait is asynchronous so pausing an admitted
+/// worker here does not block a Tokio runtime worker thread, and both waiting
+/// and release are bounded. As with [`QueuePauseSeam`], dropping or timing out
+/// an armed release is a hard test failure instead of a silent race.
+///
+/// The worker's poison guard is already armed while it is paused here, before
+/// reservation. A panic or abort at this point therefore poisons the gate even
+/// though the operation closure was never invoked and nothing was sent.
+#[cfg(test)]
+#[derive(Default)]
+struct QueueMutationReservationSeam {
+    inner: std::sync::Mutex<Option<QueueMutationReservationArmed>>,
+}
+
+#[cfg(test)]
+struct QueueMutationReservationArmed {
+    entered: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
+}
+
+#[cfg(test)]
+impl QueueMutationReservationSeam {
+    #[allow(dead_code)]
+    fn arm(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered, entered_rx) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = tokio::sync::oneshot::channel();
+        let mut inner = match self.inner.lock() {
+            Ok(inner) => inner,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *inner = Some(QueueMutationReservationArmed {
+            entered,
+            release: release_rx,
+        });
+        (entered_rx, release)
+    }
+
+    #[allow(dead_code)]
+    fn clear(&self) {
+        let mut inner = match self.inner.lock() {
+            Ok(inner) => inner,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *inner = None;
+    }
+
+    async fn wait(&self) {
+        let pause = {
+            let mut inner = match self.inner.lock() {
+                Ok(inner) => inner,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            inner.take()
+        };
+        let Some(pause) = pause else {
+            return;
+        };
+        if pause.entered.send(()).is_err() {
+            panic!("queue mutation reservation seam reached without an observing test");
+        }
+        match tokio::time::timeout(std::time::Duration::from_secs(5), pause.release).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                panic!("queue mutation reservation seam auto-released before explicit test release")
+            }
+            Err(_) => {
+                panic!("queue mutation reservation seam timed out before explicit test release")
+            }
+        }
+    }
+}
+
 /// Opaque manager-generation snapshot for one queue mutation attempt.
 ///
-/// HARD INVARIANT (unwired, NOT safe to wire): the gate rechecks this snapshot
-/// epoch and then invokes the operation closure in separate, non-atomic steps.
-/// No validated captured `Arc<SurgeClient>` and state binding is passed into
-/// the operation, so a closure that re-reads a live client from the manager
-/// could retarget a replacement connection after a reconnect. This primitive
-/// MUST remain unwired (no queue command, UI, route, or mutator may call it)
-/// until both a validated captured `Arc<SurgeClient>` and state binding are
-/// passed into the operation and a dispatch/reconnect protocol are separately
-/// specified and proven. That blocker is open, not closed.
+/// HARD INVARIANT (still unwired): this primitive has not been wired to any
+/// queue command, UI, route, or real mutator. The gate reserves the snapshot
+/// epoch atomically against lifecycle shutdown and connection state after the
+/// queue permit is acquired, and passes the captured
+/// [`QueueSnapshotBinding`] (`mode`, exact `Arc<SurgeClient>`, and `epoch`) to
+/// the operation closure. Passing that binding is not a compiler- or
+/// runtime-enforced no-retarget guarantee: the closure can IGNORE the passed
+/// binding and capture the manager (or otherwise re-read a live client), so
+/// no-retarget is an UNENFORCED CALLER CONTRACT. Real queue actions remain
+/// unwired until a hardened capability prevents manager relookup on the
+/// operation path or call-site proof is provided. A reservation that wins may
+/// still send to the old captured client after a reconnect; this does not pin
+/// the physical daemon/listener or prove server-side effects terminal.
 #[allow(dead_code)]
 #[derive(Clone, Copy)]
 struct QueueMutationSnapshot {
@@ -2833,6 +2921,47 @@ async fn acquire_queue_gate(gate: &QueueMutationGate) -> Option<tokio::sync::Own
     Arc::clone(&gate.semaphore).acquire_owned().await.ok()
 }
 
+/// Atomically reserve one queue mutation against lifecycle shutdown and the
+/// current connection state after the queue gate permit has been acquired.
+///
+/// Preserves the existing state -> lifecycle lock order used by location-launch
+/// reservation: shutdown publishes its lifecycle fence under the lifecycle
+/// lock and releases it before taking the connection state. A shutdown that
+/// wins first is observed here and rejects before dispatch as `Superseded`
+/// without poisoning on this ordinary rejected-dispatch path. Because the
+/// worker's guard is already armed before this reservation, a panic or abort
+/// before reservation still poisons even though nothing was sent; do not read
+/// the no-poison rejection path as covering panic/abort. Otherwise
+/// [`ConnectionState::bind_snapshot_epoch`] captures the exact active client
+/// Arc, mode, and epoch under the same state lock, so a later reconnect cannot
+/// substitute a replacement client. Both locks are released before the caller
+/// invokes the operation closure or performs network work.
+#[allow(dead_code)]
+fn reserve_queue_mutation_binding(
+    state: &Arc<Mutex<ConnectionState>>,
+    lifecycle: &Arc<ManagedLifecycle>,
+    gate: &QueueMutationGate,
+    snapshot_epoch: u64,
+) -> Result<QueueSnapshotBinding, BridgeError> {
+    let state = state.lock().map_err(|_| BridgeError::State)?;
+    let lifecycle_state = lifecycle.lock();
+    if state.shutting_down || lifecycle_state.shutting_down {
+        return Err(BridgeError::Superseded);
+    }
+    if state.epoch != snapshot_epoch || state.active == ActiveConnection::None {
+        return Err(BridgeError::Superseded);
+    }
+    if gate.poisoned.load(Ordering::SeqCst) {
+        return Err(BridgeError::BulkUnconfirmed);
+    }
+    state
+        .bind_snapshot_epoch(snapshot_epoch)
+        .map_err(|error| match error {
+            BridgeError::NotConnected => BridgeError::Superseded,
+            other => other,
+        })
+}
+
 #[allow(dead_code)]
 struct QueueMutationCaller<T> {
     result_rx: tokio::sync::oneshot::Receiver<Result<T, BridgeError>>,
@@ -2991,6 +3120,10 @@ pub struct ConnectionManager {
     #[cfg(test)]
     #[allow(dead_code)]
     queue_pause_send_pause: QueuePauseSeam,
+    /// Test-only ordering seam inside the queue-mutation reservation path.
+    #[cfg(test)]
+    #[allow(dead_code)]
+    queue_mutation_reservation_seam: Arc<QueueMutationReservationSeam>,
     /// Deterministic collision handles for tests. A runner that needs exact
     /// handles installs a queue here; normal tests still exercise the real
     /// sequence+nonce generator.
@@ -5037,11 +5170,24 @@ impl ConnectionManager {
     /// its admission permit and lifecycle ticket across completion, panic, and
     /// abort, releasing them on every exit path.
     ///
-    /// HARD INVARIANT: still unwired and NOT a safe client/state binding. See
-    /// [`QueueMutationSnapshot`]: epoch recheck and dispatch are not atomic, so
-    /// this gate MUST remain unwired until a validated captured
-    /// `Arc<SurgeClient>` and state binding are passed into the operation and a
-    /// dispatch/reconnect protocol are separately specified and proven.
+    /// HARD INVARIANT: still unwired. After acquiring the queue permit the
+    /// admitted worker atomically reserves the snapshot epoch against lifecycle
+    /// shutdown and connection state, then invokes the operation with the
+    /// captured [`QueueSnapshotBinding`]. That pass is not enforcement: the
+    /// closure can IGNORE the passed binding and capture the manager or
+    /// otherwise re-read a live client, so no-retarget is an UNENFORCED CALLER
+    /// CONTRACT. Real queue actions remain unwired until a hardened capability
+    /// prevents manager relookup on the operation path or call-site proof is
+    /// provided. Reconnects and shutdowns that win before reservation reject
+    /// on the ordinary rejected-dispatch path as `NotDispatched` without
+    /// poisoning; separately, the guard is armed as soon as the permit is
+    /// owned, before the seam/reservation, so a panic or abort after that
+    /// point poisons even if reservation never ran, the closure was never
+    /// invoked, and nothing was sent. Do not claim all unsent paths avoid
+    /// poison. A reservation that wins may still run against its old captured
+    /// client even after reconnect. This does not pin the physical
+    /// daemon/listener or prove server effects terminal, and every production
+    /// result remains `Ambiguous` and permanently poisons the gate.
     #[allow(dead_code)]
     fn spawn_detached_queue_mutation<T, F, Fut>(
         self: &Arc<Self>,
@@ -5050,7 +5196,7 @@ impl ConnectionManager {
     ) -> (QueueMutationCaller<T>, QueueMutationWorker)
     where
         T: Send + 'static,
-        F: FnOnce() -> Fut + Send + 'static,
+        F: FnOnce(QueueSnapshotBinding) -> Fut + Send + 'static,
         Fut: Future<Output = QueueMutationCompletion<T>> + Send + 'static,
     {
         let gate = Arc::clone(&self.queue_mutation_gate);
@@ -5067,8 +5213,11 @@ impl ConnectionManager {
 
         let worker_id = NEXT_QUEUE_MUTATION_WORKER_ID.fetch_add(1, Ordering::Relaxed);
         let state = Arc::clone(&self.state);
+        let reservation_lifecycle = Arc::clone(&self.lifecycle);
         let lifecycle = self.lifecycle.begin_operation();
 
+        #[cfg(test)]
+        let reservation_pause = Arc::clone(&self.queue_mutation_reservation_seam);
         #[cfg(test)]
         let (waiting_tx, waiting_rx) = tokio::sync::watch::channel(false);
         #[cfg(test)]
@@ -5100,29 +5249,19 @@ impl ConnectionManager {
 
             let mut guard = QueueMutationGuard::new(Arc::clone(&gate), permit, worker_id);
 
-            let dispatch = if operation_lifecycle.is_shutting_down() {
-                Err(BridgeError::Superseded)
-            } else {
-                match state.lock() {
-                    Ok(state) => {
-                        if state.shutting_down
-                            || state.epoch != snapshot.epoch
-                            || state.active == ActiveConnection::None
-                        {
-                            Err(BridgeError::Superseded)
-                        } else if gate.poisoned.load(Ordering::SeqCst) {
-                            Err(BridgeError::BulkUnconfirmed)
-                        } else {
-                            Ok(())
-                        }
-                    }
-                    Err(_) => Err(BridgeError::State),
-                }
-            };
+            #[cfg(test)]
+            reservation_pause.wait().await;
+
+            let dispatch = reserve_queue_mutation_binding(
+                &state,
+                &reservation_lifecycle,
+                &gate,
+                snapshot.epoch,
+            );
 
             let (result, terminal) = match dispatch {
                 Err(error) => (Err(error), QueueMutationTerminal::NotDispatched),
-                Ok(()) => classify_queue_mutation(operation().await),
+                Ok(binding) => classify_queue_mutation(operation(binding).await),
             };
             let ambiguous = matches!(terminal, QueueMutationTerminal::Ambiguous);
             if ambiguous {
@@ -16202,8 +16341,10 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn reconnect_after_actual_reservation_cannot_retarget_operation_to_replacement() {
-        // The planned operation(QueueSnapshotBinding) spawn API is intentionally
-        // missing; this test is an honest compile blocker, not behavioral RED.
+        // The worker reserves the QueueSnapshotBinding atomically before
+        // invoking this operation. Reconnecting after the reservation must not
+        // substitute the replacement client for the captured old client; this
+        // proves local binding, not physical daemon pinning or server effects.
         struct ReleaseOnSuccessOnly {
             sender: Option<tokio::sync::oneshot::Sender<()>>,
         }
@@ -17507,7 +17648,7 @@ mod tests {
 ///       operation: F,
 ///   ) -> (QueueMutationCaller<T>, QueueMutationWorker)`
 ///   where `T: Send + 'static`,
-///   `F: FnOnce() -> Fut + Send + 'static`, and
+///   `F: FnOnce(QueueSnapshotBinding) -> Fut + Send + 'static`, and
 ///   `Fut: Future<Output = QueueMutationCompletion<T>> + Send + 'static`.
 ///   Admission is bounded (a small fixed per-manager capacity) and
 ///   nonblocking before any worker task or lifecycle ticket is created. The
@@ -17516,13 +17657,19 @@ mod tests {
 ///   stable sanitized existing `BridgeError::BulkUnconfirmed`, create no
 ///   worker task/lifecycle ticket/gate permit, and invoke no closure; their
 ///   returned worker has no task handle and joins immediately.
-/// - HARD INVARIANT (open blocker, NOT closed): this gate MUST remain unwired
-///   (no UI, routes, commands, or real mutators) until a validated captured
-///   `Arc<SurgeClient>` and state binding are passed into the operation and a
-///   dispatch/reconnect protocol are separately specified and proven. Epoch
-///   recheck and dispatch are not atomic, and a closure that re-reads a live
-///   client could retarget a replacement connection after reconnect. Existing
-///   tests do not close this blocker.
+/// - HARD INVARIANT (still unwired): this gate MUST remain unwired (no UI,
+///   routes, commands, or real mutators). After the queue permit is acquired,
+///   the worker reserves the snapshot epoch atomically against lifecycle
+///   shutdown and connection state and passes the captured
+///   `QueueSnapshotBinding` (mode, exact client Arc, epoch) to the operation.
+///   Passing that binding is not compiler/runtime enforcement: the operation
+///   closure can IGNORE the passed binding and capture the manager or
+///   otherwise re-read a live client, so no-retarget is an UNENFORCED CALLER
+///   CONTRACT. Real queue actions remain unwired until a hardened capability
+///   prevents manager relookup on the operation path or call-site proof is
+///   provided. A reservation that wins may still send against its old captured
+///   client after reconnect; this does not pin the physical daemon/listener or
+///   prove server-side effects terminal.
 /// - `QueueMutationCaller<T>::wait(self)
 ///   -> impl Future<Output = Result<T, BridgeError>> + Send + 'static`
 ///   where `T: Send + 'static`.
@@ -17613,14 +17760,20 @@ mod tests {
 ///   poison-before-release. The closure receives no permit or other owning
 ///   token and therefore cannot drop or transfer the permit early.
 /// - The dispatch boundary is backend-owned. Crossing it occurs when the worker
-///   invokes the closure after pre-dispatch revalidation. That revalidation and
-///   invocation are NOT atomic with connection state/reconnect, and the
-///   closure receives no validated captured client/state binding; this is an
-///   open safety blocker, not a claim of safe binding (see the hard invariant
-///   above). After that boundary, any `RequestResult` (acknowledged `Ok` or any
-///   `Err`, including `Superseded`) is `Ambiguous` and poisons before releasing
-///   the gate. An arbitrary closure result can never be `NotDispatched`, and
-///   the closure cannot forge `NotDispatched` after a send.
+///   invokes the closure after the atomic reservation succeeds. A reconnect or
+///   shutdown that wins before reservation rejects on the ordinary rejection
+///   path as `NotDispatched` without poison; separately, the armed guard exists
+///   before the test seam and reservation, so a panic or abort after the guard
+///   is armed poisons even before reservation, with the closure never invoked
+///   and nothing sent. Do not claim all unsent paths avoid poison. A
+///   reservation that wins hands the closure its captured old client binding
+///   and never substitutes a later replacement. The connection-state and
+///   lifecycle locks are released before the closure is invoked or any network
+///   work runs. After that boundary, any `RequestResult` (acknowledged `Ok` or
+///   any `Err`, including `Superseded`) is `Ambiguous` and poisons before
+///   releasing the gate. An arbitrary closure result can never be
+///   `NotDispatched`, and the closure cannot forge `NotDispatched` after a
+///   send.
 /// - Only the `#[cfg(test)]` synthetic `ExplicitProvenTerminal(Ok(_))` result
 ///   releases the gate unpoisoned. These tests fake that classification
 ///   explicitly; production `RequestResult` never does, so ordinary HTTP
@@ -17628,7 +17781,9 @@ mod tests {
 ///   does not prove the daemon effect is terminal.
 /// - Panic or abort of an armed worker poisons before releasing (dropping) its
 ///   owned permit; the actual guard emits its synchronous poison-commit and
-///   before/after permit-drop events along that path.
+///   before/after permit-drop events along that path. This includes a panic or
+///   abort after the guard is armed but before reservation, even though the
+///   closure was never invoked and nothing was sent.
 ///
 /// Test-harness notes:
 ///
@@ -17658,10 +17813,17 @@ mod tests {
 ///   seam may pass as real-primitive verification.
 /// - Mutating `ConnectionState` directly is only a simulated stale local state
 ///   change, NOT a real reconnect. Real reconnect behaviour must be required
-///   and tested separately with real listeners when available.
+///   and tested separately with real listeners when available. The focused
+///   pre-reservation tests arm the actual `queue_mutation_reservation_seam`
+///   before reservation and use real disconnect/reconnect/shutdown transitions;
+///   the synchronous shutdown call runs on a bounded dedicated thread with
+///   release guards so cleanup cannot hang. The reservation seam wait itself is
+///   async and bounded, so it does not block a Tokio runtime worker thread.
 ///
-/// Missing types/methods here are an honest compile blocker for this milestone,
-/// not a behavioral RED.
+/// The queue gate tests exercise the real task/lock reservation path,
+/// deterministic reservation-seam wins by real connection/shutdown transitions,
+/// and the test-only synthetic terminal seam where explicitly named. They still
+/// do not wire any GUI, command, route, or public IPC surface.
 #[cfg(test)]
 mod queue_gate_tests {
     use super::*;
@@ -17679,6 +17841,7 @@ mod queue_gate_tests {
     fn arm_queue_mutation_target(manager: &ConnectionManager, epoch: u64) {
         let mut state = manager.state.lock().expect("queue gate test state lock");
         state.epoch = epoch;
+        state.manual = Some(Arc::new(SurgeClient::test_stub("http://127.0.0.1:0")));
         state.active = ActiveConnection::Manual;
         state.shutting_down = false;
     }
@@ -17686,6 +17849,9 @@ mod queue_gate_tests {
     fn simulate_stale_local_epoch_change(manager: &ConnectionManager) {
         let mut state = manager.state.lock().expect("queue gate test state lock");
         state.epoch = state.epoch.wrapping_add(1);
+        if state.manual.is_none() {
+            state.manual = Some(Arc::new(SurgeClient::test_stub("http://127.0.0.1:0")));
+        }
         state.active = ActiveConnection::Manual;
         state.shutting_down = false;
     }
@@ -17968,6 +18134,353 @@ mod queue_gate_tests {
             .unwrap_or_else(|_| panic!("{context} sender was dropped"));
     }
 
+    fn assert_no_poison_before_permit_release(
+        recorder: &QueueMutationGuardEventRecorder,
+        worker_id: u64,
+        context: &str,
+    ) {
+        let observed: Vec<QueueMutationGuardEvent> = recorder
+            .snapshot()
+            .into_iter()
+            .filter(|event| guard_event_worker_id(event) == worker_id)
+            .collect();
+        assert_eq!(
+            observed,
+            vec![
+                QueueMutationGuardEvent::BeforePermitDrop { worker_id },
+                QueueMutationGuardEvent::AfterPermitDrop { worker_id },
+            ],
+            "{context}: NotDispatched/no-poison path must record only permit-drop events for the actual guard; event observation cannot prove all schedules"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    struct FenceReleaseGuard {
+        sender: Option<std::sync::mpsc::Sender<()>>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl FenceReleaseGuard {
+        fn new(sender: std::sync::mpsc::Sender<()>) -> Self {
+            Self {
+                sender: Some(sender),
+            }
+        }
+
+        fn release(&mut self, context: &str) {
+            let sender = self
+                .sender
+                .take()
+                .unwrap_or_else(|| panic!("{context}: release already signalled"));
+            sender
+                .send(())
+                .unwrap_or_else(|_| panic!("{context}: release receiver was dropped"));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for FenceReleaseGuard {
+        fn drop(&mut self) {
+            if let Some(sender) = self.sender.take() {
+                let _ = sender.send(());
+            }
+        }
+    }
+
+    fn spawn_single_list_listener() -> (String, std::thread::JoinHandle<String>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        const BODY: &str = r#"[{"id":"reconnect-1","url":"https://dl.example.test/reconnect.bin","filename":"reconnect.bin","total_size":10,"downloaded":1,"progress":10.0,"speed":0.0,"status":"downloading","eta":1}]"#;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback reconnect listener");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking reconnect listener");
+        let addr = listener.local_addr().expect("reconnect listener local addr");
+        let handle = std::thread::spawn(move || {
+            let deadline = Instant::now() + QUEUE_GATE_TEST_WAIT;
+            let (mut stream, _) = loop {
+                match listener.accept() {
+                    Ok(accepted) => break accepted,
+                    Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "reconnect listener did not accept within bounded window"
+                        );
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("reconnect listener accept failed: {error}"),
+                }
+            };
+            stream.set_nonblocking(false).expect("blocking stream");
+            stream
+                .set_read_timeout(Some(QUEUE_GATE_TEST_WAIT))
+                .expect("reconnect read timeout");
+            let mut buffer = [0u8; 4096];
+            let mut head = Vec::new();
+            while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                match stream.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(count) => head.extend_from_slice(&buffer[..count]),
+                    Err(error) => panic!("reconnect listener read failed: {error}"),
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                BODY.len(),
+                BODY
+            );
+            stream
+                .write_all(response.as_bytes())
+                .expect("write reconnect response");
+            stream.flush().expect("flush reconnect response");
+            String::from_utf8_lossy(&head)
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_string()
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn disconnect_while_permit_held_before_reservation_is_not_dispatched_without_poison() {
+        let manager = Arc::new(ConnectionManager::default());
+        arm_queue_mutation_target(&manager, 130);
+        let snapshot = manager
+            .queue_mutation_snapshot()
+            .expect("initial queue mutation snapshot");
+        let guard_events = Arc::new(QueueMutationGuardEventRecorder::new());
+        manager.set_queue_mutation_guard_event_recorder(Arc::clone(&guard_events));
+
+        let (entered_rx, release_tx) = manager.queue_mutation_reservation_seam.arm();
+        let mut seam_release = ReleaseGuard::new(release_tx);
+        let closure_calls = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::clone(&closure_calls);
+        let (caller, worker) =
+            manager.spawn_detached_queue_mutation(snapshot, move |_binding: QueueSnapshotBinding| async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                fake_explicit_proven_terminal(Ok::<&'static str, BridgeError>("unexpected"))
+            });
+        let mut worker = WorkerGuard::new(worker);
+        let worker_id = worker.get().worker_id();
+        let mut caller_task = CallerTaskGuard::spawn(caller);
+        signal_bounded(
+            entered_rx,
+            "worker reached reservation seam while holding permit before disconnect",
+        )
+        .await;
+        assert_eq!(
+            manager.queue_mutation_gate.semaphore.available_permits(),
+            0,
+            "the worker must still hold the queue gate permit while paused before reservation"
+        );
+        assert_eq!(closure_calls.load(Ordering::SeqCst), 0);
+
+        manager.disconnect();
+        seam_release.release("release reservation seam after disconnect");
+        manager.queue_mutation_reservation_seam.clear();
+        let result = caller_task.wait("disconnect pre-reservation caller").await;
+        assert_eq!(
+            result,
+            Err(BridgeError::Superseded),
+            "actual reservation binding must reject the stale snapshot after a real disconnect"
+        );
+        assert_eq!(
+            closure_calls.load(Ordering::SeqCst),
+            0,
+            "disconnect winning before reservation must NotDispatched without invoking the closure"
+        );
+        worker
+            .join("disconnect pre-reservation worker")
+            .await
+            .expect("disconnect pre-reservation worker");
+        assert!(
+            !manager.queue_mutation_poisoned(),
+            "ordinary pre-reservation rejection after disconnect must not poison"
+        );
+        assert_no_poison_before_permit_release(&guard_events, worker_id, "disconnect winner");
+        assert_eq!(
+            manager.queue_mutation_gate.semaphore.available_permits(),
+            1,
+            "the rejected worker must release the queue gate permit"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reconnect_while_permit_held_before_reservation_is_not_dispatched_without_poison() {
+        let (base, server) = spawn_single_list_listener();
+        let manager = Arc::new(ConnectionManager::default());
+        arm_queue_mutation_target(&manager, 135);
+        let snapshot = manager
+            .queue_mutation_snapshot()
+            .expect("initial queue mutation snapshot");
+        let guard_events = Arc::new(QueueMutationGuardEventRecorder::new());
+        manager.set_queue_mutation_guard_event_recorder(Arc::clone(&guard_events));
+
+        let (entered_rx, release_tx) = manager.queue_mutation_reservation_seam.arm();
+        let mut seam_release = ReleaseGuard::new(release_tx);
+        let closure_calls = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::clone(&closure_calls);
+        let (caller, worker) =
+            manager.spawn_detached_queue_mutation(snapshot, move |_binding: QueueSnapshotBinding| async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                fake_explicit_proven_terminal(Ok::<&'static str, BridgeError>("unexpected"))
+            });
+        let mut worker = WorkerGuard::new(worker);
+        let worker_id = worker.get().worker_id();
+        let mut caller_task = CallerTaskGuard::spawn(caller);
+        signal_bounded(
+            entered_rx,
+            "worker reached reservation seam while holding permit before reconnect",
+        )
+        .await;
+        assert_eq!(
+            manager.queue_mutation_gate.semaphore.available_permits(),
+            0,
+            "the worker must still hold the queue gate permit while paused before reservation"
+        );
+        assert_eq!(closure_calls.load(Ordering::SeqCst), 0);
+
+        let items = tokio::time::timeout(
+            QUEUE_GATE_TEST_WAIT,
+            manager.connect(&base, "test-token"),
+        )
+        .await
+        .expect("real reconnect must complete within its bounded wait")
+        .expect("real reconnect listener acknowledgement");
+        assert_eq!(items.len(), 1, "the replacement listener must acknowledge /list");
+        let request_line = server.join().expect("reconnect listener thread");
+        assert!(
+            request_line.starts_with("GET "),
+            "reconnect listener must receive the real /list request, got {request_line}"
+        );
+
+        seam_release.release("release reservation seam after reconnect");
+        manager.queue_mutation_reservation_seam.clear();
+        let result = caller_task.wait("reconnect pre-reservation caller").await;
+        assert_eq!(
+            result,
+            Err(BridgeError::Superseded),
+            "actual reservation binding must reject the stale snapshot after a real reconnect"
+        );
+        assert_eq!(
+            closure_calls.load(Ordering::SeqCst),
+            0,
+            "reconnect winning before reservation must NotDispatched without invoking the closure"
+        );
+        worker
+            .join("reconnect pre-reservation worker")
+            .await
+            .expect("reconnect pre-reservation worker");
+        assert!(
+            !manager.queue_mutation_poisoned(),
+            "ordinary pre-reservation rejection after reconnect must not poison"
+        );
+        assert_no_poison_before_permit_release(&guard_events, worker_id, "reconnect winner");
+        assert_eq!(
+            manager.queue_mutation_gate.semaphore.available_permits(),
+            1,
+            "the rejected worker must release the queue gate permit"
+        );
+        manager.disconnect();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_fence_while_permit_held_before_reservation_is_not_dispatched_without_poison() {
+        let manager = Arc::new(ConnectionManager::default());
+        arm_queue_mutation_target(&manager, 140);
+        let snapshot = manager
+            .queue_mutation_snapshot()
+            .expect("initial queue mutation snapshot");
+        let guard_events = Arc::new(QueueMutationGuardEventRecorder::new());
+        manager.set_queue_mutation_guard_event_recorder(Arc::clone(&guard_events));
+
+        let (entered_rx, release_tx) = manager.queue_mutation_reservation_seam.arm();
+        let mut seam_release = ReleaseGuard::new(release_tx);
+        let closure_calls = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::clone(&closure_calls);
+        let (caller, worker) =
+            manager.spawn_detached_queue_mutation(snapshot, move |_binding: QueueSnapshotBinding| async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                fake_explicit_proven_terminal(Ok::<&'static str, BridgeError>("unexpected"))
+            });
+        let mut worker = WorkerGuard::new(worker);
+        let worker_id = worker.get().worker_id();
+        let mut caller_task = CallerTaskGuard::spawn(caller);
+        signal_bounded(
+            entered_rx,
+            "worker reached reservation seam while holding permit before shutdown",
+        )
+        .await;
+        assert_eq!(
+            manager.queue_mutation_gate.semaphore.available_permits(),
+            0,
+            "the worker must still hold the queue gate permit while paused before reservation"
+        );
+        assert_eq!(closure_calls.load(Ordering::SeqCst), 0);
+
+        let (fence_entered_rx, fence_release_tx) = manager.lifecycle_fence_pause.arm();
+        let mut fence_release = FenceReleaseGuard::new(fence_release_tx);
+        let (shutdown_done_tx, shutdown_done_rx) = std::sync::mpsc::channel();
+        let shutdown_manager = Arc::clone(&manager);
+        let shutdown_thread = std::thread::spawn(move || {
+            let drained = shutdown_manager.shutdown_managed();
+            let _ = shutdown_done_tx.send(drained);
+        });
+        fence_entered_rx
+            .recv_timeout(QUEUE_GATE_TEST_WAIT)
+            .expect("actual shutdown must reach the lifecycle fence within its bounded wait");
+        assert!(
+            manager.lifecycle.is_shutting_down(),
+            "the actual shutdown fence must be published before the reservation is released"
+        );
+        assert!(
+            !manager
+                .state
+                .lock()
+                .expect("queue gate test state lock")
+                .shutting_down,
+            "shutdown must be paused at the lifecycle fence before publishing state.shutting_down"
+        );
+
+        seam_release.release("release reservation seam after actual shutdown fence");
+        manager.queue_mutation_reservation_seam.clear();
+        let result = caller_task.wait("shutdown pre-reservation caller").await;
+        assert_eq!(
+            result,
+            Err(BridgeError::Superseded),
+            "actual reservation binding must reject once the actual shutdown fence wins"
+        );
+        assert_eq!(
+            closure_calls.load(Ordering::SeqCst),
+            0,
+            "shutdown winning before reservation must NotDispatched without invoking the closure"
+        );
+        worker
+            .join("shutdown pre-reservation worker")
+            .await
+            .expect("shutdown pre-reservation worker");
+        assert!(
+            !manager.queue_mutation_poisoned(),
+            "ordinary pre-reservation rejection after the shutdown fence must not poison"
+        );
+        assert_no_poison_before_permit_release(&guard_events, worker_id, "shutdown fence winner");
+
+        fence_release.release("release actual shutdown fence after worker rejection");
+        let drained = shutdown_done_rx
+            .recv_timeout(QUEUE_GATE_TEST_WAIT)
+            .expect("shutdown cleanup must finish within its bounded wait");
+        assert!(
+            drained,
+            "actual shutdown cleanup must report drained after the rejected worker exits"
+        );
+        shutdown_thread.join().expect("shutdown thread");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn caller_abort_or_drop_after_dispatch_does_not_release_until_worker_terminal() {
         for mode in [CallerDropMode::Drop, CallerDropMode::Abort] {
@@ -17987,7 +18500,7 @@ mod queue_gate_tests {
             let mut a_release = ReleaseGuard::new(a_release_tx);
             let a_transport = Arc::clone(&transport_calls);
             let (a_caller, a_worker) =
-                manager.spawn_detached_queue_mutation(snapshot, move || async move {
+                manager.spawn_detached_queue_mutation(snapshot, move |_binding: QueueSnapshotBinding| async move {
                     a_transport.fetch_add(1, Ordering::SeqCst);
                     let _ = a_entered_tx.send(());
                     let _ = a_release_rx.await;
@@ -18002,7 +18515,7 @@ mod queue_gate_tests {
 
             let b_transport = Arc::clone(&transport_calls);
             let (b_caller, b_worker) =
-                manager.spawn_detached_queue_mutation(snapshot, move || async move {
+                manager.spawn_detached_queue_mutation(snapshot, move |_binding: QueueSnapshotBinding| async move {
                     b_transport.fetch_add(1, Ordering::SeqCst);
                     fake_explicit_proven_terminal(Ok("b"))
                 });
@@ -18113,7 +18626,7 @@ mod queue_gate_tests {
             let mut a_release = ReleaseGuard::new(a_release_tx);
             let a_transport = Arc::clone(&transport_calls);
             let (a_caller, a_worker) =
-                manager.spawn_detached_queue_mutation(snapshot, move || async move {
+                manager.spawn_detached_queue_mutation(snapshot, move |_binding: QueueSnapshotBinding| async move {
                     a_transport.fetch_add(1, Ordering::SeqCst);
                     let _ = a_entered_tx.send(());
                     let _ = a_release_rx.await;
@@ -18125,7 +18638,7 @@ mod queue_gate_tests {
 
             let b_transport = Arc::clone(&transport_calls);
             let (b_caller, b_worker) =
-                manager.spawn_detached_queue_mutation(snapshot, move || async move {
+                manager.spawn_detached_queue_mutation(snapshot, move |_binding: QueueSnapshotBinding| async move {
                     b_transport.fetch_add(1, Ordering::SeqCst);
                     fake_explicit_proven_terminal(Ok(()))
                 });
@@ -18208,7 +18721,7 @@ mod queue_gate_tests {
             );
             let c_transport = Arc::clone(&transport_calls);
             let (c_caller, c_worker) =
-                manager.spawn_detached_queue_mutation(simulated, move || async move {
+                manager.spawn_detached_queue_mutation(simulated, move |_binding: QueueSnapshotBinding| async move {
                     c_transport.fetch_add(1, Ordering::SeqCst);
                     fake_explicit_proven_terminal(Ok(()))
                 });
@@ -18245,7 +18758,7 @@ mod queue_gate_tests {
         let mut a_release = ReleaseGuard::new(a_release_tx);
         let a_transport = Arc::clone(&transport_calls);
         let (a_caller, a_worker) =
-            manager.spawn_detached_queue_mutation(snapshot, move || async move {
+            manager.spawn_detached_queue_mutation(snapshot, move |_binding: QueueSnapshotBinding| async move {
                 // The closure simulates a send and then returns an error that
                 // looks like a local pre-dispatch refusal. The closure cannot
                 // return NotDispatched; the backend-owned boundary already
@@ -18263,7 +18776,7 @@ mod queue_gate_tests {
 
         let b_transport = Arc::clone(&transport_calls);
         let (b_caller, b_worker) =
-            manager.spawn_detached_queue_mutation(snapshot, move || async move {
+            manager.spawn_detached_queue_mutation(snapshot, move |_binding: QueueSnapshotBinding| async move {
                 b_transport.fetch_add(1, Ordering::SeqCst);
                 fake_explicit_proven_terminal(Ok("b"))
             });
@@ -18342,7 +18855,7 @@ mod queue_gate_tests {
         let (a_release_tx, a_release_rx) = oneshot::channel();
         let mut a_release = ReleaseGuard::new(a_release_tx);
         let (a_caller, a_worker) =
-            manager.spawn_detached_queue_mutation(snapshot, move || async move {
+            manager.spawn_detached_queue_mutation(snapshot, move |_binding: QueueSnapshotBinding| async move {
                 let _ = a_entered_tx.send(());
                 let _ = a_release_rx.await;
                 fake_explicit_proven_terminal(Ok("a"))
@@ -18354,7 +18867,7 @@ mod queue_gate_tests {
         let transport_calls = Arc::new(AtomicUsize::new(0));
         let b_transport = Arc::clone(&transport_calls);
         let (b_caller, b_worker) =
-            manager.spawn_detached_queue_mutation(snapshot, move || async move {
+            manager.spawn_detached_queue_mutation(snapshot, move |_binding: QueueSnapshotBinding| async move {
                 b_transport.fetch_add(1, Ordering::SeqCst);
                 fake_explicit_proven_terminal(Ok("b"))
             });
@@ -18399,7 +18912,7 @@ mod queue_gate_tests {
             .expect("fresh snapshot after simulated stale epoch change");
         let c_transport = Arc::clone(&transport_calls);
         let (c_caller, c_worker) =
-            manager.spawn_detached_queue_mutation(current, move || async move {
+            manager.spawn_detached_queue_mutation(current, move |_binding: QueueSnapshotBinding| async move {
                 c_transport.fetch_add(1, Ordering::SeqCst);
                 fake_explicit_proven_terminal(Ok("c"))
             });
@@ -18431,7 +18944,7 @@ mod queue_gate_tests {
         let (release_tx, release_rx) = oneshot::channel();
         let mut release = ReleaseGuard::new(release_tx);
         let (caller, worker) =
-            manager.spawn_detached_queue_mutation(snapshot, move || async move {
+            manager.spawn_detached_queue_mutation(snapshot, move |_binding: QueueSnapshotBinding| async move {
                 let _ = entered_tx.send(());
                 let _ = release_rx.await;
                 panic!("queue mutation worker panic");
@@ -18448,7 +18961,7 @@ mod queue_gate_tests {
         let transport_calls = Arc::new(AtomicUsize::new(0));
         let b_transport = Arc::clone(&transport_calls);
         let (b_caller, b_worker) =
-            manager.spawn_detached_queue_mutation(snapshot, move || async move {
+            manager.spawn_detached_queue_mutation(snapshot, move |_binding: QueueSnapshotBinding| async move {
                 b_transport.fetch_add(1, Ordering::SeqCst);
                 fake_explicit_proven_terminal(Ok(()))
             });
@@ -18510,7 +19023,7 @@ mod queue_gate_tests {
 
         let (entered_tx, entered_rx) = oneshot::channel();
         let (caller, worker) =
-            manager.spawn_detached_queue_mutation(snapshot, move || async move {
+            manager.spawn_detached_queue_mutation(snapshot, move |_binding: QueueSnapshotBinding| async move {
                 let _ = entered_tx.send(());
                 std::future::pending::<()>().await;
                 #[allow(unreachable_code)]
@@ -18526,7 +19039,7 @@ mod queue_gate_tests {
         let transport_calls = Arc::new(AtomicUsize::new(0));
         let b_transport = Arc::clone(&transport_calls);
         let (b_caller, b_worker) =
-            manager.spawn_detached_queue_mutation(snapshot, move || async move {
+            manager.spawn_detached_queue_mutation(snapshot, move |_binding: QueueSnapshotBinding| async move {
                 b_transport.fetch_add(1, Ordering::SeqCst);
                 fake_explicit_proven_terminal(Ok(()))
             });
@@ -18598,7 +19111,7 @@ mod queue_gate_tests {
         let mut a_release = ReleaseGuard::new(a_release_tx);
         let a_calls = Arc::clone(&calls_a);
         let (a_caller, a_worker) =
-            manager_a.spawn_detached_queue_mutation(snapshot_a, move || async move {
+            manager_a.spawn_detached_queue_mutation(snapshot_a, move |_binding: QueueSnapshotBinding| async move {
                 a_calls.fetch_add(1, Ordering::SeqCst);
                 let _ = a_entered_tx.send(());
                 let _ = a_release_rx.await;
@@ -18613,7 +19126,7 @@ mod queue_gate_tests {
         let calls_b = Arc::new(AtomicUsize::new(0));
         let b_calls = Arc::clone(&calls_b);
         let (b_caller, b_worker) =
-            manager_b.spawn_detached_queue_mutation(snapshot_b, move || async move {
+            manager_b.spawn_detached_queue_mutation(snapshot_b, move |_binding: QueueSnapshotBinding| async move {
                 b_calls.fetch_add(1, Ordering::SeqCst);
                 fake_explicit_proven_terminal(Ok("manager-b"))
             });
@@ -18657,7 +19170,7 @@ mod queue_gate_tests {
 
         let rejected_calls = Arc::clone(&calls_a);
         let (rejected_caller, rejected_worker) =
-            manager_a.spawn_detached_queue_mutation(snapshot_a, move || async move {
+            manager_a.spawn_detached_queue_mutation(snapshot_a, move |_binding: QueueSnapshotBinding| async move {
                 rejected_calls.fetch_add(1, Ordering::SeqCst);
                 fake_explicit_proven_terminal(Ok(()))
             });
@@ -18678,7 +19191,7 @@ mod queue_gate_tests {
 
         let next_calls = Arc::clone(&calls_b);
         let (next_caller, next_worker) =
-            manager_b.spawn_detached_queue_mutation(snapshot_b, move || async move {
+            manager_b.spawn_detached_queue_mutation(snapshot_b, move |_binding: QueueSnapshotBinding| async move {
                 next_calls.fetch_add(1, Ordering::SeqCst);
                 fake_explicit_proven_terminal(Ok("still-open"))
             });
@@ -18710,7 +19223,7 @@ mod queue_gate_tests {
         let mut a_release = ReleaseGuard::new(a_release_tx);
         let a_transport = Arc::clone(&transport_calls);
         let (a_caller, a_worker) =
-            manager.spawn_detached_queue_mutation(snapshot, move || async move {
+            manager.spawn_detached_queue_mutation(snapshot, move |_binding: QueueSnapshotBinding| async move {
                 a_transport.fetch_add(1, Ordering::SeqCst);
                 let _ = a_entered_tx.send(());
                 let _ = a_release_rx.await;
@@ -18725,7 +19238,7 @@ mod queue_gate_tests {
 
         let b_transport = Arc::clone(&transport_calls);
         let (b_caller, b_worker) =
-            manager.spawn_detached_queue_mutation(snapshot, move || async move {
+            manager.spawn_detached_queue_mutation(snapshot, move |_binding: QueueSnapshotBinding| async move {
                 b_transport.fetch_add(1, Ordering::SeqCst);
                 fake_explicit_proven_terminal(Ok("next"))
             });
@@ -18803,7 +19316,7 @@ mod queue_gate_tests {
         let mut a_release = ReleaseGuard::new(a_release_tx);
         let a_calls = Arc::clone(&dispatch_calls);
         let (a_caller, a_worker) =
-            manager.spawn_detached_queue_mutation(snapshot, move || async move {
+            manager.spawn_detached_queue_mutation(snapshot, move |_binding: QueueSnapshotBinding| async move {
                 a_calls.fetch_add(1, Ordering::SeqCst);
                 let _ = a_entered_tx.send(());
                 let _ = a_release_rx.await;
@@ -18815,7 +19328,7 @@ mod queue_gate_tests {
 
         let b_calls = Arc::clone(&dispatch_calls);
         let (b_caller, b_worker) =
-            manager.spawn_detached_queue_mutation(snapshot, move || async move {
+            manager.spawn_detached_queue_mutation(snapshot, move |_binding: QueueSnapshotBinding| async move {
                 b_calls.fetch_add(1, Ordering::SeqCst);
                 fake_explicit_proven_terminal(Ok("b"))
             });
@@ -18825,7 +19338,7 @@ mod queue_gate_tests {
 
         let c_calls = Arc::clone(&dispatch_calls);
         let (c_caller, c_worker) =
-            manager.spawn_detached_queue_mutation(snapshot, move || async move {
+            manager.spawn_detached_queue_mutation(snapshot, move |_binding: QueueSnapshotBinding| async move {
                 c_calls.fetch_add(1, Ordering::SeqCst);
                 fake_explicit_proven_terminal(Ok("c"))
             });
@@ -18835,7 +19348,7 @@ mod queue_gate_tests {
 
         let d_calls = Arc::clone(&dispatch_calls);
         let (d_caller, d_worker) =
-            manager.spawn_detached_queue_mutation(snapshot, move || async move {
+            manager.spawn_detached_queue_mutation(snapshot, move |_binding: QueueSnapshotBinding| async move {
                 d_calls.fetch_add(1, Ordering::SeqCst);
                 fake_explicit_proven_terminal(Ok("d"))
             });
@@ -18849,7 +19362,7 @@ mod queue_gate_tests {
         );
         let excess_calls = Arc::clone(&dispatch_calls);
         let (excess_caller, mut excess_worker) =
-            manager.spawn_detached_queue_mutation(snapshot, move || async move {
+            manager.spawn_detached_queue_mutation(snapshot, move |_binding: QueueSnapshotBinding| async move {
                 excess_calls.fetch_add(1, Ordering::SeqCst);
                 fake_explicit_proven_terminal(Ok("excess"))
             });
@@ -18912,7 +19425,7 @@ mod queue_gate_tests {
 
         let next_calls = Arc::clone(&dispatch_calls);
         let (next_caller, next_worker) =
-            manager.spawn_detached_queue_mutation(snapshot, move || async move {
+            manager.spawn_detached_queue_mutation(snapshot, move |_binding: QueueSnapshotBinding| async move {
                 next_calls.fetch_add(1, Ordering::SeqCst);
                 fake_explicit_proven_terminal(Ok("next"))
             });
@@ -18952,7 +19465,7 @@ mod queue_gate_tests {
         let mut a_release = ReleaseGuard::new(a_release_tx);
         let a_calls = Arc::clone(&dispatch_calls);
         let (a_caller, a_worker) =
-            manager.spawn_detached_queue_mutation(snapshot, move || async move {
+            manager.spawn_detached_queue_mutation(snapshot, move |_binding: QueueSnapshotBinding| async move {
                 a_calls.fetch_add(1, Ordering::SeqCst);
                 let _ = a_entered_tx.send(());
                 let _ = a_release_rx.await;
@@ -18964,7 +19477,7 @@ mod queue_gate_tests {
 
         let b_calls = Arc::clone(&dispatch_calls);
         let (b_caller, b_worker) =
-            manager.spawn_detached_queue_mutation(snapshot, move || async move {
+            manager.spawn_detached_queue_mutation(snapshot, move |_binding: QueueSnapshotBinding| async move {
                 b_calls.fetch_add(1, Ordering::SeqCst);
                 fake_explicit_proven_terminal(Ok("b"))
             });
@@ -18974,7 +19487,7 @@ mod queue_gate_tests {
 
         let c_calls = Arc::clone(&dispatch_calls);
         let (c_caller, c_worker) =
-            manager.spawn_detached_queue_mutation(snapshot, move || async move {
+            manager.spawn_detached_queue_mutation(snapshot, move |_binding: QueueSnapshotBinding| async move {
                 c_calls.fetch_add(1, Ordering::SeqCst);
                 fake_explicit_proven_terminal(Ok("c"))
             });
@@ -18984,7 +19497,7 @@ mod queue_gate_tests {
 
         let d_calls = Arc::clone(&dispatch_calls);
         let (d_caller, d_worker) =
-            manager.spawn_detached_queue_mutation(snapshot, move || async move {
+            manager.spawn_detached_queue_mutation(snapshot, move |_binding: QueueSnapshotBinding| async move {
                 d_calls.fetch_add(1, Ordering::SeqCst);
                 fake_explicit_proven_terminal(Ok("d"))
             });
@@ -18994,7 +19507,7 @@ mod queue_gate_tests {
 
         let excess_calls = Arc::clone(&dispatch_calls);
         let (excess_caller, mut excess_worker) =
-            manager.spawn_detached_queue_mutation(snapshot, move || async move {
+            manager.spawn_detached_queue_mutation(snapshot, move |_binding: QueueSnapshotBinding| async move {
                 excess_calls.fetch_add(1, Ordering::SeqCst);
                 fake_explicit_proven_terminal(Ok("excess"))
             });
@@ -19029,7 +19542,7 @@ mod queue_gate_tests {
 
         let e_calls = Arc::clone(&dispatch_calls);
         let (e_caller, e_worker) =
-            manager.spawn_detached_queue_mutation(snapshot, move || async move {
+            manager.spawn_detached_queue_mutation(snapshot, move |_binding: QueueSnapshotBinding| async move {
                 e_calls.fetch_add(1, Ordering::SeqCst);
                 fake_explicit_proven_terminal(Ok("e"))
             });
@@ -19090,7 +19603,7 @@ mod queue_gate_tests {
         let (a_entered_tx, a_entered_rx) = oneshot::channel();
         let a_calls = Arc::clone(&dispatch_calls);
         let (a_caller, a_worker) =
-            manager.spawn_detached_queue_mutation(snapshot, move || async move {
+            manager.spawn_detached_queue_mutation(snapshot, move |_binding: QueueSnapshotBinding| async move {
                 a_calls.fetch_add(1, Ordering::SeqCst);
                 let _ = a_entered_tx.send(());
                 std::future::pending::<()>().await;
@@ -19127,7 +19640,7 @@ mod queue_gate_tests {
 
         let e_calls = Arc::clone(&dispatch_calls);
         let (e_caller, e_worker) =
-            manager.spawn_detached_queue_mutation(snapshot, move || async move {
+            manager.spawn_detached_queue_mutation(snapshot, move |_binding: QueueSnapshotBinding| async move {
                 e_calls.fetch_add(1, Ordering::SeqCst);
                 fake_explicit_proven_terminal(Ok("e"))
             });
