@@ -10,12 +10,14 @@
 # Includes the existing DB-only service-path observation of the EventRemoved
 # handler using a standalone EventBus, a LifecycleManager with a nil scheduler,
 # and a LocalDownloadService directly over them (no daemon, live scheduler, or
-# production initialization), plus the in-process actual-runtime live-scheduler
-# observation that calls production initializeRootLocalRuntime and uses the
-# production GlobalService/GlobalLifecycle/GlobalPool wiring with the real
-# scheduler in-process. Neither observation runs a separately launched daemon;
-# the actual owned-daemon lifecycle gap remains UNVERIFIED. Evidence is
-# diagnostic observation only, not authorization/safety evidence.
+# production initialization), the in-process actual-runtime live-scheduler
+# EventRemoved observation, and the in-process actual-runtime live-scheduler
+# EventPaused observation. Both live observations call production
+# initializeRootLocalRuntime and use the production
+# GlobalService/GlobalLifecycle/GlobalPool wiring with the real scheduler
+# in-process. Neither runs a separately launched daemon; the actual
+# owned-daemon lifecycle gap remains UNVERIFIED. Evidence is diagnostic
+# observation only, not authorization/safety evidence.
 #
 # It extracts a fresh pinned Surge archive, verifies its SHA-256 fail closed,
 # applies the unchanged product patches strictly in product order, then
@@ -25,7 +27,7 @@
 # -timeout, and an outer wall-clock bound that also covers compilation. Child
 # output is captured into private capped logs, never echoed or printed, and
 # only fixed case/status/fail fields plus strict-schema synthetic CI_DIAG lines
-# are emitted. All three cases run even if one fails, with nonzero aggregate
+# are emitted. All four cases run even if one fails, with nonzero aggregate
 # exit after all cases. No app installer is built and no artifacts are uploaded.
 name: EventRemoved lifecycle diagnostics (CI-only, NEVER MERGE)
 
@@ -76,6 +78,8 @@ jobs:
           PATCH_DIAG="$ROOT/third-party/surge/lifecycle-removed-barrier-diagnostic.patch"
           FIXTURE="$ROOT/third-party/surge/lifecycle-removed-barrier_test.go"
           FIXTURE_LIVE="$ROOT/third-party/surge/lifecycle-live-scheduler_test.go"
+          PATCH_PAUSE="$ROOT/third-party/surge/lifecycle-pause-diagnostic.patch"
+          FIXTURE_PAUSE="$ROOT/third-party/surge/lifecycle-pause-livediag_test.go"
 
           STAGE="$ROOT/.surge-stage"
           mkdir -p "$STAGE"
@@ -95,6 +99,7 @@ jobs:
 
           ARCHIVE="$RUN_DIR/surge-${VERSION}.tar.gz"
           PATCH_DIAG_STAGED="$RUN_DIR/lifecycle-removed-barrier-diagnostic.patch"
+          PATCH_PAUSE_STAGED="$RUN_DIR/lifecycle-pause-diagnostic.patch"
           SRC_PARENT="$RUN_DIR/src"
           SRC_DIR="$SRC_PARENT/Surge-${VERSION#v}"
           RUN_TMP="$RUN_DIR/tmp"
@@ -110,9 +115,11 @@ jobs:
           RUN_XDG_RUNTIME="$RUN_DIR/xdg-runtime"
           TEST_DEST="$SRC_DIR/cmd/lifecycle_removed_barrier_test.go"
           TEST_DEST_LIVE="$SRC_DIR/cmd/lifecycle_live_scheduler_test.go"
+          TEST_DEST_PAUSE="$SRC_DIR/cmd/lifecycle_pause_livediag_test.go"
           TEST_LOG_INCOMPLETE="$RUN_DIR/lifecycle-removed-barrier-incomplete.log"
           TEST_LOG_COMPLETED="$RUN_DIR/lifecycle-removed-barrier-completed.log"
           TEST_LOG_LIVE="$RUN_DIR/lifecycle-live-scheduler.log"
+          TEST_LOG_PAUSE="$RUN_DIR/lifecycle-live-scheduler-pause.log"
           HELPER_DIR="$RUN_DIR/ci-guard"
           HELPER_MAIN="$HELPER_DIR/main.go"
           HELPER_POSIX="$HELPER_DIR/proc_posix.go"
@@ -122,7 +129,7 @@ jobs:
           HELPER_BUILD_LOG="$RUN_DIR/ci-guard-build.log"
           HELPER_STDERR_LOG="$RUN_DIR/ci-guard-stderr.log"
 
-          for p in "$ARCHIVE" "$PATCH_DIAG_STAGED" "$SRC_PARENT" "$SRC_DIR" "$TEST_DEST" "$TEST_DEST_LIVE" "$TEST_LOG_INCOMPLETE" "$TEST_LOG_COMPLETED" "$TEST_LOG_LIVE" "$HELPER_DIR" "$HELPER_MAIN" "$HELPER_POSIX" "$HELPER_WINDOWS" "$HELPER_MOD" "$HELPER_BIN" "$HELPER_BUILD_LOG" "$HELPER_STDERR_LOG"; do
+          for p in "$ARCHIVE" "$PATCH_DIAG_STAGED" "$PATCH_PAUSE_STAGED" "$SRC_PARENT" "$SRC_DIR" "$TEST_DEST" "$TEST_DEST_LIVE" "$TEST_DEST_PAUSE" "$TEST_LOG_INCOMPLETE" "$TEST_LOG_COMPLETED" "$TEST_LOG_LIVE" "$TEST_LOG_PAUSE" "$HELPER_DIR" "$HELPER_MAIN" "$HELPER_POSIX" "$HELPER_WINDOWS" "$HELPER_MOD" "$HELPER_BIN" "$HELPER_BUILD_LOG" "$HELPER_STDERR_LOG"; do
             case "$p" in
               "$RUN_DIR"/*) ;;
               *) echo "ERROR: per-run path escaped confinement" >&2; exit 1 ;;
@@ -193,6 +200,27 @@ jobs:
           grep -Fq 'mgr.reportEventRemovedDiag(m, "after")' "$SRC_DIR/internal/orchestrator/events.go"
           grep -Fq 'eventRemovedDiagMu' "$SRC_DIR/internal/orchestrator/events.go"
 
+          echo "Applying CI-only EventPaused diagnostic seam to staged copy..."
+          if [ ! -f "$PATCH_PAUSE" ]; then
+            echo "ERROR: pause diagnostic patch missing" >&2
+            exit 1
+          fi
+          tr -d '\r' < "$PATCH_PAUSE" > "$PATCH_PAUSE_STAGED"
+          if grep -q '^diff --git' "$PATCH_PAUSE_STAGED"; then
+            echo "ERROR: pause diagnostic patch contains diff --git header" >&2
+            exit 1
+          fi
+          (
+            cd "$SRC_DIR"
+            git apply --check "$PATCH_PAUSE_STAGED"
+            git apply "$PATCH_PAUSE_STAGED"
+          )
+          grep -Fq 'SURGUI-CI-DIAGNOSTIC-ONLY' "$SRC_DIR/internal/orchestrator/manager.go"
+          grep -Fq 'SURGUI-CI-DIAGNOSTIC-ONLY' "$SRC_DIR/internal/orchestrator/events.go"
+          grep -Fq 'mgr.reportEventPausedDiag(m, "before")' "$SRC_DIR/internal/orchestrator/events.go"
+          grep -Fq 'mgr.reportEventPausedDiag(m, "after")' "$SRC_DIR/internal/orchestrator/events.go"
+          grep -Fq 'eventPausedDiagMu' "$SRC_DIR/internal/orchestrator/events.go"
+
           echo "Installing test-only fixture into staged cmd package..."
           if [ ! -f "$FIXTURE" ]; then
             echo "ERROR: diagnostic fixture missing" >&2
@@ -200,6 +228,10 @@ jobs:
           fi
           if [ ! -f "$FIXTURE_LIVE" ]; then
             echo "ERROR: live-scheduler diagnostic fixture missing" >&2
+            exit 1
+          fi
+          if [ ! -f "$FIXTURE_PAUSE" ]; then
+            echo "ERROR: live-scheduler pause diagnostic fixture missing" >&2
             exit 1
           fi
           if [ -e "$TEST_DEST" ]; then
@@ -210,6 +242,10 @@ jobs:
             echo "ERROR: refusing to overwrite staged live fixture destination" >&2
             exit 1
           fi
+          if [ -e "$TEST_DEST_PAUSE" ]; then
+            echo "ERROR: refusing to overwrite staged pause fixture destination" >&2
+            exit 1
+          fi
           cp -- "$FIXTURE" "$TEST_DEST"
           if ! cmp -s "$FIXTURE" "$TEST_DEST"; then
             echo "ERROR: staged fixture differs from source" >&2
@@ -218,6 +254,11 @@ jobs:
           cp -- "$FIXTURE_LIVE" "$TEST_DEST_LIVE"
           if ! cmp -s "$FIXTURE_LIVE" "$TEST_DEST_LIVE"; then
             echo "ERROR: staged live fixture differs from source" >&2
+            exit 1
+          fi
+          cp -- "$FIXTURE_PAUSE" "$TEST_DEST_PAUSE"
+          if ! cmp -s "$FIXTURE_PAUSE" "$TEST_DEST_PAUSE"; then
+            echo "ERROR: staged pause fixture differs from source" >&2
             exit 1
           fi
 
@@ -295,6 +336,7 @@ jobs:
               "incomplete": true,
               "completed":  true,
               "live":       true,
+              "live_pause": true,
           }
 
           var allowedFailCategories = map[string]bool{
@@ -341,6 +383,9 @@ jobs:
               removedFailure := regexp.MustCompile(`^CI_DIAG:lifecycle_removed_teardown_unproven reason=(delete-goroutine|lifecycle-worker)$`)
               livePass := regexp.MustCompile(`^    lifecycle_live_scheduler_test\.go:[0-9]{1,7}: ` + regexp.QuoteMeta(livePayloadPrefix) + `(request-canceled|held-until-cleanup-release)` + regexp.QuoteMeta(livePayloadSuffix) + `$`)
               liveFailure := regexp.MustCompile(`^(CI_DIAG:lifecycle_live_scheduler_teardown_unproven reason=(pre-handler-gate-unreleased|delete-handler|http-handler-tracker-missing|http-server-shutdown|http-serve-goroutine|http-handlers|origin-shutdown|runtime-shutdown)|CI_DIAG:lifecycle_live_scheduler_pre_handler_gate_unproven reason=(expected-removal-not-ready|expected-dest-not-confined|event-type-mismatch|event-id-mismatch|event-dest-mismatch|event-dest-not-confined|pre-handler-signal-timeout|pre-handler-release-channel-closed|pre-handler-release-not-exact-validated-event|pre-handler-release-timeout))$`)
+              pausePayload := "CI_DIAG:lifecycle_live_scheduler_pause runtime_label=in-process_actual_runtime production_initialization=initializeRootLocalRuntime production_service=GlobalService production_lifecycle=GlobalLifecycle production_pool=GlobalPool real_scheduler=true single_production_worker=true standalone_daemon=false production_http_route=true pause_route=production_http active_transfer_before_pause=true origin_transfer_held_before_pause=true incomplete_file_before_pause=present pre_pause_master_status=downloading pause_response_bounded=true pause_response_status=200 pause_ack_while_persistence_gate_held=true persistence_gate=event_paused_pre_persist event_identity=exact event_state_present=true event_state_dest_confined=true event_downloaded_zero=true pool_status_while_gate_held=paused master_status_while_gate_held=downloading worker_detail_state_while_gate_held=present incomplete_file_while_gate_held=present post_ack_handler_returned=true post_ack_master_status=paused post_ack_detail_state=present incomplete_file_after=present gate_released_before_teardown=true authorization_safety_evidence=false"
+              pausePass := quotedLinePattern("lifecycle_pause_livediag_test.go", pausePayload)
+              pauseFailure := regexp.MustCompile(`^(CI_DIAG:lifecycle_pause_live_scheduler_teardown_unproven reason=(persistence-gate-unreleased|pause-handler|http-handler-tracker-missing|http-server-shutdown|http-serve-goroutine|http-handlers|origin-shutdown|runtime-shutdown)|CI_DIAG:lifecycle_pause_live_scheduler_pre_gate_unproven reason=(expected-pause-not-ready|expected-dest-not-confined|event-type-mismatch|event-id-mismatch|event-filename-mismatch|event-state-missing|event-state-id-mismatch|event-state-dest-mismatch|event-state-dest-not-confined|event-state-filename-mismatch|event-state-total-mismatch|event-state-downloaded-nonzero|event-state-tasks-missing|pre-gate-signal-timeout|pre-gate-release-channel-closed|pre-gate-release-not-exact-validated-event|pre-gate-release-timeout))$`)
               return map[string]caseSpec{
                   "incomplete": {
                       id:             "incomplete",
@@ -368,6 +413,15 @@ jobs:
                       passPattern:    livePass,
                       passDiagnostic: "",
                       failurePattern: liveFailure,
+                  },
+                  "live_pause": {
+                      id:             "live_pause",
+                      testName:       "TestSurguiLifecycleLiveSchedulerPause",
+                      goTimeout:      "90s",
+                      wallTimeout:    240 * time.Second,
+                      passPattern:    pausePass,
+                      passDiagnostic: pausePayload,
+                      failurePattern: pauseFailure,
                   },
               }
           }
@@ -763,6 +817,7 @@ jobs:
           run_case incomplete "$TEST_LOG_INCOMPLETE" || record_case_failure "$?"
           run_case completed "$TEST_LOG_COMPLETED" || record_case_failure "$?"
           run_case live "$TEST_LOG_LIVE" || record_case_failure "$?"
+          run_case live_pause "$TEST_LOG_PAUSE" || record_case_failure "$?"
 
           if [ "$overall_exit" -ne 0 ]; then
             exit "$overall_exit"

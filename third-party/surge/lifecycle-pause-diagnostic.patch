@@ -1,0 +1,67 @@
+--- a/internal/orchestrator/manager.go
++++ b/internal/orchestrator/manager.go
+@@ -60,5 +60,11 @@ type LifecycleManager struct {
+ 	// diagnostic fixture (standalone bus/manager, nil scheduler; not a daemon).
+ 	// Nil in product builds; guarded by its own mutex, never shared globals.
+ 	eventRemovedDiagMu    sync.Mutex
+ 	eventRemovedDiagProbe func(types.DownloadEvent, string)
++	// SURGUI-CI-DIAGNOSTIC-ONLY (NEVER MERGE): per-manager pre/post probe for
++	// the EventPaused persistence path used only by the isolated in-process
++	// live-scheduler pause diagnostic fixture (not a standalone daemon).
++	// Nil in product builds; guarded by its own mutex, never shared globals.
++	eventPausedDiagMu    sync.Mutex
++	eventPausedDiagProbe func(types.DownloadEvent, string)
+ }
+--- a/internal/orchestrator/events.go
++++ b/internal/orchestrator/events.go
+@@ -129,7 +129,32 @@ func (mgr *LifecycleManager) reportEventRemovedDiag(event types.DownloadEvent, phase string) {
+ 	if probe != nil {
+ 		probe(event, phase)
+ 	}
+ }
++
++// SURGUI-CI-DIAGNOSTIC-ONLY -- NEVER MERGE.
++// InstallEventPausedDiagProbe installs a per-manager pre/post probe around
++// the EventPaused persistence path for the isolated in-process live-scheduler
++// pause diagnostic observation. Not a product seam; nil in product builds.
++func (mgr *LifecycleManager) InstallEventPausedDiagProbe(probe func(types.DownloadEvent, string)) func() {
++	mgr.eventPausedDiagMu.Lock()
++	previous := mgr.eventPausedDiagProbe
++	mgr.eventPausedDiagProbe = probe
++	mgr.eventPausedDiagMu.Unlock()
++	return func() {
++		mgr.eventPausedDiagMu.Lock()
++		mgr.eventPausedDiagProbe = previous
++		mgr.eventPausedDiagMu.Unlock()
++	}
++}
++
++func (mgr *LifecycleManager) reportEventPausedDiag(event types.DownloadEvent, phase string) {
++	mgr.eventPausedDiagMu.Lock()
++	probe := mgr.eventPausedDiagProbe
++	mgr.eventPausedDiagMu.Unlock()
++	if probe != nil {
++		probe(event, phase)
++	}
++}
+ 
+ // StartEventWorker listens to engine events and handles database persistence
+ // and file cleanup, ensuring the core engine remains stateless.
+@@ -218,6 +243,7 @@ func (mgr *LifecycleManager) StartEventWorker(ch <-chan types.DownloadEvent) {
+ 				break
+ 			}
+ 
++			mgr.reportEventPausedDiag(m, "before")
+ 			// Sparse EventPaused.State must not clobber master metadata or blank the
+ 			// resume key. Field authority is pause-specific (not EventError symmetry).
+ 			stateSnapshot := m.State
+@@ -344,7 +370,8 @@ func (mgr *LifecycleManager) StartEventWorker(ch <-chan types.DownloadEvent) {
+ 					utils.Debug("Lifecycle: Failed to save pause state: %v", err)
+ 				}
+ 			} else {
+ 				utils.Debug("Lifecycle: Skipping SaveState for %s: destPath=%q host=%q", m.DownloadID, destPath, utils.URLHostForLog(url))
+ 			}
++			mgr.reportEventPausedDiag(m, "after")
+ 
+ 		case types.EventComplete:
+ 			result := mgr.finalizeDownload(m)
