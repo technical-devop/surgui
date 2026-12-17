@@ -17,14 +17,36 @@
 #   (exit 0, nothing applied). The no-diff-git gate below fails the build if
 #   that header ever reappears.
 # - Post-apply content assertions verify the managed section is really
-#   present (TLS-only, env-configured, no token persistence) and the managed
-#   tests are present; then the relevant Go tests run. Any failure aborts.
+#   present (TLS-only, env-configured, no token persistence), the state-lock
+#   patch is present (advisory/cooperating patched daemons only), and the
+#   managed/lock tests are present; then the relevant Go tests run. Any
+#   failure aborts. The Windows state-lock gate is split into a separate
+#   compile step (`go test -c` to a private staged executable) and direct
+#   execution of that test binary for exactly the five selected no-child
+#   in-process tests (exclusive/independent stores and restart-retry
+#   contention/timeout/non-contention/env-flag). Both compile and test start
+#   with a cleared child environment and explicit minimal allowlist (isolated
+#   state/HOME/XDG/temp/cache, no inherited CI secrets); raw output is never
+#   emitted or uploaded. The direct test-binary process has a wall-clock
+#   deadline, kill/wait of the actual Process handle before reporting, and
+#   strictly capped in-memory output that is parsed but never logged. It
+#   requires exact RUN/PASS and rejects SKIP. Compile may spawn tools, so it
+#   relies on the existing per-job Actions timeout as its outer fallback; the
+#   compile process-tree teardown is NOT independently verified here. It
+#   never runs the canonical junction test or the real-process fixture, and
+#   emits per-platform markers: Windows in-process only; real cross-process
+#   ownership and actual TUI restart are UNVERIFIED, not a full safety pass.
 # - A separate Windows startup diagnostic test runs after those tests. It is
 #   nonfatal evidence only: stdout/stderr are discarded without buffering and
 #   one allowlisted startup CI_DIAG marker plus one allowlisted preflight
 #   CI_DIAG marker are read from small bounded marker files (go_unknown /
-#   go_preflight_unknown on failure/timeout). Requires PowerShell 7 for Kill(true),
-#   and that PS7 requirement applies only while the diagnostic is enabled.
+#   go_preflight_unknown on failure/timeout). PowerShell 7 is required for
+#   bounded process-tree Kill(true) cleanup of the direct test-binary handle
+#   used by the state-lock gate and by this diagnostic when enabled. The
+#   state-lock compile step's process-tree teardown is NOT independently
+#   verified; the existing per-job Actions timeout is its outer fallback. The
+#   state-lock test process itself is killed/waited via its actual Process
+#   handle before any result is reported.
 #   The diagnostic is opt-in gated: it runs only when BOTH
 #   SURGUI_CI_STARTUP_DIAGNOSTIC=1 and GITHUB_ACTIONS=true are set (set by the
 #   GitHub workflow build step) and is intended for a GitHub-hosted workflow.
@@ -51,13 +73,11 @@ $ErrorActionPreference = 'Stop'
 # build keeps its original, probe-free behavior.
 $DiagnosticEnabled = ([string]$env:SURGUI_CI_STARTUP_DIAGNOSTIC -ceq '1') -and ([string]$env:GITHUB_ACTIONS -ceq 'true')
 
-# PowerShell 7 is required only when the diagnostic actually runs:
-# process-tree termination uses Kill($true), which is unavailable on Windows
-# PowerShell 5. The guard is conditional on $DiagnosticEnabled, so a
-# diagnostic-disabled build never depends on it. Fail closed with a static
-# message before any staging state is created.
-if ($DiagnosticEnabled -and $PSVersionTable.PSVersion.Major -lt 7) {
-  throw 'This script requires PowerShell 7 (pwsh) when the CI startup diagnostic is enabled. Refusing to build.'
+# PowerShell 7 is required for bounded process-tree cleanup (Kill($true)):
+# the state-lock gate always uses it, and the startup diagnostic uses it when
+# enabled. Fail closed with a static message before any staging state exists.
+if ($PSVersionTable.PSVersion.Major -lt 7) {
+  throw 'This script requires PowerShell 7 (pwsh) for bounded process-tree cleanup. Refusing to build.'
 }
 
 $Version = (Get-Content "$PSScriptRoot\..\third-party\surge\SURGE_VERSION" -Raw).Trim()
@@ -70,9 +90,21 @@ $Patch = Join-Path $RepoRoot 'third-party\surge\surge-bind-loopback.patch'
 $CollisionPatch = Join-Path $RepoRoot 'third-party\surge\surge-collision-naming.patch'
 $ReplacePatch = Join-Path $RepoRoot 'third-party\surge\surge-collision-replace.patch'
 $PromptPatch = Join-Path $RepoRoot 'third-party\surge\surge-collision-prompt.patch'
+$StateLockPatch = Join-Path $RepoRoot 'third-party\surge\surge-state-lock.patch'
 $DiagnosticTest = Join-Path $RepoRoot 'third-party\surge\windows-startup-diagnostic_test.go'
 $CollisionTest = Join-Path $RepoRoot 'third-party\surge\collision-naming_test.go'
 $CollisionAPITest = Join-Path $RepoRoot 'third-party\surge\collision-api_test.go'
+$StateLockTest = Join-Path $RepoRoot 'third-party\surge\state_lock_test.go'
+# Exactly the five in-process state-lock tests whose bodies spawn no child
+# processes. The canonical junction test and real-process fixture are
+# deliberately not run by the Windows build gate.
+$StateLockTestNames = @(
+  'TestSurguiStateLockExclusiveAndIndependentStore',
+  'TestSurguiStateLockRestartRetryContentionThenAcquire',
+  'TestSurguiStateLockRestartRetryTimeout',
+  'TestSurguiStateLockRestartRetryFailsClosedOnNonContention',
+  'TestSurguiStateLockRestartRetryEnvFlag'
+)
 $SchedulerTestNames = @(
   'TestUniqueFilePath_Preservation'
 )
@@ -238,13 +270,25 @@ $SrcParent = Join-Path $RunDir 'src'
 $SrcDir = Join-Path $SrcParent ('Surge-' + $Version.TrimStart('v'))
 $CollisionTestDest = Join-Path $SrcDir 'internal\orchestrator\collision-naming_test.go'
 $CollisionAPITestDest = Join-Path $SrcDir 'cmd\collision-api_test.go'
+$StateLockTestDest = Join-Path $SrcDir 'cmd\state_lock_test.go'
 $SandboxTmp = Join-Path $RunDir 'sandbox-tmp'
 $GoTmp = Join-Path $RunDir 'gotmp'
 $GoCache = Join-Path $RunDir 'gocache'
 $GoModCache = Join-Path $RunDir 'gomodcache'
 $GoPathDir = Join-Path $RunDir 'gopath'
+$RunUserHome = Join-Path $RunDir 'user-home'
+$RunXdgConfig = Join-Path $RunUserHome 'xdg-config'
+$RunXdgState = Join-Path $RunUserHome 'xdg-state'
+$RunXdgData = Join-Path $RunUserHome 'xdg-data'
+$RunXdgCache = Join-Path $RunUserHome 'xdg-cache'
+$RunXdgRuntime = Join-Path $RunUserHome 'xdg-runtime'
+$RunXdgConfigDirs = Join-Path $RunUserHome 'xdg-config-dirs'
+$RunXdgDataDirs = Join-Path $RunUserHome 'xdg-data-dirs'
+$RunAppData = Join-Path $RunUserHome 'appdata'
+$RunLocalAppData = Join-Path $RunUserHome 'localappdata'
 $CollisionTestLog = Join-Path $RunDir 'collision-naming-test.log'
 $CollisionAPITestLog = Join-Path $RunDir 'collision-api-test.log'
+$StateLockTestBin = Join-Path $RunDir 'cmd-state-lock.test.exe'
 $SchedulerTestLog = Join-Path $RunDir 'scheduler-filename-test.log'
 $DiagnosticTestDest = Join-Path $SrcDir 'cmd\windows-startup-diagnostic_test.go'
 $DiagnosticState = Join-Path $RunDir 'diagnostic-state'
@@ -270,7 +314,7 @@ $RunPrefix = $RunDir + [System.IO.Path]::DirectorySeparatorChar
 
 # Never overwrite preexisting data: every per-run path must be absent
 # (a fresh GUID dir guarantees this; presence means a bug or collision).
-foreach ($p in @($Archive, $SrcParent, $SrcDir, $CollisionTestDest, $CollisionAPITestDest, $SandboxTmp, $GoTmp, $GoCache, $GoModCache, $GoPathDir, $CollisionTestLog, $CollisionAPITestLog, $SchedulerTestLog, $DiagnosticTestDest, $DiagnosticState, $DiagAppData, $DiagLocalAppData, $DiagUserProfile, $DiagHome, $DiagTemp, $DiagXdgConfig, $DiagXdgState, $DiagXdgData, $DiagXdgCache, $DiagXdgRuntime, $DiagXdgConfigDirs, $DiagXdgDataDirs, $DiagnosticMarkerFile, $DiagnosticPreflightFile, $DiagnosticPreflightErrnoFile)) {
+foreach ($p in @($Archive, $SrcParent, $SrcDir, $CollisionTestDest, $CollisionAPITestDest, $StateLockTestDest, $SandboxTmp, $GoTmp, $GoCache, $GoModCache, $GoPathDir, $RunUserHome, $RunXdgConfig, $RunXdgState, $RunXdgData, $RunXdgCache, $RunXdgRuntime, $RunXdgConfigDirs, $RunXdgDataDirs, $RunAppData, $RunLocalAppData, $CollisionTestLog, $CollisionAPITestLog, $StateLockTestBin, $SchedulerTestLog, $DiagnosticTestDest, $DiagnosticState, $DiagAppData, $DiagLocalAppData, $DiagUserProfile, $DiagHome, $DiagTemp, $DiagXdgConfig, $DiagXdgState, $DiagXdgData, $DiagXdgCache, $DiagXdgRuntime, $DiagXdgConfigDirs, $DiagXdgDataDirs, $DiagnosticMarkerFile, $DiagnosticPreflightFile, $DiagnosticPreflightErrnoFile)) {
   if (-not $p.StartsWith($RunPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
     throw "Per-run path escaped confinement: $p. Refusing to build."
   }
@@ -285,6 +329,10 @@ New-Item -ItemType Directory -Path $GoTmp | Out-Null
 New-Item -ItemType Directory -Path $GoCache | Out-Null
 New-Item -ItemType Directory -Path $GoModCache | Out-Null
 New-Item -ItemType Directory -Path $GoPathDir | Out-Null
+New-Item -ItemType Directory -Path $RunUserHome | Out-Null
+foreach ($d in @($RunXdgConfig, $RunXdgState, $RunXdgData, $RunXdgCache, $RunXdgRuntime, $RunXdgConfigDirs, $RunXdgDataDirs, $RunAppData, $RunLocalAppData)) {
+  New-Item -ItemType Directory -Path $d | Out-Null
+}
 # Diagnostic-only setup: created only when the opt-in gate is open.
 if ($DiagnosticEnabled) {
   New-Item -ItemType Directory -Path $DiagnosticState | Out-Null
@@ -301,6 +349,18 @@ $env:GOTMPDIR = $GoTmp
 $env:GOCACHE = $GoCache
 $env:GOMODCACHE = $GoModCache
 $env:GOPATH = $GoPathDir
+# Confine user/home and XDG directories so cached XDG paths cannot escape.
+$env:HOME = $RunUserHome
+$env:USERPROFILE = $RunUserHome
+$env:APPDATA = $RunAppData
+$env:LOCALAPPDATA = $RunLocalAppData
+$env:XDG_CONFIG_HOME = $RunXdgConfig
+$env:XDG_STATE_HOME = $RunXdgState
+$env:XDG_DATA_HOME = $RunXdgData
+$env:XDG_CACHE_HOME = $RunXdgCache
+$env:XDG_RUNTIME_DIR = $RunXdgRuntime
+$env:XDG_CONFIG_DIRS = $RunXdgConfigDirs
+$env:XDG_DATA_DIRS = $RunXdgDataDirs
 
 Write-Host 'Downloading pinned Surge source archive (in-repo staging only)...'
 & curl.exe -sSL --fail --retry 3 --max-time 300 -o $Archive $CodeloadUrl
@@ -335,7 +395,7 @@ for ($i = 0; $i -lt $UpstreamBytes.Length; $i++) {
 }
 
 Write-Host 'Verifying patches have no diff --git headers (silently skipped under staging)...'
-foreach ($PatchFile in @($Patch, $CollisionPatch, $ReplacePatch, $PromptPatch)) {
+foreach ($PatchFile in @($Patch, $CollisionPatch, $ReplacePatch, $PromptPatch, $StateLockPatch)) {
   if (Select-String -Path $PatchFile -Pattern '^diff --git' -Quiet) {
     throw "Patch $PatchFile contains 'diff --git' headers, which git apply silently skips when run from the gitignored staging subdir. Use traditional headers only."
   }
@@ -381,6 +441,17 @@ try {
   if ($LASTEXITCODE -ne 0) { throw "collision prompt git apply --check failed with exit code $LASTEXITCODE" }
   & git -c core.autocrlf=false apply --verbose $PromptPatch
   if ($LASTEXITCODE -ne 0) { throw "collision prompt git apply failed with exit code $LASTEXITCODE" }
+} finally {
+  Pop-Location
+}
+
+Write-Host 'Applying store-scoped advisory state lock patch strictly after prompt (fail closed on mismatch)...'
+Push-Location $SrcDir
+try {
+  & git -c core.autocrlf=false apply --check --verbose $StateLockPatch
+  if ($LASTEXITCODE -ne 0) { throw "store state lock git apply --check failed with exit code $LASTEXITCODE" }
+  & git -c core.autocrlf=false apply --verbose $StateLockPatch
+  if ($LASTEXITCODE -ne 0) { throw "store state lock git apply failed with exit code $LASTEXITCODE" }
 } finally {
   Pop-Location
 }
@@ -526,8 +597,117 @@ foreach ($f in $ForbiddenPemTests) {
   }
 }
 
+Write-Host 'Verifying store-scoped advisory state lock patch content...'
+$StateLockGo = Join-Path $SrcDir 'cmd\state_store_lock.go'
+$StateLockUnixGo = Join-Path $SrcDir 'cmd\state_store_lock_unix.go'
+$StateLockWindowsGo = Join-Path $SrcDir 'cmd\state_store_lock_windows.go'
+$StateOwnershipGo = Join-Path $SrcDir 'cmd\state_ownership.go'
+$RestartHandoffUnixGo = Join-Path $SrcDir 'cmd\restart_handoff_unix.go'
+$RestartHandoffWindowsGo = Join-Path $SrcDir 'cmd\restart_handoff_windows.go'
+foreach ($requiredFile in @($StateLockGo, $StateLockUnixGo, $StateLockWindowsGo, $StateOwnershipGo, $RestartHandoffUnixGo, $RestartHandoffWindowsGo)) {
+  if (-not (Test-Path -LiteralPath $requiredFile -PathType Leaf)) {
+    throw "Store state lock patch file missing: $requiredFile. Refusing to build."
+  }
+}
+foreach ($required in @(
+  'const stateStoreLockFilename = ".surge-state.lock"',
+  'ErrStateStoreInUse',
+  'ErrStateStoreLockUnavailable',
+  'func AcquireStateStoreLock',
+  'validateStateStoreLayout',
+  'isUnsafeStateReparse',
+  'cooperating patched Surge',
+  'not fenced by this lock'
+)) {
+  if (-not (Select-String -LiteralPath $StateLockGo -Pattern ([regex]::Escape($required)) -Quiet)) {
+    throw "Store state lock patch lacks required marker: $required. Refusing to build."
+  }
+}
+if (Select-String -LiteralPath $StateLockGo -Pattern 'os\.Remove' -Quiet) {
+  throw 'Store state lock implementation must never unlink the lock file. Refusing to build.'
+}
+foreach ($required in @(
+  'isUnsafeStateReparse',
+  'validateStateRegularFile',
+  'validateStateLockHandle'
+)) {
+  if (-not (Select-String -LiteralPath $StateLockUnixGo -Pattern ([regex]::Escape($required)) -Quiet)) {
+    throw "Store state lock unix implementation lacks required marker: $required. Refusing to build."
+  }
+  if (-not (Select-String -LiteralPath $StateLockWindowsGo -Pattern ([regex]::Escape($required)) -Quiet)) {
+    throw "Store state lock windows implementation lacks required marker: $required. Refusing to build."
+  }
+}
+foreach ($required in @('O_NOFOLLOW', 'Nlink')) {
+  if (-not (Select-String -LiteralPath $StateLockUnixGo -Pattern ([regex]::Escape($required)) -Quiet)) {
+    throw "Store state lock unix implementation lacks required marker: $required. Refusing to build."
+  }
+}
+foreach ($required in @('FILE_ATTRIBUTE_REPARSE_POINT', 'NumberOfLinks')) {
+  if (-not (Select-String -LiteralPath $StateLockWindowsGo -Pattern ([regex]::Escape($required)) -Quiet)) {
+    throw "Store state lock windows implementation lacks required marker: $required. Refusing to build."
+  }
+}
+foreach ($required in @(
+  'acquireLocalStateStoreOwnership',
+  'acquireStateStoreLockWithRetry',
+  'consumeRestartStateLockRetry',
+  'restartStateLockRetryEnv',
+  'restartStateLockRetryTimeout',
+  'restartStateLockRetryInterval',
+  '!errors.Is(err, ErrStateStoreInUse)',
+  'makeLocalOwnershipRelease',
+  'retainStateStoreLockUntilProcessExit',
+  'ErrResetSettingsWithRemote',
+  'store.CloseDB()'
+)) {
+  if (-not (Select-String -LiteralPath $StateOwnershipGo -Pattern ([regex]::Escape($required)) -Quiet)) {
+    throw "State ownership helper lacks required marker: $required. Refusing to build."
+  }
+}
+if (Select-String -LiteralPath $StateOwnershipGo -Pattern 'stateLock\.Release' -Quiet) {
+  throw 'Daemon ownership helper must not explicitly release the state lock. Refusing to build.'
+}
+$DaemonRootGo = Join-Path $SrcDir 'cmd\root.go'
+foreach ($required in @(
+  'runRestartedProcess',
+  'resolveHostTarget()',
+  'ErrResetSettingsWithRemote'
+)) {
+  if (-not (Select-String -LiteralPath $DaemonRootGo -Pattern ([regex]::Escape($required)) -Quiet)) {
+    throw "Daemon root lacks required marker: $required. Refusing to build."
+  }
+}
+if ((Select-String -LiteralPath $DaemonRootGo -SimpleMatch 'awaitRestartHandoffOwnerExit' -Quiet) -or (Select-String -LiteralPath $RestartHandoffUnixGo -SimpleMatch 'awaitRestartHandoffOwnerExit' -Quiet) -or (Select-String -LiteralPath $RestartHandoffWindowsGo -SimpleMatch 'awaitRestartHandoffOwnerExit' -Quiet)) {
+  throw 'Restart handoff owner-wait path must be removed. Refusing to build.'
+}
+foreach ($required in @('runRestartedProcess')) {
+  if (-not (Select-String -LiteralPath $RestartHandoffUnixGo -Pattern ([regex]::Escape($required)) -Quiet)) {
+    throw "Unix restart handoff lacks required marker: $required. Refusing to build."
+  }
+}
+if (Select-String -LiteralPath $RestartHandoffUnixGo -SimpleMatch 'restartStateLockRetryEnv' -Quiet) {
+  throw 'Unix restart exec must preserve its environment behavior. Refusing to build.'
+}
+foreach ($required in @('runRestartedProcess', 'restartStateLockRetryEnv', 'cmd.Start()')) {
+  if (-not (Select-String -LiteralPath $RestartHandoffWindowsGo -Pattern ([regex]::Escape($required)) -Quiet)) {
+    throw "Windows restart handoff lacks required marker: $required. Refusing to build."
+  }
+}
+if (Select-String -LiteralPath $RestartHandoffWindowsGo -Pattern 'SURGUI_RESTART_PARENT_HANDLE|DuplicateHandle|AdditionalInheritedHandles|WaitForSingleObject|GetCurrentProcess' -Quiet) {
+  throw 'Windows restart handoff must not pass or wait on process handles. Refusing to build.'
+}
+foreach ($daemonFile in @($DaemonRootGo, (Join-Path $SrcDir 'cmd\server.go'), (Join-Path $SrcDir 'cmd\root_http_server.go'))) {
+  if (Select-String -LiteralPath $daemonFile -Pattern 'stateLock\.Release' -Quiet) {
+    throw 'Daemon root must not explicitly release the state lock. Refusing to build.'
+  }
+}
+if (Select-String -LiteralPath (Join-Path $SrcDir 'cmd\fetch_session.go') -Pattern 'storeLock\.Release' -Quiet) {
+  throw 'Foreground fetch session must not explicitly release the state lock. Refusing to build.'
+}
+
 Write-Host 'Checking gofmt on patched files...'
-$GofmtOut = & gofmt -l $HttpServerFile $CmdTestFile $SettingsFile 2>&1
+$GofmtOut = & gofmt -l $HttpServerFile $CmdTestFile $SettingsFile $StateLockGo $StateLockUnixGo $StateLockWindowsGo $StateOwnershipGo $RestartHandoffUnixGo $RestartHandoffWindowsGo $DaemonRootGo (Join-Path $SrcDir 'cmd\server.go') (Join-Path $SrcDir 'cmd\fetch_session.go') 2>&1
 $GofmtCode = $LASTEXITCODE
 if ($GofmtCode -ne 0) {
   throw "gofmt execution failed with exit code $GofmtCode : $GofmtOut. Refusing to build."
@@ -678,6 +858,309 @@ try {
 } finally {
   if ($CollisionAPITestHadPriorRoot) { $env:SURGUI_COLLISION_TEST_SYSTEM_ROOT = $CollisionAPITestPriorRoot } else { Remove-Item env:SURGUI_COLLISION_TEST_SYSTEM_ROOT -ErrorAction SilentlyContinue }
 }
+
+Write-Host 'Copying store-scoped advisory state lock regression test into staged cmd (no overwrite)...'
+if (-not (Test-Path -LiteralPath $StateLockTest -PathType Leaf)) {
+  throw 'SURGUI_STATE_LOCK_TEST_FAIL enum=source_missing'
+}
+if (-not $StateLockTestDest.StartsWith($RunPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+  throw 'SURGUI_STATE_LOCK_TEST_FAIL enum=destination_escaped'
+}
+if (Test-Path -LiteralPath $StateLockTestDest) {
+  throw 'SURGUI_STATE_LOCK_TEST_FAIL enum=destination_exists'
+}
+try {
+  Copy-Item -LiteralPath $StateLockTest -Destination $StateLockTestDest -ErrorAction Stop
+  $StateLockSourceHash = (Get-FileHash -LiteralPath $StateLockTest -Algorithm SHA256 -ErrorAction Stop).Hash
+  $StateLockDestHash = (Get-FileHash -LiteralPath $StateLockTestDest -Algorithm SHA256 -ErrorAction Stop).Hash
+} catch {
+  throw 'SURGUI_STATE_LOCK_TEST_FAIL enum=staging_copy_failed'
+}
+if ($StateLockSourceHash -ne $StateLockDestHash) {
+  throw 'SURGUI_STATE_LOCK_TEST_FAIL enum=staging_copy_mismatch'
+}
+foreach ($name in $StateLockTestNames) {
+  if (-not (Select-String -LiteralPath $StateLockTestDest -Pattern ('func ' + $name + '\(t \*testing\.T\)') -Quiet)) {
+    throw 'SURGUI_STATE_LOCK_TEST_FAIL enum=expected_test_missing'
+  }
+}
+
+# The canonical junction test and real-process fixture are intentionally not
+# invoked in this production Windows build gate: they can spawn child
+# processes, and whole process-tree/parent-child teardown cannot be guaranteed
+# on ephemeral Actions without unverified bespoke kill logic. The test file is
+# retained intact in the source tree. Exactly the five selected no-child
+# in-process tests are compiled ahead of execution (`go test -c` to a private
+# staged executable) and then run by invoking that test binary directly.
+# Compile may spawn tools: it relies on the existing per-job Actions timeout as
+# its outer fallback and its process-tree teardown is NOT independently
+# verified. Compile and test both start from a cleared child environment with
+# only the minimal allowlist below (no inherited CI secrets). The direct test
+# process has a bounded wall-clock deadline, kill/wait of the actual Process
+# handle before reporting, and strictly capped in-memory capture parsed but
+# never emitted as raw logs. Windows actual full TUI restart and real
+# cross-process ownership are UNVERIFIED here, not a full safety pass.
+if ($StateLockTestNames.Count -ne 5) {
+  throw 'SURGUI_STATE_LOCK_TEST_FAIL enum=test_count_mismatch'
+}
+$StateLockSystemEnvNames = @('PATH', 'SystemRoot', 'SystemDrive', 'windir', 'ComSpec', 'PATHEXT', 'GOROOT')
+$StateLockEnv = @{
+  'HOME'              = $RunUserHome
+  'USERPROFILE'       = $RunUserHome
+  'APPDATA'           = $RunAppData
+  'LOCALAPPDATA'      = $RunLocalAppData
+  'XDG_CONFIG_HOME'   = $RunXdgConfig
+  'XDG_STATE_HOME'    = $RunXdgState
+  'XDG_DATA_HOME'     = $RunXdgData
+  'XDG_CACHE_HOME'    = $RunXdgCache
+  'XDG_RUNTIME_DIR'   = $RunXdgRuntime
+  'XDG_CONFIG_DIRS'   = $RunXdgConfigDirs
+  'XDG_DATA_DIRS'     = $RunXdgDataDirs
+  'TEMP'              = $SandboxTmp
+  'TMP'               = $SandboxTmp
+  'TMPDIR'            = $SandboxTmp
+  'GOTMPDIR'          = $GoTmp
+  'GOCACHE'           = $GoCache
+  'GOMODCACHE'        = $GoModCache
+  'GOPATH'            = $GoPathDir
+  'GOFLAGS'           = '-trimpath'
+  'GOTOOLCHAIN'       = 'local'
+  'GOPROXY'           = 'off'
+  'GOSUMDB'           = 'off'
+  'CGO_ENABLED'       = '0'
+  'GOMAXPROCS'        = '2'
+  'GOMEMLIMIT'        = '2GiB'
+}
+function Set-SurguiStateLockCleanEnvironment {
+  param([System.Diagnostics.ProcessStartInfo]$ProcessInfo)
+  $useEnvDict = ($ProcessInfo.PSObject.Properties.Name -contains 'Environment')
+  if ($useEnvDict) { $ProcessInfo.Environment.Clear() } else { $ProcessInfo.EnvironmentVariables.Clear() }
+  foreach ($n in $StateLockSystemEnvNames) {
+    $v = [System.Environment]::GetEnvironmentVariable($n, [System.EnvironmentVariableTarget]::Process)
+    if (-not [string]::IsNullOrEmpty($v)) {
+      if ($useEnvDict) { $ProcessInfo.Environment[$n] = $v } else { $ProcessInfo.EnvironmentVariables[$n] = $v }
+    }
+  }
+  foreach ($k in $StateLockEnv.Keys) {
+    $v = [string]$StateLockEnv[$k]
+    if ($useEnvDict) { $ProcessInfo.Environment[$k] = $v } else { $ProcessInfo.EnvironmentVariables[$k] = $v }
+  }
+}
+
+Write-Host 'Compiling store-scoped advisory state lock test binary (private staged executable; Actions job timeout is outer fallback)...'
+try {
+  $StateLockCompilePsi = New-Object System.Diagnostics.ProcessStartInfo
+  $StateLockCompilePsi.FileName = 'go'
+  [void]$StateLockCompilePsi.ArgumentList.Add('test')
+  [void]$StateLockCompilePsi.ArgumentList.Add('-c')
+  [void]$StateLockCompilePsi.ArgumentList.Add('-o')
+  [void]$StateLockCompilePsi.ArgumentList.Add($StateLockTestBin)
+  [void]$StateLockCompilePsi.ArgumentList.Add('./cmd')
+  $StateLockCompilePsi.WorkingDirectory = $SrcDir
+  $StateLockCompilePsi.UseShellExecute = $false
+  $StateLockCompilePsi.RedirectStandardOutput = $true
+  $StateLockCompilePsi.RedirectStandardError = $true
+  $StateLockCompilePsi.CreateNoWindow = $true
+  Set-SurguiStateLockCleanEnvironment $StateLockCompilePsi
+  $StateLockCompileProcess = [System.Diagnostics.Process]::Start($StateLockCompilePsi)
+  if ($null -eq $StateLockCompileProcess) {
+    throw 'SURGUI_STATE_LOCK_TEST_FAIL enum=compile_failed'
+  }
+  # Discard compile output without retaining or emitting raw bytes.
+  $StateLockCompileOutDiscard = $StateLockCompileProcess.StandardOutput.BaseStream.CopyToAsync([System.IO.Stream]::Null)
+  $StateLockCompileErrDiscard = $StateLockCompileProcess.StandardError.BaseStream.CopyToAsync([System.IO.Stream]::Null)
+  $StateLockCompileProcess.WaitForExit()
+  if ($StateLockCompileProcess.ExitCode -ne 0) {
+    throw 'SURGUI_STATE_LOCK_TEST_FAIL enum=compile_failed'
+  }
+} catch {
+  $StateLockCompileMessage = $_.Exception.Message
+  if ($StateLockCompileMessage.StartsWith('SURGUI_STATE_LOCK_TEST_FAIL enum=')) {
+    throw $StateLockCompileMessage
+  }
+  throw 'SURGUI_STATE_LOCK_TEST_FAIL enum=compile_failed'
+}
+if (-not (Test-Path -LiteralPath $StateLockTestBin -PathType Leaf)) {
+  throw 'SURGUI_STATE_LOCK_TEST_FAIL enum=compile_missing'
+}
+
+function Stop-SurguiStateLockTestProcess {
+  param([System.Diagnostics.Process]$Process)
+  if ($null -eq $Process) { return $true }
+  try {
+    if (-not $Process.HasExited) {
+      try {
+        $Process.Kill($true)
+      } catch {
+        if (-not $Process.HasExited) { return $false }
+      }
+    }
+    if (-not $Process.WaitForExit(5000)) { return $false }
+    return $true
+  } catch {
+    return $false
+  }
+}
+
+Write-Host 'Running store-scoped advisory state lock in-process tests (direct test binary, bounded, fail closed)...'
+$StateLockRunPattern = ($StateLockTestNames -join '|')
+$StateLockDeadlineMs = 240000
+$StateLockTestLogCap = 65536
+$StateLockProcess = $null
+try {
+  $StateLockPsi = New-Object System.Diagnostics.ProcessStartInfo
+  $StateLockPsi.FileName = $StateLockTestBin
+  [void]$StateLockPsi.ArgumentList.Add('-test.run')
+  [void]$StateLockPsi.ArgumentList.Add('^(' + $StateLockRunPattern + ')$')
+  [void]$StateLockPsi.ArgumentList.Add('-test.v')
+  [void]$StateLockPsi.ArgumentList.Add('-test.count=1')
+  [void]$StateLockPsi.ArgumentList.Add('-test.timeout=180s')
+  $StateLockPsi.WorkingDirectory = $SrcDir
+  $StateLockPsi.UseShellExecute = $false
+  $StateLockPsi.RedirectStandardOutput = $true
+  $StateLockPsi.RedirectStandardError = $true
+  $StateLockPsi.CreateNoWindow = $true
+
+  # Start from an empty child environment so CI secrets are never inherited.
+  # Only the explicit non-secret allowlist is copied in, and isolated
+  # HOME/APPDATA/USERPROFILE/TEMP/XDG/cache locations plus Go runtime/toolchain
+  # flags are set before the direct test process starts.
+  Set-SurguiStateLockCleanEnvironment $StateLockPsi
+
+  $StateLockProcess = [System.Diagnostics.Process]::Start($StateLockPsi)
+  if ($null -eq $StateLockProcess) {
+    throw 'SURGUI_STATE_LOCK_TEST_FAIL enum=start_failed'
+  }
+
+  $StateLockOut = [System.Text.StringBuilder]::new()
+  $StateLockErr = [System.Text.StringBuilder]::new()
+  $StateLockOutBuf = [char[]]::new(4096)
+  $StateLockErrBuf = [char[]]::new(4096)
+  $StateLockOutTask = $StateLockProcess.StandardOutput.ReadAsync($StateLockOutBuf, 0, $StateLockOutBuf.Length)
+  $StateLockErrTask = $StateLockProcess.StandardError.ReadAsync($StateLockErrBuf, 0, $StateLockErrBuf.Length)
+  $StateLockOutDone = $false
+  $StateLockErrDone = $false
+  $StateLockCaptured = 0
+  $StateLockOverflow = $false
+  $StateLockTimedOut = $false
+  $StateLockClock = [System.Diagnostics.Stopwatch]::StartNew()
+
+  while (-not ($StateLockOutDone -and $StateLockErrDone)) {
+    $StateLockPending = [System.Collections.Generic.List[System.Threading.Tasks.Task]]::new()
+    if (-not $StateLockOutDone) { [void]$StateLockPending.Add([System.Threading.Tasks.Task]$StateLockOutTask) }
+    if (-not $StateLockErrDone) { [void]$StateLockPending.Add([System.Threading.Tasks.Task]$StateLockErrTask) }
+    $StateLockReady = [System.Threading.Tasks.Task]::WaitAny($StateLockPending.ToArray(), 50)
+    if ($StateLockReady -ge 0) {
+      $StateLockDoneTask = $StateLockPending[$StateLockReady]
+      if ((-not $StateLockOutDone) -and [System.Object]::ReferenceEquals($StateLockDoneTask, $StateLockOutTask)) {
+        $StateLockRead = $StateLockOutTask.GetAwaiter().GetResult()
+        if ($StateLockRead -le 0) {
+          $StateLockOutDone = $true
+        } else {
+          $StateLockRemaining = $StateLockTestLogCap - $StateLockCaptured
+          if ($StateLockRead -gt $StateLockRemaining) {
+            $StateLockOverflow = $true
+            $StateLockTake = $StateLockRemaining
+          } else {
+            $StateLockTake = $StateLockRead
+          }
+          if ($StateLockTake -gt 0) {
+            [void]$StateLockOut.Append($StateLockOutBuf, 0, $StateLockTake)
+            $StateLockCaptured += $StateLockTake
+          }
+          $StateLockOutTask = $StateLockProcess.StandardOutput.ReadAsync($StateLockOutBuf, 0, $StateLockOutBuf.Length)
+        }
+      } elseif ((-not $StateLockErrDone) -and [System.Object]::ReferenceEquals($StateLockDoneTask, $StateLockErrTask)) {
+        $StateLockRead = $StateLockErrTask.GetAwaiter().GetResult()
+        if ($StateLockRead -le 0) {
+          $StateLockErrDone = $true
+        } else {
+          $StateLockRemaining = $StateLockTestLogCap - $StateLockCaptured
+          if ($StateLockRead -gt $StateLockRemaining) {
+            $StateLockOverflow = $true
+            $StateLockTake = $StateLockRemaining
+          } else {
+            $StateLockTake = $StateLockRead
+          }
+          if ($StateLockTake -gt 0) {
+            [void]$StateLockErr.Append($StateLockErrBuf, 0, $StateLockTake)
+            $StateLockCaptured += $StateLockTake
+          }
+          $StateLockErrTask = $StateLockProcess.StandardError.ReadAsync($StateLockErrBuf, 0, $StateLockErrBuf.Length)
+        }
+      }
+    }
+    if ($StateLockClock.ElapsedMilliseconds -ge $StateLockDeadlineMs) {
+      $StateLockTimedOut = $true
+      break
+    }
+  }
+
+  if ($StateLockTimedOut) {
+    if (-not (Stop-SurguiStateLockTestProcess $StateLockProcess)) {
+      throw 'SURGUI_STATE_LOCK_TEST_FAIL enum=teardown_failed'
+    }
+    throw 'SURGUI_STATE_LOCK_TEST_FAIL enum=timeout'
+  }
+  if (-not $StateLockProcess.WaitForExit(5000)) {
+    if (-not (Stop-SurguiStateLockTestProcess $StateLockProcess)) {
+      throw 'SURGUI_STATE_LOCK_TEST_FAIL enum=teardown_failed'
+    }
+    throw 'SURGUI_STATE_LOCK_TEST_FAIL enum=timeout'
+  }
+
+  if ($StateLockOverflow) {
+    throw 'SURGUI_STATE_LOCK_TEST_FAIL enum=output_cap_exceeded'
+  }
+  $StateLockStdoutText = $StateLockOut.ToString()
+  $StateLockStderrText = $StateLockErr.ToString()
+  $StateLockCombinedText = $StateLockStdoutText + "`n" + $StateLockStderrText
+  $StateLockLines = @($StateLockStdoutText -split '\r?\n')
+  if ($StateLockCombinedText -match '(?m)^\s*--- SKIP:') {
+    throw 'SURGUI_STATE_LOCK_TEST_FAIL enum=skipped'
+  }
+  if ($StateLockProcess.ExitCode -ne 0) {
+    throw 'SURGUI_STATE_LOCK_TEST_FAIL enum=test_failed'
+  }
+  $StateLockRunTotal = @($StateLockLines | Where-Object { $_ -cmatch '^=== RUN   ' }).Count
+  if ($StateLockRunTotal -ne $StateLockTestNames.Count) {
+    throw 'SURGUI_STATE_LOCK_TEST_FAIL enum=run_mismatch'
+  }
+  $StateLockPassTotal = @($StateLockLines | Where-Object { $_ -cmatch '^--- PASS: ' }).Count
+  if ($StateLockPassTotal -ne $StateLockTestNames.Count) {
+    throw 'SURGUI_STATE_LOCK_TEST_FAIL enum=pass_mismatch'
+  }
+  foreach ($name in $StateLockTestNames) {
+    $StateLockRunCount = @($StateLockLines | Where-Object { $_ -ceq ('=== RUN   ' + $name) }).Count
+    $StateLockPassPattern = '^--- PASS: ' + [regex]::Escape($name) + ' \([0-9]+\.[0-9]+s\)$'
+    $StateLockPassCount = @($StateLockLines | Where-Object { $_ -cmatch $StateLockPassPattern }).Count
+    if ($StateLockRunCount -ne 1) {
+      throw 'SURGUI_STATE_LOCK_TEST_FAIL enum=run_mismatch'
+    }
+    if ($StateLockPassCount -ne 1) {
+      throw 'SURGUI_STATE_LOCK_TEST_FAIL enum=pass_mismatch'
+    }
+  }
+  if (@($StateLockLines | Where-Object { $_ -ceq 'PASS' }).Count -ne 1) {
+    throw 'SURGUI_STATE_LOCK_TEST_FAIL enum=summary_missing'
+  }
+} catch {
+  if ($null -ne $StateLockProcess) {
+    if (-not (Stop-SurguiStateLockTestProcess $StateLockProcess)) {
+      throw 'SURGUI_STATE_LOCK_TEST_FAIL enum=teardown_failed'
+    }
+  }
+  $StateLockMessage = $_.Exception.Message
+  if ($StateLockMessage.StartsWith('SURGUI_STATE_LOCK_TEST_FAIL enum=')) {
+    throw $StateLockMessage
+  }
+  throw 'SURGUI_STATE_LOCK_TEST_FAIL enum=runner_error'
+}
+
+foreach ($name in $StateLockTestNames) {
+  Write-Host "SURGUI_STATE_LOCK_TEST platform=windows mode=in_process_only name=$name run=RUN pass=PASS skip=NONE"
+}
+Write-Host 'SURGUI_STATE_LOCK_TEST_UNVERIFIED platform=windows scope=in_process_only real_cross_process_ownership=UNVERIFIED actual_tui_restart=UNVERIFIED compile_process_tree_teardown=NOT_INDEPENDENTLY_VERIFIED compile_outer_fallback=actions_job_timeout full_safety_pass=NO reason=process_tree_teardown_unverifiable'
 
 Write-Host 'Verifying scheduler filename resolution test is present...'
 $SchedulerFilenameTest = Join-Path $SrcDir 'internal\scheduler\filename_test.go'

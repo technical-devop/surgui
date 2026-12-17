@@ -38,6 +38,117 @@ human audit.
   private addresses in the shared startup path before any listener exists,
   and the listener's actual bound address.
 
+`surge-state-lock.patch` adds `cmd/state_store_lock.go`,
+`cmd/state_store_lock_unix.go`, `cmd/state_store_lock_windows.go`,
+`cmd/state_ownership.go`, `cmd/restart_handoff_unix.go`, and
+`cmd/restart_handoff_windows.go`, and wires ownership/restart retry marker into
+`cmd/root.go`, `cmd/server.go`, `cmd/root_http_server.go` (managed server),
+and `cmd/fetch_session.go`:
+
+- It adds a stable lock file (`.surge-state.lock`) inside the actual
+  canonical state data directory resolved from the configured state path.
+  The lock is acquired before `store.Configure`, startup normalization,
+  integrity/file cleanup, or worker/server startup on the local daemon entry
+  paths (root TUI, `server start` including managed service, managed server,
+  and each foreground fetch store). The existing runtime-directory instance
+  lock is preserved separately.
+- The acquisition path creates only the configured state directory path and
+  its own lock file (plus the existing separate runtime instance-lock
+  directory/file created by the runtime lock); it does not mutate store bytes
+  or config files, and startup is not claimed to be entirely mutation-free.
+  The destructive `--reset-settings` config reset runs only after the held
+  state lock is owned, including when config and state share a directory on
+  Windows. Rejected contenders inspect existing store data without modifying
+  it.
+- The state lock is a separate OS-level advisory file lock. Daemon roots
+  (`root`, `server start`, and managed server) keep the actual lock handle
+  pinned until process exit and never explicitly release it after
+  `srv.Close`/`store.CloseDB`; shutdown does not join every HTTP
+  category-move path, so the OS closes the handle only when the process
+  exits. Foreground fetch sessions acquire the lock for their isolated store
+  directory and likewise retain it until process exit (fail closed rather
+  than releasing while any worker/hook writer may still be active); only
+  after the manager and event worker join and the session store is restored
+  is the separate runtime session lock released. Process death releases the
+  OS lock through normal handle closure. The lock file is never unlinked,
+  truncated, or replaced, including on failure.
+- Windows self-restart no longer passes a process handle or PID. It marks its
+  explicit child with a single environment flag
+  (`SURGUI_RESTART_STATE_LOCK_RETRY=1`) that only requests bounded retries of
+  the actual exclusive OS state-lock acquisition. The old process keeps its
+  lock pinned until exit, so the child can acquire only after that release;
+  retries occur only on explicit lock contention (`ErrStateStoreInUse`) with a
+  fixed bounded timeout/poll interval, and every other failure fails closed
+  immediately. The flag is not proof of process exit and cannot bypass the
+  lock; any launched process may request bounded retries, normal non-restart
+  startup does not retry, and no store/config bytes are touched until the OS
+  lock is genuinely acquired. Unix restart keeps the existing exec behavior.
+  Actual full Windows TUI restart is UNVERIFIED (the bounded retry logic is
+  covered by in-process tests; no full TUI restart is observed in CI).
+  `--reset-settings` with a remote host target returns an explicit error
+  instead of silently skipping the local reset; local reset still runs only
+  after runtime and state locks are owned.
+- Canonical path failures, unsupported locking, non-regular/symlinked/reparse
+  lock paths, existing symlinked/reparse state subdirectories (such as
+  `details`), symlinked/reparse master or detail entries, and ambiguous
+  hardlink aliases (`nlink > 1` / `NumberOfLinks > 1`) for the lock file or
+  existing store details fail closed with sanitized user-facing errors on
+  both Unix and Windows. A state-directory alias that resolves to the same
+  canonical directory shares the same lock.
+- Scope is expressly **advisory and cooperating patched Surge daemons only**.
+  Older Surge binaries, direct state-file writers, and arbitrary hostile
+  filesystem writers are not fenced by this lock. It does not add a
+  Pause/Remove endpoint or UI/routes and does not claim whole-queue safety.
+
+Both build scripts apply this patch strictly after the prompt patch, assert
+the implementation markers and the absence of explicit daemon/foreground
+state-lock release calls, keep all existing gates, and stage
+`state_lock_test.go`. Child fixture environments use a minimal explicit
+allowlist (no `os.Environ` inheritance); they include the true trusted
+`SystemRoot` on Windows and confine HOME/APPDATA/USERPROFILE/TEMP and all XDG
+cache/config/data/runtime directories to the per-run directory before child
+startup, and never print env. The test file covers exclusive/independent store
+locks, canonical and symlink/reparse/hardlink fail-closed cases, Windows
+SystemRoot restoration for both networking and canonical junction fallback,
+targeted bounded restart-retry contention-before-release then
+successful-acquire-after, retry timeout, non-contention fail-closed, and
+env-flag consumption cases, plus a real-process production-startup test with
+seeded store details and partial bytes verified unchanged after rejected
+contenders (normal, managed, and `--reset-settings` conflicts), explicit
+remote `--reset-settings` error, pinned-certificate TLS identity handshake
+with wrong-token rejection before shutdown, independent-store control, a
+successor started only after confirmed child exit, and stable lock file
+inode/content plus seeded store bytes verified unchanged.
+
+For the state-lock fixture, both production build gates run only bounded
+in-process unit tests with an explicit clean child-environment allowlist (no
+inherited CI secrets), required toolchain paths preserved, isolated
+HOME/APPDATA/USERPROFILE/TEMP and XDG config/state/data/cache/runtime
+directories set before the Go process starts, an outer wall-clock timeout that
+includes Go compilation, process-group/process-tree termination, strictly
+capped private output that is never emitted as raw logs, fixed failure enum
+output only, and exact `RUN`/`PASS`/no-`SKIP` checks. Success tokens use the
+fixed `SURGUI_STATE_LOCK_TEST` schema with `platform` and
+`mode=in_process_only`. The Linux gate keeps its existing six in-process tests
+(including canonical/symlink/hardlink cases; no subprocess fixture). The
+Windows gate runs exactly the five tests whose bodies spawn no child processes
+(exclusive/independent stores and restart-retry contention/timeout/
+non-contention/env-flag) and never runs the canonical junction test or the
+real-process fixture. The Windows marker is explicitly Windows in-process
+only and reports real cross-process ownership and actual TUI restart as
+`UNVERIFIED`, not a full safety pass:
+
+```
+SURGUI_STATE_LOCK_TEST platform=windows mode=in_process_only name=<test> run=RUN pass=PASS skip=NONE
+SURGUI_STATE_LOCK_TEST_UNVERIFIED platform=windows scope=in_process_only real_cross_process_ownership=UNVERIFIED actual_tui_restart=UNVERIFIED full_safety_pass=NO reason=process_tree_teardown_unverifiable
+```
+
+Linux emits the matching `platform=linux` markers and likewise reports real
+cross-process ownership and actual TUI restart as `UNVERIFIED`, not a full
+safety pass. The existing test file is kept intact rather than deleted or
+skipped; its real-process and Windows canonical junction subprocess cleanup
+limitation remains documented here.
+
 ## Upstream license
 
 `../../src-tauri/resources/Surge-LICENSE` is a byte-for-byte copy of the
