@@ -16285,11 +16285,8 @@ mod tests {
             ) -> Result<(), tokio::task::JoinError> {
                 let waited = {
                     let worker = self.worker.as_mut().expect("worker already joined");
-                    tokio::time::timeout_at(
-                        tokio::time::Instant::from_std(deadline),
-                        worker.join(),
-                    )
-                    .await
+                    tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), worker.join())
+                        .await
                 };
                 match waited {
                     Ok(result) => {
@@ -16405,13 +16402,7 @@ mod tests {
                 )
             }
 
-            fn assert_matches(
-                &self,
-                list: usize,
-                pause: usize,
-                other: usize,
-                context: &str,
-            ) {
+            fn assert_matches(&self, list: usize, pause: usize, other: usize, context: &str) {
                 let summary = self.summary();
                 assert_eq!(
                     self.count(ScenarioRequestKind::List),
@@ -16476,11 +16467,9 @@ mod tests {
             deadline: Instant,
             stop: &AtomicBool,
         ) -> Result<Option<TcpStream>, String> {
-            listener
-                .set_nonblocking(true)
-                .map_err(|error| {
-                    format!("listener nonblocking setup failed: {:?}", error.kind())
-                })?;
+            listener.set_nonblocking(true).map_err(|error| {
+                format!("listener nonblocking setup failed: {:?}", error.kind())
+            })?;
             loop {
                 if pause_test_is_stopped(stop) {
                     return Ok(None);
@@ -16525,16 +16514,12 @@ mod tests {
                     Err(ref error)
                         if error.kind() == std::io::ErrorKind::WouldBlock
                             || error.kind() == std::io::ErrorKind::TimedOut => {}
-                    Err(error) => {
-                        return Err(format!("listener read failed: {:?}", error.kind()))
-                    }
+                    Err(error) => return Err(format!("listener read failed: {:?}", error.kind())),
                 }
             }
         }
 
-        fn scenario_classify_request_line(
-            line: &[u8],
-        ) -> Result<ScenarioRequestKind, String> {
+        fn scenario_classify_request_line(line: &[u8]) -> Result<ScenarioRequestKind, String> {
             const REQUEST_LINE_CAP: usize = 512;
             if line.len() > REQUEST_LINE_CAP {
                 return Err("listener request line exceeded fixed cap".to_string());
@@ -16546,10 +16531,7 @@ mod tests {
             if fields.next().is_some() {
                 return Ok(ScenarioRequestKind::Other);
             }
-            if method == &b"GET"[..]
-                && target == &b"/list"[..]
-                && version == &b"HTTP/1.1"[..]
-            {
+            if method == &b"GET"[..] && target == &b"/list"[..] && version == &b"HTTP/1.1"[..] {
                 Ok(ScenarioRequestKind::List)
             } else if method == &b"POST"[..]
                 && target == &b"/pause?id=reserved-a"[..]
@@ -16636,8 +16618,9 @@ mod tests {
                         }
                         head[filled..filled + count].copy_from_slice(&chunk[..count]);
                         filled += count;
-                        if let Some(position) =
-                            head[..filled].windows(4).position(|window| window == b"\r\n\r\n")
+                        if let Some(position) = head[..filled]
+                            .windows(4)
+                            .position(|window| window == b"\r\n\r\n")
                         {
                             break position + 4;
                         }
@@ -16666,8 +16649,7 @@ mod tests {
             let mut discard = [0u8; 512];
             while remaining_body > 0 {
                 let chunk_len = std::cmp::min(remaining_body, discard.len());
-                let Some(count) =
-                    scenario_read(stream, &mut discard[..chunk_len], deadline, stop)?
+                let Some(count) = scenario_read(stream, &mut discard[..chunk_len], deadline, stop)?
                 else {
                     return Err(
                         "listener connection closed before complete request body".to_string()
@@ -16966,10 +16948,8 @@ mod tests {
 
         const SCENARIO_WAIT: Duration = Duration::from_secs(60);
         let scenario_deadline = Instant::now() + SCENARIO_WAIT;
-        let (failure_tx, mut failure_rx) =
-            tokio::sync::watch::channel::<Option<String>>(None);
-        let server_a =
-            ScenarioListener::start("listener A", scenario_deadline, failure_tx.clone());
+        let (failure_tx, mut failure_rx) = tokio::sync::watch::channel::<Option<String>>(None);
+        let server_a = ScenarioListener::start("listener A", scenario_deadline, failure_tx.clone());
         let manager = Arc::new(ConnectionManager::default());
         match wait_guarded(
             manager.connect(server_a.base(), "test-token"),
@@ -17078,10 +17058,7 @@ mod tests {
             }
             Err(GuardedWaitError::ListenerFailure(error)) => {
                 worker_guard
-                    .abort_and_join_bounded(
-                        scenario_deadline,
-                        "reservation hook listener failure",
-                    )
+                    .abort_and_join_bounded(scenario_deadline, "reservation hook listener failure")
                     .await;
                 panic!("reservation hook wait aborted: {error}");
             }
@@ -17089,23 +17066,23 @@ mod tests {
                 worker_guard
                     .abort_and_join_bounded(scenario_deadline, "reservation hook timeout")
                     .await;
-                panic!(
-                    "reservation hook must signal within the shared bounded scenario deadline"
-                );
+                panic!("reservation hook must signal within the shared bounded scenario deadline");
             }
         }
         server_a.assert_alive("after reservation hook before listener B", &failure_rx);
-        server_a
-            .counts()
-            .assert_matches(1, 0, 0, "listener A after reservation hook before listener B");
+        server_a.counts().assert_matches(
+            1,
+            0,
+            0,
+            "listener A after reservation hook before listener B",
+        );
 
         // Listener B is an independent continuously accepting loopback server
         // with the same absolute bounded scenario deadline as listener A and
         // every await below. It starts before reconnect and runs until
         // explicitly stopped after A settles; failures and early exits are
         // reported immediately through the shared failure signal.
-        let server_b =
-            ScenarioListener::start("listener B", scenario_deadline, failure_tx.clone());
+        let server_b = ScenarioListener::start("listener B", scenario_deadline, failure_tx.clone());
         drop(failure_tx);
 
         match wait_guarded(
@@ -17206,10 +17183,7 @@ mod tests {
             }
             Err(GuardedWaitError::ScenarioDeadlineExceeded) => {
                 worker_guard
-                    .abort_and_join_bounded(
-                        scenario_deadline,
-                        "reserved operation caller timeout",
-                    )
+                    .abort_and_join_bounded(scenario_deadline, "reserved operation caller timeout")
                     .await;
                 panic!(
                     "reserved operation caller must finish within the shared bounded scenario deadline; abort on timeout is best effort, cannot undo a request already sent or guarantee no network after panic, and a bounded test-process timeout remains required for stuck blocking work"
@@ -17242,7 +17216,10 @@ mod tests {
             "listener A must capture the real connect list request and exactly one reserved control request; {}",
             stopped_a.counts.summary()
         );
-        server_b.assert_alive("after listener A settled before listener B stop", &failure_rx);
+        server_b.assert_alive(
+            "after listener A settled before listener B stop",
+            &failure_rx,
+        );
         server_b.counts().assert_matches(
             1,
             0,
@@ -17254,9 +17231,8 @@ mod tests {
             1,
             "listener B must still have only its reconnect list request after listener A settled and before listener B explicit stop"
         );
-        let stopped_b = server_b.stop_and_join_bounded(
-            "listener B explicit bounded stop after listener A settled",
-        );
+        let stopped_b = server_b
+            .stop_and_join_bounded("listener B explicit bounded stop after listener A settled");
         assert!(
             stopped_b.joined,
             "listener B must be explicitly joined after stop; dropping an unfinished handle is best effort, cannot cancel a blocked OS thread or guarantee no network after panic, and a bounded test-process timeout remains required"
