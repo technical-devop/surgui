@@ -1,0 +1,232 @@
+# CI-only diagnostic branch. NEVER MERGE.
+# Manual dispatch only. Runs one bounded Windows cross-process Go rename probe.
+name: Windows hash Go rename probe (manual)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-hash-go-rename-probe:
+    name: Windows cross-process Go rename probe
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Setup stable Rust
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Setup Go 1.26.0
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: '1.26.0'
+          cache: false
+
+      - name: Prepare pinned Surge Go rename helper
+        id: prepare
+        shell: pwsh
+        run: pwsh -NoProfile -File scripts/prepare-surge-rename-probe-windows.ps1
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build frontend
+        run: npm run build
+
+      - name: Run bounded cross-process probe (fixed output only)
+        id: probe
+        working-directory: src-tauri
+        shell: pwsh
+        env:
+          SURGUI_GO_RENAME_PROBE_HELPER: ${{ steps.prepare.outputs.helper_path }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $script:maxBytes = 256 * 1024
+          $script:utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+
+          function ConvertTo-FixedProbeLine {
+            param([string]$Line)
+            if ($null -eq $Line) { return $null }
+            if ($Line.Length -gt 2048) { return $null }
+            if ($Line -match '^WINDOWS_HASH_GO_RENAME_PROBE meta=start(?: [A-Za-z0-9_=,]+)+$') {
+              return ('FIXED ' + $Line)
+            }
+            if ($Line -match '^WINDOWS_HASH_GO_RENAME_PROBE_SUMMARY(?: [a-z0-9_=,]+)+$') {
+              return ('FIXED ' + $Line)
+            }
+            if ($Line -match '^WINDOWS_HASH_GO_RENAME_PROBE case=(?:existing_writer_handle|existing_mapped_writer_handle_kept|existing_mapped_writer_view_only|new_writer_while_held|replacement_during_hold|replacement_post_close|normal_finalize_during_hold|normal_finalize_post_close|cancel_releases_handle) share=(?:stock|candidate)(?: [a-z0-9_]+=(?:[a-z0-9_]+|true|false))+$') {
+              return ('FIXED ' + $Line)
+            }
+            $m = [regex]::Match($Line, '^[ \t]*running (?<n>[0-9]{1,4}) tests?[ \t]*$')
+            if ($m.Success) {
+              return ('FIXED cargo running_tests=' + $m.Groups['n'].Value)
+            }
+            if ([regex]::IsMatch($Line, '^[ \t]*test result\: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]{1,10} filtered out; finished in [0-9]+\.[0-9]+s[ \t]*$')) {
+              return 'FIXED cargo test_result ok=true passed=1 failed=0'
+            }
+            if ([regex]::IsMatch($Line, '^[ \t]*test result\: .*$')) {
+              return 'FIXED cargo test_result ok=false'
+            }
+            $m = [regex]::Match($Line, '^[ \t]*test file_hash\:\:tests\:\:windows_go_rename_cross_process_probe \.\.\. (?<r>ok|FAILED)[ \t]*$')
+            if ($m.Success) {
+              return ('FIXED cargo test_case name=windows_go_rename_cross_process_probe result=' + $(if ($m.Groups['r'].Value -eq 'ok') { 'ok' } else { 'failed' }))
+            }
+            if ([regex]::IsMatch($Line, '^[ \t]*Compiling .*$')) {
+              return 'FIXED cargo stage=compiling'
+            }
+            if ([regex]::IsMatch($Line, '^[ \t]*Finished .*$')) {
+              return 'FIXED cargo stage=finished'
+            }
+            if ([regex]::IsMatch($Line, '^[ \t]*Running .*$')) {
+              return 'FIXED cargo stage=running'
+            }
+            $m = [regex]::Match($Line, '^[ \t]*error(\[E(?<code>[0-9]{4})\])?[: ]?.*$')
+            if ($m.Success) {
+              if ($m.Groups['code'].Success) {
+                return ('FIXED cargo stage_failed kind=error code=E' + $m.Groups['code'].Value)
+              }
+              return 'FIXED cargo stage_failed kind=error'
+            }
+            if ([regex]::IsMatch($Line, '^[ \t]*warning[: ]?.*$')) {
+              return 'FIXED cargo stage_failed kind=warning'
+            }
+            if ([regex]::IsMatch($Line, '^[ \t]*failures\:?.*$')) {
+              return 'FIXED cargo stage_failed kind=failures'
+            }
+            return $null
+          }
+
+          $artifactDirName = 'windows-hash-go-rename-probe-fixed-artifacts'
+          $runnerTemp = $env:RUNNER_TEMP
+          if ([string]::IsNullOrWhiteSpace($runnerTemp)) { throw 'RUNNER_TEMP is not set' }
+          $artifactDir = Join-Path $runnerTemp $artifactDirName
+          if (Test-Path -LiteralPath $artifactDir) { throw 'fixed artifact directory already exists' }
+          [System.IO.Directory]::CreateDirectory($artifactDir) | Out-Null
+          if (-not [System.IO.Directory]::Exists($artifactDir)) { throw 'fixed artifact directory was not created' }
+          $artifactFullDir = [System.IO.Path]::GetFullPath($artifactDir)
+          $logPath = Join-Path $artifactFullDir 'probe.log'
+          $logFull = [System.IO.Path]::GetFullPath($logPath)
+          if ([System.IO.Path]::GetDirectoryName($logFull) -ne $artifactFullDir) { throw 'invalid log path parent' }
+          $stream = [System.IO.File]::Open($logFull, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::Read)
+          $stream.Dispose()
+          Add-Content -Path $env:GITHUB_OUTPUT -Value 'artifacts_trusted=true'
+
+          function Add-LogLine {
+            param([string]$Line)
+            $record = $Line + "`n"
+            $bytes = $script:utf8NoBom.GetByteCount($record)
+            $currentBytes = 0
+            if (Test-Path -LiteralPath $logFull) {
+              $currentBytes = (Get-Item -LiteralPath $logFull).Length
+            }
+            if (($currentBytes + $bytes) -gt $script:maxBytes) {
+              throw 'fixed probe log bound exceeded'
+            }
+            [System.IO.File]::AppendAllText($logFull, $record, $script:utf8NoBom)
+          }
+
+          function Test-FixedRecordSet {
+            param(
+              [string]$Key,
+              [string]$SelectPattern,
+              [string]$ValidPattern,
+              [string[]]$Records,
+              [System.Collections.Generic.List[string]]$Missing,
+              [System.Collections.Generic.List[string]]$Duplicates,
+              [System.Collections.Generic.List[string]]$Invalid
+            )
+            $matchedCount = 0
+            $matchedRecord = $null
+            foreach ($record in $Records) {
+              if ([regex]::IsMatch($record, $SelectPattern)) {
+                $matchedCount += 1
+                $matchedRecord = $record
+              }
+            }
+            if ($matchedCount -eq 0) { $Missing.Add($Key); return }
+            if ($matchedCount -gt 1) { $Duplicates.Add($Key); return }
+            if (-not [regex]::IsMatch($matchedRecord, $ValidPattern)) { $Invalid.Add($Key) }
+          }
+
+          Add-LogLine '=== WINDOWS_HASH_GO_RENAME_PROBE_WORKFLOW command=cargo test --lib file_hash::tests::windows_go_rename_cross_process_probe -- --ignored --exact --nocapture --test-threads=1 ==='
+          $output = & cargo test --lib file_hash::tests::windows_go_rename_cross_process_probe -- --ignored --exact --nocapture --test-threads=1 2>&1
+          $exit = $LASTEXITCODE
+          $outputLines = @($output | ForEach-Object { [string]$_ })
+          $fixedLines = @()
+          foreach ($raw in $outputLines) {
+            $fx = ConvertTo-FixedProbeLine $raw
+            if ($null -ne $fx) { $fixedLines += $fx }
+          }
+          $redactedCount = $outputLines.Count - $fixedLines.Count
+          $missing = [System.Collections.Generic.List[string]]::new()
+          $duplicates = [System.Collections.Generic.List[string]]::new()
+          $invalid = [System.Collections.Generic.List[string]]::new()
+
+          Test-FixedRecordSet -Key 'cargo_running_tests' -SelectPattern '^FIXED cargo running_tests=[0-9]{1,4}$' -ValidPattern '^FIXED cargo running_tests=1$' -Records $fixedLines -Missing $missing -Duplicates $duplicates -Invalid $invalid
+          Test-FixedRecordSet -Key 'cargo_test_result' -SelectPattern '^FIXED cargo test_result (?:ok=true passed=1 failed=0|ok=false)$' -ValidPattern '^FIXED cargo test_result ok=true passed=1 failed=0$' -Records $fixedLines -Missing $missing -Duplicates $duplicates -Invalid $invalid
+          Test-FixedRecordSet -Key 'cargo_test_case' -SelectPattern '^FIXED cargo test_case name=[A-Za-z_]+ result=(?:ok|failed)$' -ValidPattern '^FIXED cargo test_case name=windows_go_rename_cross_process_probe result=ok$' -Records $fixedLines -Missing $missing -Duplicates $duplicates -Invalid $invalid
+          Test-FixedRecordSet -Key 'probe_meta' -SelectPattern '^FIXED WINDOWS_HASH_GO_RENAME_PROBE meta=start ' -ValidPattern '^FIXED WINDOWS_HASH_GO_RENAME_PROBE meta=start cross_process=true shares=stock,candidate helper=patched_surge_same_package helper_functions=finalizeCompletedFile,retryRename,osRename,finalizeArtifactReplaceWithRecovery,renameArtifactNoReplace full_lifecycle=false surge_compatibility_claim=false diagnostic_only=true$' -Records $fixedLines -Missing $missing -Duplicates $duplicates -Invalid $invalid
+          Test-FixedRecordSet -Key 'probe_summary' -SelectPattern '^FIXED WINDOWS_HASH_GO_RENAME_PROBE_SUMMARY ' -ValidPattern '^FIXED WINDOWS_HASH_GO_RENAME_PROBE_SUMMARY cases=18 helper_invocations=10 diagnostic_only=true full_lifecycle=false surge_compatibility_claim=false$' -Records $fixedLines -Missing $missing -Duplicates $duplicates -Invalid $invalid
+
+          $expectedCases = @(
+            @{ Name = 'existing_writer_handle'; Stock = 'open_during=ok after_close=ok'; Candidate = 'open_during=err_io after_close=ok' },
+            @{ Name = 'existing_mapped_writer_handle_kept'; Stock = 'mapped_view=ok open_during=ok after_close=ok'; Candidate = 'mapped_view=ok open_during=err_io after_close=ok' },
+            @{ Name = 'existing_mapped_writer_view_only'; Stock = 'open_during=ok mapped_write_while_held=ok bytes_exact=true'; Candidate = 'open_during=ok mapped_write_while_held=ok bytes_exact=true' },
+            @{ Name = 'new_writer_while_held'; Stock = 'writer_during=ok mapped_writer_during=ok writer_after_close=ok bytes_exact=true'; Candidate = 'writer_during=sharing_violation mapped_writer_during=blocked_at_open writer_after_close=ok bytes_exact=true' },
+            @{ Name = 'replacement_during_hold'; Stock = '(?:helper_outcome=ok hash_outcome=changed target_state=replacement working_state=absent backup_state=original|helper_outcome=failed hash_outcome=ok target_state=original working_state=present backup_state=absent) bytes_exact=true'; Candidate = '(?:helper_outcome=ok hash_outcome=changed target_state=replacement working_state=absent backup_state=original|helper_outcome=failed hash_outcome=ok target_state=original working_state=present backup_state=absent) bytes_exact=true' },
+            @{ Name = 'replacement_post_close'; Stock = 'helper_outcome=ok target_state=replacement working_state=absent backup_state=original bytes_exact=true'; Candidate = 'helper_outcome=ok target_state=replacement working_state=absent backup_state=original bytes_exact=true' },
+            @{ Name = 'normal_finalize_during_hold'; Stock = 'helper_outcome=ok hash_outcome=(?:changed state=published working_state=absent|ok state=unchanged working_state=present) bytes_exact=true'; Candidate = 'helper_outcome=ok hash_outcome=(?:changed state=published working_state=absent|ok state=unchanged working_state=present) bytes_exact=true' },
+            @{ Name = 'normal_finalize_post_close'; Stock = 'helper_outcome=ok state=published working_state=absent bytes_exact=true'; Candidate = 'helper_outcome=ok state=published working_state=absent bytes_exact=true' },
+            @{ Name = 'cancel_releases_handle'; Stock = 'hash_outcome=changed writer_after_cancel=ok helper_outcome=ok target_state=replacement working_state=absent backup_state=original bytes_exact=true'; Candidate = 'hash_outcome=changed writer_after_cancel=ok helper_outcome=ok target_state=replacement working_state=absent backup_state=original bytes_exact=true' }
+          )
+          foreach ($share in @('stock', 'candidate')) {
+            foreach ($case in $expectedCases) {
+              $key = $case.Name + '_' + $share
+              $suffix = $case.Stock
+              if ($share -eq 'candidate') { $suffix = $case.Candidate }
+              $select = '^FIXED WINDOWS_HASH_GO_RENAME_PROBE case=' + [regex]::Escape($case.Name) + ' share=' + $share + '(?: |$)'
+              $valid = '^FIXED WINDOWS_HASH_GO_RENAME_PROBE case=' + [regex]::Escape($case.Name) + ' share=' + $share + ' ' + $suffix + '$'
+              Test-FixedRecordSet -Key $key -SelectPattern $select -ValidPattern $valid -Records $fixedLines -Missing $missing -Duplicates $duplicates -Invalid $invalid
+            }
+          }
+
+          $validationOk = ($missing.Count -eq 0 -and $duplicates.Count -eq 0 -and $invalid.Count -eq 0)
+          if (-not $validationOk -and $exit -eq 0) { $exit = 1 }
+          $missingText = $(if ($missing.Count -eq 0) { 'none' } else { $missing -join ',' })
+          $duplicateText = $(if ($duplicates.Count -eq 0) { 'none' } else { $duplicates -join ',' })
+          $invalidText = $(if ($invalid.Count -eq 0) { 'none' } else { $invalid -join ',' })
+          Add-LogLine ('=== WINDOWS_HASH_GO_RENAME_PROBE_WORKFLOW_OBSERVATION validation=' + $(if ($validationOk) { 'ok' } else { 'failed' }) + ' validation_missing=' + $missingText + ' validation_duplicate=' + $duplicateText + ' validation_invalid=' + $invalidText + ' fixed_output_only=true raw_upload=never full_lifecycle=false surge_compatibility_claim=false diagnostic_only=true note=observations only, outcomes not security guarantees, not a full-suite claim ===')
+          foreach ($line in $fixedLines) {
+            Add-LogLine $line
+          }
+          Add-LogLine ('[windows-hash-go-rename-probe redacted ' + $redactedCount + ' non-fixed lines, fixed_output_only=true raw_upload=never]')
+          Add-LogLine ('=== WINDOWS_HASH_GO_RENAME_PROBE_WORKFLOW final exit=' + $exit + ' diagnostic_only=true full_lifecycle=false surge_compatibility_claim=false raw_upload=never ===')
+          exit $exit
+
+      - name: Upload fixed probe log (no raw output)
+        if: always() && steps.probe.outputs.artifacts_trusted == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: windows-hash-go-rename-probe-log
+          path: ${{ runner.temp }}/windows-hash-go-rename-probe-fixed-artifacts/probe.log
+          if-no-files-found: error
+          retention-days: 7

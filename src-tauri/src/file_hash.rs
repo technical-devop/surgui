@@ -657,6 +657,58 @@ mod windows {
     }
 
     #[cfg(test)]
+    pub(super) fn hash_with_read_hook_and_share_for_test(
+        path: &Path,
+        expected_size: Option<u64>,
+        cancel: &Arc<AtomicBool>,
+        file_share: u32,
+        hook: impl FnOnce(&Path, ReadProgress),
+    ) -> Result<FileDigests, FileHashError> {
+        let opened = OpenedFile::open_with_share(path, file_share)?;
+        let before = opened.before;
+        if let Some(expected) = expected_size {
+            if expected != before.size {
+                return Err(FileHashError::Changed);
+            }
+        }
+        let mut hook = Some(hook);
+        let (md5, sha256, total) = stream_digests_with_observer(
+            |buffer| read_handle(opened.file.raw(), buffer),
+            cancel,
+            |read_count, chunk_len, total_read| {
+                if read_count != 1 {
+                    return;
+                }
+                if let Some(hook) = hook.take() {
+                    hook(
+                        path,
+                        ReadProgress {
+                            read_count,
+                            chunk_len,
+                            total_read,
+                        },
+                    );
+                }
+            },
+        )?;
+        if total != before.size || cancel.load(Ordering::SeqCst) {
+            return Err(FileHashError::Changed);
+        }
+        opened.verify_unchanged()?;
+        Ok(FileDigests {
+            md5,
+            sha256,
+            size: total,
+            mtime_sec: before.mtime_sec,
+            mtime_nsec: before.mtime_nsec,
+            ctime_sec: before.ctime_sec,
+            ctime_nsec: before.ctime_nsec,
+            file_dev: before.dev,
+            file_ino: before.ino,
+        })
+    }
+
+    #[cfg(test)]
     pub(super) struct TestOpenedFile {
         opened: OpenedFile,
     }
@@ -1325,6 +1377,18 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
     use std::sync::atomic::AtomicU64;
+
+    #[cfg(windows)]
+    use std::io::Write as _;
+    #[cfg(windows)]
+    use std::os::windows::io::AsRawHandle;
+    #[cfg(windows)]
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    #[cfg(windows)]
+    use windows_sys::Win32::System::Memory::{
+        CreateFileMappingW, FlushViewOfFile, MapViewOfFile, UnmapViewOfFile, FILE_MAP_WRITE,
+        PAGE_READWRITE,
+    };
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -2679,6 +2743,785 @@ mod tests {
 
         eprintln!(
             "WINDOWS_HASH_SHARE_PROBE_SUMMARY cases=share_existing_writer,share_new_writer,rename_backup_production,rename_backup_candidate production_sharing_unchanged=true actual_go_no_replace_primitive=deferred diagnostic_only=true"
+        );
+    }
+
+    #[cfg(windows)]
+    #[derive(Clone, Copy)]
+    enum GoProbeShare {
+        Stock,
+        Candidate,
+    }
+
+    #[cfg(windows)]
+    impl GoProbeShare {
+        fn label(self) -> &'static str {
+            match self {
+                Self::Stock => "stock",
+                Self::Candidate => "candidate",
+            }
+        }
+
+        fn mask(self) -> u32 {
+            match self {
+                Self::Stock => super::windows::PRODUCTION_FILE_SHARE,
+                Self::Candidate => super::windows::WRITE_DENYING_FILE_SHARE,
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn go_probe_original_bytes() -> Vec<u8> {
+        let pattern = b"SURGUI_GO_RENAME_PROBE_ORIGINAL::";
+        (0..4096)
+            .map(|index| pattern[index % pattern.len()])
+            .collect()
+    }
+
+    #[cfg(windows)]
+    fn go_probe_replacement_bytes() -> Vec<u8> {
+        let pattern = b"SURGUI_GO_RENAME_PROBE_REPLACEMENT::";
+        (0..4096)
+            .map(|index| pattern[index % pattern.len()])
+            .collect()
+    }
+
+    #[cfg(windows)]
+    fn go_probe_read_exact(path: &std::path::Path, expected: &[u8]) -> bool {
+        std::fs::read(path)
+            .map(|bytes| bytes == expected)
+            .unwrap_or(false)
+    }
+
+    #[cfg(windows)]
+    fn go_probe_target_state(
+        path: &std::path::Path,
+        original: &[u8],
+        replacement: &[u8],
+    ) -> &'static str {
+        match std::fs::read(path) {
+            Ok(bytes) if bytes == original => "original",
+            Ok(bytes) if bytes == replacement => "replacement",
+            Ok(_) => "other",
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => "missing",
+            Err(_) => "unreadable",
+        }
+    }
+
+    #[cfg(windows)]
+    fn go_probe_working_state(
+        path: &std::path::Path,
+        replacement: &[u8],
+    ) -> &'static str {
+        match std::fs::metadata(path) {
+            Ok(metadata) if metadata.is_file() => {
+                if go_probe_read_exact(path, replacement) {
+                    "present"
+                } else {
+                    "other"
+                }
+            }
+            Ok(_) => "other",
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => "absent",
+            Err(_) => "unreadable",
+        }
+    }
+
+    #[cfg(windows)]
+    fn go_probe_backup_state(
+        directory: &std::path::Path,
+        original: &[u8],
+        replacement: &[u8],
+    ) -> &'static str {
+        let mut backup_count = 0usize;
+        let mut backup_state = "other";
+        if let Ok(entries) = std::fs::read_dir(directory) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if !name.contains(".surge-backup-") {
+                    continue;
+                }
+                if !entry.file_type().map(|kind| kind.is_file()).unwrap_or(false) {
+                    continue;
+                }
+                backup_count += 1;
+                backup_state = match std::fs::read(entry.path()) {
+                    Ok(bytes) if bytes == original => "original",
+                    Ok(bytes) if bytes == replacement => "replacement",
+                    _ => "other",
+                };
+            }
+        }
+        if backup_count == 0 {
+            "absent"
+        } else if backup_count == 1 {
+            backup_state
+        } else {
+            "other"
+        }
+    }
+
+    #[cfg(windows)]
+    fn go_probe_hash_enum(result: &Result<FileDigests, FileHashError>) -> &'static str {
+        match result {
+            Ok(_) => "ok",
+            Err(FileHashError::Changed) => "changed",
+            Err(_) => "other_error",
+        }
+    }
+
+    #[cfg(windows)]
+    fn go_probe_hash_open_label(path: &std::path::Path, share: u32) -> &'static str {
+        match super::windows::TestOpenedFile::open_with_share(path, share) {
+            Ok(_) => "ok",
+            Err(FileHashError::Io) => "err_io",
+            Err(_) => "err_other",
+        }
+    }
+
+    #[cfg(windows)]
+    fn go_probe_writer_outcome(
+        result: &std::io::Result<std::fs::File>,
+    ) -> &'static str {
+        match result {
+            Ok(_) => "ok",
+            Err(error) => match error.raw_os_error() {
+                Some(32) => "sharing_violation",
+                Some(5) => "access_denied",
+                Some(33) => "lock_violation",
+                _ => "other_error",
+            },
+        }
+    }
+
+    #[cfg(windows)]
+    struct GoProbeMappedWriter {
+        file: Option<std::fs::File>,
+        mapping: HANDLE,
+        view: *mut core::ffi::c_void,
+    }
+
+    #[cfg(windows)]
+    impl GoProbeMappedWriter {
+        fn new(path: &std::path::Path) -> Self {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .expect("open mapped writer fixture");
+            let raw = file.as_raw_handle() as HANDLE;
+            let mapping = unsafe {
+                CreateFileMappingW(raw, std::ptr::null(), PAGE_READWRITE, 0, 0, std::ptr::null())
+            };
+            assert!(
+                !mapping.is_null() && mapping != INVALID_HANDLE_VALUE,
+                "create mapped writer view failed"
+            );
+            let view = unsafe { MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, 0) }
+                as *mut core::ffi::c_void;
+            if view.is_null() {
+                unsafe {
+                    CloseHandle(mapping);
+                }
+                panic!("map writer view failed");
+            }
+            Self {
+                file: Some(file),
+                mapping,
+                view,
+            }
+        }
+
+        fn close_file_keep_mapping(&mut self) {
+            let _ = self.file.take();
+        }
+
+        fn write_first_byte(&mut self, value: u8) -> bool {
+            if self.view.is_null() {
+                return false;
+            }
+            unsafe {
+                *(self.view as *mut u8) = value;
+                FlushViewOfFile(self.view as *const core::ffi::c_void, 1) != 0
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for GoProbeMappedWriter {
+        fn drop(&mut self) {
+            if !self.view.is_null() {
+                unsafe {
+                    UnmapViewOfFile(self.view as *const core::ffi::c_void);
+                }
+            }
+            if !self.mapping.is_null() && self.mapping != INVALID_HANDLE_VALUE {
+                unsafe {
+                    CloseHandle(self.mapping);
+                }
+            }
+            let _ = self.file.take();
+        }
+    }
+
+    #[cfg(windows)]
+    struct GoProbeChild {
+        child: Option<std::process::Child>,
+    }
+
+    #[cfg(windows)]
+    impl GoProbeChild {
+        fn terminate(&mut self) {
+            if let Some(mut child) = self.child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for GoProbeChild {
+        fn drop(&mut self) {
+            self.terminate();
+        }
+    }
+
+    #[cfg(windows)]
+    fn run_go_probe_helper(
+        directory: &std::path::Path,
+        mode: &str,
+        target: &std::path::Path,
+        job: &str,
+        marker: &str,
+    ) -> &'static str {
+        let helper = std::env::var_os("SURGUI_GO_RENAME_PROBE_HELPER")
+            .map(PathBuf::from)
+            .expect("Go rename probe helper is not configured");
+        let result_path = directory.join("probe-result.txt");
+        match std::fs::remove_file(&result_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => panic!("Go rename probe result cleanup failed"),
+        }
+        let state_dir = directory.join("probe-state");
+        let mut command = std::process::Command::new(helper);
+        command
+            .arg("-test.run=^TestSurguiWindowsGoRenameProbeHelper$")
+            .arg("-test.timeout=8s")
+            .arg("-test.count=1")
+            .env_clear()
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .env("SURGUI_GO_RENAME_PROBE_MODE", mode)
+            .env("SURGUI_GO_RENAME_PROBE_TARGET", target.as_os_str())
+            .env("SURGUI_GO_RENAME_PROBE_RESULT", result_path.as_os_str())
+            .env("SURGUI_GO_RENAME_PROBE_STATE", state_dir.as_os_str())
+            .env("SURGUI_GO_RENAME_PROBE_JOB", job)
+            .env("SURGUI_GO_RENAME_PROBE_MARKER", marker)
+            .env("TEMP", directory.as_os_str())
+            .env("TMP", directory.as_os_str())
+            .env("TMPDIR", directory.as_os_str());
+        for key in ["SystemRoot", "WINDIR", "SystemDrive"] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+        let child = command.spawn().expect("spawn Go rename probe helper");
+        let mut guard = GoProbeChild { child: Some(child) };
+        let started = std::time::Instant::now();
+        let status = loop {
+            let wait_result = guard
+                .child
+                .as_mut()
+                .expect("Go rename probe helper child missing")
+                .try_wait();
+            match wait_result {
+                Ok(Some(status)) => {
+                    let _ = guard.child.take();
+                    break status;
+                }
+                Ok(None) => {
+                    if started.elapsed() > std::time::Duration::from_secs(10) {
+                        guard.terminate();
+                        panic!("Go rename probe helper timed out");
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(_) => {
+                    guard.terminate();
+                    panic!("Go rename probe helper wait failed");
+                }
+            }
+        };
+        if !status.success() {
+            return "helper_failed";
+        }
+        let metadata = match std::fs::metadata(&result_path) {
+            Ok(metadata) => metadata,
+            Err(_) => return "invalid",
+        };
+        if metadata.len() == 0 || metadata.len() > 64 {
+            return "invalid";
+        }
+        let bytes = match std::fs::read(&result_path) {
+            Ok(bytes) => bytes,
+            Err(_) => return "invalid",
+        };
+        match bytes.as_slice() {
+            b"ok" => "ok",
+            b"failed" => "failed",
+            b"candidate_exists" => "candidate_exists",
+            b"manifest_exists" => "manifest_exists",
+            b"recovery_required" => "recovery_required",
+            b"unsupported" => "unsupported",
+            b"target_changed" => "target_changed",
+            b"invalid_mode" => "invalid_mode",
+            _ => "invalid",
+        }
+    }
+
+    #[cfg(windows)]
+    fn go_probe_seed_pair(
+        directory: &std::path::Path,
+    ) -> (PathBuf, PathBuf, Vec<u8>, Vec<u8>) {
+        let target = directory.join("live.bin");
+        let working = directory.join("live.bin.surge");
+        let original = go_probe_original_bytes();
+        let replacement = go_probe_replacement_bytes();
+        std::fs::write(&target, &original).expect("write Go rename probe target fixture");
+        std::fs::write(&working, &replacement).expect("write Go rename probe working fixture");
+        assert!(go_probe_read_exact(&target, &original));
+        assert!(go_probe_read_exact(&working, &replacement));
+        (target, working, original, replacement)
+    }
+
+    #[cfg(windows)]
+    fn go_probe_existing_writer_handle(share: GoProbeShare) {
+        let root = ProbeDir::new(&format!("go-writer-{}", share.label()));
+        let file = root.path().join("live.bin");
+        std::fs::write(&file, go_probe_original_bytes()).expect("write existing writer fixture");
+        let writer = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .expect("open existing writer");
+        let open_during = go_probe_hash_open_label(&file, share.mask());
+        drop(writer);
+        let after_close = go_probe_hash_open_label(&file, share.mask());
+        eprintln!(
+            "WINDOWS_HASH_GO_RENAME_PROBE case=existing_writer_handle share={} open_during={} after_close={}",
+            share.label(),
+            open_during,
+            after_close
+        );
+        match share {
+            GoProbeShare::Stock => assert_eq!(open_during, "ok"),
+            GoProbeShare::Candidate => assert_eq!(open_during, "err_io"),
+        }
+        assert_eq!(after_close, "ok");
+    }
+
+    #[cfg(windows)]
+    fn go_probe_existing_mapped_writer_handle_kept(share: GoProbeShare) {
+        let root = ProbeDir::new(&format!("go-map-held-{}", share.label()));
+        let file = root.path().join("live.bin");
+        std::fs::write(&file, go_probe_original_bytes()).expect("write mapped writer fixture");
+        let mapped = GoProbeMappedWriter::new(&file);
+        let open_during = go_probe_hash_open_label(&file, share.mask());
+        drop(mapped);
+        let after_close = go_probe_hash_open_label(&file, share.mask());
+        eprintln!(
+            "WINDOWS_HASH_GO_RENAME_PROBE case=existing_mapped_writer_handle_kept share={} mapped_view=ok open_during={} after_close={}",
+            share.label(),
+            open_during,
+            after_close
+        );
+        match share {
+            GoProbeShare::Stock => assert_eq!(open_during, "ok"),
+            GoProbeShare::Candidate => assert_eq!(open_during, "err_io"),
+        }
+        assert_eq!(after_close, "ok");
+    }
+
+    #[cfg(windows)]
+    fn go_probe_existing_mapped_writer_view_only(share: GoProbeShare) {
+        let root = ProbeDir::new(&format!("go-map-view-{}", share.label()));
+        let file = root.path().join("live.bin");
+        let original = go_probe_original_bytes();
+        std::fs::write(&file, &original).expect("write mapped view fixture");
+        let mut mapped = GoProbeMappedWriter::new(&file);
+        mapped.close_file_keep_mapping();
+        let opened = super::windows::TestOpenedFile::open_with_share(&file, share.mask());
+        let open_during = match &opened {
+            Ok(_) => "ok",
+            Err(FileHashError::Io) => "err_io",
+            Err(_) => "err_other",
+        };
+        let write_ok = if opened.is_ok() {
+            mapped.write_first_byte(0xA5)
+        } else {
+            false
+        };
+        drop(opened);
+        drop(mapped);
+        let mut expected = original;
+        expected[0] = 0xA5;
+        let bytes_exact = go_probe_read_exact(&file, &expected);
+        eprintln!(
+            "WINDOWS_HASH_GO_RENAME_PROBE case=existing_mapped_writer_view_only share={} open_during={} mapped_write_while_held={} bytes_exact={}",
+            share.label(),
+            open_during,
+            if write_ok { "ok" } else { "failed" },
+            bytes_exact
+        );
+        assert_eq!(open_during, "ok");
+        assert!(write_ok);
+        assert!(bytes_exact);
+    }
+
+    #[cfg(windows)]
+    fn go_probe_new_writer_while_held(share: GoProbeShare) {
+        let root = ProbeDir::new(&format!("go-newwriter-{}", share.label()));
+        let file = root.path().join("live.bin");
+        std::fs::write(&file, go_probe_original_bytes()).expect("write new writer fixture");
+        let handle = super::windows::TestOpenedFile::open_with_share(&file, share.mask())
+            .expect("open new writer hash handle");
+        let writer = std::fs::OpenOptions::new().write(true).open(&file);
+        let writer_during = go_probe_writer_outcome(&writer);
+        drop(writer);
+        let mapped_writer_during = if writer_during == "ok" {
+            let _mapped = GoProbeMappedWriter::new(&file);
+            "ok"
+        } else {
+            "blocked_at_open"
+        };
+        drop(handle);
+        let mut after = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&file)
+            .expect("open writer after hash handle close");
+        let exact_bytes = b"new writer after close synthetic bytes";
+        after
+            .write_all(exact_bytes)
+            .expect("write after hash handle close");
+        after.flush().expect("flush after hash handle close");
+        drop(after);
+        let bytes_exact = go_probe_read_exact(&file, exact_bytes);
+        eprintln!(
+            "WINDOWS_HASH_GO_RENAME_PROBE case=new_writer_while_held share={} writer_during={} mapped_writer_during={} writer_after_close=ok bytes_exact={}",
+            share.label(),
+            writer_during,
+            mapped_writer_during,
+            bytes_exact
+        );
+        match share {
+            GoProbeShare::Stock => {
+                assert_eq!(writer_during, "ok");
+                assert_eq!(mapped_writer_during, "ok");
+            }
+            GoProbeShare::Candidate => {
+                assert_eq!(writer_during, "sharing_violation");
+                assert_eq!(mapped_writer_during, "blocked_at_open");
+            }
+        }
+        assert!(bytes_exact);
+    }
+
+    #[cfg(windows)]
+    fn go_probe_replace_during_hold(share: GoProbeShare) {
+        let root = ProbeDir::new(&format!("go-replace-held-{}", share.label()));
+        let (target, working, original, replacement) = go_probe_seed_pair(root.path());
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let mut helper_outcome = "not_run";
+        let result = super::windows::hash_with_read_hook_and_share_for_test(
+            target.as_path(),
+            Some(original.len() as u64),
+            &cancel_flag,
+            share.mask(),
+            |observed_path, progress| {
+                assert_eq!(progress.read_count, 1);
+                assert!(observed_path == target.as_path());
+                helper_outcome = run_go_probe_helper(
+                    root.path(),
+                    "replacement",
+                    observed_path,
+                    "go-probe-job-1",
+                    "go-probe-marker-1",
+                );
+            },
+        );
+        let hash_outcome = go_probe_hash_enum(&result);
+        let target_state = go_probe_target_state(&target, &original, &replacement);
+        let working_state = go_probe_working_state(&working, &replacement);
+        let backup_state = go_probe_backup_state(root.path(), &original, &replacement);
+        let first_published_exact = target_state == "replacement"
+            && working_state == "absent"
+            && backup_state == "original"
+            && go_probe_read_exact(&target, &replacement);
+        let first_preserved_exact = target_state == "original"
+            && working_state == "present"
+            && backup_state == "absent"
+            && go_probe_read_exact(&target, &original)
+            && go_probe_read_exact(&working, &replacement);
+        let bytes_exact = if helper_outcome == "ok" {
+            first_published_exact
+        } else {
+            first_preserved_exact
+        };
+        eprintln!(
+            "WINDOWS_HASH_GO_RENAME_PROBE case=replacement_during_hold share={} helper_outcome={} hash_outcome={} target_state={} working_state={} backup_state={} bytes_exact={}",
+            share.label(),
+            helper_outcome,
+            hash_outcome,
+            target_state,
+            working_state,
+            backup_state,
+            bytes_exact
+        );
+
+        let fresh_root: Option<ProbeDir>;
+        let (post_target, post_working, post_original, post_replacement);
+        if helper_outcome == "ok" {
+            let fresh = ProbeDir::new(&format!("go-replace-post-{}", share.label()));
+            let (fresh_target, fresh_working, fresh_original, fresh_replacement) =
+                go_probe_seed_pair(fresh.path());
+            fresh_root = Some(fresh);
+            post_target = fresh_target;
+            post_working = fresh_working;
+            post_original = fresh_original;
+            post_replacement = fresh_replacement;
+        } else {
+            fresh_root = None;
+            post_target = target;
+            post_working = working;
+            post_original = original;
+            post_replacement = replacement;
+        }
+        let post_directory = fresh_root
+            .as_ref()
+            .map(|root| root.path())
+            .unwrap_or_else(|| root.path());
+        let post_outcome = run_go_probe_helper(
+            post_directory,
+            "replacement",
+            &post_target,
+            "go-probe-job-2",
+            "go-probe-marker-2",
+        );
+        let post_target_state =
+            go_probe_target_state(&post_target, &post_original, &post_replacement);
+        let post_working_state = go_probe_working_state(&post_working, &post_replacement);
+        let post_backup_state =
+            go_probe_backup_state(post_directory, &post_original, &post_replacement);
+        let post_bytes_exact = post_target_state == "replacement"
+            && post_working_state == "absent"
+            && post_backup_state == "original";
+        eprintln!(
+            "WINDOWS_HASH_GO_RENAME_PROBE case=replacement_post_close share={} helper_outcome={} target_state={} working_state={} backup_state={} bytes_exact={}",
+            share.label(),
+            post_outcome,
+            post_target_state,
+            post_working_state,
+            post_backup_state,
+            post_bytes_exact
+        );
+        assert_eq!(post_outcome, "ok");
+        assert_eq!(post_target_state, "replacement");
+        assert_eq!(post_working_state, "absent");
+        assert_eq!(post_backup_state, "original");
+        assert!(post_bytes_exact);
+        if helper_outcome == "ok" {
+            assert_eq!(hash_outcome, "changed");
+            assert_eq!(target_state, "replacement");
+            assert_eq!(working_state, "absent");
+            assert_eq!(backup_state, "original");
+        } else {
+            assert_eq!(helper_outcome, "failed");
+            assert_eq!(hash_outcome, "ok");
+            assert_eq!(target_state, "original");
+            assert_eq!(working_state, "present");
+            assert_eq!(backup_state, "absent");
+        }
+        assert!(bytes_exact);
+        drop(fresh_root);
+    }
+
+    #[cfg(windows)]
+    fn go_probe_normal_finalize_during_hold(share: GoProbeShare) {
+        let root = ProbeDir::new(&format!("go-normal-held-{}", share.label()));
+        let (target, working, original, replacement) = go_probe_seed_pair(root.path());
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let mut helper_outcome = "not_run";
+        let result = super::windows::hash_with_read_hook_and_share_for_test(
+            target.as_path(),
+            Some(original.len() as u64),
+            &cancel_flag,
+            share.mask(),
+            |observed_path, progress| {
+                assert_eq!(progress.read_count, 1);
+                assert!(observed_path == target.as_path());
+                helper_outcome =
+                    run_go_probe_helper(root.path(), "normal", observed_path, "", "");
+            },
+        );
+        let hash_outcome = go_probe_hash_enum(&result);
+        let target_state = go_probe_target_state(&target, &original, &replacement);
+        let working_state = go_probe_working_state(&working, &replacement);
+        let state = if target_state == "replacement" && working_state == "absent" {
+            "published"
+        } else if target_state == "original" && working_state == "present" {
+            "unchanged"
+        } else {
+            "other"
+        };
+        let bytes_exact = if state == "published" {
+            go_probe_read_exact(&target, &replacement)
+        } else if state == "unchanged" {
+            go_probe_read_exact(&target, &original)
+                && go_probe_read_exact(&working, &replacement)
+        } else {
+            false
+        };
+        eprintln!(
+            "WINDOWS_HASH_GO_RENAME_PROBE case=normal_finalize_during_hold share={} helper_outcome={} hash_outcome={} state={} working_state={} bytes_exact={}",
+            share.label(),
+            helper_outcome,
+            hash_outcome,
+            state,
+            working_state,
+            bytes_exact
+        );
+        let fresh_root: Option<ProbeDir>;
+        let (post_target, post_working, post_original, post_replacement);
+        if state == "unchanged" {
+            fresh_root = None;
+            post_target = target;
+            post_working = working;
+            post_original = original;
+            post_replacement = replacement;
+        } else {
+            let fresh = ProbeDir::new(&format!("go-normal-post-{}", share.label()));
+            let (fresh_target, fresh_working, fresh_original, fresh_replacement) =
+                go_probe_seed_pair(fresh.path());
+            fresh_root = Some(fresh);
+            post_target = fresh_target;
+            post_working = fresh_working;
+            post_original = fresh_original;
+            post_replacement = fresh_replacement;
+        }
+        let post_directory = fresh_root
+            .as_ref()
+            .map(|root| root.path())
+            .unwrap_or_else(|| root.path());
+        let post_outcome =
+            run_go_probe_helper(post_directory, "normal", &post_target, "", "");
+        let post_target_state =
+            go_probe_target_state(&post_target, &post_original, &post_replacement);
+        let post_working_state = go_probe_working_state(&post_working, &post_replacement);
+        let post_bytes_exact =
+            post_target_state == "replacement" && post_working_state == "absent";
+        eprintln!(
+            "WINDOWS_HASH_GO_RENAME_PROBE case=normal_finalize_post_close share={} helper_outcome={} state={} working_state={} bytes_exact={}",
+            share.label(),
+            post_outcome,
+            if post_target_state == "replacement" {
+                "published"
+            } else {
+                "other"
+            },
+            post_working_state,
+            post_bytes_exact
+        );
+        assert_eq!(post_outcome, "ok");
+        assert_eq!(post_target_state, "replacement");
+        assert_eq!(post_working_state, "absent");
+        assert!(post_bytes_exact);
+        assert_eq!(helper_outcome, "ok");
+        assert!(bytes_exact);
+        match state {
+            "published" => assert_eq!(hash_outcome, "changed"),
+            "unchanged" => assert_eq!(hash_outcome, "ok"),
+            _ => panic!("unexpected normal finalize state"),
+        }
+        drop(fresh_root);
+    }
+
+    #[cfg(windows)]
+    fn go_probe_cancel_releases_handle(share: GoProbeShare) {
+        let root = ProbeDir::new(&format!("go-cancel-{}", share.label()));
+        let (target, working, original, replacement) = go_probe_seed_pair(root.path());
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_setter = Arc::clone(&cancel_flag);
+        let mut hook_fired = false;
+        let result = super::windows::hash_with_read_hook_and_share_for_test(
+            target.as_path(),
+            Some(original.len() as u64),
+            &cancel_flag,
+            share.mask(),
+            |observed_path, progress| {
+                assert_eq!(progress.read_count, 1);
+                assert!(observed_path == target.as_path());
+                hook_fired = true;
+                cancel_setter.store(true, Ordering::SeqCst);
+            },
+        );
+        let hash_outcome = go_probe_hash_enum(&result);
+        assert!(hook_fired);
+        let writer_after_cancel = {
+            let writer = std::fs::OpenOptions::new().write(true).open(&target);
+            go_probe_writer_outcome(&writer)
+        };
+        let helper_outcome = run_go_probe_helper(
+            root.path(),
+            "replacement",
+            &target,
+            "go-cancel-job",
+            "go-cancel-marker",
+        );
+        let target_state = go_probe_target_state(&target, &original, &replacement);
+        let working_state = go_probe_working_state(&working, &replacement);
+        let backup_state = go_probe_backup_state(root.path(), &original, &replacement);
+        let bytes_exact = target_state == "replacement"
+            && working_state == "absent"
+            && backup_state == "original";
+        eprintln!(
+            "WINDOWS_HASH_GO_RENAME_PROBE case=cancel_releases_handle share={} hash_outcome={} writer_after_cancel={} helper_outcome={} target_state={} working_state={} backup_state={} bytes_exact={}",
+            share.label(),
+            hash_outcome,
+            writer_after_cancel,
+            helper_outcome,
+            target_state,
+            working_state,
+            backup_state,
+            bytes_exact
+        );
+        assert_eq!(hash_outcome, "changed");
+        assert_eq!(writer_after_cancel, "ok");
+        assert_eq!(helper_outcome, "ok");
+        assert_eq!(target_state, "replacement");
+        assert_eq!(working_state, "absent");
+        assert_eq!(backup_state, "original");
+        assert!(bytes_exact);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "Windows cross-process Go rename diagnostic; run explicitly with --ignored"]
+    fn windows_go_rename_cross_process_probe() {
+        eprintln!(
+            "WINDOWS_HASH_GO_RENAME_PROBE meta=start cross_process=true shares=stock,candidate helper=patched_surge_same_package helper_functions=finalizeCompletedFile,retryRename,osRename,finalizeArtifactReplaceWithRecovery,renameArtifactNoReplace full_lifecycle=false surge_compatibility_claim=false diagnostic_only=true"
+        );
+        for share in [GoProbeShare::Stock, GoProbeShare::Candidate] {
+            go_probe_existing_writer_handle(share);
+            go_probe_existing_mapped_writer_handle_kept(share);
+            go_probe_existing_mapped_writer_view_only(share);
+            go_probe_new_writer_while_held(share);
+            go_probe_replace_during_hold(share);
+            go_probe_normal_finalize_during_hold(share);
+            go_probe_cancel_releases_handle(share);
+        }
+        eprintln!(
+            "WINDOWS_HASH_GO_RENAME_PROBE_SUMMARY cases=18 helper_invocations=10 diagnostic_only=true full_lifecycle=false surge_compatibility_claim=false"
         );
     }
 }
