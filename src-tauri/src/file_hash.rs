@@ -17,8 +17,10 @@
 //! `FILE_OPEN_REPARSE_POINT` and its attribute/reparse tag, object type, file
 //! type, and volume identity are checked before it is used as the next root.
 //! Symlinks, junctions, mount points, any other reparse point, remote/offline
-//! files, and non-disk handles fail closed. The final regular file is read from
-//! that same handle; afterwards the handle identity, size, and mtime are
+//! files, and non-disk handles fail closed. The final regular file is opened
+//! with `FILE_SHARE_READ | FILE_SHARE_DELETE` (without `FILE_SHARE_WRITE`) and
+//! read from that same handle; directory/root handles retain read, write, and
+//! delete sharing. Afterwards the handle identity, size, and mtime are
 //! rechecked and the whole path is reopened from the drive root component by
 //! component and compared with the originally pinned root and ancestor
 //! identities. A replaced root, ancestor, or final file therefore fails even
@@ -32,6 +34,16 @@
 //! restores last-write time. These checks are best-effort against a same-user
 //! actor that can mutate a file during the read or restore metadata afterwards;
 //! they do not provide a cryptographic proof of immutability.
+//!
+//! On Windows the pinned final file handle excludes `FILE_SHARE_WRITE`, while
+//! retaining read and delete sharing. Ordinary new opens for writing or
+//! truncation are therefore denied with a sharing violation during hashing,
+//! and an incompatible writer that was already open causes the pinned open to
+//! fail closed without a digest. This share policy is not a universal immutable
+//! snapshot: already-open or mapped writers, and exceptional file systems, may
+//! still modify the data. Closing the hash handle before the caller removes or
+//! replaces the path also leaves a residual race, so the backup remains the
+//! safety net.
 
 use std::fmt;
 use std::path::{Component, Path};
@@ -804,13 +816,14 @@ mod windows {
             SecurityDescriptor: null(),
             SecurityQualityOfService: null(),
         };
-        let (access, options) = if directory {
+        let (access, options, share_mode) = if directory {
             // Do not combine FILE_DIRECTORY_FILE with FILE_OPEN_REPARSE_POINT:
             // the documented compatible-option list does not cover that pair.
             // Open without a directory-only flag, then verify the attributes.
             (
                 FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
                 FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             )
         } else {
             (
@@ -819,6 +832,7 @@ mod windows {
                     | FILE_OPEN_REPARSE_POINT
                     | FILE_SEQUENTIAL_ONLY
                     | FILE_SYNCHRONOUS_IO_NONALERT,
+                FILE_SHARE_READ | FILE_SHARE_DELETE,
             )
         };
         let mut raw: HANDLE = INVALID_HANDLE_VALUE;
@@ -833,7 +847,7 @@ mod windows {
                 &mut io_status,
                 null(),
                 FILE_ATTRIBUTE_NORMAL,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                share_mode,
                 FILE_OPEN,
                 options,
                 null(),
@@ -1238,6 +1252,16 @@ mod tests {
         // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION.
         matches!(error.raw_os_error(), Some(5) | Some(32) | Some(33))
             || error.kind() == std::io::ErrorKind::PermissionDenied
+    }
+
+    #[cfg(windows)]
+    fn assert_windows_sharing_violation(error: &std::io::Error) {
+        // ERROR_SHARING_VIOLATION.
+        assert_eq!(
+            error.raw_os_error(),
+            Some(32),
+            "expected a Windows sharing violation, got: {error}"
+        );
     }
 
     #[cfg(windows)]
@@ -1744,12 +1768,41 @@ mod tests {
             Some(data.len() as u64),
             &cancel(),
             |path| {
-                let mut changed = std::fs::read(path).expect("read before modification");
-                changed[1234] = b'b';
-                std::fs::write(path, changed).expect("modify in place");
+                let error = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(path)
+                    .expect_err("new writer must be denied while the hash handle is open");
+                assert_windows_sharing_violation(&error);
             },
         );
-        assert_eq!(result, Err(FileHashError::Changed));
+        let digests = result.expect("unchanged fixture must hash successfully");
+        assert_eq!(digests.size, data.len() as u64);
+        assert_eq!(digests.md5, "7202826a7791073fe2787f0c94603278");
+        assert_eq!(
+            digests.sha256,
+            "9bc1b2a288b26af7257a36277ae3816a7d4f16e89c1e7e77d0a5c48bad62b360"
+        );
+
+        let writer = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .expect("writer must open after the hash handle closes");
+        drop(writer);
+
+        let writer = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .expect("open pre-existing writer");
+        assert_eq!(
+            hash_file(
+                &file.to_string_lossy(),
+                Some(data.len() as u64),
+                &cancel()
+            ),
+            Err(FileHashError::Io),
+            "a pre-existing writable handle must fail closed without a digest"
+        );
+        drop(writer);
 
         std::fs::write(&file, &data).expect("reset file");
         let replacement = root.join("replacement.bin");
@@ -1763,6 +1816,80 @@ mod tests {
             },
         );
         assert_eq!(result, Err(FileHashError::Changed));
+        remove_all_best_effort(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_existing_writer_fails_closed_without_digest() {
+        let root = temp_dir("windows-existing-writer");
+        let file = root.join("payload.bin");
+        let data = b"abc";
+        std::fs::write(&file, data).expect("write fixture");
+
+        let writer = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .expect("open existing writer");
+        assert_eq!(
+            hash_file(
+                &file.to_string_lossy(),
+                Some(data.len() as u64),
+                &cancel()
+            ),
+            Err(FileHashError::Io),
+            "an already-open writer must fail hashing closed without a digest"
+        );
+        drop(writer);
+
+        let digests = hash_file(
+            &file.to_string_lossy(),
+            Some(data.len() as u64),
+            &cancel(),
+        )
+        .expect("hash must succeed after the writer closes");
+        assert_eq!(digests.size, data.len() as u64);
+        assert_eq!(digests.md5, "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(
+            digests.sha256,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        remove_all_best_effort(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_new_writer_is_denied_while_hash_handle_is_open() {
+        let root = temp_dir("windows-new-writer");
+        let file = root.join("payload.bin");
+        let data = b"abc";
+        std::fs::write(&file, data).expect("write fixture");
+
+        let result = hash_file_with_hook(
+            &file.to_string_lossy(),
+            Some(data.len() as u64),
+            &cancel(),
+            |path| {
+                let error = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(path)
+                    .expect_err("new writer must be denied by the hash handle share mode");
+                assert_windows_sharing_violation(&error);
+            },
+        );
+        let digests = result.expect("hash must succeed when the new writer is denied");
+        assert_eq!(digests.size, data.len() as u64);
+        assert_eq!(digests.md5, "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(
+            digests.sha256,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        let writer = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .expect("new writer must open after the hash handle closes");
+        drop(writer);
         remove_all_best_effort(&root);
     }
 
