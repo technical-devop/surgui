@@ -122,6 +122,24 @@ impl fmt::Debug for QueueSnapshotDto {
     }
 }
 
+#[allow(dead_code)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct QueuePauseAckDto {
+    acknowledged: bool,
+    action: &'static str,
+    id: String,
+}
+
+impl fmt::Debug for QueuePauseAckDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QueuePauseAckDto")
+            .field("acknowledged", &self.acknowledged)
+            .field("action", &self.action)
+            .finish()
+    }
+}
+
 /// App-wide automatic-hash preference. The first-run value is `false`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -2076,7 +2094,11 @@ impl ConnectionState {
             return Err(BridgeError::Superseded);
         }
         let (mode, client, epoch) = self.active_mode_snapshot()?;
-        Ok(QueueSnapshotBinding { mode, client, epoch })
+        Ok(QueueSnapshotBinding {
+            mode,
+            client,
+            epoch,
+        })
     }
 
     fn managed_rate_snapshot(&self) -> Result<ManagedRateSnapshot, BridgeError> {
@@ -2392,6 +2414,81 @@ impl VerifiedPause {
     }
 }
 
+/// Dedicated ordering seam for the future queue-pause command.
+///
+/// Unlike [`VerifiedPause`], an automatic release (sender dropped by test
+/// cleanup or a wait timeout) is a hard test failure rather than a silent
+/// continuation that could make a post/reconnect ordering race look valid.
+#[cfg(test)]
+#[derive(Default)]
+struct QueuePauseSeam {
+    inner: std::sync::Mutex<Option<QueuePauseArmed>>,
+}
+
+#[cfg(test)]
+struct QueuePauseArmed {
+    entered: std::sync::mpsc::SyncSender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(test)]
+impl QueuePauseSeam {
+    #[cfg(target_os = "linux")]
+    fn arm(
+        &self,
+    ) -> (
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::SyncSender<()>,
+    ) {
+        let (entered, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release, release_rx) = std::sync::mpsc::sync_channel(1);
+        let mut inner = match self.inner.lock() {
+            Ok(inner) => inner,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *inner = Some(QueuePauseArmed {
+            entered,
+            release: release_rx,
+        });
+        (entered_rx, release)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn clear(&self) {
+        let mut inner = match self.inner.lock() {
+            Ok(inner) => inner,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *inner = None;
+    }
+
+    #[allow(dead_code)]
+    fn wait(&self) {
+        let inner = match self.inner.lock() {
+            Ok(inner) => inner,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let Some(pause) = inner.as_ref() else {
+            return;
+        };
+        if pause.entered.try_send(()).is_err() {
+            panic!("queue pause send seam reached without an observing test");
+        }
+        match pause
+            .release
+            .recv_timeout(std::time::Duration::from_secs(5))
+        {
+            Ok(()) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                panic!("queue pause send seam timed out before explicit test release")
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("queue pause send seam auto-released before explicit test release")
+            }
+        }
+    }
+}
+
 /// Owns the single active Surge connection and, once started, the single
 /// owned managed daemon.
 ///
@@ -2422,6 +2519,12 @@ pub struct ConnectionManager {
     add_mode_pause: VerifiedPause,
     #[cfg(test)]
     lifecycle_fence_pause: VerifiedPause,
+    /// Test-only ordering seam for the future `pause_from_queue_snapshot`
+    /// implementation (after capture/bind and before the POST). No production
+    /// pause command exists yet, so production must not call this seam now.
+    #[cfg(test)]
+    #[allow(dead_code)]
+    queue_pause_send_pause: QueuePauseSeam,
     /// Deterministic collision handles for tests. A runner that needs exact
     /// handles installs a queue here; normal tests still exercise the real
     /// sequence+nonce generator.
@@ -2764,6 +2867,31 @@ impl ConnectionManager {
     ) -> Result<QueueSnapshotBinding, BridgeError> {
         let state = self.state.lock().map_err(|_| BridgeError::State)?;
         state.bind_snapshot_epoch(snapshot_epoch)
+    }
+
+    #[allow(dead_code)]
+    async fn pause_from_queue_snapshot(
+        &self,
+        snapshot_epoch: u64,
+        id: &str,
+    ) -> Result<QueuePauseAckDto, BridgeError> {
+        let binding = self.bind_queue_snapshot(snapshot_epoch)?;
+        #[cfg(test)]
+        self.queue_pause_send_pause.wait();
+        binding
+            .client
+            .control_download(ControlAction::Pause, id)
+            .await?;
+        let state = self.state.lock().map_err(|_| BridgeError::State)?;
+        if state.epoch != binding.epoch {
+            return Err(BridgeError::Superseded);
+        }
+        drop(state);
+        Ok(QueuePauseAckDto {
+            acknowledged: true,
+            action: "pause",
+            id: id.to_owned(),
+        })
     }
 
     /// Re-query `/list` on the active connection.
@@ -15863,10 +15991,7 @@ mod tests {
             .connect(&base, "test-token")
             .await
             .expect("connect listener");
-        let snapshot = manager
-            .list_downloads_snapshot()
-            .await
-            .expect("snapshot");
+        let snapshot = manager.list_downloads_snapshot().await.expect("snapshot");
         let backend_epoch = manager.state.lock().expect("state lock").epoch;
         assert_eq!(
             snapshot.epoch, backend_epoch,
@@ -15894,5 +16019,887 @@ mod tests {
             .iter()
             .all(|request| request.request_line.starts_with("GET /list ")));
         manager.disconnect();
+    }
+
+    // Dedicated loopback helper for queue-pause binding tests. It is kept
+    // separate from the older shared scripted helpers so their existing test
+    // behavior is not changed, while every read/write/accept/watch here is
+    // bounded by a total deadline and a byte cap, and cleanup is panic-safe.
+    use std::sync::atomic::AtomicBool;
+    #[cfg(target_os = "linux")]
+    use std::sync::atomic::AtomicUsize;
+
+    const PAUSE_TEST_IO_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+    const PAUSE_TEST_WATCH_WINDOW: std::time::Duration = std::time::Duration::from_millis(300);
+    const PAUSE_TEST_HEAD_CAP: usize = 64 * 1024;
+    const PAUSE_TEST_BODY_CAP: usize = 1024 * 1024;
+    const PAUSE_TEST_POLL: std::time::Duration = std::time::Duration::from_millis(20);
+
+    enum PauseTestStep {
+        Reply {
+            status_line: &'static str,
+            body: String,
+        },
+        #[cfg(target_os = "linux")]
+        Gated {
+            status_line: &'static str,
+            body: String,
+            observed: mpsc::SyncSender<()>,
+            release: mpsc::Receiver<()>,
+        },
+    }
+
+    fn pause_test_reply(status_line: &'static str, body: &str) -> PauseTestStep {
+        PauseTestStep::Reply {
+            status_line,
+            body: body.to_string(),
+        }
+    }
+
+    fn pause_test_remaining(
+        deadline: std::time::Instant,
+        context: &str,
+    ) -> Result<std::time::Duration, String> {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            Err(format!("{context} exceeded its total deadline"))
+        } else {
+            Ok(remaining)
+        }
+    }
+
+    fn pause_test_is_stopped(stop: &AtomicBool) -> bool {
+        stop.load(Ordering::SeqCst)
+    }
+
+    fn pause_test_accept(
+        listener: &TcpListener,
+        deadline: std::time::Instant,
+        stop: &AtomicBool,
+    ) -> Result<Option<TcpStream>, String> {
+        listener
+            .set_nonblocking(true)
+            .map_err(|error| format!("nonblocking listener failed: {error}"))?;
+        loop {
+            if pause_test_is_stopped(stop) {
+                return Ok(None);
+            }
+            let remaining = pause_test_remaining(deadline, "listener accept")?;
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream
+                        .set_nonblocking(false)
+                        .map_err(|error| format!("blocking stream failed: {error}"))?;
+                    return Ok(Some(stream));
+                }
+                Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(std::cmp::min(PAUSE_TEST_POLL, remaining));
+                }
+                Err(error) => return Err(format!("accept failed: {error}")),
+            }
+        }
+    }
+
+    fn pause_test_accept_watch(
+        listener: &TcpListener,
+        deadline: std::time::Instant,
+        stop: &AtomicBool,
+    ) -> Result<Option<TcpStream>, String> {
+        listener
+            .set_nonblocking(true)
+            .map_err(|error| format!("nonblocking listener failed: {error}"))?;
+        loop {
+            if pause_test_is_stopped(stop) {
+                return Ok(None);
+            }
+            if std::time::Instant::now() >= deadline {
+                return Ok(None);
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Ok(None);
+            }
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream
+                        .set_nonblocking(false)
+                        .map_err(|error| format!("blocking stream failed: {error}"))?;
+                    return Ok(Some(stream));
+                }
+                Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(std::cmp::min(PAUSE_TEST_POLL, remaining));
+                }
+                Err(error) => return Err(format!("accept failed: {error}")),
+            }
+        }
+    }
+
+    fn pause_test_read(
+        stream: &mut TcpStream,
+        buffer: &mut [u8],
+        deadline: std::time::Instant,
+        stop: &AtomicBool,
+    ) -> Result<Option<usize>, String> {
+        loop {
+            if pause_test_is_stopped(stop) {
+                return Err("listener stopped while reading".to_string());
+            }
+            let remaining = pause_test_remaining(deadline, "listener read")?;
+            stream
+                .set_read_timeout(Some(std::cmp::min(remaining, PAUSE_TEST_POLL)))
+                .map_err(|error| format!("set read timeout failed: {error}"))?;
+            match stream.read(buffer) {
+                Ok(0) => return Ok(None),
+                Ok(count) => return Ok(Some(count)),
+                Err(ref error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        || error.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(format!("listener read failed: {error}")),
+            }
+        }
+    }
+
+    fn pause_test_capture(
+        stream: &mut TcpStream,
+        deadline: std::time::Instant,
+        stop: &AtomicBool,
+    ) -> Result<RateTestCaptured, String> {
+        let mut head = Vec::new();
+        let mut buffer = [0u8; 4096];
+        while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+            let Some(count) = pause_test_read(stream, &mut buffer, deadline, stop)? else {
+                break;
+            };
+            if head.len() + count > PAUSE_TEST_HEAD_CAP {
+                return Err("listener request head exceeded byte cap".to_string());
+            }
+            head.extend_from_slice(&buffer[..count]);
+        }
+        let head_text = String::from_utf8_lossy(&head).to_string();
+        let head_end = head_text
+            .find("\r\n\r\n")
+            .map(|index| index + 4)
+            .unwrap_or(head_text.len());
+        let content_length: usize = head_text
+            .get(..head_end)
+            .unwrap_or_default()
+            .split("\r\n")
+            .skip(1)
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+            .and_then(|(_, value)| value.trim().parse().ok())
+            .unwrap_or(0);
+        if content_length > PAUSE_TEST_BODY_CAP {
+            return Err("listener request body exceeded byte cap".to_string());
+        }
+        let mut remaining = content_length.saturating_sub(head_text.len().saturating_sub(head_end));
+        let mut body_bytes = head
+            .get(head_end..)
+            .map(|tail| tail.to_vec())
+            .unwrap_or_default();
+        while remaining > 0 {
+            let Some(count) = pause_test_read(stream, &mut buffer, deadline, stop)? else {
+                break;
+            };
+            if body_bytes.len() + count > PAUSE_TEST_BODY_CAP {
+                return Err("listener request body exceeded byte cap".to_string());
+            }
+            body_bytes.extend_from_slice(&buffer[..count]);
+            remaining = remaining.saturating_sub(count);
+        }
+        let request_line = head_text
+            .get(..head_end)
+            .unwrap_or_default()
+            .split("\r\n")
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        Ok(RateTestCaptured {
+            request_line,
+            body: String::from_utf8_lossy(&body_bytes).to_string(),
+        })
+    }
+
+    fn pause_test_write_response(
+        stream: &mut TcpStream,
+        status_line: &str,
+        body: &str,
+        deadline: std::time::Instant,
+        stop: &AtomicBool,
+    ) -> Result<(), String> {
+        let response = format!(
+            "HTTP/1.1 {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            status_line,
+            body.len(),
+            body
+        );
+        let bytes = response.as_bytes();
+        let mut written = 0;
+        while written < bytes.len() {
+            if pause_test_is_stopped(stop) {
+                return Err("listener stopped while writing".to_string());
+            }
+            let remaining = pause_test_remaining(deadline, "listener write")?;
+            stream
+                .set_write_timeout(Some(std::cmp::min(remaining, PAUSE_TEST_POLL)))
+                .map_err(|error| format!("set write timeout failed: {error}"))?;
+            match stream.write(&bytes[written..]) {
+                Ok(0) => return Err("listener write made no progress".to_string()),
+                Ok(count) => written += count,
+                Err(ref error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        || error.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(format!("listener write failed: {error}")),
+            }
+        }
+        stream
+            .flush()
+            .map_err(|error| format!("listener flush failed: {error}"))
+    }
+
+    fn pause_test_wait_signal(
+        receiver: &mpsc::Receiver<()>,
+        deadline: std::time::Instant,
+        stop: &AtomicBool,
+    ) -> Result<bool, String> {
+        loop {
+            if pause_test_is_stopped(stop) {
+                return Ok(false);
+            }
+            let remaining = pause_test_remaining(deadline, "listener signal wait")?;
+            match receiver.recv_timeout(std::cmp::min(remaining, PAUSE_TEST_POLL)) {
+                Ok(()) => return Ok(true),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("listener signal sender was dropped".to_string());
+                }
+            }
+        }
+    }
+
+    fn pause_test_watch_bounded(
+        listener: &TcpListener,
+        captured: &mut Vec<RateTestCaptured>,
+        stop: &AtomicBool,
+    ) -> Result<(), String> {
+        let deadline = std::time::Instant::now() + PAUSE_TEST_WATCH_WINDOW;
+        loop {
+            if pause_test_is_stopped(stop) {
+                break;
+            }
+            let Some(mut stream) = pause_test_accept_watch(listener, deadline, stop)? else {
+                break;
+            };
+            match pause_test_capture(&mut stream, deadline, stop) {
+                Ok(request) => captured.push(request),
+                Err(error) => {
+                    if pause_test_is_stopped(stop) {
+                        break;
+                    }
+                    return Err(error);
+                }
+            }
+            let _ = pause_test_write_response(
+                &mut stream,
+                "500 Internal Server Error",
+                "{}",
+                deadline,
+                stop,
+            );
+        }
+        Ok(())
+    }
+
+    struct PauseTestServer {
+        base: String,
+        stop: Arc<AtomicBool>,
+        watch_tx: Option<mpsc::SyncSender<()>>,
+        completion: mpsc::Receiver<Result<Vec<RateTestCaptured>, String>>,
+        worker: Option<thread::JoinHandle<()>>,
+        #[cfg(target_os = "linux")]
+        captured_count: Arc<AtomicUsize>,
+    }
+
+    fn pause_test_spawn_scripted(steps: Vec<PauseTestStep>) -> PauseTestServer {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback test server");
+        let addr = listener.local_addr().expect("local addr");
+        let (watch_tx, watch_rx) = mpsc::sync_channel(1);
+        let (completion_tx, completion_rx) = mpsc::sync_channel(1);
+        let stop = Arc::new(AtomicBool::new(false));
+        #[cfg(target_os = "linux")]
+        let captured_count = Arc::new(AtomicUsize::new(0));
+        let stop_worker = Arc::clone(&stop);
+        #[cfg(target_os = "linux")]
+        let count_worker = Arc::clone(&captured_count);
+        let worker = thread::spawn(move || {
+            let result = (|| -> Result<Vec<RateTestCaptured>, String> {
+                let mut captured = Vec::with_capacity(steps.len() + 1);
+                let io_deadline = std::time::Instant::now() + PAUSE_TEST_IO_DEADLINE;
+                for step in steps {
+                    let Some(mut stream) = pause_test_accept(&listener, io_deadline, &stop_worker)?
+                    else {
+                        return Ok(captured);
+                    };
+                    captured.push(pause_test_capture(&mut stream, io_deadline, &stop_worker)?);
+                    #[cfg(target_os = "linux")]
+                    count_worker.fetch_add(1, Ordering::SeqCst);
+                    match step {
+                        PauseTestStep::Reply { status_line, body } => {
+                            if status_line != "DROP" {
+                                pause_test_write_response(
+                                    &mut stream,
+                                    status_line,
+                                    &body,
+                                    io_deadline,
+                                    &stop_worker,
+                                )?;
+                            }
+                        }
+                        #[cfg(target_os = "linux")]
+                        PauseTestStep::Gated {
+                            status_line,
+                            body,
+                            observed,
+                            release,
+                        } => {
+                            observed
+                                .try_send(())
+                                .map_err(|_| "gated reply observer dropped".to_string())?;
+                            if !pause_test_wait_signal(&release, io_deadline, &stop_worker)? {
+                                return Ok(captured);
+                            }
+                            if status_line != "DROP" {
+                                pause_test_write_response(
+                                    &mut stream,
+                                    status_line,
+                                    &body,
+                                    io_deadline,
+                                    &stop_worker,
+                                )?;
+                            }
+                        }
+                    }
+                }
+                let watch_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                if !pause_test_wait_signal(&watch_rx, watch_deadline, &stop_worker)? {
+                    return Ok(captured);
+                }
+                pause_test_watch_bounded(&listener, &mut captured, &stop_worker)?;
+                Ok(captured)
+            })();
+            let _ = completion_tx.try_send(result);
+        });
+        PauseTestServer {
+            base: format!("http://{addr}"),
+            stop,
+            watch_tx: Some(watch_tx),
+            completion: completion_rx,
+            worker: Some(worker),
+            #[cfg(target_os = "linux")]
+            captured_count,
+        }
+    }
+
+    impl PauseTestServer {
+        fn base(&self) -> &str {
+            &self.base
+        }
+
+        #[cfg(target_os = "linux")]
+        fn captured_count(&self) -> usize {
+            self.captured_count.load(Ordering::SeqCst)
+        }
+
+        fn join_after_completion(&mut self, context: &str) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while self
+                .worker
+                .as_ref()
+                .is_some_and(|worker| !worker.is_finished())
+                && std::time::Instant::now() < deadline
+            {
+                thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let Some(worker) = self.worker.take() else {
+                return;
+            };
+            if worker.is_finished() {
+                if worker.join().is_err() {
+                    panic!("listener worker panicked during {context}");
+                }
+            } else {
+                drop(worker);
+                panic!("listener worker did not finish; refusing unbounded join during {context}");
+            }
+        }
+
+        fn finish(mut self) -> Vec<RateTestCaptured> {
+            assert!(
+                self.watch_tx
+                    .take()
+                    .is_some_and(|watch| watch.try_send(()).is_ok()),
+                "failed to start bounded listener watch"
+            );
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let result = loop {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    panic!("listener worker completion timed out");
+                }
+                match self
+                    .completion
+                    .recv_timeout(std::cmp::min(remaining, PAUSE_TEST_POLL))
+                {
+                    Ok(result) => break result,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        panic!("listener worker exited without completion")
+                    }
+                }
+            };
+            self.join_after_completion("finish");
+            result.unwrap_or_else(|error| panic!("listener worker failed: {error}"))
+        }
+    }
+
+    impl Drop for PauseTestServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            self.watch_tx.take();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while self
+                .worker
+                .as_ref()
+                .is_some_and(|worker| !worker.is_finished())
+                && std::time::Instant::now() < deadline
+            {
+                thread::sleep(std::time::Duration::from_millis(5));
+            }
+            if let Some(worker) = self.worker.take() {
+                if worker.is_finished() {
+                    let _ = worker.join();
+                } else {
+                    drop(worker);
+                }
+            }
+        }
+    }
+
+    fn pause_test_is_list_only(captured: &RateTestCaptured) -> bool {
+        captured.request_line.starts_with("GET /list ")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pause_from_queue_snapshot_acknowledges_exact_pause_id_on_current_epoch() {
+        let server = pause_test_spawn_scripted(vec![
+            pause_test_reply("200 OK", RATE_TEST_LIST),
+            pause_test_reply("200 OK", RATE_TEST_LIST),
+            pause_test_reply(
+                "200 OK",
+                r#"{"status":"pause_requested","id":"selected-a"}"#,
+            ),
+        ]);
+        let manager = ConnectionManager::default();
+        manager
+            .connect(server.base(), "test-token")
+            .await
+            .expect("connect listener");
+        let snapshot = manager
+            .list_downloads_snapshot()
+            .await
+            .expect("snapshot on listener");
+        manager
+            .pause_from_queue_snapshot(snapshot.epoch, "selected-a")
+            .await
+            .expect("current epoch exact pause ack must succeed");
+
+        let captured = server.finish();
+        assert_eq!(
+            captured.len(),
+            3,
+            "exact success must send connect, snapshot, and pause"
+        );
+        assert!(
+            pause_test_is_list_only(&captured[0]),
+            "first request must be GET /list"
+        );
+        assert!(
+            pause_test_is_list_only(&captured[1]),
+            "second request must be GET /list"
+        );
+        assert!(
+            captured[2].request_line.starts_with("POST "),
+            "third request must be POST"
+        );
+        assert!(
+            rate_test_path(&captured[2]) == "/pause?id=selected-a",
+            "pause POST target must carry exactly the acknowledged id"
+        );
+        manager.disconnect();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pause_from_queue_snapshot_stale_before_capture_sends_no_post_to_either_listener() {
+        let server_a = pause_test_spawn_scripted(vec![
+            pause_test_reply("200 OK", RATE_TEST_LIST),
+            pause_test_reply("200 OK", RATE_TEST_LIST),
+        ]);
+        let server_b = pause_test_spawn_scripted(vec![pause_test_reply("200 OK", RATE_TEST_LIST)]);
+        let manager = ConnectionManager::default();
+        manager
+            .connect(server_a.base(), "test-token")
+            .await
+            .expect("connect listener A");
+        let snapshot_a = manager
+            .list_downloads_snapshot()
+            .await
+            .expect("snapshot on listener A");
+        manager
+            .connect(server_b.base(), "test-token")
+            .await
+            .expect("reconnect listener B");
+
+        assert_eq!(
+            manager
+                .pause_from_queue_snapshot(snapshot_a.epoch, "stale-a")
+                .await,
+            Err(BridgeError::Superseded),
+            "an epoch-only snapshot from listener A is stale after reconnect to B"
+        );
+        let captured_a = server_a.finish();
+        let captured_b = server_b.finish();
+        assert_eq!(
+            captured_a.len(),
+            2,
+            "listener A saw only connect and snapshot /list"
+        );
+        assert!(
+            captured_a.iter().all(pause_test_is_list_only),
+            "stale snapshot must not send a POST to listener A"
+        );
+        assert_eq!(
+            captured_b.len(),
+            1,
+            "listener B saw only its reconnect /list"
+        );
+        assert!(
+            pause_test_is_list_only(&captured_b[0]),
+            "reconnect listener B must not receive the stale POST"
+        );
+        manager.disconnect();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pause_from_queue_snapshot_capture_then_reconnect_posts_only_to_old_listener() {
+        let server_a = pause_test_spawn_scripted(vec![
+            pause_test_reply("200 OK", RATE_TEST_LIST),
+            pause_test_reply("200 OK", RATE_TEST_LIST),
+            pause_test_reply(
+                "200 OK",
+                r#"{"status":"pause_requested","id":"captured-a"}"#,
+            ),
+        ]);
+        let server_b = pause_test_spawn_scripted(vec![pause_test_reply("200 OK", RATE_TEST_LIST)]);
+        let manager = Arc::new(ConnectionManager::default());
+        manager
+            .connect(server_a.base(), "test-token")
+            .await
+            .expect("connect listener A");
+        let snapshot_a = manager
+            .list_downloads_snapshot()
+            .await
+            .expect("snapshot on listener A");
+        let (entered_rx, release_tx) = manager.queue_pause_send_pause.arm();
+        let pause = tokio::spawn({
+            let manager = Arc::clone(&manager);
+            async move {
+                // Epoch-only binding: it fences the connection epoch but does
+                // not generate or protect download ids across a reconnect.
+                manager
+                    .pause_from_queue_snapshot(snapshot_a.epoch, "captured-a")
+                    .await
+            }
+        });
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("future pause implementation must call queue_pause_send_pause after bind");
+        assert_eq!(
+            server_a.captured_count(),
+            2,
+            "seam must be reached after bind and before the POST; reaching it after POST would permit false ordering"
+        );
+        assert!(
+            !pause.is_finished(),
+            "pause must remain blocked at the seam until explicitly released"
+        );
+
+        manager
+            .connect(server_b.base(), "test-token")
+            .await
+            .expect("reconnect listener B acknowledgement");
+        assert_eq!(
+            server_b.captured_count(),
+            1,
+            "reconnect acknowledgement must follow listener B's /list capture"
+        );
+        release_tx.send(()).expect("explicitly release pause send");
+        let result = tokio::time::timeout(std::time::Duration::from_secs(15), pause)
+            .await
+            .expect("pause task must finish within bounded window")
+            .expect("pause task");
+        manager.queue_pause_send_pause.clear();
+
+        assert_eq!(
+            result,
+            Err(BridgeError::Superseded),
+            "listener A's success must not surface on listener B's epoch"
+        );
+        let captured_a = server_a.finish();
+        let captured_b = server_b.finish();
+        assert_eq!(
+            captured_a.len(),
+            3,
+            "listener A must capture the old POST exactly once"
+        );
+        assert!(
+            pause_test_is_list_only(&captured_a[0]),
+            "listener A first request must be GET /list"
+        );
+        assert!(
+            pause_test_is_list_only(&captured_a[1]),
+            "listener A second request must be GET /list"
+        );
+        assert!(
+            captured_a[2].request_line.starts_with("POST "),
+            "listener A third request must be POST"
+        );
+        assert!(
+            rate_test_path(&captured_a[2]) == "/pause?id=captured-a",
+            "captured old client must send the exact selected pause id"
+        );
+        assert_eq!(
+            captured_b.len(),
+            1,
+            "listener B must see only its reconnect /list"
+        );
+        assert!(
+            pause_test_is_list_only(&captured_b[0]),
+            "listener B must not receive the old captured client's POST"
+        );
+        manager.disconnect();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pause_from_queue_snapshot_lost_or_malformed_old_reply_after_reconnect_stays_ambiguous()
+    {
+        let cases = [
+            ("lost", "DROP", "", BridgeError::Network),
+            (
+                "malformed",
+                "200 OK",
+                "not-json",
+                BridgeError::InvalidResponse,
+            ),
+        ];
+        for (case, status_line, body, expected) in cases {
+            let (observed_tx, observed_rx) = mpsc::sync_channel(1);
+            let (release_tx, release_rx) = mpsc::sync_channel(1);
+            let server_a = pause_test_spawn_scripted(vec![
+                pause_test_reply("200 OK", RATE_TEST_LIST),
+                pause_test_reply("200 OK", RATE_TEST_LIST),
+                PauseTestStep::Gated {
+                    status_line,
+                    body: body.to_string(),
+                    observed: observed_tx,
+                    release: release_rx,
+                },
+            ]);
+            let server_b =
+                pause_test_spawn_scripted(vec![pause_test_reply("200 OK", RATE_TEST_LIST)]);
+            let manager = Arc::new(ConnectionManager::default());
+            manager
+                .connect(server_a.base(), "test-token")
+                .await
+                .expect("connect listener A");
+            let snapshot_a = manager
+                .list_downloads_snapshot()
+                .await
+                .expect("snapshot on listener A");
+            let (entered_rx, seam_release) = manager.queue_pause_send_pause.arm();
+            let pause = tokio::spawn({
+                let manager = Arc::clone(&manager);
+                async move {
+                    manager
+                        .pause_from_queue_snapshot(snapshot_a.epoch, "late-ambiguous")
+                        .await
+                }
+            });
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("future pause implementation must reach queue_pause_send_pause");
+            assert_eq!(
+                server_a.captured_count(),
+                2,
+                "case {case}: seam must be reached after connect/snapshot and before POST"
+            );
+            seam_release
+                .send(())
+                .expect("release seam so the old listener captures the POST");
+            observed_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("old listener must acknowledge capture of the in-flight pause POST");
+            assert_eq!(
+                server_a.captured_count(),
+                3,
+                "case {case}: old listener must capture the pause POST before reconnect"
+            );
+
+            manager
+                .connect(server_b.base(), "test-token")
+                .await
+                .expect("reconnect listener B acknowledgement");
+            assert_eq!(
+                server_b.captured_count(),
+                1,
+                "case {case}: reconnect acknowledgement must follow listener B /list capture"
+            );
+            release_tx
+                .send(())
+                .expect("release the old reply after reconnect");
+            let result = tokio::time::timeout(std::time::Duration::from_secs(15), pause)
+                .await
+                .expect("pause task must finish within bounded window")
+                .expect("pause task");
+            manager.queue_pause_send_pause.clear();
+
+            assert_eq!(
+                result,
+                Err(expected),
+                "case {case}: a late old reply failure after reconnect must stay ambiguous, not become Superseded"
+            );
+            assert!(
+                matches!(
+                    result,
+                    Err(BridgeError::Network | BridgeError::InvalidResponse)
+                ),
+                "case {case}: late old failure must not be reported as a definite local non-send"
+            );
+            let captured_a = server_a.finish();
+            let captured_b = server_b.finish();
+            assert_eq!(
+                captured_a.len(),
+                3,
+                "case {case}: ambiguous pause must not be retried on listener A"
+            );
+            assert!(
+                pause_test_is_list_only(&captured_a[0]),
+                "case {case}: first A request must be GET /list"
+            );
+            assert!(
+                pause_test_is_list_only(&captured_a[1]),
+                "case {case}: second A request must be GET /list"
+            );
+            assert!(
+                captured_a[2].request_line.starts_with("POST "),
+                "case {case}: third A request must be POST"
+            );
+            assert!(
+                rate_test_path(&captured_a[2]) == "/pause?id=late-ambiguous",
+                "case {case}: pause POST target must carry exactly the requested id"
+            );
+            assert_eq!(
+                captured_b.len(),
+                1,
+                "case {case}: listener B must see only its reconnect /list"
+            );
+            assert!(
+                pause_test_is_list_only(&captured_b[0]),
+                "case {case}: listener B must not receive the late old POST"
+            );
+            manager.disconnect();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pause_from_queue_snapshot_dropped_or_malformed_reply_stays_ambiguous() {
+        let cases = [
+            ("dropped", "DROP", String::new(), BridgeError::Network),
+            (
+                "invalid json",
+                "200 OK",
+                "not-json".to_string(),
+                BridgeError::InvalidResponse,
+            ),
+            (
+                "wrong id ack",
+                "200 OK",
+                r#"{"status":"pause_requested","id":"other"}"#.to_string(),
+                BridgeError::InvalidResponse,
+            ),
+            (
+                "wrong action ack",
+                "200 OK",
+                r#"{"status":"resume_requested","id":"exact-id"}"#.to_string(),
+                BridgeError::InvalidResponse,
+            ),
+        ];
+        for (case, status_line, body, expected) in cases {
+            let server = pause_test_spawn_scripted(vec![
+                pause_test_reply("200 OK", RATE_TEST_LIST),
+                pause_test_reply("200 OK", RATE_TEST_LIST),
+                PauseTestStep::Reply { status_line, body },
+            ]);
+            let manager = ConnectionManager::default();
+            manager
+                .connect(server.base(), "test-token")
+                .await
+                .expect("connect listener");
+            let snapshot = manager
+                .list_downloads_snapshot()
+                .await
+                .expect("snapshot on listener");
+
+            let error = manager
+                .pause_from_queue_snapshot(snapshot.epoch, "exact-id")
+                .await
+                .expect_err("bad pause reply must not be reported as success");
+            assert_eq!(error, expected, "case {case} must stay ambiguous");
+            assert!(
+                matches!(error, BridgeError::Network | BridgeError::InvalidResponse),
+                "case {case} must not be treated as a definite local non-send"
+            );
+            let captured = server.finish();
+            assert_eq!(
+                captured.len(),
+                3,
+                "case {case} must send connect, snapshot, and one pause POST without retry"
+            );
+            assert!(
+                pause_test_is_list_only(&captured[0]),
+                "case {case}: first request must be GET /list"
+            );
+            assert!(
+                pause_test_is_list_only(&captured[1]),
+                "case {case}: second request must be GET /list"
+            );
+            assert!(
+                captured[2].request_line.starts_with("POST "),
+                "case {case}: third request must be POST"
+            );
+            assert!(
+                rate_test_path(&captured[2]) == "/pause?id=exact-id",
+                "case {case}: pause POST target must carry exactly the requested id"
+            );
+            manager.disconnect();
+        }
     }
 }
