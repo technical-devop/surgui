@@ -2815,6 +2815,1215 @@
  	resp, err := s.doRequest("POST", "/purge?id="+url.QueryEscape(id), nil)
  	if err != nil {
 --- /dev/null
++++ b/internal/store/admission_commit.go
+@@ -0,0 +1,496 @@
++package store
++
++import (
++	"crypto/sha256"
++	"crypto/subtle"
++	"encoding/binary"
++	"errors"
++	"fmt"
++	"io"
++	"os"
++	"path/filepath"
++	"sort"
++)
++
++// Admission intent/committed metadata is intentionally separate from attempt
++// retirement state. This first slice is a storage primitive only; callers are
++// not wired to it yet.
++//
++// Concurrency: masterMu is only an in-process guard. This primitive assumes an
++// external owner holds the store's advisory cross-process lock for the
++// configured state directory for the lifetime of every operation, so exactly
++// one process owns the store. It does not coordinate uncooperating writers,
++// older binaries, or filesystem adversaries, and without that external owner
++// concurrent processes can race the registry read-modify-write.
++//
++// Durability: a write reports success only after the immediate parent
++// directory sync is confirmed. If the atomic rename completed but that sync
++// cannot be confirmed, the operation returns ErrAdmissionOutcomeUnknown and
++// readers fail closed until a retry confirms the sync. Directory sync has
++// platform and filesystem limits: Windows directory flushes may fail or not
++// provide a power-loss guarantee depending on OS/filesystem support, and
++// syncing a registry's parent does not confirm durability of a newly created
++// parent directory's own entry in its parent (ancestors are not synced here).
++//
++// Format: admission registry bytes use an admission-specific bounded binary
++// frame with a magic header, version, exact payload length, sorted entries, and
++// a SHA-256 integrity digest. The reader validates every field and requires the
++// payload parser to consume the entire declared frame, so corruption, trailing
++// bytes, and inner garbage are all rejected. Legacy history/detail gob readers
++// and writers remain on the shared baseline path and are not changed here.
++//
++// Reads never create directories or trigger the legacy one-time orphan temp
++// cleanup. Writes create only the configured state root directly rather than
++// calling ensureDirsLocked, so the admission primitive avoids that cleanup;
++// the pre-existing ensureDirsLocked cleanup remains unchanged for other store
++// APIs.
++const (
++	AdmissionIntent    = "intent"
++	AdmissionCommitted = "committed"
++
++	admissionCommitRegistryVersion = 1
++	admissionCommitRegistryFile    = "admission-commit.gob"
++	maxAdmissionRegistryBytes      = 64 << 20
++
++	admissionRegistryMagic            = "SURGADM1"
++	admissionRegistryVersionOffset    = len(admissionRegistryMagic)
++	admissionRegistryPayloadLenOffset = admissionRegistryVersionOffset + 4
++	admissionRegistryDigestOffset     = admissionRegistryPayloadLenOffset + 8
++	admissionRegistryHeaderSize       = admissionRegistryDigestOffset + sha256.Size
++
++	admissionRegistryStateIntent    byte = 1
++	admissionRegistryStateCommitted byte = 2
++)
++
++// ErrAdmissionOutcomeUnknown reports that the atomic registry rename completed
++// but parent-directory durability could not be confirmed. Callers must treat
++// the transition as outcome-unknown and must not assume either the old or new
++// state is durable.
++var ErrAdmissionOutcomeUnknown = errors.New("admission state outcome is unknown")
++
++type admissionCommitRegistry struct {
++	Version    int
++	Admissions map[string]string
++}
++
++// writeAdmissionRegistry is replaced only by package tests to inject a
++// deterministic pre-rename write failure. Production always uses the
++// admission-specific atomic writer.
++var writeAdmissionRegistry = atomicWriteAdmissionRegistry
++
++func admissionCommitPathLocked() (string, error) {
++	if baseDir == "" {
++		return "", fmt.Errorf("state backend not configured")
++	}
++	return filepath.Join(baseDir, admissionCommitRegistryFile), nil
++}
++
++func admissionStateByte(state string) (byte, error) {
++	switch state {
++	case AdmissionIntent:
++		return admissionRegistryStateIntent, nil
++	case AdmissionCommitted:
++		return admissionRegistryStateCommitted, nil
++	default:
++		return 0, fmt.Errorf("invalid state %q", state)
++	}
++}
++
++func admissionStateFromByte(state byte) (string, bool) {
++	switch state {
++	case admissionRegistryStateIntent:
++		return AdmissionIntent, true
++	case admissionRegistryStateCommitted:
++		return AdmissionCommitted, true
++	default:
++		return "", false
++	}
++}
++
++func admissionRegistryTooLargeError() error {
++	return fmt.Errorf("admission commit registry exceeds %d-byte limit", maxAdmissionRegistryBytes)
++}
++
++func encodeAdmissionRegistry(registry *admissionCommitRegistry) ([]byte, error) {
++	if registry == nil {
++		return nil, fmt.Errorf("admission commit registry is nil")
++	}
++	if registry.Version != admissionCommitRegistryVersion {
++		return nil, fmt.Errorf("unsupported admission commit registry version %d", registry.Version)
++	}
++	if registry.Admissions == nil {
++		return nil, fmt.Errorf("admission commit registry is corrupt: missing entries map")
++	}
++
++	ids := make([]string, 0, len(registry.Admissions))
++	for id, state := range registry.Admissions {
++		if err := verifyAttemptID(id); err != nil {
++			return nil, fmt.Errorf("admission commit registry is corrupt: %w", err)
++		}
++		if _, err := admissionStateByte(state); err != nil {
++			return nil, fmt.Errorf("admission commit registry is corrupt: %w", err)
++		}
++		ids = append(ids, id)
++	}
++	sort.Strings(ids)
++
++	maxPayload := uint64(maxAdmissionRegistryBytes - admissionRegistryHeaderSize)
++	payloadLen := uint64(4)
++	for _, id := range ids {
++		add := uint64(4) + uint64(len(id)) + 1
++		if add > maxPayload-payloadLen {
++			return nil, admissionRegistryTooLargeError()
++		}
++		payloadLen += add
++	}
++	if uint64(len(ids)) > uint64(^uint32(0)) {
++		return nil, fmt.Errorf("admission commit registry has too many entries")
++	}
++
++	total := admissionRegistryHeaderSize + int(payloadLen)
++	frame := make([]byte, total)
++	copy(frame, admissionRegistryMagic)
++	binary.BigEndian.PutUint32(frame[admissionRegistryVersionOffset:admissionRegistryPayloadLenOffset], uint32(registry.Version))
++	binary.BigEndian.PutUint64(frame[admissionRegistryPayloadLenOffset:admissionRegistryDigestOffset], payloadLen)
++
++	off := admissionRegistryHeaderSize
++	binary.BigEndian.PutUint32(frame[off:off+4], uint32(len(ids)))
++	off += 4
++	for _, id := range ids {
++		stateByte, err := admissionStateByte(registry.Admissions[id])
++		if err != nil {
++			return nil, fmt.Errorf("admission commit registry is corrupt: %w", err)
++		}
++		binary.BigEndian.PutUint32(frame[off:off+4], uint32(len(id)))
++		off += 4
++		copy(frame[off:off+len(id)], id)
++		off += len(id)
++		frame[off] = stateByte
++		off++
++	}
++	if off != len(frame) {
++		return nil, fmt.Errorf("internal admission commit registry encoding length mismatch")
++	}
++
++	digest := sha256.New()
++	_, _ = digest.Write(frame[:admissionRegistryDigestOffset])
++	_, _ = digest.Write(frame[admissionRegistryHeaderSize:])
++	copy(frame[admissionRegistryDigestOffset:admissionRegistryHeaderSize], digest.Sum(nil))
++	return frame, nil
++}
++
++func decodeAdmissionRegistry(data []byte) (*admissionCommitRegistry, error) {
++	if len(data) < admissionRegistryHeaderSize {
++		return nil, fmt.Errorf("admission commit registry is truncated")
++	}
++	if len(data) > maxAdmissionRegistryBytes {
++		return nil, admissionRegistryTooLargeError()
++	}
++	if string(data[:len(admissionRegistryMagic)]) != admissionRegistryMagic {
++		return nil, fmt.Errorf("admission commit registry has invalid magic")
++	}
++	version := binary.BigEndian.Uint32(data[admissionRegistryVersionOffset:admissionRegistryPayloadLenOffset])
++	if version != admissionCommitRegistryVersion {
++		return nil, fmt.Errorf("unsupported admission commit registry version %d", version)
++	}
++	payloadLen := binary.BigEndian.Uint64(data[admissionRegistryPayloadLenOffset:admissionRegistryDigestOffset])
++	expectedPayloadLen := uint64(len(data) - admissionRegistryHeaderSize)
++	if payloadLen != expectedPayloadLen {
++		return nil, fmt.Errorf("admission commit registry frame length mismatch: declared %d, actual %d", payloadLen, expectedPayloadLen)
++	}
++
++	digest := sha256.New()
++	_, _ = digest.Write(data[:admissionRegistryDigestOffset])
++	_, _ = digest.Write(data[admissionRegistryHeaderSize:])
++	if subtle.ConstantTimeCompare(digest.Sum(nil), data[admissionRegistryDigestOffset:admissionRegistryHeaderSize]) != 1 {
++		return nil, fmt.Errorf("admission commit registry integrity check failed")
++	}
++
++	payload := data[admissionRegistryHeaderSize:]
++	if len(payload) < 4 {
++		return nil, fmt.Errorf("admission commit registry is corrupt: missing entry count")
++	}
++	off := 0
++	count := binary.BigEndian.Uint32(payload[off : off+4])
++	off += 4
++	if uint64(count) > uint64(len(payload)-off)/6 {
++		return nil, fmt.Errorf("admission commit registry is corrupt: impossible entry count %d", count)
++	}
++	admissions := make(map[string]string, int(count))
++	for i := uint32(0); i < count; i++ {
++		if len(payload)-off < 4 {
++			return nil, fmt.Errorf("admission commit registry is corrupt: truncated entry id length")
++		}
++		idLen := binary.BigEndian.Uint32(payload[off : off+4])
++		off += 4
++		if idLen == 0 || uint64(idLen) > uint64(len(payload)-off) {
++			return nil, fmt.Errorf("admission commit registry is corrupt: invalid entry id length %d", idLen)
++		}
++		idEnd := off + int(idLen)
++		id := string(payload[off:idEnd])
++		off = idEnd
++		if len(payload)-off < 1 {
++			return nil, fmt.Errorf("admission commit registry is corrupt: missing entry state")
++		}
++		stateByte := payload[off]
++		off++
++		state, ok := admissionStateFromByte(stateByte)
++		if !ok {
++			return nil, fmt.Errorf("admission commit registry is corrupt: invalid state byte %d", stateByte)
++		}
++		if err := verifyAttemptID(id); err != nil {
++			return nil, fmt.Errorf("admission commit registry is corrupt: %w", err)
++		}
++		if _, exists := admissions[id]; exists {
++			return nil, fmt.Errorf("admission commit registry is corrupt: duplicate entry %q", id)
++		}
++		admissions[id] = state
++	}
++	if off != len(payload) {
++		return nil, fmt.Errorf("admission commit registry contains %d trailing byte(s) inside frame", len(payload)-off)
++	}
++	return &admissionCommitRegistry{
++		Version:    int(version),
++		Admissions: admissions,
++	}, nil
++}
++
++func readAdmissionRegistryFile(path string) ([]byte, error) {
++	info, err := os.Lstat(path)
++	if err != nil {
++		return nil, err
++	}
++	if info.Mode()&os.ModeSymlink != 0 {
++		return nil, fmt.Errorf("refusing to read symlink admission registry path %q", path)
++	}
++	if !info.Mode().IsRegular() {
++		return nil, fmt.Errorf("refusing to read non-regular admission registry path %q (mode %s)", path, info.Mode())
++	}
++	if info.Size() > maxAdmissionRegistryBytes {
++		return nil, admissionRegistryTooLargeError()
++	}
++	f, err := os.Open(path)
++	if err != nil {
++		return nil, err
++	}
++	defer func() { _ = f.Close() }()
++
++	opened, err := f.Stat()
++	if err != nil {
++		return nil, err
++	}
++	if opened.Mode()&os.ModeSymlink != 0 || !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
++		return nil, fmt.Errorf("admission registry path %q changed or is not the same regular file", path)
++	}
++	data, err := io.ReadAll(io.LimitReader(f, maxAdmissionRegistryBytes+1))
++	if err != nil {
++		return nil, err
++	}
++	if len(data) > maxAdmissionRegistryBytes {
++		return nil, admissionRegistryTooLargeError()
++	}
++	return data, nil
++}
++
++func loadAdmissionRegistryLocked() (*admissionCommitRegistry, error) {
++	path, err := admissionCommitPathLocked()
++	if err != nil {
++		return nil, err
++	}
++	data, err := readAdmissionRegistryFile(path)
++	if err != nil {
++		if os.IsNotExist(err) {
++			return &admissionCommitRegistry{
++				Version:    admissionCommitRegistryVersion,
++				Admissions: map[string]string{},
++			}, nil
++		}
++		return nil, fmt.Errorf("admission commit registry is unreadable or corrupt: %w", err)
++	}
++	registry, err := decodeAdmissionRegistry(data)
++	if err != nil {
++		return nil, fmt.Errorf("admission commit registry is unreadable or corrupt: %w", err)
++	}
++	return registry, nil
++}
++
++func admissionUncertainError(action, id string, err error) error {
++	if errors.Is(err, ErrParentSyncUncertain) {
++		return fmt.Errorf("%w: admission %s for %s: %w", ErrAdmissionOutcomeUnknown, action, id, err)
++	}
++	return fmt.Errorf("%w: admission %s for %s: %w: %v", ErrAdmissionOutcomeUnknown, action, id, ErrParentSyncUncertain, err)
++}
++
++func syncAdmissionRegistryDirLocked(action, id string, requireFile bool) error {
++	path, err := admissionCommitPathLocked()
++	if err != nil {
++		return err
++	}
++	info, statErr := os.Lstat(path)
++	if statErr != nil {
++		if os.IsNotExist(statErr) && !requireFile {
++			return nil
++		}
++		return admissionUncertainError(action, id, fmt.Errorf("failed to inspect admission commit registry: %w", statErr))
++	}
++	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
++		return admissionUncertainError(action, id, fmt.Errorf("admission commit registry path %q is not a regular file", path))
++	}
++	if err := syncParentDirChecked(path); err != nil {
++		return admissionUncertainError(action, id, err)
++	}
++	return nil
++}
++
++// ensureAdmissionStateDirLocked creates only the configured state root needed
++// by the admission registry. It deliberately does not call ensureDirsLocked so
++// admission operations never trigger the legacy one-time orphan temp cleanup
++// retained for other store APIs.
++func ensureAdmissionStateDirLocked() error {
++	if !configured || baseDir == "" {
++		return fmt.Errorf("state backend not configured")
++	}
++	if err := os.MkdirAll(baseDir, 0o755); err != nil {
++		return fmt.Errorf("failed to create admission state directory: %w", err)
++	}
++	return nil
++}
++
++func atomicWriteAdmissionRegistry(path string, registry *admissionCommitRegistry) error {
++	data, err := encodeAdmissionRegistry(registry)
++	if err != nil {
++		return err
++	}
++	dir := filepath.Dir(path)
++	f, err := os.CreateTemp(dir, ".tmp-admission-*.gob")
++	if err != nil {
++		return err
++	}
++	tmpName := f.Name()
++	if n, writeErr := f.Write(data); writeErr != nil {
++		_ = f.Close()
++		return writeErr
++	} else if n != len(data) {
++		_ = f.Close()
++		return io.ErrShortWrite
++	}
++	if err := f.Sync(); err != nil {
++		_ = f.Close()
++		return err
++	}
++	if err := f.Close(); err != nil {
++		return err
++	}
++	if err := os.Rename(tmpName, path); err != nil {
++		return err
++	}
++	if err := syncParentDirChecked(path); err != nil {
++		return fmt.Errorf("%w: sync parent directory for %s: %w", ErrParentSyncUncertain, path, err)
++	}
++	return nil
++}
++
++func saveAdmissionRegistryLocked(action, id string, registry *admissionCommitRegistry) error {
++	path, err := admissionCommitPathLocked()
++	if err != nil {
++		return err
++	}
++	if err := ensureAdmissionStateDirLocked(); err != nil {
++		return err
++	}
++	registry.Version = admissionCommitRegistryVersion
++	if registry.Admissions == nil {
++		registry.Admissions = map[string]string{}
++	}
++	if err := writeAdmissionRegistry(path, registry); err != nil {
++		if errors.Is(err, ErrParentSyncUncertain) {
++			return admissionUncertainError(action, id, err)
++		}
++		return fmt.Errorf("admission %s for %s failed before rename; existing state preserved: %w", action, id, err)
++	}
++	return nil
++}
++
++// AdmissionState returns "", "intent", or "committed" for id. A missing
++// registry is treated as legacy no-record state. An existing intent/committed
++// entry is returned only after confirming its parent-directory sync, and a
++// sync failure returns ErrAdmissionOutcomeUnknown so callers never mistake a
++// visible but not-yet-durable rename for durable state. Corrupt or unsupported
++// registries fail closed without mutating persisted bytes.
++func AdmissionState(id string) (string, error) {
++	if err := verifyAttemptID(id); err != nil {
++		return "", err
++	}
++	masterMu.RLock()
++	defer masterMu.RUnlock()
++	registry, err := loadAdmissionRegistryLocked()
++	if err != nil {
++		return "", err
++	}
++	state := registry.Admissions[id]
++	if state == "" {
++		return "", nil
++	}
++	if err := syncAdmissionRegistryDirLocked("state", id, true); err != nil {
++		return "", err
++	}
++	return state, nil
++}
++
++// BeginAdmission durably records an admission intent for id without touching
++// any unrelated entry, attempt-retirement marker, record metadata, or file.
++// Retrying an already-visible intent re-establishes its directory durability.
++func BeginAdmission(id string) error {
++	if err := verifyAttemptID(id); err != nil {
++		return err
++	}
++	masterMu.Lock()
++	defer masterMu.Unlock()
++	registry, err := loadAdmissionRegistryLocked()
++	if err != nil {
++		return err
++	}
++	switch registry.Admissions[id] {
++	case "":
++		registry.Admissions[id] = AdmissionIntent
++		return saveAdmissionRegistryLocked("begin", id, registry)
++	case AdmissionIntent:
++		return syncAdmissionRegistryDirLocked("begin", id, true)
++	case AdmissionCommitted:
++		return fmt.Errorf("admission for %s is already committed", id)
++	default:
++		return fmt.Errorf("admission for %s has invalid recorded state", id)
++	}
++}
++
++// CommitAdmission upgrades a durable intent to committed only. An already
++// visible committed record re-establishes directory durability on retry; a
++// missing intent fails closed without creating or replacing any entry.
++func CommitAdmission(id string) error {
++	if err := verifyAttemptID(id); err != nil {
++		return err
++	}
++	masterMu.Lock()
++	defer masterMu.Unlock()
++	registry, err := loadAdmissionRegistryLocked()
++	if err != nil {
++		return err
++	}
++	switch registry.Admissions[id] {
++	case AdmissionIntent:
++		registry.Admissions[id] = AdmissionCommitted
++		return saveAdmissionRegistryLocked("commit", id, registry)
++	case AdmissionCommitted:
++		return syncAdmissionRegistryDirLocked("commit", id, true)
++	case "":
++		return fmt.Errorf("admission intent was not recorded for %s", id)
++	default:
++		return fmt.Errorf("admission for %s has invalid recorded state", id)
++	}
++}
++
++// IsAdmissionOutcomeUnknown reports whether err came from a post-rename
++// durability failure whose committed-or-old visibility cannot be assumed.
++func IsAdmissionOutcomeUnknown(err error) bool {
++	return errors.Is(err, ErrAdmissionOutcomeUnknown)
++}
+--- /dev/null
++++ b/internal/store/admission_commit_test.go
+@@ -0,0 +1,707 @@
++package store
++
++import (
++	"bytes"
++	"crypto/sha256"
++	"encoding/binary"
++	"errors"
++	"fmt"
++	"os"
++	"path/filepath"
++	"runtime"
++	"strings"
++	"sync/atomic"
++	"testing"
++
++	"github.com/SurgeDM/Surge/internal/types"
++)
++
++func admissionCommitPath(t *testing.T, dir string) string {
++	t.Helper()
++	return filepath.Join(dir, admissionCommitRegistryFile)
++}
++
++type admissionRegistryTestEntry struct {
++	id    string
++	state byte
++}
++
++func admissionTestStateByte(state string) byte {
++	switch state {
++	case AdmissionIntent:
++		return admissionRegistryStateIntent
++	case AdmissionCommitted:
++		return admissionRegistryStateCommitted
++	default:
++		return 0xff
++	}
++}
++
++func admissionTestPayload(entries ...admissionRegistryTestEntry) []byte {
++	size := 4
++	for _, entry := range entries {
++		size += 4 + len(entry.id) + 1
++	}
++	payload := make([]byte, size)
++	binary.BigEndian.PutUint32(payload[:4], uint32(len(entries)))
++	off := 4
++	for _, entry := range entries {
++		binary.BigEndian.PutUint32(payload[off:off+4], uint32(len(entry.id)))
++		off += 4
++		copy(payload[off:off+len(entry.id)], entry.id)
++		off += len(entry.id)
++		payload[off] = entry.state
++		off++
++	}
++	return payload
++}
++
++func admissionTestFrame(version uint32, payload []byte) []byte {
++	frame := make([]byte, admissionRegistryHeaderSize+len(payload))
++	copy(frame[:len(admissionRegistryMagic)], admissionRegistryMagic)
++	binary.BigEndian.PutUint32(frame[admissionRegistryVersionOffset:admissionRegistryPayloadLenOffset], version)
++	binary.BigEndian.PutUint64(frame[admissionRegistryPayloadLenOffset:admissionRegistryDigestOffset], uint64(len(payload)))
++	copy(frame[admissionRegistryHeaderSize:], payload)
++	digest := sha256.New()
++	_, _ = digest.Write(frame[:admissionRegistryDigestOffset])
++	_, _ = digest.Write(payload)
++	copy(frame[admissionRegistryDigestOffset:admissionRegistryHeaderSize], digest.Sum(nil))
++	return frame
++}
++
++func admissionTestFrameForEntries(version uint32, entries ...admissionRegistryTestEntry) []byte {
++	return admissionTestFrame(version, admissionTestPayload(entries...))
++}
++
++func admissionEncodedSizeForEntries(ids ...string) int {
++	size := admissionRegistryHeaderSize + 4
++	for _, id := range ids {
++		size += 4 + len(id) + 1
++	}
++	return size
++}
++
++func TestAdmissionCommitDurableBeginCommit(t *testing.T) {
++	root := setupTestDB(t)
++	defer func() { _ = os.RemoveAll(root) }()
++	defer CloseDB()
++	const id = "admission-durable-id"
++
++	state, err := AdmissionState(id)
++	if err != nil || state != "" {
++		t.Fatalf("legacy no-record state = %q, %v; want empty nil", state, err)
++	}
++	if _, err := os.Stat(admissionCommitPath(t, root)); !os.IsNotExist(err) {
++		t.Fatalf("read-only state created registry: %v", err)
++	}
++
++	if err := BeginAdmission(id); err != nil {
++		t.Fatalf("BeginAdmission failed: %v", err)
++	}
++	if state, err := AdmissionState(id); err != nil || state != AdmissionIntent {
++		t.Fatalf("state after begin = %q, %v; want %q", state, err, AdmissionIntent)
++	}
++	if err := CommitAdmission(id); err != nil {
++		t.Fatalf("CommitAdmission failed: %v", err)
++	}
++	if state, err := AdmissionState(id); err != nil || state != AdmissionCommitted {
++		t.Fatalf("state after commit = %q, %v; want %q", state, err, AdmissionCommitted)
++	}
++
++	// Re-open the backend to prove the committed state came from disk.
++	dbPath := filepath.Join(root, "surge.db")
++	CloseDB()
++	Configure(dbPath)
++	if state, err := AdmissionState(id); err != nil || state != AdmissionCommitted {
++		t.Fatalf("reopened state = %q, %v; want %q", state, err, AdmissionCommitted)
++	}
++	persisted, err := os.ReadFile(admissionCommitPath(t, root))
++	if err != nil {
++		t.Fatalf("read persisted registry: %v", err)
++	}
++	registry, err := decodeAdmissionRegistry(persisted)
++	if err != nil {
++		t.Fatalf("decode persisted registry: %v", err)
++	}
++	if registry.Version != admissionCommitRegistryVersion || registry.Admissions[id] != AdmissionCommitted {
++		t.Fatalf("persisted registry = %#v; want version %d and committed %s", registry, admissionCommitRegistryVersion, id)
++	}
++}
++
++func TestAdmissionCommitInjectedPreRenameErrorPreservesOldState(t *testing.T) {
++	root := setupTestDB(t)
++	defer func() { _ = os.RemoveAll(root) }()
++	defer CloseDB()
++	const id = "admission-pre-rename-id"
++	if err := BeginAdmission(id); err != nil {
++		t.Fatalf("seed begin failed: %v", err)
++	}
++	original := writeAdmissionRegistry
++	writeAdmissionRegistry = func(string, *admissionCommitRegistry) error {
++		return errors.New("injected pre-rename write failure")
++	}
++	t.Cleanup(func() { writeAdmissionRegistry = original })
++
++	err := CommitAdmission(id)
++	if err == nil || IsAdmissionOutcomeUnknown(err) || errors.Is(err, ErrParentSyncUncertain) {
++		t.Fatalf("pre-rename commit error = %v; want non-uncertain pre-rename failure", err)
++	}
++	if state, stateErr := AdmissionState(id); stateErr != nil || state != AdmissionIntent {
++		t.Fatalf("old state after pre-rename failure = %q, %v; want %q", state, stateErr, AdmissionIntent)
++	}
++	writeAdmissionRegistry = original
++	if err := CommitAdmission(id); err != nil {
++		t.Fatalf("commit after restoring writer failed: %v", err)
++	}
++	if state, stateErr := AdmissionState(id); stateErr != nil || state != AdmissionCommitted {
++		t.Fatalf("recovered state after pre-rename failure = %q, %v; want %q", state, stateErr, AdmissionCommitted)
++	}
++}
++
++func TestAdmissionCommitInjectedPostRenameSyncUncertainty(t *testing.T) {
++	t.Run("commit", func(t *testing.T) {
++		root := setupTestDB(t)
++		defer func() { _ = os.RemoveAll(root) }()
++		defer CloseDB()
++		const id = "admission-post-rename-commit"
++		if err := BeginAdmission(id); err != nil {
++			t.Fatalf("seed begin failed: %v", err)
++		}
++		path := admissionCommitPath(t, root)
++		var syncCalls atomic.Int32
++		var failFirst atomic.Bool
++		failFirst.Store(true)
++		restore := SetParentDirSyncHookForTest(func(syncPath string, real func(string) error) error {
++			if syncPath == path {
++				syncCalls.Add(1)
++				if failFirst.Swap(false) {
++					return fmt.Errorf("%w: injected post-rename sync failure", ErrParentSyncUncertain)
++				}
++			}
++			return real(syncPath)
++		})
++		t.Cleanup(restore)
++
++		err := CommitAdmission(id)
++		if err == nil || !IsAdmissionOutcomeUnknown(err) || !errors.Is(err, ErrParentSyncUncertain) {
++			t.Fatalf("post-rename commit error = %v; want outcome-unknown + parent-sync-uncertain", err)
++		}
++		if calls := syncCalls.Load(); calls == 0 {
++			t.Fatal("post-rename commit failure never invoked parent sync")
++		}
++		// The visible registry already contains the new committed state, but
++		// callers must not assume it is durable until the retry re-syncs.
++		if state, stateErr := AdmissionState(id); stateErr != nil || state != AdmissionCommitted {
++			t.Fatalf("visible state after uncertain commit = %q, %v; want %q", state, stateErr, AdmissionCommitted)
++		}
++		beforeRetry := syncCalls.Load()
++		if err := CommitAdmission(id); err != nil {
++			t.Fatalf("commit retry after sync recovery failed: %v", err)
++		}
++		if syncCalls.Load() <= beforeRetry {
++			t.Fatal("committed retry did not re-establish directory sync")
++		}
++		if state, stateErr := AdmissionState(id); stateErr != nil || state != AdmissionCommitted {
++			t.Fatalf("recovered committed state = %q, %v; want %q", state, stateErr, AdmissionCommitted)
++		}
++	})
++
++	t.Run("begin", func(t *testing.T) {
++		root := setupTestDB(t)
++		defer func() { _ = os.RemoveAll(root) }()
++		defer CloseDB()
++		const id = "admission-post-rename-begin"
++		path := admissionCommitPath(t, root)
++		var syncCalls atomic.Int32
++		var failFirst atomic.Bool
++		failFirst.Store(true)
++		restore := SetParentDirSyncHookForTest(func(syncPath string, real func(string) error) error {
++			if syncPath == path {
++				syncCalls.Add(1)
++				if failFirst.Swap(false) {
++					return errors.New("injected plain parent sync failure")
++				}
++			}
++			return real(syncPath)
++		})
++		t.Cleanup(restore)
++
++		err := BeginAdmission(id)
++		if err == nil || !IsAdmissionOutcomeUnknown(err) || !errors.Is(err, ErrParentSyncUncertain) {
++			t.Fatalf("post-rename begin error = %v; want outcome-unknown + parent-sync-uncertain", err)
++		}
++		if state, stateErr := AdmissionState(id); stateErr != nil || state != AdmissionIntent {
++			t.Fatalf("visible state after uncertain begin = %q, %v; want %q", state, stateErr, AdmissionIntent)
++		}
++		beforeRetry := syncCalls.Load()
++		if err := BeginAdmission(id); err != nil {
++			t.Fatalf("begin retry after sync recovery failed: %v", err)
++		}
++		if syncCalls.Load() <= beforeRetry {
++			t.Fatal("intent retry did not re-establish directory sync")
++		}
++		if state, stateErr := AdmissionState(id); stateErr != nil || state != AdmissionIntent {
++			t.Fatalf("recovered intent state = %q, %v; want %q", state, stateErr, AdmissionIntent)
++		}
++	})
++}
++
++func TestAdmissionStateConfirmsRegistryDirectorySync(t *testing.T) {
++	cases := []struct {
++		name  string
++		want  string
++		write func(t *testing.T, id string)
++	}{
++		{
++			name: "intent",
++			want: AdmissionIntent,
++			write: func(t *testing.T, id string) {
++				t.Helper()
++				if err := BeginAdmission(id); err != nil {
++					t.Fatalf("seed begin failed: %v", err)
++				}
++			},
++		},
++		{
++			name: "committed",
++			want: AdmissionCommitted,
++			write: func(t *testing.T, id string) {
++				t.Helper()
++				if err := BeginAdmission(id); err != nil {
++					t.Fatalf("seed begin failed: %v", err)
++				}
++				if err := CommitAdmission(id); err != nil {
++					t.Fatalf("seed commit failed: %v", err)
++				}
++			},
++		},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			root := setupTestDB(t)
++			defer func() { _ = os.RemoveAll(root) }()
++			defer CloseDB()
++			const id = "admission-state-sync-id"
++			tc.write(t, id)
++			path := admissionCommitPath(t, root)
++
++			var syncCalls atomic.Int32
++			var failuresLeft atomic.Int32
++			failuresLeft.Store(2)
++			restore := SetParentDirSyncHookForTest(func(syncPath string, real func(string) error) error {
++				if syncPath == path {
++					syncCalls.Add(1)
++					if failuresLeft.Add(-1) >= 0 {
++						return fmt.Errorf("%w: injected repeated read sync failure", ErrParentSyncUncertain)
++					}
++				}
++				return real(syncPath)
++			})
++			t.Cleanup(restore)
++
++			for attempt := 1; attempt <= 2; attempt++ {
++				state, err := AdmissionState(id)
++				if err == nil || !IsAdmissionOutcomeUnknown(err) || !errors.Is(err, ErrParentSyncUncertain) {
++					t.Fatalf("AdmissionState attempt %d error = %v; want outcome-unknown + parent-sync-uncertain", attempt, err)
++				}
++				if state != "" {
++					t.Fatalf("AdmissionState attempt %d state = %q on failed sync; want empty", attempt, state)
++				}
++			}
++			if calls := syncCalls.Load(); calls != 2 {
++				t.Fatalf("failed AdmissionState sync attempts = %d; want 2", calls)
++			}
++
++			state, err := AdmissionState(id)
++			if err != nil || state != tc.want {
++				t.Fatalf("AdmissionState after sync recovery = %q, %v; want %q, nil", state, err, tc.want)
++			}
++			if calls := syncCalls.Load(); calls != 3 {
++				t.Fatalf("AdmissionState sync calls after recovery = %d; want 3", calls)
++			}
++		})
++	}
++}
++
++func assertAdmissionRegistryRejected(t *testing.T, id string) {
++	t.Helper()
++	if state, err := AdmissionState(id); err == nil {
++		t.Fatalf("AdmissionState(%q) = %q, nil; want rejection", id, state)
++	}
++	if err := BeginAdmission(id); err == nil {
++		t.Fatalf("BeginAdmission(%q) accepted invalid registry path", id)
++	}
++	if err := CommitAdmission(id); err == nil {
++		t.Fatalf("CommitAdmission(%q) accepted invalid registry path", id)
++	}
++}
++
++// Target platform support: Unix/Linux hosts always run the real symlink
++// assertions. Windows can create test symlinks only when the account has
++// symlink privilege (Developer Mode or elevation); this test never fakes that
++// capability. If creation is unavailable on Windows, the subtest emits an
++// explicit SKIP carrying the OS error, and both platform build gates reject any
++// SKIP line so the build fails closed instead of reporting a false green. The
++// directory/non-symlink fail-closed assertions always run.
++func TestAdmissionCommitRejectsSymlinkAndSpecialRegistryPaths(t *testing.T) {
++	createSymlink := func(t *testing.T, target, link string) {
++		t.Helper()
++		if err := os.Symlink(target, link); err != nil {
++			if runtime.GOOS == "windows" {
++				t.Skipf("Windows host cannot create test symlink %s -> %s (%v); symlink capability unavailable, explicit skip rejected by build no-skip gate", link, target, err)
++			}
++			t.Fatalf("create symlink %s -> %s: %v", link, target, err)
++		}
++	}
++
++	t.Run("directory", func(t *testing.T) {
++		root := setupTestDB(t)
++		defer func() { _ = os.RemoveAll(root) }()
++		defer CloseDB()
++		path := admissionCommitPath(t, root)
++		if err := os.Mkdir(path, 0o700); err != nil {
++			t.Fatalf("seed special registry directory: %v", err)
++		}
++		assertAdmissionRegistryRejected(t, "valid-id")
++		info, err := os.Lstat(path)
++		if err != nil || !info.IsDir() {
++			t.Fatalf("special registry path changed after rejection: %v, %v", info, err)
++		}
++	})
++
++	t.Run("dangling_symlink", func(t *testing.T) {
++		root := setupTestDB(t)
++		defer func() { _ = os.RemoveAll(root) }()
++		defer CloseDB()
++		path := admissionCommitPath(t, root)
++		target := filepath.Join(root, "missing-registry-target.gob")
++		createSymlink(t, target, path)
++		beforeInfo, err := os.Lstat(path)
++		if err != nil || beforeInfo.Mode()&os.ModeSymlink == 0 {
++			t.Fatalf("seed dangling symlink Lstat = %v, %v", beforeInfo, err)
++		}
++		beforeTarget, err := os.Readlink(path)
++		if err != nil || beforeTarget == "" {
++			t.Fatalf("seed dangling symlink target = %q, %v", beforeTarget, err)
++		}
++		assertAdmissionRegistryRejected(t, "valid-id")
++		afterInfo, err := os.Lstat(path)
++		if err != nil || afterInfo.Mode()&os.ModeSymlink == 0 {
++			t.Fatalf("dangling symlink changed after rejection: %v, %v", afterInfo, err)
++		}
++		afterTarget, err := os.Readlink(path)
++		if err != nil || afterTarget != beforeTarget {
++			t.Fatalf("dangling symlink target changed: %q vs %q (%v)", afterTarget, beforeTarget, err)
++		}
++		if _, err := os.Lstat(target); !os.IsNotExist(err) {
++			t.Fatalf("dangling symlink target was created: %v", err)
++		}
++	})
++
++	t.Run("symlink_to_existing_registry", func(t *testing.T) {
++		root := setupTestDB(t)
++		defer func() { _ = os.RemoveAll(root) }()
++		defer CloseDB()
++		path := admissionCommitPath(t, root)
++		target := filepath.Join(root, "outside-registry.gob")
++		if err := os.WriteFile(target, admissionTestFrameForEntries(
++			admissionCommitRegistryVersion,
++			admissionRegistryTestEntry{id: "valid-id", state: admissionTestStateByte(AdmissionIntent)},
++		), 0o600); err != nil {
++			t.Fatalf("seed symlink target registry: %v", err)
++		}
++		before, err := os.ReadFile(target)
++		if err != nil {
++			t.Fatalf("read symlink target registry: %v", err)
++		}
++		createSymlink(t, target, path)
++		beforeTarget, err := os.Readlink(path)
++		if err != nil || beforeTarget == "" {
++			t.Fatalf("symlink target = %q, %v", beforeTarget, err)
++		}
++		assertAdmissionRegistryRejected(t, "valid-id")
++		after, err := os.ReadFile(target)
++		if err != nil || !bytes.Equal(before, after) {
++			t.Fatalf("symlink target registry bytes changed: %v", err)
++		}
++		afterTarget, err := os.Readlink(path)
++		if err != nil || afterTarget != beforeTarget {
++			t.Fatalf("symlink target changed: %q vs %q (%v)", afterTarget, beforeTarget, err)
++		}
++	})
++}
++
++func TestAdmissionCommitRejectsCorruptOrUnsupportedRegistry(t *testing.T) {
++	validFrame := func() []byte {
++		return admissionTestFrameForEntries(
++			admissionCommitRegistryVersion,
++			admissionRegistryTestEntry{id: "valid-id", state: admissionTestStateByte(AdmissionIntent)},
++		)
++	}
++	cases := []struct {
++		name  string
++		write func(path string) error
++	}{
++		{
++			name: "corrupt_bytes",
++			write: func(path string) error {
++				return os.WriteFile(path, []byte("not an admission registry frame"), 0o600)
++			},
++		},
++		{
++			name: "truncated_frame",
++			write: func(path string) error {
++				frame := validFrame()
++				return os.WriteFile(path, frame[:len(frame)-1], 0o600)
++			},
++		},
++		{
++			name: "trailing_garbage",
++			write: func(path string) error {
++				frame := append(validFrame(), []byte("trailing-garbage-after-frame")...)
++				return os.WriteFile(path, frame, 0o600)
++			},
++		},
++		{
++			name: "second_frame_concatenated",
++			write: func(path string) error {
++				frame := append(validFrame(), admissionTestFrameForEntries(
++					admissionCommitRegistryVersion,
++					admissionRegistryTestEntry{id: "valid-id", state: admissionTestStateByte(AdmissionCommitted)},
++				)...)
++				return os.WriteFile(path, frame, 0o600)
++			},
++		},
++		{
++			name: "corrupted_digest",
++			write: func(path string) error {
++				frame := validFrame()
++				frame[len(frame)-1] ^= 0x01
++				return os.WriteFile(path, frame, 0o600)
++			},
++		},
++		{
++			name: "lengthened_frame_inner_garbage",
++			write: func(path string) error {
++				payload := admissionTestPayload(
++					admissionRegistryTestEntry{id: "valid-id", state: admissionTestStateByte(AdmissionIntent)},
++				)
++				payload = append(payload, []byte("inner-garbage-inside-lengthened-frame")...)
++				return os.WriteFile(path, admissionTestFrame(admissionCommitRegistryVersion, payload), 0o600)
++			},
++		},
++		{
++			name: "unsupported_version",
++			write: func(path string) error {
++				return os.WriteFile(path, admissionTestFrameForEntries(
++					admissionCommitRegistryVersion+1,
++					admissionRegistryTestEntry{id: "other-id", state: admissionTestStateByte(AdmissionIntent)},
++				), 0o600)
++			},
++		},
++		{
++			name: "invalid_state",
++			write: func(path string) error {
++				return os.WriteFile(path, admissionTestFrameForEntries(
++					admissionCommitRegistryVersion,
++					admissionRegistryTestEntry{id: "other-id", state: 0xff},
++				), 0o600)
++			},
++		},
++		{
++			name: "invalid_id",
++			write: func(path string) error {
++				return os.WriteFile(path, admissionTestFrameForEntries(
++					admissionCommitRegistryVersion,
++					admissionRegistryTestEntry{id: "../escape", state: admissionTestStateByte(AdmissionIntent)},
++				), 0o600)
++			},
++		},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			root := setupTestDB(t)
++			defer func() { _ = os.RemoveAll(root) }()
++			defer CloseDB()
++			path := admissionCommitPath(t, root)
++			if err := tc.write(path); err != nil {
++				t.Fatalf("seed corrupt registry: %v", err)
++			}
++			before, err := os.ReadFile(path)
++			if err != nil {
++				t.Fatalf("read seeded registry: %v", err)
++			}
++			if _, err := AdmissionState("valid-id"); err == nil {
++				t.Fatal("AdmissionState accepted corrupt/unsupported registry")
++			}
++			if err := BeginAdmission("valid-id"); err == nil {
++				t.Fatal("BeginAdmission accepted corrupt/unsupported registry")
++			}
++			if err := CommitAdmission("valid-id"); err == nil {
++				t.Fatal("CommitAdmission accepted corrupt/unsupported registry")
++			}
++			after, err := os.ReadFile(path)
++			if err != nil || !bytes.Equal(before, after) {
++				t.Fatalf("corrupt/unsupported registry was mutated: %v", err)
++			}
++		})
++	}
++
++	t.Run("exact_max_encoded_size_roundtrip", func(t *testing.T) {
++		root := setupTestDB(t)
++		defer func() { _ = os.RemoveAll(root) }()
++		defer CloseDB()
++		idLen := maxAdmissionRegistryBytes - admissionEncodedSizeForEntries("")
++		if idLen < 2 {
++			t.Fatalf("invalid boundary id length %d", idLen)
++		}
++		id := "a." + strings.Repeat("a", idLen-2)
++		if got := admissionEncodedSizeForEntries(id); got != maxAdmissionRegistryBytes {
++			t.Fatalf("encoded size at boundary = %d; want %d", got, maxAdmissionRegistryBytes)
++		}
++		if err := BeginAdmission(id); err != nil {
++			t.Fatalf("BeginAdmission at exact size boundary failed: %v", err)
++		}
++		if state, err := AdmissionState(id); err != nil || state != AdmissionIntent {
++			t.Fatalf("state at exact size boundary = %q, %v; want %q, nil", state, err, AdmissionIntent)
++		}
++		info, err := os.Lstat(admissionCommitPath(t, root))
++		if err != nil {
++			t.Fatalf("stat boundary registry: %v", err)
++		}
++		if info.Size() != maxAdmissionRegistryBytes {
++			t.Fatalf("boundary registry size = %d; want %d", info.Size(), maxAdmissionRegistryBytes)
++		}
++	})
++
++	t.Run("oversized_write_preserves_existing_registry", func(t *testing.T) {
++		root := setupTestDB(t)
++		defer func() { _ = os.RemoveAll(root) }()
++		defer CloseDB()
++		const keptID = "kept-admission"
++		if err := BeginAdmission(keptID); err != nil {
++			t.Fatalf("seed begin failed: %v", err)
++		}
++		if err := CommitAdmission(keptID); err != nil {
++			t.Fatalf("seed commit failed: %v", err)
++		}
++		path := admissionCommitPath(t, root)
++		before, err := os.ReadFile(path)
++		if err != nil {
++			t.Fatalf("read existing registry: %v", err)
++		}
++		hugeLen := maxAdmissionRegistryBytes + 1 - admissionEncodedSizeForEntries(keptID, "")
++		if hugeLen < 2 {
++			t.Fatalf("invalid oversized id length %d", hugeLen)
++		}
++		hugeID := "b." + strings.Repeat("b", hugeLen-2)
++		if got := admissionEncodedSizeForEntries(keptID, hugeID); got != maxAdmissionRegistryBytes+1 {
++			t.Fatalf("encoded size at oversize boundary = %d; want %d", got, maxAdmissionRegistryBytes+1)
++		}
++		err = BeginAdmission(hugeID)
++		if err == nil {
++			t.Fatal("BeginAdmission accepted registry one byte over the encoded size limit")
++		}
++		if IsAdmissionOutcomeUnknown(err) || errors.Is(err, ErrParentSyncUncertain) {
++			t.Fatalf("oversized write error = %v; want non-uncertain pre-write failure", err)
++		}
++		after, err := os.ReadFile(path)
++		if err != nil {
++			t.Fatalf("read preserved registry: %v", err)
++		}
++		if !bytes.Equal(before, after) {
++			t.Fatal("oversized write mutated existing registry bytes")
++		}
++		entries, err := os.ReadDir(root)
++		if err != nil {
++			t.Fatalf("read root entries: %v", err)
++		}
++		for _, entry := range entries {
++			if strings.HasPrefix(entry.Name(), ".tmp-admission-") {
++				t.Fatalf("oversized write created temporary file %q before rejecting", entry.Name())
++			}
++		}
++		if state, stateErr := AdmissionState(keptID); stateErr != nil || state != AdmissionCommitted {
++			t.Fatalf("existing state after oversized write = %q, %v; want %q, nil", state, stateErr, AdmissionCommitted)
++		}
++	})
++}
++
++func TestAdmissionCommitPreservesUnrelatedEntriesLegacyAndFiles(t *testing.T) {
++	root := setupTestDB(t)
++	defer func() { _ = os.RemoveAll(root) }()
++	defer CloseDB()
++
++	legacyURL := "https://example.invalid/legacy"
++	legacyDest := filepath.Join(root, "legacy.bin")
++	if err := AddToMasterList(types.DownloadRecord{
++		ID: "legacy-record", URL: legacyURL, URLHash: URLHash(legacyURL),
++		Filename: "legacy.bin", DestPath: legacyDest, Status: "paused",
++	}); err != nil {
++		t.Fatalf("seed legacy master: %v", err)
++	}
++	detailPath, err := getDetailPath(root, "legacy-record")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := atomicWrite(detailPath, DetailState{Version: 2, State: &persistedDetailRecord{ID: "legacy-record"}}); err != nil {
++		t.Fatalf("seed legacy detail: %v", err)
++	}
++	userFile := filepath.Join(root, "legacy.bin")
++	if err := os.WriteFile(userFile, []byte("user bytes"), 0o600); err != nil {
++		t.Fatalf("seed user file: %v", err)
++	}
++	if err := BeginAttemptRetirement("retirement-pending-id"); err != nil {
++		t.Fatalf("seed pending retirement: %v", err)
++	}
++	masterPath, retirementPath := getMasterPath(), filepath.Join(root, "attempt-retirement.gob")
++	masterBefore, _ := os.ReadFile(masterPath)
++	detailBefore, _ := os.ReadFile(detailPath)
++	retirementBefore, _ := os.ReadFile(retirementPath)
++	userBefore, _ := os.ReadFile(userFile)
++
++	if state, err := AdmissionState("legacy-record"); err != nil || state != "" {
++		t.Fatalf("legacy no-record state = %q, %v; want empty nil", state, err)
++	}
++	if _, err := os.Stat(admissionCommitPath(t, root)); !os.IsNotExist(err) {
++		t.Fatalf("legacy read created admission registry: %v", err)
++	}
++
++	if err := BeginAdmission("admission-a"); err != nil {
++		t.Fatalf("begin admission-a: %v", err)
++	}
++	if err := CommitAdmission("admission-a"); err != nil {
++		t.Fatalf("commit admission-a: %v", err)
++	}
++	if err := BeginAdmission("admission-b"); err != nil {
++		t.Fatalf("begin admission-b: %v", err)
++	}
++	if err := BeginAdmission("admission-a"); err == nil {
++		t.Fatal("begin accepted already committed admission-a")
++	}
++	if state, err := AdmissionState("admission-a"); err != nil || state != AdmissionCommitted {
++		t.Fatalf("admission-a state = %q, %v; want committed", state, err)
++	}
++	if state, err := AdmissionState("admission-b"); err != nil || state != AdmissionIntent {
++		t.Fatalf("admission-b state = %q, %v; want intent", state, err)
++	}
++	if err := CommitAdmission("missing-admission"); err == nil {
++		t.Fatal("commit without recorded intent succeeded")
++	}
++	if state, err := AttemptIdentityState("retirement-pending-id"); err != nil || state != AttemptRetirementPending {
++		t.Fatalf("retirement pending state = %q, %v; want pending", state, err)
++	}
++	retirementAfter, _ := os.ReadFile(retirementPath)
++	masterAfter, _ := os.ReadFile(masterPath)
++	detailAfter, _ := os.ReadFile(detailPath)
++	userAfter, _ := os.ReadFile(userFile)
++	if !bytes.Equal(masterBefore, masterAfter) || !bytes.Equal(detailBefore, detailAfter) {
++		t.Fatal("admission primitive mutated legacy store metadata")
++	}
++	if !bytes.Equal(retirementBefore, retirementAfter) {
++		t.Fatal("admission primitive mutated retirement pending state")
++	}
++	if !bytes.Equal(userBefore, userAfter) {
++		t.Fatal("admission primitive mutated or deleted user file")
++	}
++}
+--- /dev/null
 +++ b/internal/store/attempt_identity.go
 @@ -0,0 +1,395 @@
 +package store
@@ -3622,7 +4831,7 @@
  
 --- /dev/null
 +++ b/internal/store/sync_dir_unix.go
-@@ -0,0 +1,30 @@
+@@ -0,0 +1,32 @@
 +//go:build !windows
 +
 +package store
@@ -3638,7 +4847,9 @@
 +// ErrParentSyncUncertain reports that the parent directory entry cannot be
 +// confirmed durable on this platform/filesystem. Callers fail closed rather
 +// than claim a power-loss ordering guarantee; even a successful fsync is not a
-+// universal guarantee for every underlying OS, mount, or controller.
++// universal guarantee for every underlying OS, mount, or controller. Syncing
++// path's immediate parent does not make a newly created parent directory itself
++// durable in its own parent; ancestor directories are not synced here.
 +var ErrParentSyncUncertain = errors.New("parent directory durability is uncertain")
 +
 +func syncParentDir(path string) error {
@@ -3655,7 +4866,7 @@
 +}
 --- /dev/null
 +++ b/internal/store/sync_dir_windows.go
-@@ -0,0 +1,43 @@
+@@ -0,0 +1,46 @@
 +//go:build windows
 +
 +package store
@@ -3671,8 +4882,11 @@
 +// ErrParentSyncUncertain reports that the parent directory entry cannot be
 +// confirmed durable on this platform/filesystem. Callers fail closed rather
 +// than claim a power-loss ordering guarantee. Windows directory flushes depend
-+// on filesystem/OS support and may fail; such errors are reported as uncertain
-+// instead of promising power-loss persistence.
++// on filesystem/OS support and may fail or provide no flush guarantee; such
++// errors are reported as uncertain instead of promising power-loss persistence.
++// Syncing path's immediate parent does not make a newly created parent
++// directory itself durable in its own parent; ancestor directories are not
++// synced here.
 +var ErrParentSyncUncertain = errors.New("parent directory durability is uncertain")
 +
 +func syncParentDir(path string) error {

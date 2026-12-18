@@ -328,6 +328,15 @@ ATTEMPT_ORCH_TEST_NAMES=(
   "TestSurguiAttemptResumeRejectsUnreadableOrCorruptDetail"
   "TestSurguiAttemptQueuedRollbackFailureRetainsFileAndRestartFence"
 )
+ADMISSION_COMMIT_TEST_NAMES=(
+  "TestAdmissionCommitDurableBeginCommit"
+  "TestAdmissionCommitInjectedPreRenameErrorPreservesOldState"
+  "TestAdmissionCommitInjectedPostRenameSyncUncertainty"
+  "TestAdmissionStateConfirmsRegistryDirectorySync"
+  "TestAdmissionCommitRejectsSymlinkAndSpecialRegistryPaths"
+  "TestAdmissionCommitRejectsCorruptOrUnsupportedRegistry"
+  "TestAdmissionCommitPreservesUnrelatedEntriesLegacyAndFiles"
+)
 
 echo "Surge pinned build: version=${VERSION}"
 echo "Surge pinned build: codeload=${CODELOAD_URL}"
@@ -384,10 +393,11 @@ COLLISION_API_TEST_LOG="$RUN_DIR/collision-api-test.log"
 STATE_LOCK_TEST_LOG="$RUN_DIR/state-lock-test.log"
 STATE_LOCK_TEST_BIN="$RUN_DIR/cmd-state-lock.test"
 SCHEDULER_TEST_LOG="$RUN_DIR/scheduler-filename-test.log"
+ADMISSION_COMMIT_TEST_LOG="$RUN_DIR/admission-commit-test.log"
 
 # Never overwrite preexisting data: every per-run path must be absent
 # (mktemp guarantees a fresh $RUN_DIR, so presence means a bug or collision).
-for p in "$ARCHIVE" "$SRC_PARENT" "$SRC_DIR" "$COLLISION_TEST_DEST" "$COLLISION_API_TEST_DEST" "$STATE_LOCK_TEST_DEST" "$RUN_TMP" "$RUN_GOTMP" "$RUN_GOCACHE" "$RUN_GOMODCACHE" "$RUN_GOPATH" "$RUN_USER_HOME" "$RUN_XDG_CONFIG" "$RUN_XDG_STATE" "$RUN_XDG_DATA" "$RUN_XDG_CACHE" "$RUN_XDG_RUNTIME" "$RUN_XDG_CONFIG_DIRS" "$RUN_XDG_DATA_DIRS" "$RUN_APPDATA" "$RUN_LOCALAPPDATA" "$MANAGED_TEST_LOG" "$STATE_LOCK_COMPILE_LOG" "$BUILD_LOG" "$COLLISION_TEST_LOG" "$COLLISION_API_TEST_LOG" "$STATE_LOCK_TEST_LOG" "$STATE_LOCK_TEST_BIN" "$SCHEDULER_TEST_LOG"; do
+for p in "$ARCHIVE" "$SRC_PARENT" "$SRC_DIR" "$COLLISION_TEST_DEST" "$COLLISION_API_TEST_DEST" "$STATE_LOCK_TEST_DEST" "$RUN_TMP" "$RUN_GOTMP" "$RUN_GOCACHE" "$RUN_GOMODCACHE" "$RUN_GOPATH" "$RUN_USER_HOME" "$RUN_XDG_CONFIG" "$RUN_XDG_STATE" "$RUN_XDG_DATA" "$RUN_XDG_CACHE" "$RUN_XDG_RUNTIME" "$RUN_XDG_CONFIG_DIRS" "$RUN_XDG_DATA_DIRS" "$RUN_APPDATA" "$RUN_LOCALAPPDATA" "$MANAGED_TEST_LOG" "$STATE_LOCK_COMPILE_LOG" "$BUILD_LOG" "$COLLISION_TEST_LOG" "$COLLISION_API_TEST_LOG" "$STATE_LOCK_TEST_LOG" "$STATE_LOCK_TEST_BIN" "$SCHEDULER_TEST_LOG" "$ADMISSION_COMMIT_TEST_LOG"; do
   case "$p" in
     "$RUN_DIR"/*) ;;
     *) echo "ERROR: per-run path escaped confinement: $p" >&2; exit 1 ;;
@@ -1089,6 +1099,33 @@ for required in \
     exit 1
   fi
 done
+echo "Verifying admission commit storage primitive (unwired; no caller integration)..."
+ADMISSION_COMMIT_GO="$SRC_DIR/internal/store/admission_commit.go"
+ADMISSION_COMMIT_TEST_GO="$SRC_DIR/internal/store/admission_commit_test.go"
+for required_file in "$ADMISSION_COMMIT_GO" "$ADMISSION_COMMIT_TEST_GO"; do
+  if [ ! -f "$required_file" ]; then
+    echo "ERROR: admission commit primitive file missing: $required_file" >&2
+    exit 1
+  fi
+done
+for required in \
+  'AdmissionIntent' \
+  'AdmissionCommitted' \
+  'ErrAdmissionOutcomeUnknown' \
+  'func AdmissionState' \
+  'func BeginAdmission' \
+  'func CommitAdmission' \
+  'func IsAdmissionOutcomeUnknown' \
+  'atomicWrite'; do
+  if ! grep -Fq "$required" "$ADMISSION_COMMIT_GO"; then
+    echo "ERROR: admission commit primitive lacks required marker: $required" >&2
+    exit 1
+  fi
+done
+if grep -Fq 'os.Remove' "$ADMISSION_COMMIT_GO"; then
+  echo "ERROR: admission commit primitive must never remove files." >&2
+  exit 1
+fi
 for required in \
   'mgr.attemptEventIsStale' \
   'mgr.processAttemptRemoval' \
@@ -1177,6 +1214,8 @@ GOFMT_FILES=(
   "$SRC_DIR/internal/orchestrator/pause_resume.go"
   "$SRC_DIR/internal/orchestrator/removal_publication_test.go"
   "$SRC_DIR/internal/scheduler/scheduler.go"
+  "$SRC_DIR/internal/store/admission_commit.go"
+  "$SRC_DIR/internal/store/admission_commit_test.go"
   "$SRC_DIR/internal/store/db.go"
   "$SRC_DIR/internal/store/state.go"
   "$SRC_DIR/internal/store/sync_dir_unix.go"
@@ -1332,6 +1371,41 @@ for name in "${ATTEMPT_API_TEST_NAMES[@]}"; do
   fi
   printf 'SURGUI_ATTEMPT_TEST package=cmd name=%s run=RUN pass=PASS skip=NONE\n' "$name"
 done
+
+echo "Running admission commit storage primitive tests (unwired primitive; bounded, fail closed)..."
+ADMISSION_COMMIT_RUN_PATTERN=""
+for name in "${ADMISSION_COMMIT_TEST_NAMES[@]}"; do
+  if ! grep -Fq "func ${name}(t *testing.T)" "$ADMISSION_COMMIT_TEST_GO"; then
+    echo "ERROR: admission commit test source lacks expected test: $name" >&2
+    exit 1
+  fi
+  if [ -z "$ADMISSION_COMMIT_RUN_PATTERN" ]; then
+    ADMISSION_COMMIT_RUN_PATTERN="$name"
+  else
+    ADMISSION_COMMIT_RUN_PATTERN="${ADMISSION_COMMIT_RUN_PATTERN}|${name}"
+  fi
+done
+ADMISSION_COMMIT_TEST_STATUS=0
+run_clean_bounded_test "$ADMISSION_COMMIT_TEST_LOG" go test -p 1 ./internal/store -run "^(${ADMISSION_COMMIT_RUN_PATTERN})$" -count=1 -v || ADMISSION_COMMIT_TEST_STATUS=$?
+if grep -Eq -- '^[[:space:]]*--- SKIP:' "$ADMISSION_COMMIT_TEST_LOG" 2>/dev/null; then
+  echo "ERROR: admission commit store test reported an explicit capability skip (including unavailable Windows symlink privilege); no-skip gate fails closed." >&2
+  exit 1
+fi
+for name in "${ADMISSION_COMMIT_TEST_NAMES[@]}"; do
+  RUN_COUNT="$(grep -Fxc -- "=== RUN   ${name}" "$ADMISSION_COMMIT_TEST_LOG" 2>/dev/null || true)"
+  PASS_COUNT="$(grep -Ec -- "^--- PASS: ${name} \([0-9]+\.[0-9]+s\)$" "$ADMISSION_COMMIT_TEST_LOG" 2>/dev/null || true)"
+  SKIP_COUNT="$(grep -Ec -- "^[[:space:]]*--- SKIP: ${name}( |$)" "$ADMISSION_COMMIT_TEST_LOG" 2>/dev/null || true)"
+  if [ "${RUN_COUNT:-0}" -ne 1 ] || [ "${PASS_COUNT:-0}" -ne 1 ] || [ "${SKIP_COUNT:-0}" -ne 0 ]; then
+    echo "ERROR: admission commit store test selection mismatch for $name (run=${RUN_COUNT:-0} pass=${PASS_COUNT:-0} skip=${SKIP_COUNT:-0})." >&2
+    exit 1
+  fi
+  printf 'SURGUI_ADMISSION_COMMIT_TEST package=internal/store name=%s run=RUN pass=PASS skip=NONE\n' "$name"
+done
+if [ "$ADMISSION_COMMIT_TEST_STATUS" -ne 0 ]; then
+  echo "ERROR: admission commit store go test failed with exit code ${ADMISSION_COMMIT_TEST_STATUS}." >&2
+  exit 1
+fi
+printf 'SURGUI_ADMISSION_COMMIT_PRIMITIVE wired=NO restart_safe_app=NO storage_primitive_only=YES\n'
 
 state_lock_fail() {
   echo "ERROR: SURGUI_STATE_LOCK_TEST_FAIL enum=$1" >&2

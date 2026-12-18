@@ -167,6 +167,26 @@ the state lock remains advisory, no pathname check proves object identity, and
 older binaries, direct file writers, path aliases, and external filesystem
 writers remain out of scope and are disclosed in the top-level README.
 
+The same patch adds an unwired `internal/store` admission-commit storage
+primitive (no caller integration or UI changes). Its registry uses an
+admission-specific bounded binary frame with magic, version, exact payload
+length, canonically sorted entries, and a SHA-256 integrity digest. Decoding
+rejects corrupted bytes, truncation, trailing data, and garbage inside a
+lengthened declared frame, including when the framing/checksum itself is
+consistent. The shared legacy history/detail `loadGob`/`atomicWrite` baseline
+is restored unchanged; the strict reader/writer lives only in the admission
+primitive. Encoding and the 64 MiB maximum are enforced before any temporary
+file is created or renamed, and reads enforce the same bound, so an oversized
+write preserves existing registry bytes and cannot produce an unreadable
+registry.
+Symlink rejection is asserted only where the host can create symlinks:
+Linux/Unix run all assertions; on Windows symlink creation requires symlink
+privilege (Developer Mode or elevation), and when that capability is
+unavailable the test emits an explicit SKIP carrying the OS error. Both build
+gates reject any SKIP line in the admission test output as a build failure
+rather than reporting a silent false green; the non-symlink directory/special
+path fail-closed assertions always run.
+
 Both build scripts apply the state-lock patch strictly after the prompt patch
 and the attempt-lifecycle patch strictly after the state lock, assert the
 implementation markers and the absence of explicit daemon/foreground state-lock

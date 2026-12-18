@@ -281,6 +281,15 @@ $AttemptOrchTestNames = @(
   'TestSurguiAttemptResumeRejectsUnreadableOrCorruptDetail',
   'TestSurguiAttemptQueuedRollbackFailureRetainsFileAndRestartFence'
 )
+$AdmissionCommitTestNames = @(
+  'TestAdmissionCommitDurableBeginCommit',
+  'TestAdmissionCommitInjectedPreRenameErrorPreservesOldState',
+  'TestAdmissionCommitInjectedPostRenameSyncUncertainty',
+  'TestAdmissionStateConfirmsRegistryDirectorySync',
+  'TestAdmissionCommitRejectsSymlinkAndSpecialRegistryPaths',
+  'TestAdmissionCommitRejectsCorruptOrUnsupportedRegistry',
+  'TestAdmissionCommitPreservesUnrelatedEntriesLegacyAndFiles'
+)
 $Out = Join-Path $RepoRoot 'src-tauri\resources\surge-x86_64-pc-windows-msvc.exe'
 $CommittedLicense = Join-Path $RepoRoot 'src-tauri\resources\Surge-LICENSE'
 
@@ -808,6 +817,31 @@ foreach ($required in @(
     throw "Durable attempt identity store lacks required marker: $required. Refusing to build."
   }
 }
+Write-Host 'Verifying admission commit storage primitive (unwired; no caller integration)...'
+$AdmissionCommitGo = Join-Path $SrcDir 'internal\store\admission_commit.go'
+$AdmissionCommitTestGo = Join-Path $SrcDir 'internal\store\admission_commit_test.go'
+foreach ($admissionFile in @($AdmissionCommitGo, $AdmissionCommitTestGo)) {
+  if (-not (Test-Path -LiteralPath $admissionFile -PathType Leaf)) {
+    throw "Admission commit primitive file missing: $admissionFile. Refusing to build."
+  }
+}
+foreach ($required in @(
+  'AdmissionIntent',
+  'AdmissionCommitted',
+  'ErrAdmissionOutcomeUnknown',
+  'func AdmissionState',
+  'func BeginAdmission',
+  'func CommitAdmission',
+  'func IsAdmissionOutcomeUnknown',
+  'atomicWrite'
+)) {
+  if (-not (Select-String -LiteralPath $AdmissionCommitGo -Pattern ([regex]::Escape($required)) -Quiet)) {
+    throw "Admission commit primitive lacks required marker: $required. Refusing to build."
+  }
+}
+if (Select-String -LiteralPath $AdmissionCommitGo -SimpleMatch 'os.Remove' -Quiet) {
+  throw 'Admission commit primitive must never remove files. Refusing to build.'
+}
 $EventsGo = Join-Path $SrcDir 'internal\orchestrator\events.go'
 foreach ($required in @(
   'mgr.attemptEventIsStale',
@@ -1196,6 +1230,8 @@ $GofmtFiles = @(
   $ManagerGo,
   $PauseResumeGo,
   $SchedulerGo,
+  $AdmissionCommitGo,
+  $AdmissionCommitTestGo,
   (Join-Path $SrcDir 'internal\store\db.go'),
   (Join-Path $SrcDir 'internal\store\state.go'),
   (Join-Path $SrcDir 'internal\store\sync_dir_unix.go'),
@@ -1278,6 +1314,32 @@ foreach ($name in $AttemptAPITestNames) {
   }
   Write-Host "SURGUI_ATTEMPT_TEST package=cmd name=$name run=RUN pass=PASS skip=NONE"
 }
+
+Write-Host 'Running admission commit storage primitive tests (unwired primitive; bounded, fail closed)...'
+$AdmissionCommitRunPattern = ($AdmissionCommitTestNames -join '|')
+$AdmissionCommitResult = Invoke-SurguiCleanGoTest -Label 'admission-commit' -Package './internal/store' -Pattern "^($AdmissionCommitRunPattern)$"
+$AdmissionCommitExit = $AdmissionCommitResult.ExitCode
+$AdmissionCommitOutput = @($AdmissionCommitResult.Output -split '\r?\n')
+$AdmissionCommitSkipLines = @($AdmissionCommitOutput | Where-Object { $_.TrimEnd() -match '^\s*--- SKIP: ' })
+if ($AdmissionCommitSkipLines.Count -ne 0) {
+  throw 'admission commit store test reported an explicit capability skip (including unavailable Windows symlink privilege); no-skip gate fails closed. Refusing to build.'
+}
+foreach ($name in $AdmissionCommitTestNames) {
+  if (-not ($AdmissionCommitOutput | Select-String -SimpleMatch ('=== RUN   ' + $name) -Quiet)) {
+    throw "admission commit store go test did not run expected test: $name (zero-match guard). Refusing to build."
+  }
+}
+if ($AdmissionCommitExit -ne 0) { throw "admission commit store go test failed with exit code $AdmissionCommitExit" }
+foreach ($name in $AdmissionCommitTestNames) {
+  $runCount = @($AdmissionCommitOutput | Where-Object { $_.TrimEnd() -eq ('=== RUN   ' + $name) }).Count
+  $passCount = @($AdmissionCommitOutput | Where-Object { $_.TrimEnd() -match ('^--- PASS: ' + [regex]::Escape($name) + ' \([0-9]+\.[0-9]+s\)$') }).Count
+  $skipCount = @($AdmissionCommitOutput | Where-Object { $_.TrimEnd() -match ('^\s*--- SKIP: ' + [regex]::Escape($name) + '( |$)') }).Count
+  if ($runCount -ne 1 -or $passCount -ne 1 -or $skipCount -ne 0) {
+    throw "admission commit store test selection mismatch for $name (run=$runCount pass=$passCount skip=$skipCount). Refusing to build."
+  }
+  Write-Host "SURGUI_ADMISSION_COMMIT_TEST package=internal/store name=$name run=RUN pass=PASS skip=NONE"
+}
+Write-Host 'SURGUI_ADMISSION_COMMIT_PRIMITIVE wired=NO restart_safe_app=NO storage_primitive_only=YES'
 
 # The canonical junction test and real-process fixture are intentionally not
 # invoked in this production Windows build gate: they can spawn child

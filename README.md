@@ -721,6 +721,19 @@ the daemon's own configuration as the source of truth.
   substitute while skipping FIFO construction. A separate mapping case only
   proves pre-existing-FIFO rejection, not the former `Lstat`-to-open window.
   Both build scripts register and zero-match-guard the same top-level test names.
+- Unwired admission-commit storage primitive tests (no UI or integration caller)
+  cover durable begin/commit, injected pre-rename failure, post-rename
+  directory-sync uncertainty and retry, strict admission-specific bounded frame
+  validation with a SHA-256 integrity check (including lengthened-frame inner
+  garbage, truncation, corrupted digest, trailing bytes, and unsupported or
+  malformed records), exact maximum-encoded-size roundtrip, and oversized-write
+  rejection that preserves existing bytes before any temporary file or rename.
+  Legacy history/detail gob reading remains on the shared unchanged baseline.
+  On Unix/Linux the symlink/special-path fail-closed tests assert real symlinks;
+  on Windows creating test symlinks requires symlink privilege (Developer Mode
+  or elevation), and if unavailable the test emits an explicit capability SKIP
+  that both build no-skip gates reject as a failure instead of a silent pass.
+  Non-symlink directory/special-path fail-closed assertions always run.
 - Windows CI: the manual workflow above (`.github/workflows/windows-build.yml`)
   runs those same frontend and Rust checks on `windows-latest` and then builds
   the NSIS setup EXE, uploaded as a 7-day artifact. A green run covers checks
