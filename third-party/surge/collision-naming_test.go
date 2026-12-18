@@ -12085,3 +12085,799 @@ func TestSurguiAttemptHeldQueuedPublicationCancelRetainsFiles(t *testing.T) {
 		t.Fatalf("held queued publication cancel post-shutdown changed retained working bytes: %q %v", data, err)
 	}
 }
+
+type surguiResumeAdmissionRuntime struct {
+	t                *testing.T
+	payload          []byte
+	root             string
+	stateDir         string
+	fixtureRoot      string
+	admissionPath    string
+	bus              *EventBus
+	pool             *scheduler.Scheduler
+	mgr              *LifecycleManager
+	origin           *httptest.Server
+	observer         <-chan types.DownloadEvent
+	stopObserver     func()
+	cleanupCore      func()
+	workerDone       chan struct{}
+	storeConfigured  bool
+	restoreSyncHook  func()
+	getsMu           sync.Mutex
+	workerGets       map[string]int
+	resumedPublishes atomic.Int32
+}
+
+func newSurguiResumeAdmissionRuntime(t *testing.T, payload []byte) *surguiResumeAdmissionRuntime {
+	t.Helper()
+	origNotify := notify
+	notify = func(title, message string) {}
+	t.Cleanup(func() { notify = origNotify })
+
+	root, err := os.MkdirTemp("", "surge-resume-admission-*")
+	if err != nil {
+		t.Fatalf("create resume admission root: %v", err)
+	}
+	rt := &surguiResumeAdmissionRuntime{
+		t:           t,
+		payload:     append([]byte(nil), payload...),
+		root:        root,
+		stateDir:    filepath.Join(root, "state"),
+		fixtureRoot: filepath.Join(root, "fixtures"),
+		workerGets:  make(map[string]int),
+	}
+	t.Cleanup(func() {
+		handlerStopped := true
+		if rt.cleanupCore != nil {
+			handlerStopped = runSurguiCollisionNamingBounded(t, "resume admission lifecycle handler cleanup", rt.cleanupCore)
+			if handlerStopped {
+				rt.cleanupCore = nil
+			}
+		}
+		workerStopped := true
+		if rt.workerDone != nil {
+			workerStopped = waitSurguiCollisionNamingDone(t, "resume admission lifecycle worker", rt.workerDone, 10*time.Second)
+		}
+		mgrStopped := shutdownSurguiCollisionNamingManager(t, rt.mgr)
+		schedulerStopped := true
+		if rt.pool != nil {
+			schedulerStopped = runSurguiCollisionNamingBounded(t, "resume admission scheduler shutdown", rt.pool.GracefulShutdown)
+		}
+		busStopped := true
+		if rt.bus != nil {
+			busStopped = false
+			if mgrStopped {
+				busStopped = runSurguiCollisionNamingBounded(t, "resume admission event bus shutdown", rt.bus.Shutdown)
+			}
+		}
+		serverStopped := true
+		if rt.origin != nil {
+			serverStopped = runSurguiCollisionNamingBounded(t, "resume admission test server close", rt.origin.Close)
+			if !serverStopped {
+				rt.origin.CloseClientConnections()
+			}
+		}
+		observerStopped := true
+		if rt.stopObserver != nil {
+			observerStopped = runSurguiCollisionNamingBounded(t, "resume admission observer stop", rt.stopObserver)
+			if observerStopped {
+				rt.stopObserver = nil
+			}
+		}
+		if !handlerStopped || !workerStopped || !mgrStopped || !schedulerStopped || !busStopped || !serverStopped || !observerStopped {
+			fmt.Fprintln(os.Stderr, "SURGUI_RESUME_ADMISSION_CLEANUP_INCOMPLETE: teardown could not be confirmed; retaining roots and aborting test process")
+			os.Exit(1)
+		}
+		if rt.restoreSyncHook != nil {
+			rt.restoreSyncHook()
+			rt.restoreSyncHook = nil
+		}
+		if rt.storeConfigured {
+			store.CloseDB()
+			rt.storeConfigured = false
+		}
+		if err := os.RemoveAll(rt.root); err != nil {
+			t.Errorf("remove resume admission root %s: %v", rt.root, err)
+		}
+	})
+	rt.admissionPath = filepath.Join(rt.stateDir, "admission-commit.gob")
+	if err := os.MkdirAll(rt.stateDir, 0o700); err != nil {
+		t.Fatalf("create resume admission state root: %v", err)
+	}
+	if err := os.MkdirAll(rt.fixtureRoot, 0o700); err != nil {
+		t.Fatalf("create resume admission fixture root: %v", err)
+	}
+	store.Configure(filepath.Join(rt.stateDir, "surge.db"))
+	rt.storeConfigured = true
+
+	rt.origin = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			w.Header().Set("Content-Length", strconv.Itoa(len(rt.payload)))
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		rt.getsMu.Lock()
+		rt.workerGets[r.URL.Path]++
+		rt.getsMu.Unlock()
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Length", strconv.Itoa(len(rt.payload)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(rt.payload)
+	}))
+
+	settings := config.DefaultSettings()
+	settings.General.DownloadCompleteNotification.Value = false
+	rt.bus = NewEventBus()
+	rt.pool = scheduler.New(rt.bus.InputCh, 2)
+	rt.mgr = NewLifecycleManager(rt.pool, rt.bus, settings)
+	rt.mgr.beforeResumedPublish = func() { rt.resumedPublishes.Add(1) }
+	rt.observer, rt.stopObserver = rt.bus.Subscribe()
+	core, cleanupCore := rt.bus.SubscribeLifecycle()
+	rt.cleanupCore = cleanupCore
+	rt.workerDone = make(chan struct{})
+	go func() {
+		defer close(rt.workerDone)
+		rt.mgr.StartEventWorker(core)
+	}()
+	return rt
+}
+
+func (rt *surguiResumeAdmissionRuntime) recordDir(id string) string {
+	return filepath.Join(rt.fixtureRoot, id)
+}
+
+func (rt *surguiResumeAdmissionRuntime) targetPath(id string) string {
+	return filepath.Join(rt.recordDir(id), id+".bin")
+}
+
+func (rt *surguiResumeAdmissionRuntime) workingPath(id string) string {
+	return rt.targetPath(id) + types.IncompleteSuffix
+}
+
+func (rt *surguiResumeAdmissionRuntime) detailPath(id string) string {
+	return filepath.Join(rt.stateDir, "details", id+".gob")
+}
+
+func (rt *surguiResumeAdmissionRuntime) masterPath() string {
+	return filepath.Join(rt.stateDir, "master.gob")
+}
+
+func (rt *surguiResumeAdmissionRuntime) workerGetsFor(id string) int {
+	rt.getsMu.Lock()
+	defer rt.getsMu.Unlock()
+	return rt.workerGets["/"+id]
+}
+
+func (rt *surguiResumeAdmissionRuntime) seedPaused(id string, managed bool, working []byte) string {
+	rt.t.Helper()
+	dir := rt.recordDir(id)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		rt.t.Fatalf("create resume admission record dir for %s: %v", id, err)
+	}
+	target := rt.targetPath(id)
+	filename := id + ".bin"
+	if err := os.WriteFile(rt.workingPath(id), working, 0o600); err != nil {
+		rt.t.Fatalf("seed resume admission working file for %s: %v", id, err)
+	}
+	url := rt.origin.URL + "/" + id
+	record := types.DownloadRecord{
+		ID: id, URL: url, URLHash: store.URLHash(url), Filename: filename,
+		OutputPath: dir, DestPath: target, Status: "paused", AdmissionManaged: managed,
+	}
+	if err := store.AddToMasterList(record); err != nil {
+		rt.t.Fatalf("seed resume admission master record for %s: %v", id, err)
+	}
+	detail := record
+	if err := store.SaveStateWithOptions(url, target, &detail, store.SaveStateOptions{SkipFileHash: true}); err != nil {
+		rt.t.Fatalf("seed resume admission detail for %s: %v", id, err)
+	}
+	stored, err := store.GetDownloadStrict(id)
+	if err != nil || stored == nil || stored.AdmissionManaged != managed {
+		rt.t.Fatalf("persisted %s AdmissionManaged = %v (record=%#v err=%v), want %t", id, stored != nil && stored.AdmissionManaged, stored, err, managed)
+	}
+	return target
+}
+
+func (rt *surguiResumeAdmissionRuntime) eventsUntilBarrier() []types.DownloadEvent {
+	rt.t.Helper()
+	const barrier = "surgui-resume-admission-event-barrier"
+	if err := rt.bus.Publish(types.DownloadEvent{Type: types.EventSystem, Message: barrier}); err != nil {
+		rt.t.Fatalf("publish resume admission event barrier: %v", err)
+	}
+	var events []types.DownloadEvent
+	deadline := time.NewTimer(10 * time.Second)
+	defer deadline.Stop()
+	for {
+		select {
+		case event, ok := <-rt.observer:
+			if !ok {
+				rt.t.Fatal("resume admission observer closed before event barrier")
+			}
+			if event.Type == types.EventSystem && event.Message == barrier {
+				return events
+			}
+			events = append(events, event)
+		case <-deadline.C:
+			rt.t.Fatal("timed out waiting for resume admission event barrier")
+		}
+	}
+}
+
+func surguiResumeAdmissionEventsFor(events []types.DownloadEvent, id string) []types.EventType {
+	var typesForID []types.EventType
+	for _, event := range events {
+		if event.DownloadID == id {
+			typesForID = append(typesForID, event.Type)
+		}
+	}
+	return typesForID
+}
+
+func surguiResumeAdmissionHasEvent(events []types.DownloadEvent, id string, typ types.EventType) bool {
+	for _, event := range events {
+		if event.DownloadID == id && event.Type == typ {
+			return true
+		}
+	}
+	return false
+}
+
+func readSurguiResumeAdmissionBytes(t *testing.T, path string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read resume admission bytes %s: %v", path, err)
+	}
+	return data
+}
+
+func assertSurguiResumeAdmissionBytes(t *testing.T, path string, want []byte) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(data, want) {
+		t.Fatalf("resume admission bytes changed at %s: got %q (err=%v), want %q", path, data, err, want)
+	}
+}
+
+func assertSurguiResumeAdmissionSanitizedError(t *testing.T, err error, sensitive ...string) {
+	t.Helper()
+	if err == nil {
+		t.Fatal("Resume unexpectedly succeeded")
+	}
+	var sanitized *sanitizedAdmissionError
+	if !errors.As(err, &sanitized) {
+		t.Fatalf("Resume admission error type = %T, want *sanitizedAdmissionError", err)
+	}
+	if got := err.Error(); got != resumeAdmissionGuardMessage {
+		t.Fatalf("Resume admission error = %q, want %q", got, resumeAdmissionGuardMessage)
+	}
+	for _, value := range sensitive {
+		if value != "" && strings.Contains(err.Error(), value) {
+			t.Fatalf("Resume admission error leaked sensitive value %q in %q", value, err.Error())
+		}
+	}
+}
+
+func surguiResumeAdmissionBegin(t *testing.T, id string) {
+	t.Helper()
+	if err := store.BeginAdmission(id); err != nil {
+		t.Fatalf("begin admission for %s: %v", id, err)
+	}
+}
+
+func surguiResumeAdmissionCommit(t *testing.T, id string) {
+	t.Helper()
+	if err := store.CommitAdmission(id); err != nil {
+		t.Fatalf("commit admission for %s: %v", id, err)
+	}
+}
+
+func waitSurguiResumeAdmissionCompleted(t *testing.T, id, target string, payload []byte) {
+	t.Helper()
+	waitSurguiAttemptCondition(t, "resume admission completion "+id, func() bool {
+		record, err := store.GetDownloadStrict(id)
+		if err != nil || record == nil || record.Status != "completed" {
+			return false
+		}
+		data, err := os.ReadFile(target)
+		return err == nil && bytes.Equal(data, payload)
+	})
+}
+
+func runSurguiResumeAdmissionSuccessCase(t *testing.T, managed bool, seed func(rt *surguiResumeAdmissionRuntime, id string)) {
+	t.Helper()
+	payload := []byte("resume admission success payload")
+	rt := newSurguiResumeAdmissionRuntime(t, payload)
+	const id = "surgui-resume-admission-success"
+	const controlID = "surgui-resume-admission-success-control"
+	target := rt.seedPaused(id, managed, []byte{})
+	controlTarget := rt.seedPaused(controlID, false, []byte{})
+	if seed != nil {
+		seed(rt, id)
+	}
+	controlDetailBefore := readSurguiResumeAdmissionBytes(t, rt.detailPath(controlID))
+	controlWorkingBefore := readSurguiResumeAdmissionBytes(t, rt.workingPath(controlID))
+	if err := rt.mgr.Resume(id); err != nil {
+		t.Fatalf("Resume(%s) = %v, want nil", id, err)
+	}
+	if rt.resumedPublishes.Load() == 0 {
+		t.Fatal("successful resume did not publish EventResumed")
+	}
+	events := rt.eventsUntilBarrier()
+	if !surguiResumeAdmissionHasEvent(events, id, types.EventResumed) {
+		t.Fatalf("successful resume events = %v, want EventResumed for %s", events, id)
+	}
+	waitSurguiResumeAdmissionCompleted(t, id, target, payload)
+	if got := rt.workerGetsFor(id); got == 0 {
+		t.Fatalf("successful resume started 0 worker GETs for %s", id)
+	}
+	controlRecord, err := store.GetDownloadStrict(controlID)
+	if err != nil || controlRecord == nil || controlRecord.Status != "paused" {
+		t.Fatalf("unrelated control record changed: %#v %v", controlRecord, err)
+	}
+	assertSurguiResumeAdmissionBytes(t, rt.detailPath(controlID), controlDetailBefore)
+	assertSurguiResumeAdmissionBytes(t, rt.workingPath(controlID), controlWorkingBefore)
+	if _, err := os.Lstat(controlTarget); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unrelated control created final destination: %v", err)
+	}
+}
+
+type surguiResumeAdmissionRejectCase struct {
+	name               string
+	id                 string
+	managed            bool
+	seed               func(t *testing.T, rt *surguiResumeAdmissionRuntime, targetID, controlID string)
+	installSyncFailure bool
+	corruptRegistry    bool
+	absentRegistry     bool
+	wantSyncFailure    bool
+}
+
+func runSurguiResumeAdmissionRejectCase(t *testing.T, tc surguiResumeAdmissionRejectCase) {
+	t.Helper()
+	payload := []byte("resume admission rejection control payload")
+	rt := newSurguiResumeAdmissionRuntime(t, payload)
+	targetID := tc.id
+	controlID := targetID + "-control"
+	target := rt.seedPaused(targetID, tc.managed, []byte("target working bytes must survive rejection"))
+	controlTarget := rt.seedPaused(controlID, false, []byte{})
+	if tc.seed != nil {
+		tc.seed(t, rt, targetID, controlID)
+	}
+
+	targetMasterBefore := readSurguiResumeAdmissionBytes(t, rt.masterPath())
+	targetDetailBefore := readSurguiResumeAdmissionBytes(t, rt.detailPath(targetID))
+	targetWorkingBefore := readSurguiResumeAdmissionBytes(t, rt.workingPath(targetID))
+	targetRecordBefore, err := store.GetDownloadStrict(targetID)
+	if err != nil || targetRecordBefore == nil {
+		t.Fatalf("read target record before rejection: %#v %v", targetRecordBefore, err)
+	}
+	controlDetailBefore := readSurguiResumeAdmissionBytes(t, rt.detailPath(controlID))
+	controlWorkingBefore := readSurguiResumeAdmissionBytes(t, rt.workingPath(controlID))
+	admissionBefore, admissionReadErr := os.ReadFile(rt.admissionPath)
+	if tc.absentRegistry {
+		if !errors.Is(admissionReadErr, os.ErrNotExist) {
+			t.Fatalf("admission registry should be absent before rejection: %v", admissionReadErr)
+		}
+	} else if admissionReadErr != nil {
+		t.Fatalf("read admission registry before rejection: %v", admissionReadErr)
+	}
+
+	const sentinel = "SURGUI_RESUME_ADMISSION_SYNC_SENTINEL_8d2f"
+	sensitivePath := filepath.Join(rt.root, "private-state-dir", sentinel+".gob")
+	var syncCalls *atomic.Int32
+	if tc.installSyncFailure {
+		calls := &atomic.Int32{}
+		syncCalls = calls
+		rt.restoreSyncHook = store.SetParentDirSyncHookForTest(func(syncPath string, real func(string) error) error {
+			if syncPath != rt.admissionPath {
+				return real(syncPath)
+			}
+			if calls.Add(1) == 1 {
+				return fmt.Errorf("%w: %s at %s: injected resume admission parent sync failure", store.ErrParentSyncUncertain, sentinel, sensitivePath)
+			}
+			return real(syncPath)
+		})
+	}
+
+	err = rt.mgr.Resume(targetID)
+	assertSurguiResumeAdmissionSanitizedError(t, err, rt.root, rt.stateDir, rt.fixtureRoot, target, rt.workingPath(targetID), rt.detailPath(targetID), rt.admissionPath, sentinel, sensitivePath, "injected resume admission")
+	if tc.wantSyncFailure {
+		if syncCalls == nil || syncCalls.Load() != 1 {
+			t.Fatalf("resume admission sync calls = %v, want exactly 1", syncCalls)
+		}
+		if !errors.Is(err, store.ErrAdmissionOutcomeUnknown) ||
+			!errors.Is(err, store.ErrParentSyncUncertain) ||
+			!store.IsAdmissionOutcomeUnknown(err) {
+			t.Fatalf("resume admission sync failure = %v, want admission-outcome-unknown + parent-sync-uncertain", err)
+		}
+	}
+
+	if rt.resumedPublishes.Load() != 0 {
+		t.Fatalf("rejected resume published %d resumed event(s), want 0", rt.resumedPublishes.Load())
+	}
+	if got := rt.workerGetsFor(targetID); got != 0 {
+		t.Fatalf("rejected resume started %d worker GETs for %s, want 0", got, targetID)
+	}
+	if status := rt.pool.GetStatus(targetID); status != nil {
+		t.Fatalf("rejected resume admitted scheduler status: %#v", status)
+	}
+	for _, cfg := range rt.pool.GetAll() {
+		if cfg.ID == targetID {
+			t.Fatalf("rejected resume admitted scheduler task: %#v", cfg)
+		}
+	}
+	if count := rt.pool.ActiveCount(); count != 0 {
+		t.Fatalf("rejected resume left %d active scheduler workers", count)
+	}
+	if rt.mgr.attemptPublicationPending(targetID) {
+		t.Fatal("rejected resume left publication authority registered")
+	}
+	if _, err := os.Lstat(target); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("rejected resume created final destination: %v", err)
+	}
+	events := rt.eventsUntilBarrier()
+	if got := surguiResumeAdmissionEventsFor(events, targetID); len(got) != 0 {
+		t.Fatalf("rejected resume events for %s = %v, want none", targetID, got)
+	}
+	assertSurguiResumeAdmissionBytes(t, rt.masterPath(), targetMasterBefore)
+	assertSurguiResumeAdmissionBytes(t, rt.detailPath(targetID), targetDetailBefore)
+	assertSurguiResumeAdmissionBytes(t, rt.workingPath(targetID), targetWorkingBefore)
+	assertSurguiResumeAdmissionBytes(t, rt.detailPath(controlID), controlDetailBefore)
+	assertSurguiResumeAdmissionBytes(t, rt.workingPath(controlID), controlWorkingBefore)
+	if _, err := os.Lstat(controlTarget); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("rejected resume created unrelated control destination: %v", err)
+	}
+	admissionAfter, admissionAfterErr := os.ReadFile(rt.admissionPath)
+	if tc.absentRegistry {
+		if !errors.Is(admissionAfterErr, os.ErrNotExist) {
+			t.Fatalf("rejected resume created admission registry: %v", admissionAfterErr)
+		}
+	} else if admissionAfterErr != nil || !bytes.Equal(admissionAfter, admissionBefore) {
+		t.Fatalf("rejected resume changed admission registry bytes: got %q (err=%v), want %q", admissionAfter, admissionAfterErr, admissionBefore)
+	}
+	targetRecordAfter, err := store.GetDownloadStrict(targetID)
+	if err != nil || !reflect.DeepEqual(targetRecordAfter, targetRecordBefore) {
+		t.Fatalf("rejected resume changed target record: got %#v (err=%v), want %#v", targetRecordAfter, err, targetRecordBefore)
+	}
+
+	if tc.corruptRegistry {
+		if err := os.Remove(rt.admissionPath); err != nil {
+			t.Fatalf("remove corrupt admission registry before unrelated control: %v", err)
+		}
+	}
+	if err := rt.mgr.Resume(controlID); err != nil {
+		t.Fatalf("unrelated control Resume(%s) after rejection = %v, want nil", controlID, err)
+	}
+	events = rt.eventsUntilBarrier()
+	if !surguiResumeAdmissionHasEvent(events, controlID, types.EventResumed) {
+		t.Fatalf("unrelated control events = %v, want EventResumed for %s", events, controlID)
+	}
+	if got := surguiResumeAdmissionEventsFor(events, targetID); len(got) != 0 {
+		t.Fatalf("unrelated control observed rejected target events %v for %s", got, targetID)
+	}
+	waitSurguiResumeAdmissionCompleted(t, controlID, controlTarget, payload)
+	if got := rt.workerGetsFor(controlID); got == 0 {
+		t.Fatalf("unrelated control started 0 worker GETs")
+	}
+	if got := rt.workerGetsFor(targetID); got != 0 {
+		t.Fatalf("rejected target started %d worker GETs after unrelated control", got)
+	}
+	if status := rt.pool.GetStatus(targetID); status != nil {
+		t.Fatalf("unrelated control admitted rejected scheduler status: %#v", status)
+	}
+	if _, err := os.Lstat(target); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unrelated control created rejected final destination: %v", err)
+	}
+	assertSurguiResumeAdmissionBytes(t, rt.detailPath(targetID), targetDetailBefore)
+	assertSurguiResumeAdmissionBytes(t, rt.workingPath(targetID), targetWorkingBefore)
+	targetRecordFinal, err := store.GetDownloadStrict(targetID)
+	if err != nil || !reflect.DeepEqual(targetRecordFinal, targetRecordBefore) {
+		t.Fatalf("unrelated control changed rejected target record: got %#v (err=%v), want %#v", targetRecordFinal, err, targetRecordBefore)
+	}
+	if tc.absentRegistry {
+		if _, err := os.Lstat(rt.admissionPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("unrelated control unexpectedly created admission registry: %v", err)
+		}
+	}
+	if tc.installSyncFailure && (syncCalls == nil || syncCalls.Load() != 1) {
+		t.Fatalf("resume admission sync hook calls after control = %v, want exactly 1", syncCalls)
+	}
+}
+
+func TestSurguiAttemptResumeAdmissionGuardMarked(t *testing.T) {
+	t.Run("committed_success", func(t *testing.T) {
+		runSurguiResumeAdmissionSuccessCase(t, true, func(rt *surguiResumeAdmissionRuntime, id string) {
+			surguiResumeAdmissionBegin(t, id)
+			surguiResumeAdmissionCommit(t, id)
+		})
+	})
+
+	cases := []surguiResumeAdmissionRejectCase{
+		{
+			name:    "intent_rejected",
+			id:      "surgui-resume-admission-marked-intent",
+			managed: true,
+			seed: func(t *testing.T, rt *surguiResumeAdmissionRuntime, targetID, controlID string) {
+				surguiResumeAdmissionBegin(t, targetID)
+			},
+		},
+		{
+			name:           "missing_whole_registry_rejected",
+			id:             "surgui-resume-admission-marked-missing-registry",
+			managed:        true,
+			absentRegistry: true,
+		},
+		{
+			name:    "missing_entry_rejected",
+			id:      "surgui-resume-admission-marked-missing-entry",
+			managed: true,
+			seed: func(t *testing.T, rt *surguiResumeAdmissionRuntime, targetID, controlID string) {
+				surguiResumeAdmissionBegin(t, controlID)
+				surguiResumeAdmissionCommit(t, controlID)
+			},
+		},
+		{
+			name:            "corrupt_registry_rejected",
+			id:              "surgui-resume-admission-marked-corrupt-registry",
+			managed:         true,
+			corruptRegistry: true,
+			seed: func(t *testing.T, rt *surguiResumeAdmissionRuntime, targetID, controlID string) {
+				if err := os.WriteFile(rt.admissionPath, []byte("corrupt-resume-admission-registry"), 0o600); err != nil {
+					t.Fatalf("write corrupt admission registry: %v", err)
+				}
+			},
+		},
+		{
+			name:               "sync_failure_rejected",
+			id:                 "surgui-resume-admission-marked-sync-failure",
+			managed:            true,
+			installSyncFailure: true,
+			wantSyncFailure:    true,
+			seed: func(t *testing.T, rt *surguiResumeAdmissionRuntime, targetID, controlID string) {
+				surguiResumeAdmissionBegin(t, targetID)
+				surguiResumeAdmissionCommit(t, targetID)
+			},
+		},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			runSurguiResumeAdmissionRejectCase(t, tc)
+		})
+	}
+}
+
+func TestSurguiAttemptResumeAdmissionGuardUnmarked(t *testing.T) {
+	t.Run("missing_legacy_success", func(t *testing.T) {
+		runSurguiResumeAdmissionSuccessCase(t, false, nil)
+	})
+	t.Run("committed_legacy_success", func(t *testing.T) {
+		runSurguiResumeAdmissionSuccessCase(t, false, func(rt *surguiResumeAdmissionRuntime, id string) {
+			surguiResumeAdmissionBegin(t, id)
+			surguiResumeAdmissionCommit(t, id)
+		})
+	})
+
+	cases := []surguiResumeAdmissionRejectCase{
+		{
+			name:    "intent_rejected",
+			id:      "surgui-resume-admission-unmarked-intent",
+			managed: false,
+			seed: func(t *testing.T, rt *surguiResumeAdmissionRuntime, targetID, controlID string) {
+				surguiResumeAdmissionBegin(t, targetID)
+			},
+		},
+		{
+			name:            "corrupt_registry_rejected",
+			id:              "surgui-resume-admission-unmarked-corrupt-registry",
+			managed:         false,
+			corruptRegistry: true,
+			seed: func(t *testing.T, rt *surguiResumeAdmissionRuntime, targetID, controlID string) {
+				if err := os.WriteFile(rt.admissionPath, []byte("corrupt-unmarked-resume-admission-registry"), 0o600); err != nil {
+					t.Fatalf("write corrupt unmarked admission registry: %v", err)
+				}
+			},
+		},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			runSurguiResumeAdmissionRejectCase(t, tc)
+		})
+	}
+}
+
+func TestSurguiAttemptResumeBatchAdmissionGuard(t *testing.T) {
+	t.Run("rejected_batch_retains_bytes", func(t *testing.T) {
+		payload := []byte("resume batch admission rejection control payload")
+		rt := newSurguiResumeAdmissionRuntime(t, payload)
+		const (
+			markedIntent  = "surgui-resume-batch-marked-intent"
+			markedMissing = "surgui-resume-batch-marked-missing-entry"
+			legacyIntent  = "surgui-resume-batch-legacy-intent"
+			controlMarked = "surgui-resume-batch-control-marked-committed"
+		)
+		ids := []string{markedIntent, markedMissing, legacyIntent}
+		targets := make(map[string]string, len(ids))
+		details := make(map[string][]byte, len(ids))
+		workings := make(map[string][]byte, len(ids))
+		records := make(map[string]*types.DownloadRecord, len(ids))
+		targets[markedIntent] = rt.seedPaused(markedIntent, true, []byte("batch marked intent working bytes"))
+		targets[markedMissing] = rt.seedPaused(markedMissing, true, []byte("batch marked missing working bytes"))
+		targets[legacyIntent] = rt.seedPaused(legacyIntent, false, []byte("batch legacy intent working bytes"))
+		controlTarget := rt.seedPaused(controlMarked, true, []byte{})
+
+		surguiResumeAdmissionBegin(t, markedIntent)
+		surguiResumeAdmissionBegin(t, legacyIntent)
+		surguiResumeAdmissionBegin(t, controlMarked)
+		surguiResumeAdmissionCommit(t, controlMarked)
+
+		masterBefore := readSurguiResumeAdmissionBytes(t, rt.masterPath())
+		for _, id := range ids {
+			details[id] = readSurguiResumeAdmissionBytes(t, rt.detailPath(id))
+			workings[id] = readSurguiResumeAdmissionBytes(t, rt.workingPath(id))
+			record, err := store.GetDownloadStrict(id)
+			if err != nil || record == nil {
+				t.Fatalf("read rejected batch record %s before: %#v %v", id, record, err)
+			}
+			records[id] = record
+		}
+
+		errs := rt.mgr.ResumeBatch(ids)
+		if len(errs) != len(ids) {
+			t.Fatalf("ResumeBatch errors len = %d, want %d", len(errs), len(ids))
+		}
+		for i, err := range errs {
+			assertSurguiResumeAdmissionSanitizedError(t, err, rt.root, rt.stateDir, rt.fixtureRoot, targets[ids[i]], rt.workingPath(ids[i]), rt.detailPath(ids[i]), rt.admissionPath)
+		}
+		if rt.resumedPublishes.Load() != 0 {
+			t.Fatalf("rejected batch published %d resumed event(s), want 0", rt.resumedPublishes.Load())
+		}
+		events := rt.eventsUntilBarrier()
+		for _, id := range ids {
+			if got := surguiResumeAdmissionEventsFor(events, id); len(got) != 0 {
+				t.Fatalf("rejected batch events for %s = %v, want none", id, got)
+			}
+			if got := rt.workerGetsFor(id); got != 0 {
+				t.Fatalf("rejected batch started %d worker GETs for %s, want 0", got, id)
+			}
+			if status := rt.pool.GetStatus(id); status != nil {
+				t.Fatalf("rejected batch admitted scheduler status for %s: %#v", id, status)
+			}
+			for _, cfg := range rt.pool.GetAll() {
+				if cfg.ID == id {
+					t.Fatalf("rejected batch admitted scheduler task for %s: %#v", id, cfg)
+				}
+			}
+			if _, err := os.Lstat(targets[id]); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("rejected batch created final destination for %s: %v", id, err)
+			}
+			assertSurguiResumeAdmissionBytes(t, rt.detailPath(id), details[id])
+			assertSurguiResumeAdmissionBytes(t, rt.workingPath(id), workings[id])
+			record, err := store.GetDownloadStrict(id)
+			if err != nil || !reflect.DeepEqual(record, records[id]) {
+				t.Fatalf("rejected batch changed record %s: got %#v (err=%v), want %#v", id, record, err, records[id])
+			}
+		}
+		if count := rt.pool.ActiveCount(); count != 0 {
+			t.Fatalf("rejected batch left %d active scheduler workers", count)
+		}
+		assertSurguiResumeAdmissionBytes(t, rt.masterPath(), masterBefore)
+
+		if err := rt.mgr.Resume(controlMarked); err != nil {
+			t.Fatalf("unrelated marked control Resume after rejected batch = %v, want nil", err)
+		}
+		events = rt.eventsUntilBarrier()
+		if !surguiResumeAdmissionHasEvent(events, controlMarked, types.EventResumed) {
+			t.Fatalf("unrelated marked control events = %v, want EventResumed for %s", events, controlMarked)
+		}
+		for _, id := range ids {
+			if got := surguiResumeAdmissionEventsFor(events, id); len(got) != 0 {
+				t.Fatalf("unrelated marked control observed rejected events %v for %s", got, id)
+			}
+		}
+		waitSurguiResumeAdmissionCompleted(t, controlMarked, controlTarget, payload)
+		if got := rt.workerGetsFor(controlMarked); got == 0 {
+			t.Fatal("unrelated marked control started 0 worker GETs")
+		}
+		for _, id := range ids {
+			if got := rt.workerGetsFor(id); got != 0 {
+				t.Fatalf("rejected batch target %s started %d worker GETs after control", id, got)
+			}
+			if _, err := os.Lstat(targets[id]); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("rejected batch target %s created final destination after control: %v", id, err)
+			}
+			assertSurguiResumeAdmissionBytes(t, rt.detailPath(id), details[id])
+			assertSurguiResumeAdmissionBytes(t, rt.workingPath(id), workings[id])
+			record, err := store.GetDownloadStrict(id)
+			if err != nil || !reflect.DeepEqual(record, records[id]) {
+				t.Fatalf("unrelated control changed rejected batch record %s: got %#v (err=%v), want %#v", id, record, err, records[id])
+			}
+		}
+	})
+
+	t.Run("mixed_batch_admits_only_committed_and_legacy", func(t *testing.T) {
+		payload := []byte("resume mixed batch admission payload")
+		rt := newSurguiResumeAdmissionRuntime(t, payload)
+		const (
+			markedCommitted = "surgui-resume-batch-marked-committed"
+			markedIntent    = "surgui-resume-batch-mixed-marked-intent"
+			legacyMissing   = "surgui-resume-batch-legacy-missing"
+			legacyIntent    = "surgui-resume-batch-mixed-legacy-intent"
+		)
+		ids := []string{markedCommitted, markedIntent, legacyMissing, legacyIntent}
+		targets := map[string]string{
+			markedCommitted: rt.seedPaused(markedCommitted, true, []byte{}),
+			markedIntent:    rt.seedPaused(markedIntent, true, []byte("mixed batch marked intent working bytes")),
+			legacyMissing:   rt.seedPaused(legacyMissing, false, []byte{}),
+			legacyIntent:    rt.seedPaused(legacyIntent, false, []byte("mixed batch legacy intent working bytes")),
+		}
+		surguiResumeAdmissionBegin(t, markedCommitted)
+		surguiResumeAdmissionCommit(t, markedCommitted)
+		surguiResumeAdmissionBegin(t, markedIntent)
+		surguiResumeAdmissionBegin(t, legacyIntent)
+
+		rejected := []string{markedIntent, legacyIntent}
+		details := make(map[string][]byte, len(rejected))
+		workings := make(map[string][]byte, len(rejected))
+		records := make(map[string]*types.DownloadRecord, len(rejected))
+		for _, id := range rejected {
+			details[id] = readSurguiResumeAdmissionBytes(t, rt.detailPath(id))
+			workings[id] = readSurguiResumeAdmissionBytes(t, rt.workingPath(id))
+			record, err := store.GetDownloadStrict(id)
+			if err != nil || record == nil {
+				t.Fatalf("read mixed rejected record %s before batch: %#v %v", id, record, err)
+			}
+			records[id] = record
+		}
+
+		errs := rt.mgr.ResumeBatch(ids)
+		if len(errs) != len(ids) {
+			t.Fatalf("mixed ResumeBatch errors len = %d, want %d", len(errs), len(ids))
+		}
+		if errs[0] != nil || errs[2] != nil {
+			t.Fatalf("mixed ResumeBatch valid errors = %v, %v; want nil", errs[0], errs[2])
+		}
+		assertSurguiResumeAdmissionSanitizedError(t, errs[1], rt.root, rt.stateDir, rt.fixtureRoot, targets[markedIntent], rt.workingPath(markedIntent), rt.detailPath(markedIntent), rt.admissionPath)
+		assertSurguiResumeAdmissionSanitizedError(t, errs[3], rt.root, rt.stateDir, rt.fixtureRoot, targets[legacyIntent], rt.workingPath(legacyIntent), rt.detailPath(legacyIntent), rt.admissionPath)
+
+		if rt.resumedPublishes.Load() < 2 {
+			t.Fatalf("mixed ResumeBatch resumed publish count = %d, want at least 2", rt.resumedPublishes.Load())
+		}
+		events := rt.eventsUntilBarrier()
+		for _, id := range []string{markedCommitted, legacyMissing} {
+			if !surguiResumeAdmissionHasEvent(events, id, types.EventResumed) {
+				t.Fatalf("mixed ResumeBatch events = %v, want EventResumed for %s", events, id)
+			}
+		}
+		for _, id := range rejected {
+			if got := surguiResumeAdmissionEventsFor(events, id); len(got) != 0 {
+				t.Fatalf("mixed ResumeBatch rejected events for %s = %v, want none", id, got)
+			}
+		}
+		for _, id := range []string{markedCommitted, legacyMissing} {
+			waitSurguiResumeAdmissionCompleted(t, id, targets[id], payload)
+			if got := rt.workerGetsFor(id); got == 0 {
+				t.Fatalf("mixed ResumeBatch success target %s started 0 worker GETs", id)
+			}
+		}
+		for _, id := range rejected {
+			if got := rt.workerGetsFor(id); got != 0 {
+				t.Fatalf("mixed ResumeBatch rejected target %s started %d worker GETs, want 0", id, got)
+			}
+			if _, err := os.Lstat(targets[id]); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("mixed ResumeBatch rejected target %s created final destination: %v", id, err)
+			}
+			assertSurguiResumeAdmissionBytes(t, rt.detailPath(id), details[id])
+			assertSurguiResumeAdmissionBytes(t, rt.workingPath(id), workings[id])
+			record, err := store.GetDownloadStrict(id)
+			if err != nil || !reflect.DeepEqual(record, records[id]) {
+				t.Fatalf("mixed ResumeBatch changed rejected record %s: got %#v (err=%v), want %#v", id, record, err, records[id])
+			}
+			if status := rt.pool.GetStatus(id); status != nil {
+				t.Fatalf("mixed ResumeBatch rejected target %s admitted scheduler status: %#v", id, status)
+			}
+		}
+	})
+}

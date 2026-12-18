@@ -256,7 +256,10 @@ $CollisionTestNames = @(
   'TestSurguiAttemptMetadataWriteUncertainPreservesBothCopies',
   'TestSurguiAttemptEventOrderingFastCompletionAndPauseCancel',
   'TestSurguiAttemptResumeRejectsUnreadableOrCorruptDetail',
-  'TestSurguiAttemptHeldQueuedPublicationCancelRetainsFiles'
+  'TestSurguiAttemptHeldQueuedPublicationCancelRetainsFiles',
+  'TestSurguiAttemptResumeAdmissionGuardMarked',
+  'TestSurguiAttemptResumeAdmissionGuardUnmarked',
+  'TestSurguiAttemptResumeBatchAdmissionGuard'
 )
 $AttemptAPITestNames = @(
   'TestSurguiAttemptSameURLUniqueIDsAndSafeRemoval',
@@ -293,7 +296,10 @@ $AttemptOrchTestNames = @(
   'TestSurguiAttemptMetadataWriteUncertainPreservesBothCopies',
   'TestSurguiAttemptEventOrderingFastCompletionAndPauseCancel',
   'TestSurguiAttemptResumeRejectsUnreadableOrCorruptDetail',
-  'TestSurguiAttemptHeldQueuedPublicationCancelRetainsFiles'
+  'TestSurguiAttemptHeldQueuedPublicationCancelRetainsFiles',
+  'TestSurguiAttemptResumeAdmissionGuardMarked',
+  'TestSurguiAttemptResumeAdmissionGuardUnmarked',
+  'TestSurguiAttemptResumeBatchAdmissionGuard'
 )
 $AdmissionCommitTestNames = @(
   'TestAdmissionCommitDurableBeginCommit',
@@ -834,7 +840,7 @@ foreach ($required in @(
     throw "Durable attempt identity store lacks required marker: $required. Refusing to build."
   }
 }
-Write-Host 'Verifying admission checkpoint wiring (BeginAdmission wired; enqueue CommitAdmission DRAFT wired and unverified; restart/Resume, public API status mapping, and e2e remain NOT wired/NOT verified)...'
+Write-Host 'Verifying admission checkpoint wiring (BeginAdmission wired; enqueue CommitAdmission DRAFT wired and unverified; narrow resumeOne admission guard wired; startup/restart cleanup, marker resurrection, public API status mapping, and e2e remain NOT wired/NOT verified)...'
 $AdmissionCommitGo = Join-Path $SrcDir 'internal\store\admission_commit.go'
 $AdmissionCommitTestGo = Join-Path $SrcDir 'internal\store\admission_commit_test.go'
 foreach ($admissionFile in @($AdmissionCommitGo, $AdmissionCommitTestGo)) {
@@ -897,7 +903,7 @@ foreach ($required in @('acquireAttemptAdmission', 'attemptBeforeAdmissionHook',
   }
 }
 $PauseResumeGo = Join-Path $SrcDir 'internal\orchestrator\pause_resume.go'
-foreach ($required in @('attemptCheckResume', 'attemptResumeAfterCheckHook', 'attemptPhaseRetiring', 'attemptPhaseRemovalPending', 'store.ConfirmAttemptRetirement')) {
+foreach ($required in @('attemptCheckResume', 'attemptResumeAfterCheckHook', 'attemptPhaseRetiring', 'attemptPhaseRemovalPending', 'store.ConfirmAttemptRetirement', 'resumeAdmissionGuard', 'store.AdmissionState(id)')) {
   if (-not (Select-String -LiteralPath $PauseResumeGo -Pattern ([regex]::Escape($required)) -Quiet)) {
     throw "Resume/cancel lifecycle lacks required marker: $required. Refusing to build."
   }
@@ -1300,7 +1306,7 @@ if ($CollisionTestExit -ne 0) {
 foreach ($name in $AttemptOrchTestNames) {
   $runCount = @($CollisionTestOutput | Where-Object { $_.TrimEnd() -eq ('=== RUN   ' + $name) }).Count
   $passCount = @($CollisionTestOutput | Where-Object { $_.TrimEnd() -match ('^--- PASS: ' + [regex]::Escape($name) + ' \([0-9]+\.[0-9]+s\)$') }).Count
-  $skipCount = @($CollisionTestOutput | Where-Object { $_.TrimEnd() -match ('^\s*--- SKIP: ' + [regex]::Escape($name) + '( |$)') }).Count
+  $skipCount = @($CollisionTestOutput | Where-Object { $_.TrimEnd() -match ('^\s*--- SKIP: ' + [regex]::Escape($name) + '([/ ]|$)') }).Count
   if ($runCount -ne 1 -or $passCount -ne 1 -or $skipCount -ne 0) {
     throw "attempt lifecycle test selection mismatch for $name (run=$runCount pass=$passCount skip=$skipCount). Refusing to build."
   }
@@ -1356,7 +1362,7 @@ foreach ($name in $AdmissionCommitTestNames) {
   }
   Write-Host "SURGUI_ADMISSION_COMMIT_TEST package=internal/store name=$name run=RUN pass=PASS skip=NONE"
 }
-Write-Host 'SURGUI_ADMISSION_CHECKPOINT begin_wired=YES commit_wired=DRAFT restart_resume_wired=NO api_status_mapping_wired=NO e2e_tests=NO whole_protocol_safe=NO'
+Write-Host 'SURGUI_ADMISSION_CHECKPOINT begin_wired=YES commit_wired=DRAFT resume_guard_wired=YES restart_resume_wired=NO api_status_mapping_wired=NO e2e_tests=NO whole_protocol_safe=NO'
 
 # The canonical junction test and real-process fixture are intentionally not
 # invoked in this production Windows build gate: they can spawn child

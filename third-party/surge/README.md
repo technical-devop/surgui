@@ -198,9 +198,11 @@ prior pathname-based unlink behavior for now and remain fail-closed limitations
 rather than object-identity proofs. Its focused
 API redaction test uses a dedicated fixture with bounded worker/server teardown
 and does not restore global hooks while goroutines may still be live.
-Enqueue `CommitAdmission` wiring is DRAFT only and unverified; restart/Resume
-handling, public API status mapping, end-to-end tests, and whole-protocol
-safety remain NOT wired and NOT verified in this slice. `DownloadRecord` also
+Enqueue `CommitAdmission` wiring is DRAFT only and unverified; the narrow
+`resumeOne` admission guard described below is wired, while startup/restart
+cleanup, marker resurrection, public API status mapping, end-to-end tests, and
+whole-protocol safety remain NOT wired and NOT verified in this slice.
+`DownloadRecord` also
 carries a persistent, JSON-hidden `AdmissionManaged` provenance marker that
 defaults false when decoding legacy gob records and is set true only on the new
 queued master record written by Enqueue after `BeginAdmission` and before the
@@ -211,12 +213,33 @@ incoming true cannot mark a legacy/unmarked record and an incoming false cannot
 clear a marked record; normalization, `SaveState` updates, and ordinary store
 updates preserve the marker. The `TestSurguiAttemptCommitUncertainPreservesState`
 regression also asserts the actual persisted target row carries
-`AdmissionManaged` true after the master write. This marker is DRAFT provenance only and never by
-itself authorizes startup or resume; marker-driven resume/startup decisions,
-public API mapping, and whole lifecycle safety remain NOT implemented or
-verified. Event-style upserts can still recreate a previously deleted marked
-record without the marker; that resurrection limitation remains open and is
-not redesigned by this checkpoint. Its registry uses an
+`AdmissionManaged` true after the master write. This marker is DRAFT
+provenance used by the narrow resume guard below; startup/restart cleanup
+enforcement, marker resurrection, public API mapping, and whole lifecycle
+safety remain NOT implemented or verified. Event-style upserts can still
+recreate a previously deleted marked record without the marker; that
+resurrection limitation remains open and is not redesigned by this checkpoint.
+The narrow resume admission guard runs in `resumeOne` under the existing
+per-ID authority before `ValidateResumeState`, `ExtractPausedConfig`, any
+resumed event, or scheduler admission. It reads the strict master record and
+admission state; a record marked `AdmissionManaged` requires `committed` state
+with successful directory sync, while marked missing whole registry, missing
+entry, intent, corrupt/unreadable registry, and sync uncertainty return one
+stable sanitized error preserving `errors.Is` classifications and omitting
+paths, with master/detail/working bytes retained and no event or worker
+started. Legacy unmarked records preserve empty-or-committed behavior, but
+intent state and admission-registry errors fail closed for any ID. Explicit
+`Resume` and `ResumeBatch` share the guard and default flags/startup selection
+are unchanged; the guard is not conflated with `auto_resume`. Deterministic
+actual manager+store+scheduler regressions cover marked committed success,
+marked intent/missing-whole-registry/missing-entry/corrupt/sync-failure
+rejection, unmarked missing and committed legacy success, unmarked intent and
+corrupt-registry rejection, and batch rejection/success isolation with
+byte-identical rejection bytes, unrelated controls, synthetic state roots, and
+bounded worker/server cleanup. Startup `NormalizeStaleDownloads` and
+`ValidateIntegrity` still run earlier and may mutate metadata; marker
+resurrection, startup/restart cleanup enforcement, and public API outcome
+mapping remain incomplete and are not verified. Its registry uses an
 admission-specific bounded binary frame with magic, version, exact payload
 length, canonically sorted entries, and a SHA-256 integrity digest. Decoding
 rejects corrupted bytes, truncation, trailing data, and garbage inside a

@@ -304,6 +304,9 @@ COLLISION_TEST_NAMES=(
   "TestSurguiAttemptEventOrderingFastCompletionAndPauseCancel"
   "TestSurguiAttemptResumeRejectsUnreadableOrCorruptDetail"
   "TestSurguiAttemptHeldQueuedPublicationCancelRetainsFiles"
+  "TestSurguiAttemptResumeAdmissionGuardMarked"
+  "TestSurguiAttemptResumeAdmissionGuardUnmarked"
+  "TestSurguiAttemptResumeBatchAdmissionGuard"
 )
 ATTEMPT_API_TEST_NAMES=(
   "TestSurguiAttemptSameURLUniqueIDsAndSafeRemoval"
@@ -341,6 +344,9 @@ ATTEMPT_ORCH_TEST_NAMES=(
   "TestSurguiAttemptEventOrderingFastCompletionAndPauseCancel"
   "TestSurguiAttemptResumeRejectsUnreadableOrCorruptDetail"
   "TestSurguiAttemptHeldQueuedPublicationCancelRetainsFiles"
+  "TestSurguiAttemptResumeAdmissionGuardMarked"
+  "TestSurguiAttemptResumeAdmissionGuardUnmarked"
+  "TestSurguiAttemptResumeBatchAdmissionGuard"
 )
 ADMISSION_COMMIT_TEST_NAMES=(
   "TestAdmissionCommitDurableBeginCommit"
@@ -1116,7 +1122,7 @@ for required in \
     exit 1
   fi
 done
-echo "Verifying admission checkpoint wiring (BeginAdmission wired; enqueue CommitAdmission DRAFT wired and unverified; restart/Resume, public API status mapping, and e2e remain NOT wired/NOT verified)..."
+echo "Verifying admission checkpoint wiring (BeginAdmission wired; enqueue CommitAdmission DRAFT wired and unverified; narrow resumeOne admission guard wired; startup/restart cleanup, marker resurrection, public API status mapping, and e2e remain NOT wired/NOT verified)..."
 ADMISSION_COMMIT_GO="$SRC_DIR/internal/store/admission_commit.go"
 ADMISSION_COMMIT_TEST_GO="$SRC_DIR/internal/store/admission_commit_test.go"
 for required_file in "$ADMISSION_COMMIT_GO" "$ADMISSION_COMMIT_TEST_GO"; do
@@ -1198,7 +1204,9 @@ for required in \
   'attemptResumeAfterCheckHook' \
   'attemptPhaseRetiring' \
   'attemptPhaseRemovalPending' \
-  'store.ConfirmAttemptRetirement'; do
+  'store.ConfirmAttemptRetirement' \
+  'resumeAdmissionGuard' \
+  'store.AdmissionState(id)'; do
   if ! grep -Fq "$required" "$SRC_DIR/internal/orchestrator/pause_resume.go"; then
     echo "ERROR: resume/cancel lifecycle lacks required marker: $required" >&2
     exit 1
@@ -1329,7 +1337,7 @@ fi
 for name in "${ATTEMPT_ORCH_TEST_NAMES[@]}"; do
   RUN_COUNT="$(grep -Fxc -- "=== RUN   ${name}" "$COLLISION_TEST_LOG" 2>/dev/null || true)"
   PASS_COUNT="$(grep -Ec -- "^--- PASS: ${name} \([0-9]+\.[0-9]+s\)$" "$COLLISION_TEST_LOG" 2>/dev/null || true)"
-  SKIP_COUNT="$(grep -Ec -- "^[[:space:]]*--- SKIP: ${name}( |$)" "$COLLISION_TEST_LOG" 2>/dev/null || true)"
+  SKIP_COUNT="$(grep -Ec -- "^[[:space:]]*--- SKIP: ${name}([/ ]|$)" "$COLLISION_TEST_LOG" 2>/dev/null || true)"
   if [ "${RUN_COUNT:-0}" -ne 1 ] || [ "${PASS_COUNT:-0}" -ne 1 ] || [ "${SKIP_COUNT:-0}" -ne 0 ]; then
     echo "ERROR: attempt lifecycle test selection mismatch for $name (run=${RUN_COUNT:-0} pass=${PASS_COUNT:-0} skip=${SKIP_COUNT:-0})." >&2
     exit 1
@@ -1424,7 +1432,7 @@ if [ "$ADMISSION_COMMIT_TEST_STATUS" -ne 0 ]; then
   echo "ERROR: admission commit store go test failed with exit code ${ADMISSION_COMMIT_TEST_STATUS}." >&2
   exit 1
 fi
-printf 'SURGUI_ADMISSION_CHECKPOINT begin_wired=YES commit_wired=DRAFT restart_resume_wired=NO api_status_mapping_wired=NO e2e_tests=NO whole_protocol_safe=NO\n'
+printf 'SURGUI_ADMISSION_CHECKPOINT begin_wired=YES commit_wired=DRAFT resume_guard_wired=YES restart_resume_wired=NO api_status_mapping_wired=NO e2e_tests=NO whole_protocol_safe=NO\n'
 
 state_lock_fail() {
   echo "ERROR: SURGUI_STATE_LOCK_TEST_FAIL enum=$1" >&2
