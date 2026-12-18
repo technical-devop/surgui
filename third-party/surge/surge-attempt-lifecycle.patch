@@ -1188,7 +1188,7 @@
  			Mirrors:      append([]string(nil), req.Mirrors...),
  			RateLimit:    cfg.RateLimit,
  			RateLimitSet: cfg.RateLimitSet,
-@@ -697,21 +745,71 @@
+@@ -697,37 +745,92 @@
  		if replacement {
  			if err := req.replacementAuth.bind(cfg.ID); err != nil {
  				_ = os.Remove(surgePath)
@@ -1230,6 +1230,17 @@
 -		// backpressure cannot stall the lock, and EventStarted may arrive first.
 -		accepted, err := mgr.pool.AddWithPreparation(*cfg, func() error {
 -			if err := store.AddToMasterList(types.DownloadRecord{Artifact: cfg.Artifact,
+-				ID:           queuedEvent.DownloadID,
+-				URL:          queuedEvent.URL,
+-				URLHash:      store.URLHash(queuedEvent.URL),
+-				DestPath:     queuedEvent.DestPath,
+-				Filename:     queuedEvent.Filename,
+-				Mirrors:      append([]string(nil), queuedEvent.Mirrors...),
+-				Status:       "queued",
+-				RateLimit:    queuedEvent.RateLimit,
+-				RateLimitSet: queuedEvent.RateLimitSet,
+-				Workers:      queuedEvent.Workers,
+-				MinChunkSize: queuedEvent.MinChunkSize,
 +		// Persistence runs under the scheduler lock. The queued event is published
 +		// from the scheduler's pre-start callback, which runs without the scheduler
 +		// lock and keeps this task non-runnable until the announcement completes.
@@ -1267,12 +1278,18 @@
 +		}
 +		accepted, err := mgr.pool.AddWithPreparationAndBeforeStart(*cfg, func() error {
 +			if err := store.AddToMasterListStrict(types.DownloadRecord{Artifact: cfg.Artifact,
- 				ID:           queuedEvent.DownloadID,
- 				URL:          queuedEvent.URL,
- 				URLHash:      store.URLHash(queuedEvent.URL),
-@@ -724,10 +822,14 @@
- 				Workers:      queuedEvent.Workers,
- 				MinChunkSize: queuedEvent.MinChunkSize,
++				ID:               queuedEvent.DownloadID,
++				URL:              queuedEvent.URL,
++				URLHash:          store.URLHash(queuedEvent.URL),
++				DestPath:         queuedEvent.DestPath,
++				Filename:         queuedEvent.Filename,
++				Mirrors:          append([]string(nil), queuedEvent.Mirrors...),
++				Status:           "queued",
++				RateLimit:        queuedEvent.RateLimit,
++				RateLimitSet:     queuedEvent.RateLimitSet,
++				Workers:          queuedEvent.Workers,
++				MinChunkSize:     queuedEvent.MinChunkSize,
++				AdmissionManaged: true,
  			}); err != nil {
 +				if errors.Is(err, store.ErrParentSyncUncertain) {
 +					commitOutcomeUnknown = true
@@ -1286,7 +1303,7 @@
  			}
  			if len(cfg.Headers) > 0 {
  				snapshot := &types.DownloadRecord{Artifact: cfg.Artifact,
-@@ -745,44 +847,55 @@
+@@ -745,44 +848,55 @@
  					Headers:      maps.Clone(cfg.Headers),
  				}
  				if err := store.SaveStateWithOptions(cfg.URL, queuedEvent.DestPath, snapshot, store.SaveStateOptions{SkipFileHash: true}); err != nil {
@@ -1368,7 +1385,7 @@
  		}
  
  		return cfg.ID, finalFilename, nil
-@@ -797,21 +910,12 @@
+@@ -797,21 +911,12 @@
  	return mgr.buildIsNameActive()(dir, name)
  }
  
@@ -3382,13 +3399,15 @@
 +}
 --- /dev/null
 +++ b/internal/store/admission_commit_test.go
-@@ -0,0 +1,707 @@
+@@ -0,0 +1,1220 @@
 +package store
 +
 +import (
 +	"bytes"
 +	"crypto/sha256"
 +	"encoding/binary"
++	"encoding/gob"
++	"encoding/json"
 +	"errors"
 +	"fmt"
 +	"os"
@@ -4090,6 +4109,517 @@
 +		t.Fatal("admission primitive mutated or deleted user file")
 +	}
 +}
++
++func TestAdmissionManagedRecordSurvivesReopenNormalizationSaveStateAndUpdates(t *testing.T) {
++	root := setupTestDB(t)
++	defer func() { _ = os.RemoveAll(root) }()
++	defer CloseDB()
++
++	const id = "admission-managed-persisted"
++	url := "https://example.invalid/managed.bin"
++	destPath := filepath.Join(root, "managed.bin")
++	if err := AddToMasterListStrict(types.DownloadRecord{
++		ID:               id,
++		URL:              url,
++		URLHash:          URLHash(url),
++		DestPath:         destPath,
++		Filename:         "managed.bin",
++		Status:           "downloading",
++		TotalSize:        100,
++		AdmissionManaged: true,
++	}); err != nil {
++		t.Fatalf("seed admission-managed record: %v", err)
++	}
++
++	assertManaged := func() *types.DownloadRecord {
++		t.Helper()
++		got, err := GetDownloadStrict(id)
++		if err != nil {
++			t.Fatalf("GetDownloadStrict: %v", err)
++		}
++		if got == nil {
++			t.Fatal("admission-managed record missing")
++		}
++		if !got.AdmissionManaged {
++			t.Fatal("AdmissionManaged cleared")
++		}
++		return got
++	}
++
++	CloseDB()
++	Configure(filepath.Join(root, "surge.db"))
++	list, err := LoadMasterList()
++	if err != nil {
++		t.Fatalf("LoadMasterList after reopen: %v", err)
++	}
++	if len(list.Downloads) != 1 || !list.Downloads[0].AdmissionManaged {
++		t.Fatalf("reloaded downloads = %#v; want one admission-managed record", list.Downloads)
++	}
++	assertManaged()
++
++	encoded, err := json.Marshal(types.DownloadRecord{ID: id, AdmissionManaged: true})
++	if err != nil {
++		t.Fatalf("marshal record JSON: %v", err)
++	}
++	if bytes.Contains(encoded, []byte("AdmissionManaged")) || bytes.Contains(encoded, []byte("admission_managed")) {
++		t.Fatalf("public JSON exposed internal AdmissionManaged marker: %s", encoded)
++	}
++
++	normalized, err := NormalizeStaleDownloads()
++	if err != nil || normalized != 1 {
++		t.Fatalf("NormalizeStaleDownloads() = %d, %v; want 1, nil", normalized, err)
++	}
++	if got := assertManaged(); got.Status != "paused" {
++		t.Fatalf("status after normalization = %q; want paused", got.Status)
++	}
++
++	snapshot := &types.DownloadRecord{
++		ID:           id,
++		URL:          url,
++		DestPath:     destPath,
++		Filename:     "managed.bin",
++		Status:       "paused",
++		TotalSize:    2048,
++		Downloaded:   512,
++		Workers:      2,
++		MinChunkSize: 1024,
++	}
++	if err := SaveStateWithOptions(url, destPath, snapshot, SaveStateOptions{SkipFileHash: true}); err != nil {
++		t.Fatalf("SaveStateWithOptions: %v", err)
++	}
++	got := assertManaged()
++	if got.TotalSize != 2048 || got.Downloaded != 512 || got.Workers != 2 || got.MinChunkSize != 1024 {
++		t.Fatalf("SaveState update not persisted with marker preserved: %#v", got)
++	}
++
++	if err := UpdateStatus(id, "queued"); err != nil {
++		t.Fatalf("UpdateStatus: %v", err)
++	}
++	assertManaged()
++	updatedURL := "https://example.invalid/managed-updated.bin"
++	if err := UpdateURL(id, updatedURL); err != nil {
++		t.Fatalf("UpdateURL: %v", err)
++	}
++	if got := assertManaged(); got.URL != updatedURL || got.URLHash != URLHash(updatedURL) {
++		t.Fatalf("UpdateURL not persisted with marker preserved: %#v", got)
++	}
++	if err := UpdateRateLimit(id, 1234); err != nil {
++		t.Fatalf("UpdateRateLimit: %v", err)
++	}
++	assertManaged()
++	if err := UpdateDefaultRateLimit(id, 4321); err != nil {
++		t.Fatalf("UpdateDefaultRateLimit: %v", err)
++	}
++	assertManaged()
++	if err := ClearRateLimit(id); err != nil {
++		t.Fatalf("ClearRateLimit: %v", err)
++	}
++	assertManaged()
++	if err := SetCategory(id, "videos"); err != nil {
++		t.Fatalf("SetCategory: %v", err)
++	}
++	assertManaged()
++	if err := PauseAllDownloads(); err != nil {
++		t.Fatalf("PauseAllDownloads: %v", err)
++	}
++	assertManaged()
++	if err := ResumeAllDownloads(); err != nil {
++		t.Fatalf("ResumeAllDownloads: %v", err)
++	}
++	assertManaged()
++	moveTarget := filepath.Join(root, "managed-category")
++	if err := ScheduleCategoryMove(id, "audio", moveTarget); err != nil {
++		t.Fatalf("ScheduleCategoryMove: %v", err)
++	}
++	if got := assertManaged(); got.PendingCategoryMove != moveTarget {
++		t.Fatalf("PendingCategoryMove = %q; want %q", got.PendingCategoryMove, moveTarget)
++	}
++
++	CloseDB()
++	Configure(filepath.Join(root, "surge.db"))
++	assertManaged()
++}
++
++func TestAdmissionManagedPreservedBySparseUpsertsAndCategoryMove(t *testing.T) {
++	root := setupTestDB(t)
++	defer func() { _ = os.RemoveAll(root) }()
++	defer CloseDB()
++
++	const sparseID = "admission-managed-sparse"
++	sparseURL := "https://example.invalid/sparse.bin"
++	sparseDest := filepath.Join(root, "sparse.bin")
++	if err := AddToMasterListStrict(types.DownloadRecord{
++		ID:               sparseID,
++		URL:              sparseURL,
++		URLHash:          URLHash(sparseURL),
++		DestPath:         sparseDest,
++		Filename:         "sparse.bin",
++		Status:           "queued",
++		AdmissionManaged: true,
++	}); err != nil {
++		t.Fatalf("seed sparse record: %v", err)
++	}
++	if err := AddToMasterList(types.DownloadRecord{
++		ID:         sparseID,
++		URL:        sparseURL,
++		DestPath:   sparseDest,
++		Filename:   "sparse.bin",
++		Status:     "downloading",
++		TotalSize:  4096,
++		Downloaded: 1024,
++	}); err != nil {
++		t.Fatalf("sparse AddToMasterList: %v", err)
++	}
++	got, err := GetDownloadStrict(sparseID)
++	if err != nil || got == nil {
++		t.Fatalf("GetDownloadStrict after sparse upsert = %#v, %v", got, err)
++	}
++	if !got.AdmissionManaged || got.Status != "downloading" || got.TotalSize != 4096 {
++		t.Fatalf("sparse upsert record = %#v; want marker preserved and fields updated", got)
++	}
++	if err := AddToMasterListStrict(types.DownloadRecord{
++		ID:       sparseID,
++		URL:      sparseURL,
++		DestPath: sparseDest,
++		Filename: "sparse.bin",
++		Status:   "error",
++		Error:    "sparse failure",
++	}); err != nil {
++		t.Fatalf("sparse AddToMasterListStrict: %v", err)
++	}
++	got, err = GetDownloadStrict(sparseID)
++	if err != nil || got == nil {
++		t.Fatalf("GetDownloadStrict after strict sparse upsert = %#v, %v", got, err)
++	}
++	if !got.AdmissionManaged || got.Status != "error" {
++		t.Fatalf("strict sparse upsert record = %#v; want marker preserved", got)
++	}
++
++	const unmarkedSparseID = "admission-unmanaged-sparse"
++	unmarkedSparseURL := "https://example.invalid/unmanaged-sparse.bin"
++	unmarkedSparseDest := filepath.Join(root, "unmanaged-sparse.bin")
++	if err := AddToMasterList(types.DownloadRecord{
++		ID:         unmarkedSparseID,
++		URL:        unmarkedSparseURL,
++		URLHash:    URLHash(unmarkedSparseURL),
++		DestPath:   unmarkedSparseDest,
++		Filename:   "unmanaged-sparse.bin",
++		Status:     "queued",
++		TotalSize:  2048,
++		Downloaded: 512,
++	}); err != nil {
++		t.Fatalf("seed unmarked sparse record: %v", err)
++	}
++	if err := AddToMasterList(types.DownloadRecord{
++		ID:               unmarkedSparseID,
++		URL:              unmarkedSparseURL,
++		DestPath:         unmarkedSparseDest,
++		Filename:         "unmanaged-sparse.bin",
++		Status:           "downloading",
++		AdmissionManaged: true,
++	}); err != nil {
++		t.Fatalf("unmarked sparse AddToMasterList: %v", err)
++	}
++	got, err = GetDownloadStrict(unmarkedSparseID)
++	if err != nil || got == nil {
++		t.Fatalf("GetDownloadStrict after unmarked sparse upsert = %#v, %v", got, err)
++	}
++	if got.AdmissionManaged || got.Status != "downloading" {
++		t.Fatalf("unmarked sparse upsert record = %#v; want marker absent and fields updated", got)
++	}
++	if err := AddToMasterListStrict(types.DownloadRecord{
++		ID:               unmarkedSparseID,
++		URL:              unmarkedSparseURL,
++		DestPath:         unmarkedSparseDest,
++		Filename:         "unmanaged-sparse.bin",
++		Status:           "error",
++		Error:            "unmarked sparse failure",
++		AdmissionManaged: true,
++	}); err != nil {
++		t.Fatalf("unmarked sparse AddToMasterListStrict: %v", err)
++	}
++	got, err = GetDownloadStrict(unmarkedSparseID)
++	if err != nil || got == nil {
++		t.Fatalf("GetDownloadStrict after unmarked strict sparse upsert = %#v, %v", got, err)
++	}
++	if got.AdmissionManaged || got.Status != "error" {
++		t.Fatalf("unmarked strict sparse upsert record = %#v; want marker absent", got)
++	}
++
++	const successID = "admission-managed-category-success"
++	successURL := "https://example.invalid/category-success.bin"
++	successSource := filepath.Join(root, "category-success.bin")
++	successTargetDir := filepath.Join(root, "category-success-target")
++	successPayload := []byte("category move payload")
++	if err := os.WriteFile(successSource, successPayload, 0o600); err != nil {
++		t.Fatalf("seed category source: %v", err)
++	}
++	if err := AddToMasterListStrict(types.DownloadRecord{
++		ID:               successID,
++		URL:              successURL,
++		URLHash:          URLHash(successURL),
++		DestPath:         successSource,
++		Filename:         "category-success.bin",
++		Status:           "paused",
++		AdmissionManaged: true,
++	}); err != nil {
++		t.Fatalf("seed category success record: %v", err)
++	}
++	if err := ScheduleCategoryMove(successID, "videos", successTargetDir); err != nil {
++		t.Fatalf("schedule category success move: %v", err)
++	}
++	if err := AddToMasterList(types.DownloadRecord{
++		ID:         successID,
++		URL:        successURL,
++		DestPath:   successSource,
++		Filename:   "category-success.bin",
++		Status:     "completed",
++		TotalSize:  int64(len(successPayload)),
++		Downloaded: int64(len(successPayload)),
++	}); err != nil {
++		t.Fatalf("category move sparse upsert: %v", err)
++	}
++	successTarget := filepath.Join(successTargetDir, "category-success.bin")
++	got, err = GetDownloadStrict(successID)
++	if err != nil || got == nil {
++		t.Fatalf("GetDownloadStrict after category move = %#v, %v", got, err)
++	}
++	if !got.AdmissionManaged || got.DestPath != successTarget || got.Status != "completed" || got.PendingCategoryMove != "" {
++		t.Fatalf("category move record = %#v; want marker preserved and moved to %q", got, successTarget)
++	}
++	if _, err := os.Stat(successSource); !os.IsNotExist(err) {
++		t.Fatalf("category move source still exists: %v", err)
++	}
++	movedData, err := os.ReadFile(successTarget)
++	if err != nil || !bytes.Equal(movedData, successPayload) {
++		t.Fatalf("category move target = %q, %v; want original payload", movedData, err)
++	}
++
++	const failureID = "admission-managed-category-failure"
++	failureURL := "https://example.invalid/category-failure.bin"
++	failureSource := filepath.Join(root, "category-failure.bin")
++	failureTargetDir := filepath.Join(root, "category-failure-target")
++	failureTarget := filepath.Join(failureTargetDir, "category-failure.bin")
++	failurePayload := []byte("category failure source")
++	if err := os.WriteFile(failureSource, failurePayload, 0o600); err != nil {
++		t.Fatalf("seed category failure source: %v", err)
++	}
++	if err := os.MkdirAll(failureTargetDir, 0o755); err != nil {
++		t.Fatalf("seed category failure target dir: %v", err)
++	}
++	existingTarget := []byte("existing target")
++	if err := os.WriteFile(failureTarget, existingTarget, 0o600); err != nil {
++		t.Fatalf("seed existing target: %v", err)
++	}
++	if err := AddToMasterListStrict(types.DownloadRecord{
++		ID:               failureID,
++		URL:              failureURL,
++		URLHash:          URLHash(failureURL),
++		DestPath:         failureSource,
++		Filename:         "category-failure.bin",
++		Status:           "paused",
++		AdmissionManaged: true,
++	}); err != nil {
++		t.Fatalf("seed category failure record: %v", err)
++	}
++	if err := ScheduleCategoryMove(failureID, "videos", failureTargetDir); err != nil {
++		t.Fatalf("schedule category failure move: %v", err)
++	}
++	if err := AddToMasterListStrict(types.DownloadRecord{
++		ID:       failureID,
++		URL:      failureURL,
++		DestPath: failureSource,
++		Filename: "category-failure.bin",
++		Status:   "completed",
++	}); err != nil {
++		t.Fatalf("category failure sparse upsert: %v", err)
++	}
++	got, err = GetDownloadStrict(failureID)
++	if err != nil || got == nil {
++		t.Fatalf("GetDownloadStrict after category failure = %#v, %v", got, err)
++	}
++	if !got.AdmissionManaged || got.CategoryMoveError == "" || got.DestPath != failureSource {
++		t.Fatalf("category failure record = %#v; want marker preserved, source retained, move error recorded", got)
++	}
++	sourceData, err := os.ReadFile(failureSource)
++	if err != nil || !bytes.Equal(sourceData, failurePayload) {
++		t.Fatalf("category failure source = %q, %v; want original payload", sourceData, err)
++	}
++	targetData, err := os.ReadFile(failureTarget)
++	if err != nil || !bytes.Equal(targetData, existingTarget) {
++		t.Fatalf("category failure target = %q, %v; want existing target preserved", targetData, err)
++	}
++
++	const unmarkedMoveID = "admission-unmanaged-category-success"
++	unmarkedMoveURL := "https://example.invalid/unmanaged-category-success.bin"
++	unmarkedMoveSource := filepath.Join(root, "unmanaged-category-success.bin")
++	unmarkedMoveTargetDir := filepath.Join(root, "unmanaged-category-success-target")
++	unmarkedMovePayload := []byte("unmarked category move payload")
++	if err := os.WriteFile(unmarkedMoveSource, unmarkedMovePayload, 0o600); err != nil {
++		t.Fatalf("seed unmarked category source: %v", err)
++	}
++	if err := AddToMasterList(types.DownloadRecord{
++		ID:       unmarkedMoveID,
++		URL:      unmarkedMoveURL,
++		URLHash:  URLHash(unmarkedMoveURL),
++		DestPath: unmarkedMoveSource,
++		Filename: "unmanaged-category-success.bin",
++		Status:   "paused",
++	}); err != nil {
++		t.Fatalf("seed unmarked category success record: %v", err)
++	}
++	if err := ScheduleCategoryMove(unmarkedMoveID, "videos", unmarkedMoveTargetDir); err != nil {
++		t.Fatalf("schedule unmarked category success move: %v", err)
++	}
++	if err := AddToMasterListStrict(types.DownloadRecord{
++		ID:               unmarkedMoveID,
++		URL:              unmarkedMoveURL,
++		DestPath:         unmarkedMoveSource,
++		Filename:         "unmanaged-category-success.bin",
++		Status:           "completed",
++		TotalSize:        int64(len(unmarkedMovePayload)),
++		Downloaded:       int64(len(unmarkedMovePayload)),
++		AdmissionManaged: true,
++	}); err != nil {
++		t.Fatalf("unmarked category move sparse upsert: %v", err)
++	}
++	unmarkedMoveTarget := filepath.Join(unmarkedMoveTargetDir, "unmanaged-category-success.bin")
++	got, err = GetDownloadStrict(unmarkedMoveID)
++	if err != nil || got == nil {
++		t.Fatalf("GetDownloadStrict after unmarked category move = %#v, %v", got, err)
++	}
++	if got.AdmissionManaged || got.DestPath != unmarkedMoveTarget || got.Status != "completed" || got.PendingCategoryMove != "" {
++		t.Fatalf("unmarked category move record = %#v; want marker absent and moved to %q", got, unmarkedMoveTarget)
++	}
++	if _, err := os.Stat(unmarkedMoveSource); !os.IsNotExist(err) {
++		t.Fatalf("unmarked category move source still exists: %v", err)
++	}
++	unmarkedMovedData, err := os.ReadFile(unmarkedMoveTarget)
++	if err != nil || !bytes.Equal(unmarkedMovedData, unmarkedMovePayload) {
++		t.Fatalf("unmarked category move target = %q, %v; want original payload", unmarkedMovedData, err)
++	}
++}
++
++type legacyAdmissionDownloadRecord struct {
++	ID         string
++	URL        string
++	URLHash    string
++	Filename   string
++	DestPath   string
++	Status     string
++	TotalSize  int64
++	Downloaded int64
++}
++
++type legacyAdmissionMasterState struct {
++	Version   int
++	Downloads []legacyAdmissionDownloadRecord
++}
++
++func TestAdmissionManagedLegacyGobRecordDefaultsFalse(t *testing.T) {
++	root := setupTestDB(t)
++	defer func() { _ = os.RemoveAll(root) }()
++	defer CloseDB()
++
++	const id = "legacy-no-admission-marker"
++	url := "https://example.invalid/legacy.bin"
++	destPath := filepath.Join(root, "legacy.bin")
++	f, err := os.Create(getMasterPath())
++	if err != nil {
++		t.Fatalf("create legacy master gob: %v", err)
++	}
++	if err := gob.NewEncoder(f).Encode(legacyAdmissionMasterState{
++		Version: 2,
++		Downloads: []legacyAdmissionDownloadRecord{{
++			ID:         id,
++			URL:        url,
++			URLHash:    URLHash(url),
++			Filename:   "legacy.bin",
++			DestPath:   destPath,
++			Status:     "downloading",
++			TotalSize:  10,
++			Downloaded: 5,
++		}},
++	}); err != nil {
++		_ = f.Close()
++		t.Fatalf("encode legacy master gob: %v", err)
++	}
++	if err := f.Close(); err != nil {
++		t.Fatalf("close legacy master gob: %v", err)
++	}
++	raw, err := os.ReadFile(getMasterPath())
++	if err != nil {
++		t.Fatalf("read legacy master gob: %v", err)
++	}
++	if bytes.Contains(raw, []byte("AdmissionManaged")) {
++		t.Fatal("legacy fixture unexpectedly contains AdmissionManaged field")
++	}
++
++	CloseDB()
++	Configure(filepath.Join(root, "surge.db"))
++	got, err := GetDownloadStrict(id)
++	if err != nil || got == nil {
++		t.Fatalf("GetDownloadStrict legacy record = %#v, %v", got, err)
++	}
++	if got.AdmissionManaged {
++		t.Fatal("legacy record decoded with AdmissionManaged true; want false")
++	}
++	list, err := LoadMasterList()
++	if err != nil {
++		t.Fatalf("LoadMasterList legacy record: %v", err)
++	}
++	if len(list.Downloads) != 1 || list.Downloads[0].ID != id || list.Downloads[0].AdmissionManaged {
++		t.Fatalf("LoadMasterList legacy downloads = %#v; want one unmarked record", list.Downloads)
++	}
++	normalized, err := NormalizeStaleDownloads()
++	if err != nil || normalized != 1 {
++		t.Fatalf("NormalizeStaleDownloads legacy = %d, %v; want 1, nil", normalized, err)
++	}
++	got, err = GetDownloadStrict(id)
++	if err != nil || got == nil || got.AdmissionManaged {
++		t.Fatalf("legacy record after normalization = %#v, %v; want unmarked", got, err)
++	}
++	if err := SaveStateWithOptions(url, destPath, &types.DownloadRecord{
++		ID:         id,
++		URL:        url,
++		DestPath:   destPath,
++		Filename:   "legacy.bin",
++		Status:     "paused",
++		TotalSize:  10,
++		Downloaded: 5,
++	}, SaveStateOptions{SkipFileHash: true}); err != nil {
++		t.Fatalf("SaveStateWithOptions legacy record: %v", err)
++	}
++	got, err = GetDownloadStrict(id)
++	if err != nil || got == nil || got.AdmissionManaged {
++		t.Fatalf("legacy record after SaveState = %#v, %v; want unmarked", got, err)
++	}
++	if err := AddToMasterList(types.DownloadRecord{ID: id, URL: url, DestPath: destPath, Status: "paused"}); err != nil {
++		t.Fatalf("sparse upsert legacy record: %v", err)
++	}
++	got, err = GetDownloadStrict(id)
++	if err != nil || got == nil || got.AdmissionManaged {
++		t.Fatalf("legacy record after sparse upsert = %#v, %v; want unmarked", got, err)
++	}
++	if err := AddToMasterList(types.DownloadRecord{
++		ID: id, URL: url, DestPath: destPath, Status: "paused", AdmissionManaged: true,
++	}); err != nil {
++		t.Fatalf("sparse upsert legacy record with marker: %v", err)
++	}
++	got, err = GetDownloadStrict(id)
++	if err != nil || got == nil || got.AdmissionManaged {
++		t.Fatalf("legacy record after marked sparse upsert = %#v, %v; want unmarked", got, err)
++	}
++	if err := AddToMasterListStrict(types.DownloadRecord{
++		ID: id, URL: url, DestPath: destPath, Status: "paused", AdmissionManaged: true,
++	}); err != nil {
++		t.Fatalf("strict sparse upsert legacy record with marker: %v", err)
++	}
++	got, err = GetDownloadStrict(id)
++	if err != nil || got == nil || got.AdmissionManaged {
++		t.Fatalf("legacy record after marked strict sparse upsert = %#v, %v; want unmarked", got, err)
++	}
++}
 --- /dev/null
 +++ b/internal/store/attempt_identity.go
 @@ -0,0 +1,395 @@
@@ -4676,7 +5206,7 @@
  	notify := moveNotifier(onMoving)
  	defer notify(false)
  	masterMu.Lock()
-@@ -540,7 +648,13 @@
+@@ -540,13 +648,20 @@
  		entry.Mirrors = []string{}
  	}
  
@@ -4691,7 +5221,22 @@
  	if err != nil {
  		return err
  	}
-@@ -575,6 +689,9 @@
+ 	found := false
+ 	for i, e := range list.Downloads {
+ 		if e.ID == entry.ID {
++			entry.AdmissionManaged = e.AdmissionManaged
+ 			if entry.Artifact == (types.ArtifactPolicy{}) {
+ 				entry.Artifact = e.Artifact
+ 			}
+@@ -566,6 +681,7 @@
+ 						return moveErr
+ 					}
+ 					list, i = fresh, index
++					entry.AdmissionManaged = list.Downloads[i].AdmissionManaged
+ 					if moveErr != nil {
+ 						entry.CategoryMoveError = moveErr.Error()
+ 					} else {
+@@ -575,6 +691,9 @@
  						entry.CategoryMoveError = ""
  						list.Downloads[i] = entry
  						if err := saveMasterListLocked(list); err != nil {
@@ -4701,7 +5246,7 @@
  							_ = os.Remove(target)
  							return err
  						}
-@@ -604,6 +721,60 @@
+@@ -604,6 +723,60 @@
  	return loadMasterListWithUnsupportedVersionCleanupUnlocked(false)
  }
  
@@ -4762,7 +5307,7 @@
  func loadMasterListWithUnsupportedVersionCleanupUnlocked(cleanupUnsupported bool) (*types.MasterList, error) {
  	if baseDir == "" {
  		return &types.MasterList{Downloads: []types.DownloadRecord{}}, nil
-@@ -959,7 +1130,12 @@
+@@ -959,7 +1132,12 @@
  }
  
  // ValidateIntegrity checks that paused .surge files still exist and haven't been tampered with.
@@ -4776,7 +5321,7 @@
  // Returns the number of entries removed.
  func ValidateIntegrity() (int, error) {
  	masterMu.Lock()
-@@ -977,8 +1153,7 @@
+@@ -977,8 +1155,7 @@
  	}
  
  	removed := 0
@@ -4786,7 +5331,7 @@
  
  	var out []types.DownloadRecord
  
-@@ -989,20 +1164,16 @@
+@@ -989,20 +1166,16 @@
  			continue
  		}
  
@@ -4810,7 +5355,7 @@
  				removed++
  				continue
  			}
-@@ -1018,10 +1189,11 @@
+@@ -1018,10 +1191,11 @@
  					return removed, fmt.Errorf("failed to verify hash for %s: %w", surgePath, err)
  				}
  				if !matches {
@@ -4826,7 +5371,7 @@
  					removed++
  					continue
  				}
-@@ -1037,30 +1209,9 @@
+@@ -1037,30 +1211,9 @@
  			return removed, err
  		}
  	}
@@ -4860,7 +5405,7 @@
  		}
  	}
  
-@@ -1090,6 +1241,12 @@
+@@ -1090,6 +1243,12 @@
  	return fmt.Errorf("%w: %s", types.ErrNotFound, id)
  }
  
@@ -4873,7 +5418,7 @@
  // CategoryMoveCleanupError reports a committed move whose original copy
  // could not be removed.
  type CategoryMoveCleanupError struct{ err error }
-@@ -1146,6 +1303,9 @@
+@@ -1146,6 +1305,9 @@
  		entry.CategoryAssigned = true
  		entry.CategoryOverride = &category
  		if err := saveMasterListLocked(list); err != nil {
@@ -5067,7 +5612,15 @@
  	DestPath         string         `json:"dest_path,omitempty"`
 --- a/internal/types/models.go
 +++ b/internal/types/models.go
-@@ -131,11 +131,12 @@
+@@ -40,6 +40,7 @@
+ 	PendingCategoryMove string         `json:"pending_category_move,omitempty"`
+ 	CategoryAssigned    bool           `json:"category_assigned,omitempty"`
+ 	CategoryOverride    *string        `json:"category_override,omitempty"`
++	AdmissionManaged    bool           `json:"-"`
+ 	// Identity & Core Info
+ 	ID         string `json:"id"`
+ 	URLHash    string `json:"url_hash"`
+@@ -131,11 +132,12 @@
  // CancelResult carries enough metadata for callers to emit lifecycle events
  // without creating an import cycle back to the worker pool.
  type CancelResult struct {

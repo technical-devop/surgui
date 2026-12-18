@@ -763,9 +763,25 @@ the daemon's own configuration as the source of truth.
   focused API test with bounded worker/server teardown exercises redaction
   through the real `/download` endpoint, asserts the sync hook was invoked once,
   the exact sanitized admission result is returned, and sentinel paths/causes
-  are absent. Enqueue `CommitAdmission` wiring is DRAFT only and unverified;
+  are absent.   Enqueue `CommitAdmission` wiring is DRAFT only and unverified;
   restart/Resume handling, public API status mapping, end-to-end tests, and
   whole-protocol safety remain NOT wired and NOT verified in this slice.
+  `types.DownloadRecord` carries a persistent, JSON-hidden `AdmissionManaged`
+  provenance marker that defaults false on legacy gob records without the
+  field and is set true only on the actual new Enqueue master record after
+  `BeginAdmission` and before the first `AddToMasterListStrict`. For an
+  existing same-ID record, a sparse `AddToMasterList` upsert copies provenance
+  exactly from the persisted record (including after the category-move branch
+  reloads the fresh master), so an incoming true cannot mark a legacy/unmarked
+  record and an incoming false cannot clear a marked record; normalization,
+  `SaveState` updates, and ordinary store updates preserve the marker. The
+  `TestSurguiAttemptCommitUncertainPreservesState` regression also asserts the
+  actual persisted target row carries `AdmissionManaged` true after the master
+  write. The marker is DRAFT provenance only and never itself authorizes
+  startup or resume; marker-driven resume/startup, public API mapping, and
+  whole lifecycle safety remain NOT implemented or verified, and event-style
+  upserts can still recreate a deleted marked record unmarked (an explicit
+  open limitation not addressed by this checkpoint).
   Storage primitive tests cover durable begin/commit, injected pre-rename
   failure, post-rename directory-sync uncertainty and retry, strict
   admission-specific bounded frame validation with a SHA-256 integrity check

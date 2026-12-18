@@ -200,7 +200,23 @@ API redaction test uses a dedicated fixture with bounded worker/server teardown
 and does not restore global hooks while goroutines may still be live.
 Enqueue `CommitAdmission` wiring is DRAFT only and unverified; restart/Resume
 handling, public API status mapping, end-to-end tests, and whole-protocol
-safety remain NOT wired and NOT verified in this slice. Its registry uses an
+safety remain NOT wired and NOT verified in this slice. `DownloadRecord` also
+carries a persistent, JSON-hidden `AdmissionManaged` provenance marker that
+defaults false when decoding legacy gob records and is set true only on the new
+queued master record written by Enqueue after `BeginAdmission` and before the
+first `AddToMasterListStrict`. For an existing same-ID record, a sparse
+`AddToMasterList` upsert copies provenance exactly from the persisted record
+(including after the category-move branch reloads the fresh master), so an
+incoming true cannot mark a legacy/unmarked record and an incoming false cannot
+clear a marked record; normalization, `SaveState` updates, and ordinary store
+updates preserve the marker. The `TestSurguiAttemptCommitUncertainPreservesState`
+regression also asserts the actual persisted target row carries
+`AdmissionManaged` true after the master write. This marker is DRAFT provenance only and never by
+itself authorizes startup or resume; marker-driven resume/startup decisions,
+public API mapping, and whole lifecycle safety remain NOT implemented or
+verified. Event-style upserts can still recreate a previously deleted marked
+record without the marker; that resurrection limitation remains open and is
+not redesigned by this checkpoint. Its registry uses an
 admission-specific bounded binary frame with magic, version, exact payload
 length, canonically sorted entries, and a SHA-256 integrity digest. Decoding
 rejects corrupted bytes, truncation, trailing data, and garbage inside a

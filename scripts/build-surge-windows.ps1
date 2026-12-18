@@ -302,7 +302,10 @@ $AdmissionCommitTestNames = @(
   'TestAdmissionStateConfirmsRegistryDirectorySync',
   'TestAdmissionCommitRejectsSymlinkAndSpecialRegistryPaths',
   'TestAdmissionCommitRejectsCorruptOrUnsupportedRegistry',
-  'TestAdmissionCommitPreservesUnrelatedEntriesLegacyAndFiles'
+  'TestAdmissionCommitPreservesUnrelatedEntriesLegacyAndFiles',
+  'TestAdmissionManagedRecordSurvivesReopenNormalizationSaveStateAndUpdates',
+  'TestAdmissionManagedPreservedBySparseUpsertsAndCategoryMove',
+  'TestAdmissionManagedLegacyGobRecordDefaultsFalse'
 )
 $Out = Join-Path $RepoRoot 'src-tauri\resources\surge-x86_64-pc-windows-msvc.exe'
 $CommittedLicense = Join-Path $RepoRoot 'src-tauri\resources\Surge-LICENSE'

@@ -350,6 +350,9 @@ ADMISSION_COMMIT_TEST_NAMES=(
   "TestAdmissionCommitRejectsSymlinkAndSpecialRegistryPaths"
   "TestAdmissionCommitRejectsCorruptOrUnsupportedRegistry"
   "TestAdmissionCommitPreservesUnrelatedEntriesLegacyAndFiles"
+  "TestAdmissionManagedRecordSurvivesReopenNormalizationSaveStateAndUpdates"
+  "TestAdmissionManagedPreservedBySparseUpsertsAndCategoryMove"
+  "TestAdmissionManagedLegacyGobRecordDefaultsFalse"
 )
 
 echo "Surge pinned build: version=${VERSION}"
