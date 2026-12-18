@@ -1608,8 +1608,8 @@ func TestCollisionReplaceCancelBeforeCompletionDoesNotResurrectRecord(t *testing
 	if err := mgr.Cancel(id); err != nil {
 		t.Fatalf("cancel before completion: %v", err)
 	}
-	if !replacementPublicationWasCanceled(id) {
-		t.Fatal("Cancel did not record the cancellation decision")
+	if state, err := store.AttemptIdentityState(id); err != nil || state != store.AttemptRetirementRetired {
+		t.Fatalf("Cancel did not durably retire the attempt identity: state=%q err=%v", state, err)
 	}
 	if got := collisionDownloadStatus(id); got != "<deleted>" {
 		t.Fatalf("cancel did not durably remove the cancelled record, status=%s", got)
@@ -8476,7 +8476,7 @@ func TestSurguiAttemptRetiredShortcutRequiresDurableDirectorySync(t *testing.T) 
 
 func TestSurguiAttemptMetadataWriteUncertainPreservesBothCopies(t *testing.T) {
 	const payload = "source and target bytes must both remain byte-identical"
-	seedCompleted := func(t *testing.T, id, filename string) (string, string, string) {
+	seedCompleted := func(t *testing.T, id, filename, pendingCategoryMove string) (string, string, string) {
 		t.Helper()
 		root := setupEventStateDB(t)
 		dir := t.TempDir()
@@ -8489,6 +8489,7 @@ func TestSurguiAttemptMetadataWriteUncertainPreservesBothCopies(t *testing.T) {
 			ID: id, URL: url, URLHash: store.URLHash(url),
 			Filename: filename, OutputPath: dir, DestPath: source,
 			Status: "completed", CompletedAt: time.Now().Unix(),
+			PendingCategoryMove: pendingCategoryMove,
 		}); err != nil {
 			t.Fatalf("seed completed record: %v", err)
 		}
@@ -8525,16 +8526,16 @@ func TestSurguiAttemptMetadataWriteUncertainPreservesBothCopies(t *testing.T) {
 	t.Run("add_to_master_list_uncertain", func(t *testing.T) {
 		const id = "surgui-attempt-add-master-uncertain"
 		const filename = "add-master-uncertain.bin"
-		root, source, masterPath := seedCompleted(t, id, filename)
-		_ = root
-		installPostRenameFailure(t, masterPath)
 		targetDir := t.TempDir()
 		target := filepath.Join(targetDir, filename)
+		root, source, masterPath := seedCompleted(t, id, filename, targetDir)
+		_ = root
+		installPostRenameFailure(t, masterPath)
 		url := "https://example.invalid/" + id
 		err := store.AddToMasterList(types.DownloadRecord{
 			ID: id, URL: url, URLHash: store.URLHash(url),
 			Filename: filename, OutputPath: filepath.Dir(source), DestPath: source,
-			Status: "completed", PendingCategoryMove: targetDir,
+			Status: "completed",
 		})
 		if err == nil || !errors.Is(err, store.ErrMetadataWriteUnconfirmed) || !errors.Is(err, store.ErrParentSyncUncertain) {
 			t.Fatalf("AddToMasterList post-rename sync failure = %v, want metadata-unconfirmed and parent-sync-uncertain", err)
@@ -8549,7 +8550,7 @@ func TestSurguiAttemptMetadataWriteUncertainPreservesBothCopies(t *testing.T) {
 	t.Run("move_completed_category_uncertain", func(t *testing.T) {
 		const id = "surgui-attempt-move-category-uncertain"
 		const filename = "move-category-uncertain.bin"
-		_, source, masterPath := seedCompleted(t, id, filename)
+		_, source, masterPath := seedCompleted(t, id, filename, "")
 		installPostRenameFailure(t, masterPath)
 		targetDir := t.TempDir()
 		target := filepath.Join(targetDir, filename)
@@ -8567,7 +8568,7 @@ func TestSurguiAttemptMetadataWriteUncertainPreservesBothCopies(t *testing.T) {
 	t.Run("success_paths_unchanged", func(t *testing.T) {
 		const id = "surgui-attempt-category-success"
 		const filename = "category-success.bin"
-		_, source, _ := seedCompleted(t, id, filename)
+		_, source, _ := seedCompleted(t, id, filename, "")
 		targetDir := t.TempDir()
 		target := filepath.Join(targetDir, filename)
 		if err := store.MoveCompletedCategory(id, "Videos", targetDir); err != nil {
@@ -8586,14 +8587,14 @@ func TestSurguiAttemptMetadataWriteUncertainPreservesBothCopies(t *testing.T) {
 
 		const addID = "surgui-attempt-add-success"
 		const addFilename = "add-success.bin"
-		_, addSource, _ := seedCompleted(t, addID, addFilename)
 		addTargetDir := t.TempDir()
 		addTarget := filepath.Join(addTargetDir, addFilename)
+		_, addSource, _ := seedCompleted(t, addID, addFilename, addTargetDir)
 		url := "https://example.invalid/" + addID
 		if err := store.AddToMasterList(types.DownloadRecord{
 			ID: addID, URL: url, URLHash: store.URLHash(url),
 			Filename: addFilename, OutputPath: filepath.Dir(addSource), DestPath: addSource,
-			Status: "completed", PendingCategoryMove: addTargetDir,
+			Status: "completed",
 		}); err != nil {
 			t.Fatalf("successful AddToMasterList pending move = %v, want nil", err)
 		}
@@ -9428,6 +9429,10 @@ func TestSurguiAttemptEventOrderingFastCompletionAndPauseCancel(t *testing.T) {
 		case <-time.After(10 * time.Second):
 			t.Fatal("enqueue never reached the queued rollback barrier")
 		}
+		probeBaseline := actualGets.Load()
+		if probeBaseline != 1 {
+			t.Fatalf("expected exactly one pre-enqueue probe GET before rollback barrier, got %d", probeBaseline)
+		}
 		if data, err := os.ReadFile(working); err != nil || !bytes.Equal(data, reservationBytes) {
 			t.Fatalf("owned reservation bytes changed before rollback cleanup: %q %v", data, err)
 		}
@@ -9455,8 +9460,8 @@ func TestSurguiAttemptEventOrderingFastCompletionAndPauseCancel(t *testing.T) {
 			t.Fatalf("Resume completed during rollback barrier: %v", err)
 		default:
 		}
-		if got := actualGets.Load(); got != 0 {
-			t.Fatalf("resumed task ran during rollback barrier: actual GETs=%d", got)
+		if got := actualGets.Load(); got != probeBaseline {
+			t.Fatalf("resumed task ran during rollback barrier: new GETs=%d total=%d (pre-enqueue probe=%d)", got-probeBaseline, got, probeBaseline)
 		}
 		if status := pool.GetStatus(id); status != nil {
 			t.Fatalf("Resume admitted task during rollback barrier: %+v", status)
@@ -9497,8 +9502,8 @@ func TestSurguiAttemptEventOrderingFastCompletionAndPauseCancel(t *testing.T) {
 		if _, err := os.Lstat(target); !os.IsNotExist(err) {
 			t.Fatalf("failed enqueue rollback created final destination: %v", err)
 		}
-		if got := actualGets.Load(); got != 0 {
-			t.Fatalf("failed enqueue rollback admitted download: actual GETs=%d", got)
+		if got := actualGets.Load(); got != probeBaseline {
+			t.Fatalf("failed enqueue rollback admitted download: new GETs=%d total=%d (pre-enqueue probe=%d)", got-probeBaseline, got, probeBaseline)
 		}
 		if status := pool.GetStatus(id); status != nil || len(pool.GetAll()) != 0 {
 			t.Fatalf("failed enqueue rollback left scheduler task: status=%#v all=%#v", status, pool.GetAll())
@@ -9778,6 +9783,11 @@ func TestSurguiAttemptQueuedRollbackFailureRetainsFileAndRestartFence(t *testing
 	case <-time.After(10 * time.Second):
 		t.Fatal("enqueue never reached the queued rollback barrier")
 	}
+	probeBaseline := actualGets.Load()
+	if probeBaseline != 1 {
+		t.Fatalf("expected exactly one pre-enqueue probe GET before rollback barrier, got %d", probeBaseline)
+	}
+	expectedGets := probeBaseline
 	if data, err := os.ReadFile(working); err != nil || !bytes.Equal(data, reservationBytes) {
 		t.Fatalf("owned reservation bytes changed before rollback: %q %v", data, err)
 	}
@@ -9842,8 +9852,8 @@ func TestSurguiAttemptQueuedRollbackFailureRetainsFileAndRestartFence(t *testing
 	if _, err := os.Lstat(target); !os.IsNotExist(err) {
 		t.Fatalf("failed rollback created final destination: %v", err)
 	}
-	if got := actualGets.Load(); got != 0 {
-		t.Fatalf("failed rollback admitted %d transfers", got)
+	if got := actualGets.Load(); got != probeBaseline {
+		t.Fatalf("failed rollback admitted %d transfers: new GETs=%d total=%d (pre-enqueue probe=%d)", got-probeBaseline, got-probeBaseline, got, probeBaseline)
 	}
 	if status := pool.GetStatus(id); status != nil || len(pool.GetAll()) != 0 {
 		t.Fatalf("failed rollback left scheduler task: status=%#v all=%#v", status, pool.GetAll())
@@ -9860,12 +9870,19 @@ func TestSurguiAttemptQueuedRollbackFailureRetainsFileAndRestartFence(t *testing
 	if err := restartMgr.Resume(id); !errors.Is(err, types.ErrRemovalUnconfirmed) {
 		t.Fatalf("Resume after restart of pending rollback = %v, want ErrRemovalUnconfirmed", err)
 	}
+	if got := actualGets.Load(); got != expectedGets {
+		t.Fatalf("restart before recovery admitted %d transfers: GETs=%d want probe baseline=%d", got-expectedGets, got, expectedGets)
+	}
 	reuseDir := t.TempDir()
 	if _, _, err := restartMgr.EnqueueWithID(context.Background(), &DownloadRequest{
 		URL: origin.URL + "/reuse-after-rollback", Path: reuseDir, Filename: "reuse.bin",
 	}, id); !errors.Is(err, types.ErrIDExists) {
 		t.Fatalf("admission of pending rollback ID after restart = %v, want ErrIDExists", err)
 	}
+	if got := actualGets.Load(); got != expectedGets+1 {
+		t.Fatalf("rejected pending rollback admission made %d GETs, want exactly one pre-enqueue probe", got-expectedGets)
+	}
+	expectedGets++
 	if entries, err := os.ReadDir(reuseDir); err != nil || len(entries) != 0 {
 		t.Fatalf("rejected pending rollback admission left artifacts: %v %v", entries, err)
 	}
@@ -9918,17 +9935,24 @@ func TestSurguiAttemptQueuedRollbackFailureRetainsFileAndRestartFence(t *testing
 	if err := restartMgr.Resume(id); !errors.Is(err, types.ErrNotFound) {
 		t.Fatalf("Resume after recovered rollback = %v, want ErrNotFound", err)
 	}
+	if got := actualGets.Load(); got != expectedGets {
+		t.Fatalf("restart recovery admitted %d transfers: GETs=%d want probe baseline=%d", got-expectedGets, got, expectedGets)
+	}
 	reuseAfterDir := t.TempDir()
 	if _, _, err := restartMgr.EnqueueWithID(context.Background(), &DownloadRequest{
 		URL: origin.URL + "/reuse-after-recovery", Path: reuseAfterDir, Filename: "reuse.bin",
 	}, id); !errors.Is(err, types.ErrIDExists) {
 		t.Fatalf("admission after recovered rollback = %v, want ErrIDExists", err)
 	}
+	if got := actualGets.Load(); got != expectedGets+1 {
+		t.Fatalf("recovered rollback admission made %d GETs, want exactly one pre-enqueue probe", got-expectedGets)
+	}
+	expectedGets++
 	if entries, err := os.ReadDir(reuseAfterDir); err != nil || len(entries) != 0 {
 		t.Fatalf("recovered rollback admission left artifacts: %v %v", entries, err)
 	}
-	if got := actualGets.Load(); got != 0 {
-		t.Fatalf("queued rollback failure recovery started %d transfers", got)
+	if got := actualGets.Load(); got != expectedGets {
+		t.Fatalf("queued rollback failure recovery started %d transfers: new GETs=%d total=%d (probe baseline=%d)", got-expectedGets, got-expectedGets, got, expectedGets)
 	}
 	if status := restartPool.GetStatus(id); status != nil || len(restartPool.GetAll()) != 0 {
 		t.Fatalf("queued rollback failure recovery left scheduler task: status=%#v all=%#v", status, restartPool.GetAll())
