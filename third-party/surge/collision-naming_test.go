@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
@@ -6763,7 +6764,10 @@ func TestSurguiAttemptEnqueueIDRecheckUnderAuthority(t *testing.T) {
 	_ = setupEventStateDB(t)
 	mgr, pool, _ := setupSurguiAttemptRuntime(t)
 
-	const id = "surgui-attempt-enqueue-recheck"
+	const (
+		id       = "surgui-attempt-enqueue-recheck"
+		filename = "fresh.bin"
+	)
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Length", "1")
 		w.WriteHeader(http.StatusOK)
@@ -6773,6 +6777,11 @@ func TestSurguiAttemptEnqueueIDRecheckUnderAuthority(t *testing.T) {
 	}))
 	t.Cleanup(origin.Close)
 
+	dir := t.TempDir()
+	target := filepath.Join(dir, filename)
+	working := target + types.IncompleteSuffix
+	var preRecheckBytes []byte
+	var preRecheckErr error
 	recheckEntered := make(chan struct{})
 	releaseRecheck := make(chan struct{})
 	var recheckOnce sync.Once
@@ -6784,13 +6793,13 @@ func TestSurguiAttemptEnqueueIDRecheckUnderAuthority(t *testing.T) {
 			return
 		}
 		recheckOnce.Do(func() {
+			preRecheckBytes, preRecheckErr = os.ReadFile(working)
 			close(recheckEntered)
 			<-releaseRecheck
 		})
 	}
 	t.Cleanup(func() { attemptBeforeAdmissionHook = nil })
 
-	dir := t.TempDir()
 	type enqueueResult struct {
 		id       string
 		filename string
@@ -6801,7 +6810,7 @@ func TestSurguiAttemptEnqueueIDRecheckUnderAuthority(t *testing.T) {
 		gotID, gotFilename, err := mgr.EnqueueWithID(context.Background(), &DownloadRequest{
 			URL:      origin.URL + "/fresh",
 			Path:     dir,
-			Filename: "fresh.bin",
+			Filename: filename,
 		}, id)
 		enqueueDone <- enqueueResult{id: gotID, filename: gotFilename, err: err}
 	}()
@@ -6824,11 +6833,28 @@ func TestSurguiAttemptEnqueueIDRecheckUnderAuthority(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("seed persisted identity during admission barrier: %v", err)
 	}
+	savedBefore, err := store.GetDownload(id)
+	if err != nil || savedBefore == nil {
+		t.Fatalf("read seeded persisted record during admission barrier: %#v %v", savedBefore, err)
+	}
 	releaseGate()
 	select {
 	case result := <-enqueueDone:
 		if !errors.Is(result.err, types.ErrIDExists) {
 			t.Fatalf("enqueue after persisted ID recheck = %v, want ErrIDExists", result.err)
+		}
+		var sanitized *sanitizedAdmissionError
+		if !errors.As(result.err, &sanitized) {
+			t.Fatalf("enqueue after persisted ID recheck error type = %T, want *sanitizedAdmissionError", result.err)
+		}
+		message := result.err.Error()
+		if message != "download ID already exists; working reservation may require inspection" {
+			t.Fatalf("post-reservation unavailable error = %q, want exact inspection message", message)
+		}
+		for _, sensitive := range []string{dir, target, working, existingDir, existingPath} {
+			if strings.Contains(message, sensitive) {
+				t.Fatalf("post-reservation unavailable error leaked sensitive value %q in %q", sensitive, message)
+			}
 		}
 		if result.id != "" || result.filename != "" {
 			t.Fatalf("rejected enqueue returned id=%q filename=%q", result.id, result.filename)
@@ -6836,11 +6862,31 @@ func TestSurguiAttemptEnqueueIDRecheckUnderAuthority(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("enqueue did not finish after recheck barrier")
 	}
-	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
-		t.Fatalf("rejected enqueue left destination artifacts: %v %v", entries, err)
+	if preRecheckErr != nil {
+		t.Fatalf("capture pre-recheck working reservation bytes: %v", preRecheckErr)
 	}
-	if current, err := store.GetDownload(id); err != nil || current == nil || current.URL != existingURL || current.Status != "completed" {
+	if _, err := statRegularFile(working); err != nil {
+		t.Fatalf("retained working reservation is not a regular file: %v", err)
+	}
+	if data, err := os.ReadFile(working); err != nil || !bytes.Equal(data, preRecheckBytes) {
+		t.Fatalf("retained working reservation bytes = %q (%v), want unchanged %q", data, err, preRecheckBytes)
+	}
+	if _, err := os.Lstat(target); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("rejected enqueue created final destination: %v", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read rejected enqueue destination directory: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Name() != filename+types.IncompleteSuffix {
+		t.Fatalf("rejected enqueue destination entries = %v, want only %s", entries, filename+types.IncompleteSuffix)
+	}
+	current, err := store.GetDownload(id)
+	if err != nil || current == nil || current.URL != existingURL || current.Status != "completed" {
 		t.Fatalf("recheck overwrote persisted record: %#v %v", current, err)
+	}
+	if !reflect.DeepEqual(current, savedBefore) {
+		t.Fatalf("recheck changed persisted original record: got %#v want %#v", current, savedBefore)
 	}
 	if len(pool.GetAll()) != 0 {
 		t.Fatalf("rejected enqueue entered pool: %#v", pool.GetAll())
