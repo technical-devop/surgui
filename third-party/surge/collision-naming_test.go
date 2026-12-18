@@ -8462,6 +8462,9 @@ func TestSurguiAttemptCommitUncertainPreservesState(t *testing.T) {
 	for _, record := range master.Downloads {
 		if record.ID == id {
 			foundTarget = true
+			if !record.AdmissionManaged {
+				t.Fatal("persisted target master record missing AdmissionManaged marker")
+			}
 			if record.URL != targetURL || record.URLHash != store.URLHash(targetURL) ||
 				record.Filename != filename || record.DestPath != targetPath || record.Status != "queued" {
 				t.Fatalf("persisted target master record = %#v, want queued target %s", record, targetPath)
