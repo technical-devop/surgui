@@ -721,17 +721,46 @@ the daemon's own configuration as the source of truth.
   substitute while skipping FIFO construction. A separate mapping case only
   proves pre-existing-FIFO rejection, not the former `Lstat`-to-open window.
   Both build scripts register and zero-match-guard the same top-level test names.
-- Unwired admission-commit storage primitive tests (no UI or integration caller)
-  cover durable begin/commit, injected pre-rename failure, post-rename
-  directory-sync uncertainty and retry, strict admission-specific bounded frame
-  validation with a SHA-256 integrity check (including lengthened-frame inner
-  garbage, truncation, corrupted digest, trailing bytes, and unsupported or
-  malformed records), exact maximum-encoded-size roundtrip, and oversized-write
-  rejection that preserves existing bytes before any temporary file or rename.
-  Legacy history/detail gob reading remains on the shared unchanged baseline.
-  On Unix/Linux the symlink/special-path fail-closed tests assert real symlinks;
-  on Windows creating test symlinks requires symlink privilege (Developer Mode
-  or elevation), and if unavailable the test emits an explicit capability SKIP
+- Admission-commit first integration checkpoint (checkpoint-only, not shippable;
+  no UI changes). The enqueue path records a durable intent via
+  `BeginAdmission(cfg.ID)` under existing per-ID authority before any
+  master/detail/header write and aborts before metadata or scheduler admission if
+  intent storage fails. On this new `BeginAdmission` failure path the pre-created
+  `.surge` working reservation is deliberately left in place and is not
+  unlinked: the path cannot prove that the object currently at that pathname is
+  still the one it created, so it retains the artifact (or any substituted
+  object at that pathname) for manual inspection and makes no claim that only
+  owned bytes are affected or that the path is race-free. Admission intent
+  failures are reported with sanitized errors that explicitly state the working
+  reservation was retained,
+  omit raw causes and state paths, and preserve `errors.Is`/outcome-unknown
+  classification. Other existing enqueue/lifecycle failure paths (including
+  record-build, replacement binding, ID recheck, queued-admission rollback, and
+  rejection cleanup) keep their prior pathname-based unlink behavior for now;
+  those paths remain fail-closed limitations, are not proven object-identity
+  safe, and are not changed by this slice. Deterministic enqueue subtests inject
+  intent storage failure through the existing store directory-sync hook, prove
+  the probe GET fired with exactly one baseline request and no subsequent GET or
+  scheduler worker, check no master/detail row, unrelated records intact, and
+  bytes preserved, and verify the working reservation and a substituted
+  synthetic file at the reservation path are preserved without any unlink. A
+  focused API test with bounded worker/server teardown exercises redaction
+  through the real `/download` endpoint, asserts the sync hook was invoked once,
+  the exact sanitized admission result is returned, and sentinel paths/causes
+  are absent. `CommitAdmission` is not wired, and
+  restart/Resume handling, API status mapping, end-to-end tests, and
+  whole-protocol safety are explicitly not done in this slice.
+  Storage primitive tests cover durable begin/commit, injected pre-rename
+  failure, post-rename directory-sync uncertainty and retry, strict
+  admission-specific bounded frame validation with a SHA-256 integrity check
+  (including lengthened-frame inner garbage, truncation, corrupted digest,
+  trailing bytes, and unsupported or malformed records), exact
+  maximum-encoded-size roundtrip, and oversized-write rejection that preserves
+  existing bytes before any temporary file or rename. Legacy history/detail gob
+  reading remains on the shared unchanged baseline. On Unix/Linux the
+  symlink/special-path fail-closed tests assert real symlinks; on Windows
+  creating test symlinks requires symlink privilege (Developer Mode or
+  elevation), and if unavailable the test emits an explicit capability SKIP
   that both build no-skip gates reject as a failure instead of a silent pass.
   Non-symlink directory/special-path fail-closed assertions always run.
 - Windows CI: the manual workflow above (`.github/workflows/windows-build.yml`)
