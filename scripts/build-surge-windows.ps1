@@ -152,7 +152,8 @@ $CollisionAPITestNames = @(
   'TestSurguiAttemptDefaultFinalizationRejectsLateDestinationAndRetainsFiles',
   'TestSurguiAttemptPurgeFailsClosedWithoutDeleting',
   'TestSurguiAttemptRecordRemovalHelpRetainsIncompleteFile',
-  'TestSurguiAttemptStartupIntegrityRetainsRemovedWorkingFileBesideActive'
+  'TestSurguiAttemptStartupIntegrityRetainsRemovedWorkingFileBesideActive',
+  'TestSurguiAttemptStartupIntegrityDefersManagedCleanup'
 )
 $CollisionTestName = 'TestCollisionNamingBrowserSuffixPreservesExistingFile'
 $ReplacementTestName = 'TestCollisionNamingReplacePolicyPreservesOriginalAsBackup'
@@ -265,7 +266,8 @@ $AttemptAPITestNames = @(
   'TestSurguiAttemptDefaultFinalizationRejectsLateDestinationAndRetainsFiles',
   'TestSurguiAttemptPurgeFailsClosedWithoutDeleting',
   'TestSurguiAttemptRecordRemovalHelpRetainsIncompleteFile',
-  'TestSurguiAttemptStartupIntegrityRetainsRemovedWorkingFileBesideActive'
+  'TestSurguiAttemptStartupIntegrityRetainsRemovedWorkingFileBesideActive',
+  'TestSurguiAttemptStartupIntegrityDefersManagedCleanup'
 )
 $AttemptOrchTestNames = @(
   'TestSurguiAttemptActiveCancelSettlesAndSuppressesRetry',
@@ -307,7 +309,11 @@ $AdmissionCommitTestNames = @(
   'TestAdmissionCommitPreservesUnrelatedEntriesLegacyAndFiles',
   'TestAdmissionManagedRecordSurvivesReopenNormalizationSaveStateAndUpdates',
   'TestAdmissionManagedPreservedBySparseUpsertsAndCategoryMove',
-  'TestAdmissionManagedLegacyGobRecordDefaultsFalse'
+  'TestAdmissionManagedLegacyGobRecordDefaultsFalse',
+  'TestStartupCleanupAdmissionGuardDefersMixedRows',
+  'TestStartupCleanupCommittedAndLegacyControls',
+  'TestStartupCleanupStrictUnsupportedMasterPreserved',
+  'TestStartupCleanupAdmissionGuardBoundedNoDeadlock'
 )
 $Out = Join-Path $RepoRoot 'src-tauri\resources\surge-x86_64-pc-windows-msvc.exe'
 $CommittedLicense = Join-Path $RepoRoot 'src-tauri\resources\Surge-LICENSE'
@@ -836,7 +842,7 @@ foreach ($required in @(
     throw "Durable attempt identity store lacks required marker: $required. Refusing to build."
   }
 }
-Write-Host 'Verifying admission checkpoint wiring (BeginAdmission wired; enqueue CommitAdmission DRAFT wired and unverified; narrow resumeOne admission guard wired; startup/restart cleanup, marker resurrection, public API status mapping, and e2e remain NOT wired/NOT verified)...'
+Write-Host 'Verifying admission checkpoint wiring (BeginAdmission wired; enqueue CommitAdmission DRAFT wired and unverified; narrow resumeOne admission guard wired; startup cleanup deferral guard wired; restart cleanup enforcement, marker resurrection, public API status mapping, and e2e remain NOT wired/NOT verified)...'
 $AdmissionCommitGo = Join-Path $SrcDir 'internal\store\admission_commit.go'
 $AdmissionCommitTestGo = Join-Path $SrcDir 'internal\store\admission_commit_test.go'
 foreach ($admissionFile in @($AdmissionCommitGo, $AdmissionCommitTestGo)) {
@@ -849,6 +855,7 @@ foreach ($required in @(
   'AdmissionCommitted',
   'ErrAdmissionOutcomeUnknown',
   'func AdmissionState',
+  'admissionStateLocked',
   'func BeginAdmission',
   'func CommitAdmission',
   'func IsAdmissionOutcomeUnknown',
@@ -910,6 +917,11 @@ if (-not (Select-String -LiteralPath $EventBusGo -Pattern ([regex]::Escape('func
 }
 if (-not (Select-String -LiteralPath (Join-Path $SrcDir 'internal\store\state.go') -Pattern ([regex]::Escape('ErrMetadataWriteUnconfirmed')) -Quiet)) {
   throw 'Metadata-write uncertainty marker missing. Refusing to build.'
+}
+foreach ($required in @('ErrStartupCleanupDeferred', 'startupCleanupAdmissionGuardLocked', 'deferStartupCleanup')) {
+  if (-not (Select-String -LiteralPath (Join-Path $SrcDir 'internal\store\state.go') -Pattern ([regex]::Escape($required)) -Quiet)) {
+    throw "Startup cleanup admission safety marker missing: $required. Refusing to build."
+  }
 }
 
 $TestCleanSystemEnvNames = @('PATH', 'SystemRoot', 'SystemDrive', 'windir', 'ComSpec', 'PATHEXT', 'GOROOT')
@@ -1271,7 +1283,7 @@ if ($CollisionAPITestExit -ne 0) { throw "collision API go test failed with exit
 foreach ($name in $AttemptAPITestNames) {
   $runCount = @($CollisionAPITestOutput | Where-Object { $_.TrimEnd() -eq ('=== RUN   ' + $name) }).Count
   $passCount = @($CollisionAPITestOutput | Where-Object { $_.TrimEnd() -match ('^--- PASS: ' + [regex]::Escape($name) + ' \([0-9]+\.[0-9]+s\)$') }).Count
-  $skipCount = @($CollisionAPITestOutput | Where-Object { $_.TrimEnd() -match ('^\s*--- SKIP: ' + [regex]::Escape($name) + '( |$)') }).Count
+  $skipCount = @($CollisionAPITestOutput | Where-Object { $_.TrimEnd() -match ('^\s*--- SKIP: ' + [regex]::Escape($name) + '([/ ]|$)') }).Count
   if ($runCount -ne 1 -or $passCount -ne 1 -or $skipCount -ne 0) {
     throw "attempt lifecycle API selection mismatch for $name (run=$runCount pass=$passCount skip=$skipCount). Refusing to build."
   }
@@ -1302,7 +1314,7 @@ foreach ($name in $AdmissionCommitTestNames) {
   }
   Write-Host "SURGUI_ADMISSION_COMMIT_TEST package=internal/store name=$name run=RUN pass=PASS skip=NONE"
 }
-Write-Host 'SURGUI_ADMISSION_CHECKPOINT begin_wired=YES commit_wired=DRAFT resume_guard_wired=YES restart_resume_wired=NO api_status_mapping_wired=NO e2e_tests=NO whole_protocol_safe=NO'
+Write-Host 'SURGUI_ADMISSION_CHECKPOINT begin_wired=YES commit_wired=DRAFT resume_guard_wired=YES startup_cleanup_deferral_wired=YES restart_resume_wired=NO api_status_mapping_wired=NO e2e_tests=NO whole_protocol_safe=NO'
 
 # The canonical junction test and real-process fixture are intentionally not
 # invoked in this production Windows build gate: they can spawn child

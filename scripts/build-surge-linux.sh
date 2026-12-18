@@ -124,6 +124,7 @@ COLLISION_API_TEST_NAMES=(
   "TestSurguiAttemptPurgeFailsClosedWithoutDeleting"
   "TestSurguiAttemptRecordRemovalHelpRetainsIncompleteFile"
   "TestSurguiAttemptStartupIntegrityRetainsRemovedWorkingFileBesideActive"
+  "TestSurguiAttemptStartupIntegrityDefersManagedCleanup"
 )
 COLLISION_TEST_NAME="TestCollisionNamingBrowserSuffixPreservesExistingFile"
 REPLACEMENT_TEST_NAME="TestCollisionNamingReplacePolicyPreservesOriginalAsBackup"
@@ -237,6 +238,7 @@ ATTEMPT_API_TEST_NAMES=(
   "TestSurguiAttemptPurgeFailsClosedWithoutDeleting"
   "TestSurguiAttemptRecordRemovalHelpRetainsIncompleteFile"
   "TestSurguiAttemptStartupIntegrityRetainsRemovedWorkingFileBesideActive"
+  "TestSurguiAttemptStartupIntegrityDefersManagedCleanup"
 )
 ATTEMPT_ORCH_TEST_NAMES=(
   "TestSurguiAttemptActiveCancelSettlesAndSuppressesRetry"
@@ -279,6 +281,10 @@ ADMISSION_COMMIT_TEST_NAMES=(
   "TestAdmissionManagedRecordSurvivesReopenNormalizationSaveStateAndUpdates"
   "TestAdmissionManagedPreservedBySparseUpsertsAndCategoryMove"
   "TestAdmissionManagedLegacyGobRecordDefaultsFalse"
+  "TestStartupCleanupAdmissionGuardDefersMixedRows"
+  "TestStartupCleanupCommittedAndLegacyControls"
+  "TestStartupCleanupStrictUnsupportedMasterPreserved"
+  "TestStartupCleanupAdmissionGuardBoundedNoDeadlock"
 )
 
 echo "Surge pinned build: version=${VERSION}"
@@ -860,7 +866,7 @@ for required in \
     exit 1
   fi
 done
-echo "Verifying admission checkpoint wiring (BeginAdmission wired; enqueue CommitAdmission DRAFT wired and unverified; narrow resumeOne admission guard wired; startup/restart cleanup, marker resurrection, public API status mapping, and e2e remain NOT wired/NOT verified)..."
+echo "Verifying admission checkpoint wiring (BeginAdmission wired; enqueue CommitAdmission DRAFT wired and unverified; narrow resumeOne admission guard wired; startup cleanup deferral guard wired; restart cleanup enforcement, marker resurrection, public API status mapping, and e2e remain NOT wired/NOT verified)..."
 ADMISSION_COMMIT_GO="$SRC_DIR/internal/store/admission_commit.go"
 ADMISSION_COMMIT_TEST_GO="$SRC_DIR/internal/store/admission_commit_test.go"
 for required_file in "$ADMISSION_COMMIT_GO" "$ADMISSION_COMMIT_TEST_GO"; do
@@ -874,6 +880,7 @@ for required in \
   'AdmissionCommitted' \
   'ErrAdmissionOutcomeUnknown' \
   'func AdmissionState' \
+  'admissionStateLocked' \
   'func BeginAdmission' \
   'func CommitAdmission' \
   'func IsAdmissionOutcomeUnknown' \
@@ -916,6 +923,12 @@ if ! grep -Fq 'ErrMetadataWriteUnconfirmed' "$SRC_DIR/internal/store/state.go"; 
   echo "ERROR: metadata-write uncertainty marker missing" >&2
   exit 1
 fi
+for required in 'ErrStartupCleanupDeferred' 'startupCleanupAdmissionGuardLocked' 'deferStartupCleanup'; do
+  if ! grep -Fq "$required" "$SRC_DIR/internal/store/state.go"; then
+    echo "ERROR: startup cleanup admission safety marker missing: $required" >&2
+    exit 1
+  fi
+done
 if ! grep -Fq 'func (p *Scheduler) RemovalSettled' "$SRC_DIR/internal/scheduler/scheduler.go" || ! grep -Fq 'func (p *Scheduler) SetWorkerDoneHookForTest' "$SRC_DIR/internal/scheduler/scheduler.go" || ! grep -Fq 'func (p *Scheduler) AddWithPreparationAndBeforeStart' "$SRC_DIR/internal/scheduler/scheduler.go"; then
   echo "ERROR: scheduler lacks full settlement or deterministic outcome fence" >&2
   exit 1
@@ -1125,7 +1138,7 @@ fi
 for name in "${ATTEMPT_API_TEST_NAMES[@]}"; do
   RUN_COUNT="$(grep -Fxc -- "=== RUN   ${name}" "$COLLISION_API_TEST_LOG" 2>/dev/null || true)"
   PASS_COUNT="$(grep -Ec -- "^--- PASS: ${name} \([0-9]+\.[0-9]+s\)$" "$COLLISION_API_TEST_LOG" 2>/dev/null || true)"
-  SKIP_COUNT="$(grep -Ec -- "^[[:space:]]*--- SKIP: ${name}( |$)" "$COLLISION_API_TEST_LOG" 2>/dev/null || true)"
+  SKIP_COUNT="$(grep -Ec -- "^[[:space:]]*--- SKIP: ${name}([/ ]|$)" "$COLLISION_API_TEST_LOG" 2>/dev/null || true)"
   if [ "${RUN_COUNT:-0}" -ne 1 ] || [ "${PASS_COUNT:-0}" -ne 1 ] || [ "${SKIP_COUNT:-0}" -ne 0 ]; then
     echo "ERROR: attempt lifecycle API selection mismatch for $name (run=${RUN_COUNT:-0} pass=${PASS_COUNT:-0} skip=${SKIP_COUNT:-0})." >&2
     exit 1
@@ -1166,7 +1179,7 @@ if [ "$ADMISSION_COMMIT_TEST_STATUS" -ne 0 ]; then
   echo "ERROR: admission commit store go test failed with exit code ${ADMISSION_COMMIT_TEST_STATUS}." >&2
   exit 1
 fi
-printf 'SURGUI_ADMISSION_CHECKPOINT begin_wired=YES commit_wired=DRAFT resume_guard_wired=YES restart_resume_wired=NO api_status_mapping_wired=NO e2e_tests=NO whole_protocol_safe=NO\n'
+printf 'SURGUI_ADMISSION_CHECKPOINT begin_wired=YES commit_wired=DRAFT resume_guard_wired=YES startup_cleanup_deferral_wired=YES restart_resume_wired=NO api_status_mapping_wired=NO e2e_tests=NO whole_protocol_safe=NO\n'
 
 state_lock_fail() {
   echo "ERROR: SURGUI_STATE_LOCK_TEST_FAIL enum=$1" >&2

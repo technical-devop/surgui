@@ -199,9 +199,10 @@ rather than object-identity proofs. Its focused
 API redaction test uses a dedicated fixture with bounded worker/server teardown
 and does not restore global hooks while goroutines may still be live.
 Enqueue `CommitAdmission` wiring is DRAFT only and unverified; the narrow
-`resumeOne` admission guard described below is wired, while startup/restart
-cleanup, marker resurrection, public API status mapping, end-to-end tests, and
-whole-protocol safety remain NOT wired and NOT verified in this slice.
+`resumeOne` admission guard and the startup cleanup deferral guard described
+below are wired, while restart cleanup enforcement, marker resurrection,
+public API status mapping, broader end-to-end coverage, and whole-protocol
+safety remain NOT wired and NOT verified in this slice.
 `DownloadRecord` also
 carries a persistent, JSON-hidden `AdmissionManaged` provenance marker that
 defaults false when decoding legacy gob records and is set true only on the new
@@ -214,7 +215,9 @@ clear a marked record; normalization, `SaveState` updates, and ordinary store
 updates preserve the marker. The `TestSurguiAttemptCommitUncertainPreservesState`
 regression also asserts the actual persisted target row carries
 `AdmissionManaged` true after the master write. This marker is DRAFT
-provenance used by the narrow resume guard below; startup/restart cleanup
+provenance used by the narrow resume guard and the startup cleanup deferral
+guard below; startup cleanup now defers instead of recovering or partially
+cleaning when admission state is unconfirmed, while restart cleanup
 enforcement, marker resurrection, public API mapping, and whole lifecycle
 safety remain NOT implemented or verified. Event-style upserts can still
 recreate a previously deleted marked record without the marker; that
@@ -236,10 +239,24 @@ marked intent/missing-whole-registry/missing-entry/corrupt/sync-failure
 rejection, unmarked missing and committed legacy success, unmarked intent and
 corrupt-registry rejection, and batch rejection/success isolation with
 byte-identical rejection bytes, unrelated controls, synthetic state roots, and
-bounded worker/server cleanup. Startup `NormalizeStaleDownloads` and
-`ValidateIntegrity` still run earlier and may mutate metadata; marker
-resurrection, startup/restart cleanup enforcement, and public API outcome
-mapping remain incomplete and are not verified. Its registry uses an
+bounded worker/server cleanup. Startup cleanup safety is separate: both
+`NormalizeStaleDownloads` and `ValidateIntegrity` use strict nonmutating
+master reads and check every row's admission state under the same `masterMu`
+through a lock-held helper before path validation, metadata writes, or
+deletion. Any managed row without durably confirmed committed admission, any
+row intent, any admission registry read/decode/sync failure, or invalid or
+duplicate IDs defers the entire operation with a stable sanitized typed error
+preserving `errors.Is` causes and omitting paths, leaving mixed-store master,
+detail, and working-reservation bytes exactly unchanged. Legacy unmarked rows
+may continue only with no registry entry or durably confirmed committed state;
+unrelated legacy cleanup is intentionally delayed while any row blocks, so a
+deferred cleanup is not a completed recovery. Store regressions cover mixed
+legacy+managed intent/missing/corrupt/sync failures, committed/legacy
+controls, byte retention, strict unsupported-master non-deletion, invalid and
+duplicate IDs, and bounded no-deadlock; a real `cmd` `runStartupIntegrityCheck`
+integration covers a downloading managed row with a missing working file plus
+an unrelated legacy row. Marker resurrection, restart cleanup enforcement, and
+public API outcome mapping remain incomplete and are not verified. Its registry uses an
 admission-specific bounded binary frame with magic, version, exact payload
 length, canonically sorted entries, and a SHA-256 integrity digest. Decoding
 rejects corrupted bytes, truncation, trailing data, and garbage inside a
