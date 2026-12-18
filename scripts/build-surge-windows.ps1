@@ -76,6 +76,7 @@ $DiagnosticEnabled = ([string]$env:SURGUI_CI_STARTUP_DIAGNOSTIC -ceq '1') -and (
 # workflow flag SURGUI_CI_COLLISION_FAILED_TEST_DIAGNOSTIC=1 and
 # GITHUB_ACTIONS=true. Otherwise failed-test names are not emitted.
 $CollisionFailedTestDiagnosticEnabled = ([string]$env:SURGUI_CI_COLLISION_FAILED_TEST_DIAGNOSTIC -ceq '1') -and ([string]$env:GITHUB_ACTIONS -ceq 'true')
+$AdmissionCommitFailedTestDiagnosticEnabled = ([string]$env:GITHUB_ACTIONS -ceq 'true')
 
 # PowerShell 7 is required for bounded process-tree cleanup (Kill($true)):
 # the state-lock gate always uses it, and the startup diagnostic uses it when
@@ -1158,6 +1159,81 @@ function Write-SurguiCollisionFailedTestNames {
   Write-Host "SURGUI_TEST_LINE_SUMMARY platform=windows suite=$Suite count=$lineCount"
 }
 
+function Write-SurguiAdmissionCommitFailedTestDiagnostic {
+  param(
+    [string[]]$AllowedNames,
+    [string[]]$OutputLines
+  )
+  if (-not $AdmissionCommitFailedTestDiagnosticEnabled) { return }
+  $hasRun = $false
+  foreach ($line in $OutputLines) {
+    if ($null -eq $line) { continue }
+    if ($line -cmatch '^=== RUN   ') { $hasRun = $true; break }
+  }
+  $compileFailed = -not $hasRun
+  $failedCount = 0
+  if (-not $compileFailed) {
+    foreach ($name in $AllowedNames) {
+      $pattern = '^--- FAIL: ' + [regex]::Escape($name) + ' \('
+      foreach ($line in $OutputLines) {
+        if ($null -eq $line) { continue }
+        if ($line -cmatch $pattern) {
+          Write-Host "SURGUI_STORE_FAIL platform=windows name=$name"
+          $failedCount++
+          break
+        }
+      }
+    }
+  }
+  Write-Host "SURGUI_STORE_FAIL_SUMMARY platform=windows count=$failedCount"
+  $lineCount = 0
+  if ((-not $compileFailed) -and (-not [string]::IsNullOrEmpty([string]$AdmissionCommitTestGo)) -and (Test-Path -LiteralPath $AdmissionCommitTestGo -PathType Leaf)) {
+    $allowedLineNumbers = [System.Collections.Generic.HashSet[int]]::new()
+    $sourceLineNumber = 0
+    try {
+      foreach ($sourceLine in [System.IO.File]::ReadLines($AdmissionCommitTestGo)) {
+        $sourceLineNumber++
+        if ($sourceLineNumber -gt 999999) { break }
+        if ($null -ne $sourceLine -and $sourceLine -cmatch '\.(Fatalf|Fatal|Errorf|Error|Logf|Log)\(') {
+          [void]$allowedLineNumbers.Add($sourceLineNumber)
+        }
+      }
+    }
+    catch {
+      $allowedLineNumbers.Clear()
+      $lineCount = 0
+    }
+    if ($allowedLineNumbers.Count -gt 0) {
+      $matchedLineNumbers = [System.Collections.Generic.SortedSet[int]]::new()
+      $linePrefix = 'admission_commit_test.go:'
+      foreach ($line in $OutputLines) {
+        if ($null -eq $line) { continue }
+        $trimmed = $line.TrimStart()
+        if (-not $trimmed.StartsWith($linePrefix, [System.StringComparison]::Ordinal)) { continue }
+        $rest = $trimmed.Substring($linePrefix.Length)
+        $lineMatch = [regex]::Match($rest, '^([0-9]{1,6}):')
+        if (-not $lineMatch.Success) { continue }
+        $lineNumberText = $lineMatch.Groups[1].Value
+        if ($lineNumberText.StartsWith('0', [System.StringComparison]::Ordinal)) { continue }
+        $parsedLineNumber = 0
+        if (-not [int]::TryParse($lineNumberText, [System.Globalization.NumberStyles]::None, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$parsedLineNumber)) { continue }
+        if (-not $allowedLineNumbers.Contains($parsedLineNumber)) { continue }
+        [void]$matchedLineNumbers.Add($parsedLineNumber)
+      }
+      $lineCount = $matchedLineNumbers.Count
+      $emittedLines = 0
+      foreach ($matchedLineNumber in $matchedLineNumbers) {
+        if ($emittedLines -lt 100) {
+          $lineNumberText = $matchedLineNumber.ToString([System.Globalization.CultureInfo]::InvariantCulture)
+          Write-Host "SURGUI_STORE_LINE platform=windows line=$lineNumberText"
+          $emittedLines++
+        }
+      }
+    }
+  }
+  Write-Host "SURGUI_STORE_LINE_SUMMARY platform=windows count=$lineCount"
+}
+
 Write-Host 'Copying collision naming regression test into staged orchestrator (no overwrite)...'
 if (-not (Test-Path -LiteralPath $CollisionTest -PathType Leaf)) {
   throw "Collision naming test source missing: $CollisionTest. Refusing to build."
@@ -1355,6 +1431,9 @@ $AdmissionCommitRunPattern = ($AdmissionCommitTestNames -join '|')
 $AdmissionCommitResult = Invoke-SurguiCleanGoTest -Label 'admission-commit' -Package './internal/store' -Pattern "^($AdmissionCommitRunPattern)$"
 $AdmissionCommitExit = $AdmissionCommitResult.ExitCode
 $AdmissionCommitOutput = @($AdmissionCommitResult.Output -split '\r?\n')
+if ($AdmissionCommitExit -ne 0) {
+  Write-SurguiAdmissionCommitFailedTestDiagnostic -AllowedNames $AdmissionCommitTestNames -OutputLines $AdmissionCommitOutput
+}
 $AdmissionCommitSkipLines = @($AdmissionCommitOutput | Where-Object { $_.TrimEnd() -match '^\s*--- SKIP: ' })
 if ($AdmissionCommitSkipLines.Count -ne 0) {
   throw 'admission commit store test reported an explicit capability skip (including unavailable Windows symlink privilege); no-skip gate fails closed. Refusing to build.'

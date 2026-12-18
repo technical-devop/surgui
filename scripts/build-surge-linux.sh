@@ -144,6 +144,10 @@ COLLISION_FAILED_TEST_DIAGNOSTIC_ENABLED=false
 if [ "${GITHUB_ACTIONS:-}" = "true" ] && [ "${SURGUI_CI_COLLISION_FAILED_TEST_DIAGNOSTIC:-}" = "1" ]; then
   COLLISION_FAILED_TEST_DIAGNOSTIC_ENABLED=true
 fi
+ADMISSION_COMMIT_FAILED_TEST_DIAGNOSTIC_ENABLED=false
+if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+  ADMISSION_COMMIT_FAILED_TEST_DIAGNOSTIC_ENABLED=true
+fi
 # Exactly six no-child in-process state-lock tests. The subprocess fixture is
 # retained in state_lock_test.go but is not invoked in production build gates
 # because whole process-tree/parent-child teardown cannot be guaranteed on
@@ -738,6 +742,74 @@ emit_collision_failed_test_names() {
   else
     printf 'SURGUI_TEST_LINE_SUMMARY platform=linux suite=%s count=0\n' "$suite"
   fi
+}
+emit_admission_commit_failed_test_diagnostic() {
+  if [ "$ADMISSION_COMMIT_FAILED_TEST_DIAGNOSTIC_ENABLED" != "true" ]; then
+    return 0
+  fi
+  local log_path="$1"
+  local name failed_count=0 line_count=0 emitted_lines=0
+  local compile_failed=false line_number
+  if [ ! -f "$log_path" ] || ! LC_ALL=C grep -Eq -- '^=== RUN   ' "$log_path" 2>/dev/null; then
+    compile_failed=true
+  fi
+  if [ "$compile_failed" = "false" ]; then
+    for name in "${ADMISSION_COMMIT_TEST_NAMES[@]}"; do
+      if LC_ALL=C grep -Eq -- "^--- FAIL: ${name} \\(" "$log_path" 2>/dev/null; then
+        printf 'SURGUI_STORE_FAIL platform=linux name=%s\n' "$name"
+        failed_count=$((failed_count + 1))
+      fi
+    done
+  fi
+  printf 'SURGUI_STORE_FAIL_SUMMARY platform=linux count=%d\n' "$failed_count"
+  if [ "$compile_failed" = "false" ] && [ -f "$ADMISSION_COMMIT_TEST_GO" ] && [ "$ADMISSION_COMMIT_TEST_GO" != "$log_path" ]; then
+    while IFS= read -r line_number; do
+      case "$line_number" in
+        ''|*[!0-9]*|0*) continue ;;
+      esac
+      if [ "${#line_number}" -gt 6 ]; then
+        continue
+      fi
+      if [ "$emitted_lines" -lt 100 ]; then
+        printf 'SURGUI_STORE_LINE platform=linux line=%s\n' "$line_number"
+        emitted_lines=$((emitted_lines + 1))
+      fi
+      line_count=$((line_count + 1))
+    done < <(
+      LC_ALL=C awk '
+        BEGIN { line_prefix = "admission_commit_test.go:"; allowed_count = 0 }
+        FNR == NR {
+          if ($0 ~ /\.(Fatalf|Fatal|Errorf|Error|Logf|Log)\(/) {
+            if (FNR >= 1 && FNR <= 999999) {
+              allowed[FNR] = 1
+              order[++allowed_count] = FNR
+            }
+          }
+          next
+        }
+        {
+          line = $0
+          sub(/\r$/, "", line)
+          sub(/^[[:space:]]*/, "", line)
+          if (substr(line, 1, length(line_prefix)) != line_prefix) next
+          rest = substr(line, length(line_prefix) + 1)
+          if (rest !~ /^[0-9]+:/) next
+          sub(/:.*/, "", rest)
+          if (length(rest) < 1 || length(rest) > 6) next
+          if (substr(rest, 1, 1) == "0") next
+          if (rest in allowed) seen[rest] = 1
+        }
+        END {
+          for (i = 1; i <= allowed_count; i++) {
+            n = order[i]
+            canonical = sprintf("%d", n)
+            if (canonical in seen) print canonical
+          }
+        }
+      ' "$ADMISSION_COMMIT_TEST_GO" "$log_path" 2>/dev/null
+    )
+  fi
+  printf 'SURGUI_STORE_LINE_SUMMARY platform=linux count=%d\n' "$line_count"
 }
 
 echo "Downloading pinned Surge source archive (in-repo staging only)..."
@@ -1427,6 +1499,9 @@ for name in "${ADMISSION_COMMIT_TEST_NAMES[@]}"; do
 done
 ADMISSION_COMMIT_TEST_STATUS=0
 run_clean_bounded_test "$ADMISSION_COMMIT_TEST_LOG" go test -p 1 ./internal/store -run "^(${ADMISSION_COMMIT_RUN_PATTERN})$" -count=1 -v || ADMISSION_COMMIT_TEST_STATUS=$?
+if [ "$ADMISSION_COMMIT_TEST_STATUS" -ne 0 ]; then
+  emit_admission_commit_failed_test_diagnostic "$ADMISSION_COMMIT_TEST_LOG"
+fi
 if grep -Eq -- '^[[:space:]]*--- SKIP:' "$ADMISSION_COMMIT_TEST_LOG" 2>/dev/null; then
   echo "ERROR: admission commit store test reported an explicit capability skip (including unavailable Windows symlink privilege); no-skip gate fails closed." >&2
   exit 1
