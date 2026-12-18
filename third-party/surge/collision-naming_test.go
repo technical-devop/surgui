@@ -6847,6 +6847,741 @@ func TestSurguiAttemptEnqueueIDRecheckUnderAuthority(t *testing.T) {
 	}
 }
 
+func TestSurguiAttemptStaleAdmissionStateFencesEnqueueID(t *testing.T) {
+	origNotify := notify
+	notify = func(title, message string) {}
+	t.Cleanup(func() { notify = origNotify })
+
+	root, err := os.MkdirTemp("", "surge-stale-admission-*")
+	if err != nil {
+		t.Fatalf("create stale admission root: %v", err)
+	}
+	stateDir := filepath.Join(root, "state")
+	fixtureRoot := filepath.Join(root, "fixtures")
+
+	var (
+		origin          *httptest.Server
+		bus             *EventBus
+		pool            *scheduler.Scheduler
+		mgr             *LifecycleManager
+		cleanupCore     = func() {}
+		workerDone      chan struct{}
+		storeConfigured bool
+	)
+	t.Cleanup(func() {
+		cleanupCore()
+		workerStopped := true
+		if workerDone != nil {
+			workerStopped = waitSurguiCollisionNamingDone(t, "stale admission lifecycle worker", workerDone, 10*time.Second)
+		}
+		mgrStopped := shutdownSurguiCollisionNamingManager(t, mgr)
+		schedulerStopped := true
+		if pool != nil {
+			schedulerStopped = runSurguiCollisionNamingBounded(t, "stale admission scheduler shutdown", pool.GracefulShutdown)
+		}
+		busStopped := true
+		if bus != nil {
+			busStopped = false
+			if mgrStopped {
+				busStopped = runSurguiCollisionNamingBounded(t, "stale admission event bus shutdown", bus.Shutdown)
+			}
+		}
+		serverStopped := true
+		if origin != nil {
+			serverStopped = runSurguiCollisionNamingBounded(t, "stale admission test server close", origin.Close)
+			if !serverStopped {
+				origin.CloseClientConnections()
+			}
+		}
+		if !workerStopped || !mgrStopped || !schedulerStopped || !busStopped || !serverStopped {
+			t.Errorf("stale admission runtime cleanup incomplete; preserving state root %s and fixture root %s for explicit inspection", stateDir, fixtureRoot)
+			return
+		}
+		if storeConfigured {
+			store.CloseDB()
+		}
+		if err := os.RemoveAll(root); err != nil {
+			t.Errorf("remove stale admission root %s: %v", root, err)
+		}
+	})
+
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatalf("create stale admission state root: %v", err)
+	}
+	stateDB := filepath.Join(stateDir, "surge.db")
+	store.Configure(stateDB)
+	storeConfigured = true
+
+	const (
+		intentID    = "surgui-attempt-stale-admission-intent"
+		committedID = "surgui-attempt-stale-admission-committed"
+		freshID     = "surgui-attempt-stale-admission-fresh"
+		filename    = "stale-admission.bin"
+	)
+	if err := store.BeginAdmission(intentID); err != nil {
+		t.Fatalf("begin intent-only admission state: %v", err)
+	}
+	if err := store.BeginAdmission(committedID); err != nil {
+		t.Fatalf("begin committed admission state: %v", err)
+	}
+	if err := store.CommitAdmission(committedID); err != nil {
+		t.Fatalf("commit admission state: %v", err)
+	}
+	if state, err := store.AdmissionState(intentID); err != nil || state != store.AdmissionIntent {
+		t.Fatalf("seeded intent state = %q (%v), want %q", state, err, store.AdmissionIntent)
+	}
+	if state, err := store.AdmissionState(committedID); err != nil || state != store.AdmissionCommitted {
+		t.Fatalf("seeded committed state = %q (%v), want %q", state, err, store.AdmissionCommitted)
+	}
+
+	store.CloseDB()
+	store.Configure(stateDB)
+	if state, err := store.AdmissionState(intentID); err != nil || state != store.AdmissionIntent {
+		t.Fatalf("persisted intent state after reconfigure = %q (%v), want %q", state, err, store.AdmissionIntent)
+	}
+	if state, err := store.AdmissionState(committedID); err != nil || state != store.AdmissionCommitted {
+		t.Fatalf("persisted committed state after reconfigure = %q (%v), want %q", state, err, store.AdmissionCommitted)
+	}
+	for _, id := range []string{intentID, committedID} {
+		if unavailable, err := store.AttemptIDUnavailable(id); err != nil || unavailable {
+			t.Fatalf("legacy availability for admission-only %s = %t (%v), want available", id, unavailable, err)
+		}
+		if record, err := store.GetDownloadStrict(id); err != nil || record != nil {
+			t.Fatalf("admission-only %s unexpectedly has master record %#v (%v)", id, record, err)
+		}
+	}
+
+	intentExistingDir := filepath.Join(fixtureRoot, "intent-existing")
+	intentWouldBeDir := filepath.Join(fixtureRoot, "intent-would-be")
+	committedExistingDir := filepath.Join(fixtureRoot, "committed-existing")
+	committedWouldBeDir := filepath.Join(fixtureRoot, "committed-would-be")
+	freshDir := filepath.Join(fixtureRoot, "fresh-control")
+	for _, dir := range []string{intentExistingDir, intentWouldBeDir, committedExistingDir, committedWouldBeDir, freshDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatalf("create stale admission fixture directory %s: %v", dir, err)
+		}
+	}
+
+	var probeGets atomic.Int32
+	var workerGets atomic.Int32
+	payload := []byte("fresh admission control payload")
+	origin = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if r.Header.Get("Range") != "" {
+			probeGets.Add(1)
+		} else {
+			workerGets.Add(1)
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload)
+	}))
+	settings := config.DefaultSettings()
+	settings.General.DownloadCompleteNotification.Value = false
+	bus = NewEventBus()
+	pool = scheduler.New(bus.InputCh, 1)
+	mgr = NewLifecycleManager(pool, bus, settings)
+	core, cleanup := bus.SubscribeLifecycle()
+	cleanupCore = cleanup
+	workerDone = make(chan struct{})
+	go func() {
+		defer close(workerDone)
+		mgr.StartEventWorker(core)
+	}()
+
+	type staleCase struct {
+		id            string
+		existingDir   string
+		existingBytes []byte
+		wouldBeDir    string
+		wouldBeBytes  []byte
+	}
+	cases := []staleCase{
+		{
+			id:            intentID,
+			existingDir:   intentExistingDir,
+			existingBytes: []byte("existing intent working bytes must remain"),
+			wouldBeDir:    intentWouldBeDir,
+			wouldBeBytes:  []byte("would-be intent working bytes must remain"),
+		},
+		{
+			id:            committedID,
+			existingDir:   committedExistingDir,
+			existingBytes: []byte("existing committed working bytes must remain"),
+			wouldBeDir:    committedWouldBeDir,
+			wouldBeBytes:  []byte("would-be committed working bytes must remain"),
+		},
+	}
+	// The pre-existing working file is an unrelated filesystem sentinel, not a
+	// durable master binding; stale admission IDs intentionally have no store
+	// master record so the admission-only fence is what rejects enqueue.
+	for _, tc := range cases {
+		existingWorking := filepath.Join(tc.existingDir, filename) + types.IncompleteSuffix
+		if err := os.WriteFile(existingWorking, tc.existingBytes, 0o600); err != nil {
+			t.Fatalf("seed existing working bytes for %s: %v", tc.id, err)
+		}
+		wouldBeWorking := filepath.Join(tc.wouldBeDir, filename) + types.IncompleteSuffix
+		if err := os.WriteFile(wouldBeWorking, tc.wouldBeBytes, 0o600); err != nil {
+			t.Fatalf("seed would-be working bytes for %s: %v", tc.id, err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		probesBefore := probeGets.Load()
+		gotID, gotFilename, err := mgr.EnqueueWithID(ctx, &DownloadRequest{
+			URL:      origin.URL + "/" + tc.id,
+			Path:     tc.wouldBeDir,
+			Filename: filename,
+		}, tc.id)
+		cancel()
+		if !errors.Is(err, types.ErrIDExists) {
+			t.Fatalf("stale admission enqueue for %s = %q %q %v, want ErrIDExists", tc.id, gotID, gotFilename, err)
+		}
+		if gotID != "" || gotFilename != "" {
+			t.Fatalf("rejected stale admission returned id=%q filename=%q", gotID, gotFilename)
+		}
+		if got := probeGets.Load(); got != probesBefore+1 {
+			t.Fatalf("stale admission %s preflight GET count = %d, want %d", tc.id, got-probesBefore, 1)
+		}
+		if got := workerGets.Load(); got != 0 {
+			t.Fatalf("stale admission %s started %d worker GETs", tc.id, got)
+		}
+		if data, err := os.ReadFile(existingWorking); err != nil || !bytes.Equal(data, tc.existingBytes) {
+			t.Fatalf("stale admission %s changed existing working bytes: %q %v", tc.id, data, err)
+		}
+		if data, err := os.ReadFile(wouldBeWorking); err != nil || !bytes.Equal(data, tc.wouldBeBytes) {
+			t.Fatalf("stale admission %s changed would-be working bytes: %q %v", tc.id, data, err)
+		}
+		if entries, err := os.ReadDir(tc.wouldBeDir); err != nil || len(entries) != 1 || entries[0].Name() != filename+types.IncompleteSuffix {
+			t.Fatalf("stale admission %s changed destination entries: %v %v", tc.id, entries, err)
+		}
+	}
+	if state, err := store.AdmissionState(intentID); err != nil || state != store.AdmissionIntent {
+		t.Fatalf("intent state after rejected enqueue = %q (%v), want %q", state, err, store.AdmissionIntent)
+	}
+	if state, err := store.AdmissionState(committedID); err != nil || state != store.AdmissionCommitted {
+		t.Fatalf("committed state after rejected enqueue = %q (%v), want %q", state, err, store.AdmissionCommitted)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	gotID, gotFilename, err := mgr.EnqueueWithID(ctx, &DownloadRequest{
+		URL:      origin.URL + "/fresh-control",
+		Path:     freshDir,
+		Filename: "fresh-control.bin",
+	}, freshID)
+	if err != nil {
+		t.Fatalf("fresh unrelated ID enqueue: %v", err)
+	}
+	if gotID != freshID || gotFilename != "fresh-control.bin" {
+		t.Fatalf("fresh unrelated ID enqueue = %q %q, want %q %q", gotID, gotFilename, freshID, "fresh-control.bin")
+	}
+	waitSurguiAttemptCondition(t, "fresh admission control completed", func() bool {
+		record, err := store.GetDownload(freshID)
+		return err == nil && record != nil && record.Status == "completed"
+	})
+	if data, err := os.ReadFile(filepath.Join(freshDir, "fresh-control.bin")); err != nil || !bytes.Equal(data, payload) {
+		t.Fatalf("fresh admission control bytes = %q (%v), want %q", data, err, payload)
+	}
+	if state, err := store.AdmissionState(freshID); err != nil || state != store.AdmissionCommitted {
+		t.Fatalf("fresh admission control state = %q (%v), want %q", state, err, store.AdmissionCommitted)
+	}
+}
+
+func TestSurguiAttemptPostReservationUnavailableRetainsSubstitutedReservation(t *testing.T) {
+	root := setupEventStateDB(t)
+	const (
+		id       = "surgui-attempt-post-reservation-unavailable"
+		filename = "post-reservation-unavailable.bin"
+	)
+	dir := t.TempDir()
+	target := filepath.Join(dir, filename)
+	working := target + types.IncompleteSuffix
+	unrelatedPath := filepath.Join(dir, "unrelated-user.bin")
+	unrelatedBytes := []byte("unrelated user bytes must remain")
+	if err := os.WriteFile(unrelatedPath, unrelatedBytes, 0o600); err != nil {
+		t.Fatalf("seed unrelated user bytes: %v", err)
+	}
+	syntheticBytes := []byte("synthetic substituted reservation bytes must remain exact")
+	swapDir := t.TempDir()
+	syntheticSource := filepath.Join(swapDir, "synthetic-substitute.bin")
+	if err := os.WriteFile(syntheticSource, syntheticBytes, 0o600); err != nil {
+		t.Fatalf("seed synthetic substitute: %v", err)
+	}
+
+	var probeGets atomic.Int32
+	var workerGets atomic.Int32
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "1")
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if r.Header.Get("Range") != "" {
+			probeGets.Add(1)
+		} else {
+			workerGets.Add(1)
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("x"))
+	}))
+
+	previousBeforeAdmission := attemptBeforeAdmissionHook
+	var hookCalls atomic.Int32
+	attemptBeforeAdmissionHook = func(candidate string) {
+		if candidate != id {
+			return
+		}
+		hookCalls.Add(1)
+		if info, err := os.Lstat(working); err != nil || !info.Mode().IsRegular() {
+			t.Errorf("reservation before swap = %v (%v), want regular working file", info, err)
+			return
+		}
+		if err := store.BeginAdmission(id); err != nil {
+			t.Errorf("create admission intent under fixture: %v", err)
+			return
+		}
+		if err := os.Remove(working); err != nil {
+			t.Errorf("remove original reservation before swap: %v", err)
+			return
+		}
+		if err := os.Rename(syntheticSource, working); err != nil {
+			t.Errorf("swap synthetic file onto reservation path: %v", err)
+		}
+	}
+
+	settings := config.DefaultSettings()
+	settings.General.DownloadCompleteNotification.Value = false
+	bus := NewEventBus()
+	pool := scheduler.New(bus.InputCh, 1)
+	mgr := NewLifecycleManager(pool, bus, settings)
+	core, cleanupCore := bus.SubscribeLifecycle()
+	workerDone := make(chan struct{})
+	go func() {
+		defer close(workerDone)
+		mgr.StartEventWorker(core)
+	}()
+	t.Cleanup(func() {
+		cleanupCore()
+		workerStopped := waitSurguiCollisionNamingDone(t, "post-reservation lifecycle worker", workerDone, 10*time.Second)
+		mgrStopped := shutdownSurguiCollisionNamingManager(t, mgr)
+		busStopped := false
+		if mgrStopped {
+			busStopped = runSurguiCollisionNamingBounded(t, "post-reservation event bus shutdown", bus.Shutdown)
+		}
+		closeSurguiCollisionNamingTestServer(t, origin)
+		if !workerStopped || !mgrStopped || !busStopped {
+			t.Error("post-reservation runtime cleanup incomplete; leaving global hook and test roots for explicit inspection")
+			return
+		}
+		attemptBeforeAdmissionHook = previousBeforeAdmission
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	gotID, gotFilename, err := mgr.EnqueueWithID(ctx, &DownloadRequest{
+		URL:      origin.URL + "/post-reservation-unavailable",
+		Path:     dir,
+		Filename: filename,
+	}, id)
+	if err == nil {
+		t.Fatal("EnqueueWithID succeeded despite post-reservation ID becoming unavailable")
+	}
+	if gotID != "" || gotFilename != "" {
+		t.Fatalf("failed enqueue returned id=%q filename=%q, want empty", gotID, gotFilename)
+	}
+	if calls := hookCalls.Load(); calls != 1 {
+		t.Fatalf("pre-admission hook calls = %d, want exactly 1", calls)
+	}
+	if got := probeGets.Load(); got != 1 {
+		t.Fatalf("post-reservation unavailable preflight GET count = %d, want 1", got)
+	}
+	if !errors.Is(err, types.ErrIDExists) {
+		t.Fatalf("post-reservation unavailable error = %v, want ErrIDExists", err)
+	}
+	var sanitized *sanitizedAdmissionError
+	if !errors.As(err, &sanitized) {
+		t.Fatalf("post-reservation unavailable error type = %T, want *sanitizedAdmissionError", err)
+	}
+	message := err.Error()
+	if message != "download ID already exists; working reservation may require inspection" {
+		t.Fatalf("post-reservation unavailable error = %q, want exact inspection message", message)
+	}
+	for _, sensitive := range []string{dir, target, working, swapDir, syntheticSource, "synthetic"} {
+		if strings.Contains(message, sensitive) {
+			t.Fatalf("post-reservation unavailable error leaked sensitive value %q in %q", sensitive, message)
+		}
+	}
+	if info, statErr := os.Lstat(working); statErr != nil || !info.Mode().IsRegular() {
+		t.Fatalf("substituted synthetic reservation was unlinked or replaced: %v %v", info, statErr)
+	}
+	if data, readErr := os.ReadFile(working); readErr != nil || !bytes.Equal(data, syntheticBytes) {
+		t.Fatalf("substituted synthetic reservation bytes changed or missing: %q %v", data, readErr)
+	}
+	if data, readErr := os.ReadFile(unrelatedPath); readErr != nil || !bytes.Equal(data, unrelatedBytes) {
+		t.Fatalf("unrelated user bytes changed or missing: %q %v", data, readErr)
+	}
+	if _, statErr := os.Lstat(target); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("failed enqueue created final destination: %v", statErr)
+	}
+	entries, readErr := os.ReadDir(dir)
+	if readErr != nil || len(entries) != 2 {
+		t.Fatalf("failed enqueue changed destination entries: %v %v", entries, readErr)
+	}
+	seenUnrelated, seenReplacement := false, false
+	for _, entry := range entries {
+		switch entry.Name() {
+		case "unrelated-user.bin":
+			seenUnrelated = true
+		case filename + types.IncompleteSuffix:
+			seenReplacement = true
+		}
+	}
+	if !seenUnrelated || !seenReplacement {
+		t.Fatalf("destination entries = %v, want unrelated file and retained synthetic reservation", entries)
+	}
+	if state, stateErr := store.AdmissionState(id); stateErr != nil || state != store.AdmissionIntent {
+		t.Fatalf("admission state after rejection = %q (%v), want %q", state, stateErr, store.AdmissionIntent)
+	}
+	if record, readErr := store.GetDownload(id); readErr != nil || record != nil {
+		t.Fatalf("failed enqueue persisted target record: %#v %v", record, readErr)
+	}
+	if _, statErr := os.Lstat(filepath.Join(root, "details", id+".gob")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("failed enqueue persisted target detail: %v", statErr)
+	}
+	if status := pool.GetStatus(id); status != nil {
+		t.Fatalf("failed enqueue entered scheduler status: %#v", status)
+	}
+	if all := pool.GetAll(); len(all) != 0 {
+		t.Fatalf("failed enqueue entered scheduler: %#v", all)
+	}
+	if got := workerGets.Load(); got != 0 {
+		t.Fatalf("failed enqueue started %d worker GETs", got)
+	}
+}
+
+func TestSurguiAttemptAdmissionStateCheckPreservesInjectedSentinel(t *testing.T) {
+	root := setupEventStateDB(t)
+	const (
+		id       = "surgui-attempt-admission-state-check-sentinel"
+		filename = "admission-state-check-sentinel.bin"
+	)
+	if err := store.BeginAdmission(id); err != nil {
+		t.Fatalf("seed admission state for sentinel check: %v", err)
+	}
+	sentinel := errors.New("SURGUI_SENSITIVE_INJECTED_SYNC_SENTINEL_5d1e")
+	sensitivePath := filepath.Join(root, "private-state-dir", sentinel.Error()+".gob")
+	admissionPath := filepath.Join(root, "admission-commit.gob")
+	var syncHookCalls atomic.Int32
+	restoreHook := store.SetParentDirSyncHookForTest(func(syncPath string, real func(string) error) error {
+		if syncPath != admissionPath {
+			return real(syncPath)
+		}
+		syncHookCalls.Add(1)
+		return fmt.Errorf("%w at %s", sentinel, sensitivePath)
+	})
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "1")
+		w.WriteHeader(http.StatusOK)
+		if r.Method != http.MethodHead {
+			_, _ = w.Write([]byte("x"))
+		}
+	}))
+
+	var mgr *LifecycleManager
+	t.Cleanup(func() {
+		mgrStopped := true
+		if mgr != nil {
+			mgrStopped = shutdownSurguiCollisionNamingManager(t, mgr)
+		}
+		closeSurguiCollisionNamingTestServer(t, origin)
+		if !mgrStopped {
+			t.Error("scheduler workers still live; leaving global store hook installed")
+			return
+		}
+		if restoreHook != nil {
+			restoreHook()
+			restoreHook = nil
+		}
+	})
+
+	settings := config.DefaultSettings()
+	settings.General.DownloadCompleteNotification.Value = false
+	bus := NewEventBus()
+	pool := scheduler.New(bus.InputCh, 1)
+	mgr = NewLifecycleManager(pool, bus, settings)
+
+	dir := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	gotID, gotFilename, err := mgr.EnqueueWithID(ctx, &DownloadRequest{
+		URL:      origin.URL + "/admission-state-check-sentinel",
+		Path:     dir,
+		Filename: filename,
+	}, id)
+	if err == nil {
+		t.Fatal("EnqueueWithID succeeded despite injected non-parent-sync sentinel failure")
+	}
+	if gotID != "" || gotFilename != "" {
+		t.Fatalf("failed enqueue returned id=%q filename=%q, want empty", gotID, gotFilename)
+	}
+	if calls := syncHookCalls.Load(); calls != 1 {
+		t.Fatalf("admission state sync hook calls = %d, want exactly 1", calls)
+	}
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("admission state check error lost exact injected sentinel via errors.Is: %v", err)
+	}
+	if !errors.Is(err, store.ErrAdmissionOutcomeUnknown) ||
+		!errors.Is(err, store.ErrParentSyncUncertain) ||
+		!store.IsAdmissionOutcomeUnknown(err) {
+		t.Fatalf("admission state check error lost structured classification: %v", err)
+	}
+	var sanitized *sanitizedAdmissionError
+	if !errors.As(err, &sanitized) {
+		t.Fatalf("admission state check error type = %T, want *sanitizedAdmissionError", err)
+	}
+	message := err.Error()
+	if message != "unable to check download admission state" {
+		t.Fatalf("admission state check error = %q, want exact generic message", message)
+	}
+	for _, sensitive := range []string{sentinel.Error(), sensitivePath, root, admissionPath, "injected"} {
+		if strings.Contains(message, sensitive) {
+			t.Fatalf("admission state check error leaked sensitive value %q in %q", sensitive, message)
+		}
+	}
+	if errors.Unwrap(err) == nil {
+		t.Fatal("sanitized admission failure did not preserve a structured cause")
+	}
+	if entries, readErr := os.ReadDir(dir); readErr != nil || len(entries) != 0 {
+		t.Fatalf("admission state check failure left destination artifacts: %v %v", entries, readErr)
+	}
+	if status := pool.GetStatus(id); status != nil {
+		t.Fatalf("admission state check failure entered scheduler: %#v", status)
+	}
+}
+
+func TestSurguiAttemptAdmissionStateCheckErrorSanitized(t *testing.T) {
+	t.Run("no_reservation_first_check", func(t *testing.T) {
+		root := setupEventStateDB(t)
+		const (
+			id       = "surgui-attempt-admission-state-check-first"
+			filename = "admission-state-check-first.bin"
+		)
+		if err := store.BeginAdmission(id); err != nil {
+			t.Fatalf("seed admission state for first check: %v", err)
+		}
+		const sentinel = "SURGUI_SENSITIVE_ADMISSION_STATE_CHECK_FIRST_SENTINEL_3a7c"
+		sensitivePath := filepath.Join(root, "private-state-dir", sentinel+".gob")
+		admissionPath := filepath.Join(root, "admission-commit.gob")
+		var syncHookCalls atomic.Int32
+		restoreHook := store.SetParentDirSyncHookForTest(func(syncPath string, real func(string) error) error {
+			if syncPath != admissionPath {
+				return real(syncPath)
+			}
+			syncHookCalls.Add(1)
+			return fmt.Errorf("%w: %s at %s", store.ErrParentSyncUncertain, sentinel, sensitivePath)
+		})
+		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", "1")
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				_, _ = w.Write([]byte("x"))
+			}
+		}))
+		t.Cleanup(func() { closeSurguiCollisionNamingTestServer(t, origin) })
+
+		var mgr *LifecycleManager
+		t.Cleanup(func() {
+			if mgr != nil && !shutdownSurguiCollisionNamingManager(t, mgr) {
+				t.Error("scheduler workers still live; leaving global store hook installed")
+				return
+			}
+			if restoreHook != nil {
+				restoreHook()
+				restoreHook = nil
+			}
+		})
+
+		settings := config.DefaultSettings()
+		settings.General.DownloadCompleteNotification.Value = false
+		bus := NewEventBus()
+		pool := scheduler.New(bus.InputCh, 1)
+		mgr = NewLifecycleManager(pool, bus, settings)
+
+		dir := t.TempDir()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		gotID, gotFilename, err := mgr.EnqueueWithID(ctx, &DownloadRequest{
+			URL:      origin.URL + "/admission-state-check-first",
+			Path:     dir,
+			Filename: filename,
+		}, id)
+		if err == nil {
+			t.Fatal("EnqueueWithID succeeded despite injected admission state check failure")
+		}
+		if gotID != "" || gotFilename != "" {
+			t.Fatalf("failed enqueue returned id=%q filename=%q", gotID, gotFilename)
+		}
+		if calls := syncHookCalls.Load(); calls != 1 {
+			t.Fatalf("admission state sync hook calls = %d, want exactly 1", calls)
+		}
+		if !errors.Is(err, store.ErrAdmissionOutcomeUnknown) ||
+			!errors.Is(err, store.ErrParentSyncUncertain) ||
+			!store.IsAdmissionOutcomeUnknown(err) {
+			t.Fatalf("admission state check error lost structured classification: %v", err)
+		}
+		var sanitized *sanitizedAdmissionError
+		if !errors.As(err, &sanitized) {
+			t.Fatalf("admission state check error type = %T, want *sanitizedAdmissionError", err)
+		}
+		message := err.Error()
+		if message != "unable to check download admission state" {
+			t.Fatalf("admission state check error = %q, want exact generic message", message)
+		}
+		for _, sensitive := range []string{sentinel, sensitivePath, root, admissionPath, "injected"} {
+			if strings.Contains(message, sensitive) {
+				t.Fatalf("admission state check error leaked sensitive value %q in %q", sensitive, message)
+			}
+		}
+		if strings.Contains(message, "reservation") || strings.Contains(message, "retained") {
+			t.Fatalf("admission state check error claimed reservation state without a reservation: %q", message)
+		}
+		if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+			t.Fatalf("first admission state check failure left destination artifacts: %v %v", entries, err)
+		}
+		if status := pool.GetStatus(id); status != nil {
+			t.Fatalf("first admission state check failure entered scheduler: %#v", status)
+		}
+	})
+
+	t.Run("reservation_created_second_check", func(t *testing.T) {
+		root := setupEventStateDB(t)
+		const (
+			id       = "surgui-attempt-admission-state-check-second"
+			filename = "admission-state-check-second.bin"
+		)
+		dir := t.TempDir()
+		target := filepath.Join(dir, filename)
+		working := target + types.IncompleteSuffix
+		reservationBytes := []byte("reservation bytes must survive second admission state check failure")
+		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", "1")
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				_, _ = w.Write([]byte("x"))
+			}
+		}))
+		t.Cleanup(func() { closeSurguiCollisionNamingTestServer(t, origin) })
+
+		admissionPath := filepath.Join(root, "admission-commit.gob")
+		const sentinel = "SURGUI_SENSITIVE_ADMISSION_STATE_CHECK_SECOND_SENTINEL_8e2f"
+		sensitivePath := filepath.Join(root, "private-state-dir", sentinel+".gob")
+		var syncHookCalls atomic.Int32
+		restoreHook := store.SetParentDirSyncHookForTest(func(syncPath string, real func(string) error) error {
+			if syncPath != admissionPath {
+				return real(syncPath)
+			}
+			if syncHookCalls.Add(1) == 2 {
+				return fmt.Errorf("%w: %s at %s", store.ErrParentSyncUncertain, sentinel, sensitivePath)
+			}
+			return real(syncPath)
+		})
+		previousBeforeAdmission := attemptBeforeAdmissionHook
+		var beforeAdmissionCalls atomic.Int32
+		attemptBeforeAdmissionHook = func(candidate string) {
+			if candidate != id {
+				return
+			}
+			beforeAdmissionCalls.Add(1)
+			if err := os.WriteFile(working, reservationBytes, 0o600); err != nil {
+				t.Errorf("seed reservation bytes before second admission state check: %v", err)
+			}
+			if err := store.BeginAdmission(id); err != nil {
+				t.Errorf("seed admission state before second admission state check: %v", err)
+			}
+		}
+		var mgr *LifecycleManager
+		t.Cleanup(func() {
+			if mgr != nil && !shutdownSurguiCollisionNamingManager(t, mgr) {
+				t.Error("scheduler workers still live; leaving global test hooks installed")
+				return
+			}
+			attemptBeforeAdmissionHook = previousBeforeAdmission
+			if restoreHook != nil {
+				restoreHook()
+				restoreHook = nil
+			}
+		})
+
+		settings := config.DefaultSettings()
+		settings.General.DownloadCompleteNotification.Value = false
+		bus := NewEventBus()
+		pool := scheduler.New(bus.InputCh, 1)
+		mgr = NewLifecycleManager(pool, bus, settings)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		gotID, gotFilename, err := mgr.EnqueueWithID(ctx, &DownloadRequest{
+			URL:      origin.URL + "/admission-state-check-second",
+			Path:     dir,
+			Filename: filename,
+		}, id)
+		if err == nil {
+			t.Fatal("EnqueueWithID succeeded despite injected second admission state check failure")
+		}
+		if gotID != "" || gotFilename != "" {
+			t.Fatalf("failed enqueue returned id=%q filename=%q", gotID, gotFilename)
+		}
+		if calls := beforeAdmissionCalls.Load(); calls != 1 {
+			t.Fatalf("pre-admission hook calls = %d, want exactly 1", calls)
+		}
+		if calls := syncHookCalls.Load(); calls != 2 {
+			t.Fatalf("admission state sync hook calls = %d, want exactly 2", calls)
+		}
+		if !errors.Is(err, store.ErrAdmissionOutcomeUnknown) ||
+			!errors.Is(err, store.ErrParentSyncUncertain) ||
+			!store.IsAdmissionOutcomeUnknown(err) {
+			t.Fatalf("second admission state check error lost structured classification: %v", err)
+		}
+		var sanitized *sanitizedAdmissionError
+		if !errors.As(err, &sanitized) {
+			t.Fatalf("second admission state check error type = %T, want *sanitizedAdmissionError", err)
+		}
+		message := err.Error()
+		if message != "unable to check download admission state; working reservation may require inspection" {
+			t.Fatalf("second admission state check error = %q, want exact inspection message", message)
+		}
+		for _, sensitive := range []string{sentinel, sensitivePath, root, admissionPath, working, target, "injected"} {
+			if strings.Contains(message, sensitive) {
+				t.Fatalf("second admission state check error leaked sensitive value %q in %q", sensitive, message)
+			}
+		}
+		if info, statErr := os.Lstat(working); statErr != nil || !info.Mode().IsRegular() {
+			t.Fatalf("second admission state check failure removed or replaced working reservation: %v %v", info, statErr)
+		}
+		if data, readErr := os.ReadFile(working); readErr != nil || !bytes.Equal(data, reservationBytes) {
+			t.Fatalf("second admission state check failure changed reservation bytes: %q %v", data, readErr)
+		}
+		if _, statErr := os.Lstat(target); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("second admission state check failure created final destination: %v", statErr)
+		}
+		if entries, readErr := os.ReadDir(dir); readErr != nil || len(entries) != 1 || entries[0].Name() != filename+types.IncompleteSuffix {
+			t.Fatalf("second admission state check failure changed destination artifacts: %v %v", entries, readErr)
+		}
+		if record, readErr := store.GetDownload(id); readErr != nil || record != nil {
+			t.Fatalf("second admission state check failure persisted target record: %#v %v", record, readErr)
+		}
+		if _, statErr := os.Lstat(filepath.Join(root, "details", id+".gob")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("second admission state check failure persisted target detail: %v", statErr)
+		}
+		if status := pool.GetStatus(id); status != nil {
+			t.Fatalf("second admission state check failure entered scheduler: %#v", status)
+		}
+	})
+}
+
 func TestSurguiAttemptEnqueueIntentFailureAbortsBeforeMetadata(t *testing.T) {
 	t.Run("aborts_before_metadata", func(t *testing.T) {
 		root := setupEventStateDB(t)

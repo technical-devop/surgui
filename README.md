@@ -744,11 +744,17 @@ the daemon's own configuration as the source of truth.
   classification. A failed queued publication after that commit returns the
   exact committed-but-not-scheduled result and retains the committed admission
   state, queued record/header metadata, and byte-identical working reservation.
-  Other existing enqueue/lifecycle failure paths (including
-  record-build, replacement binding, ID recheck, and
-  rejection cleanup) keep their prior pathname-based unlink behavior for now;
-  those paths remain fail-closed limitations, are not proven object-identity
-  safe, and are not changed by this slice. Deterministic enqueue subtests inject
+  A post-reservation second ID recheck that observes an unavailable ID retains
+  the working path instead of unlinking by pathname (including any substituted
+  object) and returns a sanitized error classified as `ErrIDExists` with an
+  inspection notice; initial ID collision handling before reservation is
+  unchanged. Admission directory-sync uncertainty preserves structured injected
+  sentinel classification through `errors.Is` while the manager's public error
+  string omits the sentinel and paths. Other existing enqueue/lifecycle failure
+  paths (including record-build, replacement binding, and rejection cleanup)
+  keep their prior pathname-based unlink behavior for now; those paths remain
+  fail-closed limitations, are not proven object-identity safe, and are not
+  changed by this slice. Deterministic enqueue subtests inject
   intent storage failure through the existing store directory-sync hook, prove
   the probe GET fired with exactly one baseline request and no subsequent GET or
   scheduler worker, check no master/detail row, unrelated records intact, and
