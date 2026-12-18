@@ -7157,7 +7157,7 @@
 +}
 --- /dev/null
 +++ b/internal/tui/startup_selection_test.go
-@@ -0,0 +1,947 @@
+@@ -0,0 +1,944 @@
 +package tui
 +
 +import (
@@ -7483,7 +7483,6 @@
 +}
 +
 +func (s *tuiMembershipServer) waitStarted(t *testing.T, path string) {
-+	t.Helper()
 +	timer := time.NewTimer(10 * time.Second)
 +	defer timer.Stop()
 +	for {
@@ -7525,7 +7524,6 @@
 +}
 +
 +func enqueueTUIStartupMembership(t *testing.T, mgr *orchestrator.LifecycleManager, targetURL, targetDir, filename, id string) {
-+	t.Helper()
 +	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 +	defer cancel()
 +	gotID, _, err := mgr.EnqueueWithID(ctx, &orchestrator.DownloadRequest{
@@ -7551,7 +7549,6 @@
 +}
 +
 +func newTUIStartupMembershipFixture(t *testing.T) *tuiStartupMembershipFixture {
-+	t.Helper()
 +	tmpDir := t.TempDir()
 +	setupTestEnv(t, tmpDir)
 +
