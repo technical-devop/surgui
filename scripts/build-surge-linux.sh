@@ -665,6 +665,40 @@ emit_collision_failed_test_names() {
     done
   fi
   printf 'SURGUI_FAILED_TEST_SUMMARY platform=linux suite=%s count=%d\n' "$suite" "$failed_count"
+  # These are output-record locations only, not asserted failure locations;
+  # matched records may include non-failure logs.
+  local line_prefix=""
+  case "$suite" in
+    collision_naming) line_prefix='collision-naming_test.go:' ;;
+    collision_api) line_prefix='collision-api_test.go:' ;;
+  esac
+  if [ -n "$line_prefix" ] && [ -f "$log_path" ]; then
+    LC_ALL=C awk -v suite="$suite" -v line_prefix="$line_prefix" '
+      BEGIN { count = 0; emitted = 0 }
+      {
+        line = $0
+        sub(/\r$/, "", line)
+        sub(/^[[:space:]]*/, "", line)
+        if (substr(line, 1, length(line_prefix)) != line_prefix) next
+        rest = substr(line, length(line_prefix) + 1)
+        if (rest !~ /^[0-9]+:/) next
+        sub(/:.*/, "", rest)
+        if (length(rest) < 1 || length(rest) > 6) next
+        if (rest in seen) next
+        seen[rest] = 1
+        count++
+        if (emitted < 100) {
+          printf "SURGUI_TEST_LINE platform=linux suite=%s line=%s\n", suite, rest
+          emitted++
+        }
+      }
+      END {
+        printf "SURGUI_TEST_LINE_SUMMARY platform=linux suite=%s count=%d\n", suite, count
+      }
+    ' "$log_path" 2>/dev/null
+  else
+    printf 'SURGUI_TEST_LINE_SUMMARY platform=linux suite=%s count=0\n' "$suite"
+  fi
 }
 
 echo "Downloading pinned Surge source archive (in-repo staging only)..."

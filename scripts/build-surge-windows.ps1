@@ -1059,6 +1059,34 @@ function Write-SurguiCollisionFailedTestNames {
     }
   }
   Write-Host "SURGUI_FAILED_TEST_SUMMARY platform=windows suite=$Suite count=$failedCount"
+  # These are output-record locations only, not asserted failure locations;
+  # matched records may include non-failure logs.
+  $linePrefix = $null
+  switch ($Suite) {
+    'collision_naming' { $linePrefix = 'collision-naming_test.go:' }
+    'collision_api' { $linePrefix = 'collision-api_test.go:' }
+  }
+  $lineCount = 0
+  if ($null -ne $linePrefix) {
+    $seenLines = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    $emittedLines = 0
+    foreach ($line in $OutputLines) {
+      if ($null -eq $line) { continue }
+      $trimmed = $line.TrimStart()
+      if (-not $trimmed.StartsWith($linePrefix, [System.StringComparison]::Ordinal)) { continue }
+      $rest = $trimmed.Substring($linePrefix.Length)
+      $lineMatch = [regex]::Match($rest, '^([0-9]{1,6}):')
+      if (-not $lineMatch.Success) { continue }
+      $lineNumber = $lineMatch.Groups[1].Value
+      if (-not $seenLines.Add($lineNumber)) { continue }
+      $lineCount++
+      if ($emittedLines -lt 100) {
+        Write-Host "SURGUI_TEST_LINE platform=windows suite=$Suite line=$lineNumber"
+        $emittedLines++
+      }
+    }
+  }
+  Write-Host "SURGUI_TEST_LINE_SUMMARY platform=windows suite=$Suite count=$lineCount"
 }
 
 Write-Host 'Copying collision naming regression test into staged orchestrator (no overwrite)...'
