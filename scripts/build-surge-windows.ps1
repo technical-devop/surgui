@@ -77,6 +77,11 @@ $DiagnosticEnabled = ([string]$env:SURGUI_CI_STARTUP_DIAGNOSTIC -ceq '1') -and (
 # GITHUB_ACTIONS=true. Otherwise failed-test names are not emitted.
 $CollisionFailedTestDiagnosticEnabled = ([string]$env:SURGUI_CI_COLLISION_FAILED_TEST_DIAGNOSTIC -ceq '1') -and ([string]$env:GITHUB_ACTIONS -ceq 'true')
 $AdmissionCommitFailedTestDiagnosticEnabled = ([string]$env:GITHUB_ACTIONS -ceq 'true')
+# CI-only startup TUI location diagnostics opt-in: requires GITHUB_ACTIONS=true
+# (set by the runner). Without it no SURGUI_TUI_LINE record is emitted and the
+# normal fail-closed gates are unchanged. Records are bounded numeric locations
+# only: no raw source, paths, messages, or identifiers are ever printed.
+$StartupTuiLineDiagnosticEnabled = ([string]$env:GITHUB_ACTIONS -ceq 'true')
 
 # PowerShell 7 is required for bounded process-tree cleanup (Kill($true)):
 # the state-lock gate always uses it, and the startup diagnostic uses it when
@@ -1289,6 +1294,95 @@ function Write-SurguiAdmissionCommitFailedTestDiagnostic {
   Write-Host "SURGUI_STORE_LINE_SUMMARY platform=windows count=$lineCount"
 }
 
+# Bounded CI-only startup TUI diagnostic: on a nonzero native exit of the
+# startup TUI selection test run, report only numeric source locations from
+# the fixed file internal/tui/startup_selection_test.go. The allowlist is
+# built independently from that exact source file (lines carrying a
+# .Fatal/.Fatalf/.Error/.Errorf marker, or a test-helper caller site:
+# newTUIStartupMembershipFixture( / enqueueTUIStartupMembership( / waitStarted( /
+# shutdownTUIStartupManagerBounded( / setupTestEnv( - these helpers call
+# t.Helper, so failure records attribute to the caller). Only the intersection
+# with anchored numeric locations found in the captured startup TUI output is
+# emitted, unique and sorted, at most 100 records, plus one fixed summary.
+# No raw source, path, message, or identifier is ever printed. Every fallible
+# step of this diagnostic (output enumeration, Test-Path probing, source read,
+# allowlist/match processing, record emission) runs inside one outer try/catch
+# that swallows the exception without logging anything, so no raw exception
+# text (which can embed an absolute path under ErrorActionPreference=Stop) can
+# escape; any failure yields only the fixed count=0 summary. Compile failures
+# and empty captures do the same.
+function Write-SurguiStartupTuiLineDiagnostic {
+  param(
+    [string]$SourcePath,
+    [string[]]$OutputLines
+  )
+  if (-not $StartupTuiLineDiagnosticEnabled) { return }
+  $lineCount = 0
+  try {
+    $hasRun = $false
+    foreach ($line in $OutputLines) {
+      if ($null -eq $line) { continue }
+      if ($line -cmatch '^=== RUN   ') { $hasRun = $true; break }
+    }
+    $compileFailed = -not $hasRun
+    if ((-not $compileFailed) -and (-not [string]::IsNullOrEmpty([string]$SourcePath)) -and (Test-Path -LiteralPath $SourcePath -PathType Leaf)) {
+      $allowedLineNumbers = [System.Collections.Generic.HashSet[int]]::new()
+      $sourceLineNumber = 0
+      try {
+        foreach ($sourceLine in [System.IO.File]::ReadLines($SourcePath)) {
+          $sourceLineNumber++
+          if ($sourceLineNumber -gt 999999) { break }
+          if ($null -eq $sourceLine) { continue }
+          if ($sourceLine -cmatch '\.(Fatal|Fatalf|Error|Errorf)' -or
+              $sourceLine -cmatch 'newTUIStartupMembershipFixture\(' -or
+              $sourceLine -cmatch 'enqueueTUIStartupMembership\(' -or
+              $sourceLine -cmatch 'waitStarted\(' -or
+              $sourceLine -cmatch 'shutdownTUIStartupManagerBounded\(' -or
+              $sourceLine -cmatch 'setupTestEnv\(') {
+            [void]$allowedLineNumbers.Add($sourceLineNumber)
+          }
+        }
+      }
+      catch {
+        $allowedLineNumbers.Clear()
+      }
+      if ($allowedLineNumbers.Count -gt 0) {
+        $matchedLineNumbers = [System.Collections.Generic.SortedSet[int]]::new()
+        $linePrefix = 'startup_selection_test.go:'
+        foreach ($line in $OutputLines) {
+          if ($null -eq $line) { continue }
+          $trimmed = $line.TrimStart()
+          if (-not $trimmed.StartsWith($linePrefix, [System.StringComparison]::Ordinal)) { continue }
+          $rest = $trimmed.Substring($linePrefix.Length)
+          $lineMatch = [regex]::Match($rest, '^([0-9]{1,6}):')
+          if (-not $lineMatch.Success) { continue }
+          $lineNumberText = $lineMatch.Groups[1].Value
+          if ($lineNumberText.StartsWith('0', [System.StringComparison]::Ordinal)) { continue }
+          $parsedLineNumber = 0
+          if (-not [int]::TryParse($lineNumberText, [System.Globalization.NumberStyles]::None, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$parsedLineNumber)) { continue }
+          if (-not $allowedLineNumbers.Contains($parsedLineNumber)) { continue }
+          [void]$matchedLineNumbers.Add($parsedLineNumber)
+        }
+        $lineCount = $matchedLineNumbers.Count
+        $emittedLines = 0
+        foreach ($matchedLineNumber in $matchedLineNumbers) {
+          if ($emittedLines -lt 100) {
+            $lineNumberText = $matchedLineNumber.ToString([System.Globalization.CultureInfo]::InvariantCulture)
+            Write-Host "SURGUI_TUI_LINE platform=windows line=$lineNumberText"
+            $emittedLines++
+          }
+        }
+      }
+    }
+  }
+  catch {
+    # Swallow silently: never log or rethrow exception text (it can embed an
+    # absolute path). $lineCount stays at whatever was safely computed (0 when
+    # the failure occurred before matching completed).
+  }
+  Write-Host "SURGUI_TUI_LINE_SUMMARY platform=windows count=$lineCount"
+}
+
 Write-Host 'Copying collision naming regression test into staged orchestrator (no overwrite)...'
 if (-not (Test-Path -LiteralPath $CollisionTest -PathType Leaf)) {
   throw "Collision naming test source missing: $CollisionTest. Refusing to build."
@@ -1543,6 +1637,9 @@ Write-Host 'Running admission-managed startup selection tests (TUI, bounded, fai
 $StartupTuiRunPattern = ($StartupTuiTestNames -join '|')
 $StartupTuiResult = Invoke-SurguiCleanGoTest -Label 'startup-tui' -Package './internal/tui' -Pattern "^($StartupTuiRunPattern)$"
 $StartupTuiOutput = @($StartupTuiResult.Output -split '\r?\n')
+if ($StartupTuiResult.ExitCode -ne 0) {
+  Write-SurguiStartupTuiLineDiagnostic -SourcePath $StartupTuiTestGo -OutputLines $StartupTuiOutput
+}
 if (@($StartupTuiOutput | Where-Object { $_.TrimEnd() -match '^\s*--- SKIP: ' }).Count -ne 0) {
   throw 'startup TUI test reported an explicit skip; no-skip gate fails closed. Refusing to build.'
 }

@@ -148,6 +148,14 @@ ADMISSION_COMMIT_FAILED_TEST_DIAGNOSTIC_ENABLED=false
 if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
   ADMISSION_COMMIT_FAILED_TEST_DIAGNOSTIC_ENABLED=true
 fi
+# CI-only startup TUI location diagnostics opt-in: requires GITHUB_ACTIONS=true
+# (set by the runner). Without it no SURGUI_TUI_LINE record is emitted and the
+# normal fail-closed gates are unchanged. Records are bounded numeric locations
+# only: no raw source, paths, messages, or identifiers are ever printed.
+STARTUP_TUI_LINE_DIAGNOSTIC_ENABLED=false
+if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+  STARTUP_TUI_LINE_DIAGNOSTIC_ENABLED=true
+fi
 # Exactly six no-child in-process state-lock tests. The subprocess fixture is
 # retained in state_lock_test.go but is not invoked in production build gates
 # because whole process-tree/parent-child teardown cannot be guaranteed on
@@ -826,6 +834,73 @@ emit_admission_commit_failed_test_diagnostic() {
     )
   fi
   printf 'SURGUI_STORE_LINE_SUMMARY platform=linux count=%d\n' "$line_count"
+}
+# Bounded CI-only startup TUI diagnostic: on a nonzero native exit of the
+# startup TUI selection test run, report only numeric source locations from
+# the fixed file internal/tui/startup_selection_test.go. The allowlist is
+# built independently from that exact source file (lines carrying a
+# .Fatal/.Fatalf/.Error/.Errorf marker, or a test-helper caller site:
+# newTUIStartupMembershipFixture( / enqueueTUIStartupMembership( / waitStarted( /
+# shutdownTUIStartupManagerBounded( / setupTestEnv( - these helpers call
+# t.Helper, so failure records attribute to the caller). Only the intersection
+# with anchored numeric locations found in the captured startup TUI output is
+# emitted, unique and sorted, at most 100 records, plus one fixed summary.
+# No raw source, path, message, or identifier is ever printed; compile
+# failures and empty/missing captures emit only the fixed count=0 summary.
+emit_startup_tui_line_diagnostic() {
+  if [ "$STARTUP_TUI_LINE_DIAGNOSTIC_ENABLED" != "true" ]; then
+    return 0
+  fi
+  local log_path="$1"
+  local line_count=0 emitted_lines=0
+  if [ -f "$STARTUP_TUI_TEST_GO" ] && [ -f "$log_path" ] && LC_ALL=C grep -Fq '=== RUN   ' "$log_path" 2>/dev/null; then
+    while IFS= read -r line_number; do
+      case "$line_number" in
+        ''|*[!0-9]*|0*) continue ;;
+      esac
+      if [ "${#line_number}" -gt 6 ]; then
+        continue
+      fi
+      if [ "$emitted_lines" -lt 100 ]; then
+        printf 'SURGUI_TUI_LINE platform=linux line=%s\n' "$line_number"
+        emitted_lines=$((emitted_lines + 1))
+      fi
+      line_count=$((line_count + 1))
+    done < <(
+      LC_ALL=C awk '
+        BEGIN { line_prefix = "startup_selection_test.go:"; allowed_count = 0 }
+        FNR == NR {
+          if ($0 ~ /\.(Fatal|Fatalf|Error|Errorf)/ || $0 ~ /newTUIStartupMembershipFixture\(/ || $0 ~ /enqueueTUIStartupMembership\(/ || $0 ~ /waitStarted\(/ || $0 ~ /shutdownTUIStartupManagerBounded\(/ || $0 ~ /setupTestEnv\(/) {
+            if (FNR >= 1 && FNR <= 999999) {
+              allowed[FNR] = 1
+              order[++allowed_count] = FNR
+            }
+          }
+          next
+        }
+        {
+          line = $0
+          sub(/\r$/, "", line)
+          sub(/^[[:space:]]*/, "", line)
+          if (substr(line, 1, length(line_prefix)) != line_prefix) next
+          rest = substr(line, length(line_prefix) + 1)
+          if (rest !~ /^[0-9]+:/) next
+          sub(/:.*/, "", rest)
+          if (length(rest) < 1 || length(rest) > 6) next
+          if (substr(rest, 1, 1) == "0") next
+          if (rest in allowed) seen[rest] = 1
+        }
+        END {
+          for (i = 1; i <= allowed_count; i++) {
+            n = order[i]
+            canonical = sprintf("%d", n)
+            if (canonical in seen) print canonical
+          }
+        }
+      ' "$STARTUP_TUI_TEST_GO" "$log_path" 2>/dev/null
+    )
+  fi
+  printf 'SURGUI_TUI_LINE_SUMMARY platform=linux count=%d\n' "$line_count"
 }
 
 echo "Downloading pinned Surge source archive (in-repo staging only)..."
@@ -1641,6 +1716,9 @@ for name in "${STARTUP_TUI_TEST_NAMES[@]}"; do
 done
 STARTUP_TUI_TEST_STATUS=0
 run_clean_bounded_test "$STARTUP_TUI_TEST_LOG" go test -p 1 ./internal/tui -run "^(${STARTUP_TUI_RUN_PATTERN})$" -count=1 -v || STARTUP_TUI_TEST_STATUS=$?
+if [ "$STARTUP_TUI_TEST_STATUS" -ne 0 ]; then
+  emit_startup_tui_line_diagnostic "$STARTUP_TUI_TEST_LOG"
+fi
 if grep -Eq -- '^[[:space:]]*--- SKIP:' "$STARTUP_TUI_TEST_LOG" 2>/dev/null; then
   echo "ERROR: startup TUI test reported an explicit skip; no-skip gate fails closed." >&2
   exit 1
