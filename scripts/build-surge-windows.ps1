@@ -233,6 +233,7 @@ $CollisionTestNames = @(
   'TestSurguiAttemptResumeDeleteSerialized',
   'TestSurguiAttemptEnqueueIDRecheckUnderAuthority',
   'TestSurguiAttemptEnqueueIntentFailureAbortsBeforeMetadata',
+  'TestSurguiAttemptCommitUncertainPreservesState',
   'TestSurguiAttemptUnsupportedMasterPreservesHistoryAndRejectsAdmission',
   'TestSurguiAttemptRemovalUnconfirmedWhenBusUnavailable',
   'TestSurguiAttemptPendingTombstoneRestartRecovery',
@@ -265,6 +266,7 @@ $AttemptOrchTestNames = @(
   'TestSurguiAttemptResumeDeleteSerialized',
   'TestSurguiAttemptEnqueueIDRecheckUnderAuthority',
   'TestSurguiAttemptEnqueueIntentFailureAbortsBeforeMetadata',
+  'TestSurguiAttemptCommitUncertainPreservesState',
   'TestSurguiAttemptUnsupportedMasterPreservesHistoryAndRejectsAdmission',
   'TestSurguiAttemptRemovalUnconfirmedWhenBusUnavailable',
   'TestSurguiAttemptPendingTombstoneRestartRecovery',
@@ -817,7 +819,7 @@ foreach ($required in @(
     throw "Durable attempt identity store lacks required marker: $required. Refusing to build."
   }
 }
-Write-Host 'Verifying admission checkpoint wiring (BeginAdmission only; commit/restart/API mapping/e2e not wired)...'
+Write-Host 'Verifying admission checkpoint wiring (BeginAdmission wired; enqueue CommitAdmission DRAFT wired and unverified; restart/Resume, public API status mapping, and e2e remain NOT wired/NOT verified)...'
 $AdmissionCommitGo = Join-Path $SrcDir 'internal\store\admission_commit.go'
 $AdmissionCommitTestGo = Join-Path $SrcDir 'internal\store\admission_commit_test.go'
 foreach ($admissionFile in @($AdmissionCommitGo, $AdmissionCommitTestGo)) {
@@ -1283,7 +1285,7 @@ foreach ($name in $AdmissionCommitTestNames) {
   }
   Write-Host "SURGUI_ADMISSION_COMMIT_TEST package=internal/store name=$name run=RUN pass=PASS skip=NONE"
 }
-Write-Host 'SURGUI_ADMISSION_CHECKPOINT begin_wired=YES commit_wired=NO restart_resume_wired=NO api_status_mapping_wired=NO e2e_tests=NO whole_protocol_safe=NO'
+Write-Host 'SURGUI_ADMISSION_CHECKPOINT begin_wired=YES commit_wired=DRAFT restart_resume_wired=NO api_status_mapping_wired=NO e2e_tests=NO whole_protocol_safe=NO'
 
 # The canonical junction test and real-process fixture are intentionally not
 # invoked in this production Windows build gate: they can spawn child

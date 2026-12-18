@@ -1178,7 +1178,7 @@
  			Mirrors:      append([]string(nil), req.Mirrors...),
  			RateLimit:    cfg.RateLimit,
  			RateLimitSet: cfg.RateLimitSet,
-@@ -697,20 +745,58 @@
+@@ -697,21 +745,67 @@
  		if replacement {
  			if err := req.replacementAuth.bind(cfg.ID); err != nil {
  				_ = os.Remove(surgePath)
@@ -1215,6 +1215,7 @@
 -		// published only after AddWithPreparation returns so Publish
 -		// backpressure cannot stall the lock, and EventStarted may arrive first.
 -		accepted, err := mgr.pool.AddWithPreparation(*cfg, func() error {
+-			if err := store.AddToMasterList(types.DownloadRecord{Artifact: cfg.Artifact,
 +		// Persistence runs under the scheduler lock. The queued event is published
 +		// from the scheduler's pre-start callback, which runs without the scheduler
 +		// lock and keeps this task non-runnable until the announcement completes.
@@ -1223,92 +1224,89 @@
 +		// blocking unrelated downloads or holding a lock across publication.
 +		var finishPublication func(error)
 +		var publishErr error
-+		publishedInCallback := false
-+		prepareRollbackIncomplete := false
++		commitConfirmed := false
++		commitOutcomeUnknown := false
++		errAdmissionCommittedNotScheduled := errors.New("download admission was committed but not scheduled; working reservation was retained")
 +		publishBeforeStart := func() error {
-+			if mgr.eventBus != nil {
-+				finishPublication = mgr.beginAttemptPublication(cfg.ID)
-+				releaseAttempt()
-+				publishedInCallback = true
-+				publishErr = mgr.publishAttemptEvent(queuedEvent, mgr.beforeQueuedPublish)
-+				if publishErr != nil {
-+					return publishErr
++			finishPublication = mgr.beginAttemptPublication(cfg.ID)
++			releaseAttempt()
++			if commitErr := store.CommitAdmission(cfg.ID); commitErr != nil {
++				if errors.Is(commitErr, store.ErrAdmissionOutcomeUnknown) {
++					commitOutcomeUnknown = true
 +				}
-+				if probeResult.Warning != "" {
-+					if warningErr := mgr.publishAttemptEvent(types.DownloadEvent{Type: types.EventSystem, DownloadID: cfg.ID, Message: probeResult.Warning}, nil); warningErr != nil {
-+						utils.Debug("Lifecycle: Failed to publish probe warning for %s: %v", cfg.ID, warningErr)
-+					}
++				return sanitizeAdmissionFailure(commitErr)
++			}
++			commitConfirmed = true
++			publishErr = mgr.publishAttemptEvent(queuedEvent, mgr.beforeQueuedPublish)
++			if publishErr != nil {
++				return &sanitizedAdmissionError{
++					message: errAdmissionCommittedNotScheduled.Error(),
++					cause:   fmt.Errorf("%w: %w", errAdmissionCommittedNotScheduled, publishErr),
++				}
++			}
++			if probeResult.Warning != "" {
++				if warningErr := mgr.publishAttemptEvent(types.DownloadEvent{Type: types.EventSystem, DownloadID: cfg.ID, Message: probeResult.Warning}, nil); warningErr != nil {
++					utils.Debug("Lifecycle: Failed to publish probe warning for %s: %v", cfg.ID, warningErr)
 +				}
 +			}
 +			return nil
 +		}
 +		accepted, err := mgr.pool.AddWithPreparationAndBeforeStart(*cfg, func() error {
- 			if err := store.AddToMasterList(types.DownloadRecord{Artifact: cfg.Artifact,
++			if err := store.AddToMasterListStrict(types.DownloadRecord{Artifact: cfg.Artifact,
  				ID:           queuedEvent.DownloadID,
  				URL:          queuedEvent.URL,
-@@ -745,14 +831,17 @@
+ 				URLHash:      store.URLHash(queuedEvent.URL),
+@@ -724,10 +818,14 @@
+ 				Workers:      queuedEvent.Workers,
+ 				MinChunkSize: queuedEvent.MinChunkSize,
+ 			}); err != nil {
++				if errors.Is(err, store.ErrParentSyncUncertain) {
++					commitOutcomeUnknown = true
++					return sanitizeAdmissionFailure(fmt.Errorf("%w: %w", store.ErrAdmissionOutcomeUnknown, err))
++				}
+ 				if replacement {
+ 					return errReplacementFailed
+ 				}
+-				utils.Debug("Lifecycle: Failed to persist queued download synchronously: %v", err)
++				return sanitizeAdmissionFailure(err)
+ 			}
+ 			if len(cfg.Headers) > 0 {
+ 				snapshot := &types.DownloadRecord{Artifact: cfg.Artifact,
+@@ -745,44 +843,55 @@
  					Headers:      maps.Clone(cfg.Headers),
  				}
  				if err := store.SaveStateWithOptions(cfg.URL, queuedEvent.DestPath, snapshot, store.SaveStateOptions{SkipFileHash: true}); err != nil {
 -					rollbackErr := store.DeleteState(cfg.ID)
-+					rollbackErr := mgr.rollbackFailedQueuedAdmission(cfg.ID)
-+					if rollbackErr != nil {
-+						prepareRollbackIncomplete = true
-+						mgr.setAttemptState(cfg.ID, attemptLifecycleState{phase: attemptPhaseRemovalPending})
-+					}
- 					if replacement {
- 						// Never log the raw header-persistence or rollback error:
- 						// both can contain paths. Surface a stable cleanup signal
- 						// only when the rollback did not complete.
- 						if rollbackErr != nil {
+-					if replacement {
+-						// Never log the raw header-persistence or rollback error:
+-						// both can contain paths. Surface a stable cleanup signal
+-						// only when the rollback did not complete.
+-						if rollbackErr != nil {
 -							utils.Debug("Lifecycle: Failed to roll back replacement queue state; cleanup required")
 -							return errReplacementCleanupRequired
-+							return fmt.Errorf("%w: %w", errReplacementCleanupRequired, err)
- 						}
- 						return errReplacementFailed
+-						}
+-						return errReplacementFailed
++					if errors.Is(err, store.ErrParentSyncUncertain) {
++						commitOutcomeUnknown = true
++						return sanitizeAdmissionFailure(fmt.Errorf("%w: %w", store.ErrAdmissionOutcomeUnknown, err))
  					}
-@@ -763,27 +852,59 @@
+-					if rollbackErr != nil {
+-						utils.Debug("Lifecycle: Failed to roll back queued download after header persistence failure: %v", rollbackErr)
++					if replacement {
++						return fmt.Errorf("%w: %w", errReplacementCleanupRequired, sanitizeAdmissionFailure(err))
+ 					}
+-					return fmt.Errorf("persist queued download headers: %w", err)
++					return sanitizeAdmissionFailure(err)
  				}
  			}
  			return nil
 -		})
 +		}, publishBeforeStart)
-+		if publishedInCallback && err != nil {
-+			// Keep the publication gate registered and reacquire the common
-+			// per-attempt authority before rollback. Otherwise a concurrent
-+			// Resume could admit the still-persisted queued record between the
-+			// failed announcement and our metadata/working cleanup.
-+			unlockAttempt = mgr.lockDownload(cfg.ID)
-+			attemptReleased = false
-+		}
  		if err != nil {
 -			if replacement {
 -				return "", "", replacementEnqueueFailure(surgePath, err)
-+			if attemptBeforeQueuedRollbackHook != nil {
-+				attemptBeforeQueuedRollbackHook(cfg.ID)
-+			}
-+			rollbackIncomplete := prepareRollbackIncomplete
-+			if publishedInCallback {
-+				if rollbackErr := mgr.rollbackFailedQueuedAdmission(cfg.ID); rollbackErr != nil {
-+					utils.Debug("Lifecycle: Failed to roll back queued admission metadata for %s: %v", cfg.ID, rollbackErr)
-+					mgr.setAttemptState(cfg.ID, attemptLifecycleState{phase: attemptPhaseRemovalPending})
-+					rollbackIncomplete = true
-+					if replacement {
-+						err = fmt.Errorf("%w: %w", errReplacementCleanupRequired, err)
-+					} else {
-+						err = fmt.Errorf("%w: %v", err, rollbackErr)
-+					}
-+				}
-+			}
-+			if !rollbackIncomplete {
-+				if replacement {
-+					err = replacementEnqueueFailure(surgePath, err)
-+				} else {
-+					_ = os.Remove(surgePath)
-+				}
-+			}
 +			if finishPublication != nil {
-+				finishPublication(publishErr)
++				finishPublication(err)
 +				finishPublication = nil
 +			}
 +			if !attemptReleased {
@@ -1317,30 +1315,46 @@
 -			_ = os.Remove(surgePath)
  			return "", "", err
  		}
-+		if finishPublication != nil {
-+			finishPublication(publishErr)
-+			finishPublication = nil
-+		}
-+		if !publishedInCallback {
-+			releaseAttempt()
-+		}
  		if !accepted {
- 			_ = os.Remove(surgePath)
- 			return "", "", types.ErrIDExists
- 		}
+-			_ = os.Remove(surgePath)
+-			return "", "", types.ErrIDExists
+-		}
 -		if mgr.eventBus != nil {
 -			if mgr.beforeQueuedPublish != nil {
 -				mgr.beforeQueuedPublish()
--			}
++			var finalErr error
++			if commitConfirmed {
++				finalErr = &sanitizedAdmissionError{
++					message: errAdmissionCommittedNotScheduled.Error(),
++					cause:   errAdmissionCommittedNotScheduled,
++				}
++			} else if commitOutcomeUnknown {
++				finalErr = sanitizeAdmissionFailure(store.ErrAdmissionOutcomeUnknown)
++			} else {
++				finalErr = types.ErrIDExists
+ 			}
 -			_ = mgr.eventBus.Publish(queuedEvent)
 -			if probeResult.Warning != "" {
 -				_ = mgr.eventBus.Publish(types.DownloadEvent{Type: types.EventSystem, DownloadID: cfg.ID, Message: probeResult.Warning})
--			}
--		}
++			if finishPublication != nil {
++				finishPublication(finalErr)
++				finishPublication = nil
++			}
++			if !attemptReleased {
++				releaseAttempt()
+ 			}
++			return "", "", finalErr
++		}
++		if finishPublication != nil {
++			finishPublication(nil)
++			finishPublication = nil
++		}
++		if !attemptReleased {
++			releaseAttempt()
+ 		}
  
  		return cfg.ID, finalFilename, nil
- 	}
-@@ -797,21 +918,12 @@
+@@ -797,21 +906,12 @@
  	return mgr.buildIsNameActive()(dir, name)
  }
  
@@ -2853,7 +2867,7 @@
  	if err != nil {
 --- /dev/null
 +++ b/internal/store/admission_commit.go
-@@ -0,0 +1,497 @@
+@@ -0,0 +1,498 @@
 +package store
 +
 +import (
@@ -2869,9 +2883,10 @@
 +)
 +
 +// Admission intent/committed metadata is intentionally separate from attempt
-+// retirement state. Only BeginAdmission is wired into enqueue as a first
-+// checkpoint; CommitAdmission, restart/Resume handling, API status mapping, and
-+// end-to-end protocol handling are not wired yet.
++// retirement state. BeginAdmission is wired into enqueue, and the enqueue path
++// calls CommitAdmission before the queued event as DRAFT wiring that remains
++// unverified. Restart/Resume handling, public API status mapping, end-to-end
++// protocol handling, and end-to-end safety remain NOT wired and NOT verified.
 +//
 +// Concurrency: masterMu is only an in-process guard. This primitive assumes an
 +// external owner holds the store's advisory cross-process lock for the
@@ -4629,7 +4644,40 @@
  func LoadStates(ids []string) (map[string]*types.DownloadRecord, error) {
  	states := make(map[string]*types.DownloadRecord)
  	var errs []error
-@@ -575,6 +672,9 @@
+@@ -525,6 +622,17 @@
+ }
+ 
+ func AddToMasterList(entry types.DownloadRecord, onMoving ...func(bool)) error {
++	return addToMasterList(entry, false, onMoving...)
++}
++
++// AddToMasterListStrict adds or updates a master-list entry without deleting or
++// rewriting an unsupported master list. The strict load and write remain under
++// the same masterMu lock.
++func AddToMasterListStrict(entry types.DownloadRecord, onMoving ...func(bool)) error {
++	return addToMasterList(entry, true, onMoving...)
++}
++
++func addToMasterList(entry types.DownloadRecord, strict bool, onMoving ...func(bool)) error {
+ 	notify := moveNotifier(onMoving)
+ 	defer notify(false)
+ 	masterMu.Lock()
+@@ -540,7 +648,13 @@
+ 		entry.Mirrors = []string{}
+ 	}
+ 
+-	list, err := loadMasterListUnlocked()
++	var list *types.MasterList
++	var err error
++	if strict {
++		list, err = loadMasterListStrictUnlocked()
++	} else {
++		list, err = loadMasterListUnlocked()
++	}
+ 	if err != nil {
+ 		return err
+ 	}
+@@ -575,6 +689,9 @@
  						entry.CategoryMoveError = ""
  						list.Downloads[i] = entry
  						if err := saveMasterListLocked(list); err != nil {
@@ -4639,7 +4687,7 @@
  							_ = os.Remove(target)
  							return err
  						}
-@@ -604,6 +704,60 @@
+@@ -604,6 +721,60 @@
  	return loadMasterListWithUnsupportedVersionCleanupUnlocked(false)
  }
  
@@ -4700,7 +4748,7 @@
  func loadMasterListWithUnsupportedVersionCleanupUnlocked(cleanupUnsupported bool) (*types.MasterList, error) {
  	if baseDir == "" {
  		return &types.MasterList{Downloads: []types.DownloadRecord{}}, nil
-@@ -959,7 +1113,12 @@
+@@ -959,7 +1130,12 @@
  }
  
  // ValidateIntegrity checks that paused .surge files still exist and haven't been tampered with.
@@ -4714,7 +4762,7 @@
  // Returns the number of entries removed.
  func ValidateIntegrity() (int, error) {
  	masterMu.Lock()
-@@ -977,8 +1136,7 @@
+@@ -977,8 +1153,7 @@
  	}
  
  	removed := 0
@@ -4724,7 +4772,7 @@
  
  	var out []types.DownloadRecord
  
-@@ -989,20 +1147,16 @@
+@@ -989,20 +1164,16 @@
  			continue
  		}
  
@@ -4748,7 +4796,7 @@
  				removed++
  				continue
  			}
-@@ -1018,10 +1172,11 @@
+@@ -1018,10 +1189,11 @@
  					return removed, fmt.Errorf("failed to verify hash for %s: %w", surgePath, err)
  				}
  				if !matches {
@@ -4764,7 +4812,7 @@
  					removed++
  					continue
  				}
-@@ -1037,30 +1192,9 @@
+@@ -1037,30 +1209,9 @@
  			return removed, err
  		}
  	}
@@ -4798,7 +4846,7 @@
  		}
  	}
  
-@@ -1090,6 +1224,12 @@
+@@ -1090,6 +1241,12 @@
  	return fmt.Errorf("%w: %s", types.ErrNotFound, id)
  }
  
@@ -4811,7 +4859,7 @@
  // CategoryMoveCleanupError reports a committed move whose original copy
  // could not be removed.
  type CategoryMoveCleanupError struct{ err error }
-@@ -1146,6 +1286,9 @@
+@@ -1146,6 +1303,9 @@
  		entry.CategoryAssigned = true
  		entry.CategoryOverride = &category
  		if err := saveMasterListLocked(list); err != nil {

@@ -204,6 +204,7 @@ COLLISION_TEST_NAMES=(
   "TestSurguiAttemptResumeDeleteSerialized"
   "TestSurguiAttemptEnqueueIDRecheckUnderAuthority"
   "TestSurguiAttemptEnqueueIntentFailureAbortsBeforeMetadata"
+  "TestSurguiAttemptCommitUncertainPreservesState"
   "TestSurguiAttemptUnsupportedMasterPreservesHistoryAndRejectsAdmission"
   "TestSurguiAttemptRemovalUnconfirmedWhenBusUnavailable"
   "TestSurguiAttemptPendingTombstoneRestartRecovery"
@@ -236,6 +237,7 @@ ATTEMPT_ORCH_TEST_NAMES=(
   "TestSurguiAttemptResumeDeleteSerialized"
   "TestSurguiAttemptEnqueueIDRecheckUnderAuthority"
   "TestSurguiAttemptEnqueueIntentFailureAbortsBeforeMetadata"
+  "TestSurguiAttemptCommitUncertainPreservesState"
   "TestSurguiAttemptUnsupportedMasterPreservesHistoryAndRejectsAdmission"
   "TestSurguiAttemptRemovalUnconfirmedWhenBusUnavailable"
   "TestSurguiAttemptPendingTombstoneRestartRecovery"
@@ -841,7 +843,7 @@ for required in \
     exit 1
   fi
 done
-echo "Verifying admission checkpoint wiring (BeginAdmission only; commit/restart/API mapping/e2e not wired)..."
+echo "Verifying admission checkpoint wiring (BeginAdmission wired; enqueue CommitAdmission DRAFT wired and unverified; restart/Resume, public API status mapping, and e2e remain NOT wired/NOT verified)..."
 ADMISSION_COMMIT_GO="$SRC_DIR/internal/store/admission_commit.go"
 ADMISSION_COMMIT_TEST_GO="$SRC_DIR/internal/store/admission_commit_test.go"
 for required_file in "$ADMISSION_COMMIT_GO" "$ADMISSION_COMMIT_TEST_GO"; do
@@ -1145,7 +1147,7 @@ if [ "$ADMISSION_COMMIT_TEST_STATUS" -ne 0 ]; then
   echo "ERROR: admission commit store go test failed with exit code ${ADMISSION_COMMIT_TEST_STATUS}." >&2
   exit 1
 fi
-printf 'SURGUI_ADMISSION_CHECKPOINT begin_wired=YES commit_wired=NO restart_resume_wired=NO api_status_mapping_wired=NO e2e_tests=NO whole_protocol_safe=NO\n'
+printf 'SURGUI_ADMISSION_CHECKPOINT begin_wired=YES commit_wired=DRAFT restart_resume_wired=NO api_status_mapping_wired=NO e2e_tests=NO whole_protocol_safe=NO\n'
 
 state_lock_fail() {
   echo "ERROR: SURGUI_STATE_LOCK_TEST_FAIL enum=$1" >&2
