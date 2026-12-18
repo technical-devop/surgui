@@ -1,3 +1,29 @@
+--- a/cmd/connect.go
++++ b/cmd/connect.go
+@@ -40,6 +40,14 @@
+ 	rootCmd.AddCommand(connectCmd)
+ }
+ 
++type remoteStartupLister interface {
++	ListContext(context.Context) ([]types.DownloadStatus, error)
++}
++
++func loadRemoteStartupStatuses(ctx context.Context, service remoteStartupLister) ([]types.DownloadStatus, error) {
++	return service.ListContext(ctx)
++}
++
+ func connectAndRunTUI(cmd *cobra.Command, target string) error {
+ 	clientCfg := currentRemoteClientConfig()
+ 	parsed, err := parseConnectTarget(target, clientCfg.AllowInsecureHTTP)
+@@ -68,7 +76,7 @@
+ 	}
+ 
+ 	connectCtx, cancelConnect := context.WithTimeout(cmd.Context(), clientCfg.ConnectTimeout)
+-	statuses, err := service.ListContext(connectCtx)
++	statuses, err := loadRemoteStartupStatuses(connectCtx, service)
+ 	cancelConnect()
+ 	if err != nil {
+ 		cancelStream()
 --- a/cmd/fetch_session.go
 +++ b/cmd/fetch_session.go
 @@ -110,6 +110,9 @@
@@ -129,6 +155,519 @@
  		return msg
  	}
  	utils.Debug("%s", "Startup integrity check: no issues found")
+@@ -150,6 +153,7 @@
+ 
+ func resumePausedDownloads() {
+ 	settings := getSettings()
++	autoResume := config.Resolve[bool](settings.General.AutoResume)
+ 
+ 	pausedEntries, err := store.LoadPausedDownloads()
+ 	if err != nil {
+@@ -157,9 +161,12 @@
+ 	}
+ 
+ 	for _, entry := range pausedEntries {
+-		// If entry is explicitly queued, we should start it regardless of AutoResume setting
+-		// If entry is paused, we only start it if AutoResume is enabled
+-		if entry.Status == "paused" && !config.Resolve[bool](settings.General.AutoResume) {
++		// Automatic startup selection: paused records obey AutoResume; legacy
++		// unmarked queued records retain unconditional queue resume; records
++		// marked AdmissionManaged obey AutoResume. Explicit manual resume does
++		// not use this startup policy.
++		managed := entry.AdmissionManaged
++		if !types.ShouldAutoResumeAtStartup(entry.Status, &managed, autoResume) {
+ 			continue
+ 		}
+ 		if GlobalService == nil || entry.ID == "" {
+--- /dev/null
++++ b/cmd/startup_selection_test.go
+@@ -0,0 +1,486 @@
++package cmd
++
++import (
++	"context"
++	"fmt"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"runtime"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	tea "charm.land/bubbletea/v2"
++	"github.com/SurgeDM/Surge/internal/config"
++	"github.com/SurgeDM/Surge/internal/orchestrator"
++	"github.com/SurgeDM/Surge/internal/scheduler"
++	"github.com/SurgeDM/Surge/internal/service"
++	"github.com/SurgeDM/Surge/internal/store"
++	"github.com/SurgeDM/Surge/internal/types"
++)
++
++func restoreStartupSelectionSystemRoot(t *testing.T) {
++	t.Helper()
++	if runtime.GOOS != "windows" {
++		return
++	}
++	saved := os.Getenv("SURGUI_COLLISION_TEST_SYSTEM_ROOT")
++	if saved == "" {
++		t.Fatal("startup selection test requires saved system root")
++	}
++	t.Setenv("SystemRoot", saved)
++}
++
++func runStartupSelectionBounded(what string, fn func()) error {
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		fn()
++	}()
++	select {
++	case <-done:
++		return nil
++	case <-time.After(10 * time.Second):
++		return fmt.Errorf("%s timed out", what)
++	}
++}
++
++type startupSelectionServer struct {
++	server      *httptest.Server
++	release     chan struct{}
++	releaseOnce sync.Once
++	started     chan struct{}
++	startedOnce sync.Once
++	requests    atomic.Int32
++	getCount    atomic.Int32
++	probeGets   int32
++}
++
++func newStartupSelectionServer(probeGets int32) *startupSelectionServer {
++	s := &startupSelectionServer{
++		release:   make(chan struct{}),
++		started:   make(chan struct{}),
++		probeGets: probeGets,
++	}
++	s.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		s.requests.Add(1)
++		w.Header().Set("Accept-Ranges", "bytes")
++		if r.Method == http.MethodHead {
++			w.Header().Set("Content-Length", "4")
++			w.WriteHeader(http.StatusOK)
++			return
++		}
++		if s.getCount.Add(1) <= s.probeGets {
++			w.Header().Set("Content-Length", "1")
++			w.WriteHeader(http.StatusOK)
++			_, _ = w.Write([]byte("x"))
++			return
++		}
++		s.startedOnce.Do(func() { close(s.started) })
++		select {
++		case <-r.Context().Done():
++			return
++		case <-s.release:
++		}
++		w.Header().Set("Content-Length", "4")
++		w.WriteHeader(http.StatusOK)
++		_, _ = w.Write([]byte("data"))
++	}))
++	return s
++}
++
++func (s *startupSelectionServer) closeBounded(t *testing.T) {
++	t.Helper()
++	if s == nil {
++		return
++	}
++	s.releaseOnce.Do(func() { close(s.release) })
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		s.server.Close()
++	}()
++	select {
++	case <-done:
++	case <-time.After(10 * time.Second):
++		s.server.CloseClientConnections()
++		select {
++		case <-done:
++		case <-time.After(5 * time.Second):
++			t.Errorf("synthetic startup server did not close within bound")
++		}
++	}
++}
++
++func installStartupSelectionRuntime(t *testing.T, settings *config.Settings) (*scheduler.Scheduler, *service.LocalDownloadService) {
++	t.Helper()
++	prevService := GlobalService
++	prevLifecycle := GlobalLifecycle
++	prevPool := GlobalPool
++	prevProgress := GlobalProgressCh
++	prevSettings := globalSettings
++	t.Cleanup(func() {
++		GlobalService = prevService
++		GlobalLifecycle = prevLifecycle
++		GlobalPool = prevPool
++		GlobalProgressCh = prevProgress
++		globalSettings = prevSettings
++	})
++
++	progressCh := make(chan types.DownloadEvent, 64)
++	pool := scheduler.New(progressCh, 1)
++	mgr := orchestrator.NewLifecycleManager(pool, nil, settings)
++	svc := service.NewLocalDownloadService(mgr)
++	GlobalProgressCh = progressCh
++	GlobalPool = pool
++	GlobalLifecycle = mgr
++	GlobalService = svc
++
++	t.Cleanup(func() {
++		if err := runStartupSelectionBounded("lifecycle shutdown", mgr.Shutdown); err != nil {
++			t.Errorf("%v", err)
++		}
++		store.CloseDB()
++	})
++	return pool, svc
++}
++
++func seedStartupSelectionRecord(t *testing.T, id, targetURL, destPath, status string, managed bool) {
++	t.Helper()
++	record := types.DownloadRecord{
++		ID:               id,
++		URL:              targetURL,
++		URLHash:          store.URLHash(targetURL),
++		Filename:         filepath.Base(destPath),
++		OutputPath:       filepath.Dir(destPath),
++		DestPath:         destPath,
++		Status:           status,
++		AdmissionManaged: managed,
++	}
++	if err := store.AddToMasterListStrict(record); err != nil {
++		t.Fatalf("seed master record %s: %v", id, err)
++	}
++	detail := &types.DownloadRecord{
++		ID:       id,
++		URL:      targetURL,
++		URLHash:  store.URLHash(targetURL),
++		Filename: filepath.Base(destPath),
++		DestPath: destPath,
++		Status:   status,
++	}
++	if err := store.SaveStateWithOptions(targetURL, destPath, detail, store.SaveStateOptions{SkipFileHash: true}); err != nil {
++		t.Fatalf("seed detail record %s: %v", id, err)
++	}
++}
++
++func seedStartupSelectionAdmission(t *testing.T, id, state string) {
++	t.Helper()
++	switch state {
++	case "":
++	case "intent":
++		if err := store.BeginAdmission(id); err != nil {
++			t.Fatalf("begin admission %s: %v", id, err)
++		}
++	case "committed":
++		if err := store.BeginAdmission(id); err != nil {
++			t.Fatalf("begin admission %s: %v", id, err)
++		}
++		if err := store.CommitAdmission(id); err != nil {
++			t.Fatalf("commit admission %s: %v", id, err)
++		}
++	default:
++		t.Fatalf("unknown admission seed state %q", state)
++	}
++}
++
++func waitStartupSelectionScheduled(t *testing.T, s *startupSelectionServer) {
++	t.Helper()
++	select {
++	case <-s.started:
++	case <-time.After(10 * time.Second):
++		t.Fatal("synthetic HTTP download request was not observed within bound")
++	}
++}
++
++func assertStartupSelectionNotScheduled(t *testing.T, s *startupSelectionServer, id string, pool *scheduler.Scheduler) {
++	t.Helper()
++	if status := pool.GetStatus(id); status != nil {
++		t.Fatalf("unexpected startup scheduling for %s: %+v", id, status)
++	}
++	select {
++	case <-s.started:
++		t.Fatalf("unexpected synthetic HTTP request for %s", id)
++	case <-time.After(150 * time.Millisecond):
++	}
++	if got := s.requests.Load(); got != 0 {
++		t.Fatalf("unexpected startup requests for %s: %d", id, got)
++	}
++}
++
++func TestStartupSelection_AdmissionManagedQueuedPolicy(t *testing.T) {
++	restoreStartupSelectionSystemRoot(t)
++	cases := []struct {
++		name        string
++		autoResume  bool
++		status      string
++		managed     bool
++		admission   string
++		wantResumed bool
++	}{
++		{name: "managed committed setting on", autoResume: true, status: "queued", managed: true, admission: "committed", wantResumed: true},
++		{name: "managed committed setting off", autoResume: false, status: "queued", managed: true, admission: "committed", wantResumed: false},
++		{name: "managed intent never schedules", autoResume: true, status: "queued", managed: true, admission: "intent", wantResumed: false},
++		{name: "managed missing admission never schedules", autoResume: true, status: "queued", managed: true, admission: "", wantResumed: false},
++		{name: "legacy unmarked queued unchanged setting off", autoResume: false, status: "queued", managed: false, admission: "", wantResumed: true},
++		{name: "legacy unmarked queued setting on", autoResume: true, status: "queued", managed: false, admission: "", wantResumed: true},
++		{name: "managed paused follows setting off", autoResume: false, status: "paused", managed: true, admission: "committed", wantResumed: false},
++		{name: "managed paused follows setting on", autoResume: true, status: "paused", managed: true, admission: "committed", wantResumed: true},
++	}
++
++	for index, tc := range cases {
++		tc := tc
++		t.Run(tc.name, func(t *testing.T) {
++			tmpDir := t.TempDir()
++			setupTestEnv(t, tmpDir)
++
++			settings := config.DefaultSettings()
++			settings.General.AutoResume.Value = tc.autoResume
++			settings.General.DefaultDownloadDir.Value = tmpDir
++
++			pool, _ := installStartupSelectionRuntime(t, settings)
++			srv := newStartupSelectionServer(0)
++			t.Cleanup(func() { srv.closeBounded(t) })
++
++			id := fmt.Sprintf("startup-selection-%d", index)
++			destPath := filepath.Join(tmpDir, id+".bin")
++			targetURL := srv.server.URL + "/" + id
++			seedStartupSelectionRecord(t, id, targetURL, destPath, tc.status, tc.managed)
++			seedStartupSelectionAdmission(t, id, tc.admission)
++
++			resumePausedDownloads()
++
++			if tc.wantResumed {
++				if status := pool.GetStatus(id); status == nil {
++					t.Fatal("expected startup resume to schedule download")
++				}
++				waitStartupSelectionScheduled(t, srv)
++			} else {
++				assertStartupSelectionNotScheduled(t, srv, id, pool)
++			}
++		})
++	}
++}
++
++func TestStartupSelection_ExplicitManualResumeIgnoresSetting(t *testing.T) {
++	restoreStartupSelectionSystemRoot(t)
++	tmpDir := t.TempDir()
++	setupTestEnv(t, tmpDir)
++
++	settings := config.DefaultSettings()
++	settings.General.AutoResume.Value = false
++	settings.General.DefaultDownloadDir.Value = tmpDir
++
++	pool, svc := installStartupSelectionRuntime(t, settings)
++	srv := newStartupSelectionServer(0)
++	t.Cleanup(func() { srv.closeBounded(t) })
++
++	const id = "startup-selection-manual"
++	destPath := filepath.Join(tmpDir, id+".bin")
++	seedStartupSelectionRecord(t, id, srv.server.URL+"/"+id, destPath, "queued", true)
++	seedStartupSelectionAdmission(t, id, "committed")
++
++	if err := svc.Resume(id); err != nil {
++		t.Fatalf("explicit manual Resume failed: %v", err)
++	}
++	if status := pool.GetStatus(id); status == nil {
++		t.Fatal("explicit manual Resume did not schedule download")
++	}
++	waitStartupSelectionScheduled(t, srv)
++}
++
++func TestStartupSelection_AmbiguousEnqueuePostRenameSyncRecoversCommitted(t *testing.T) {
++	restoreStartupSelectionSystemRoot(t)
++	tmpDir := t.TempDir()
++	setupTestEnv(t, tmpDir)
++	dbPath := filepath.Join(config.GetSurgeDir(), "state", "surge.db")
++
++	srv := newStartupSelectionServer(1)
++	t.Cleanup(func() { srv.closeBounded(t) })
++
++	root := store.StateDirectory()
++	admissionPath := filepath.Join(root, "admission-commit.gob")
++	var admissionSyncCalls atomic.Int32
++	restore := store.SetParentDirSyncHookForTest(func(syncPath string, real func(string) error) error {
++		if syncPath == admissionPath && admissionSyncCalls.Add(1) == 2 {
++			return fmt.Errorf("%w: injected commit parent sync failure", store.ErrParentSyncUncertain)
++		}
++		return real(syncPath)
++	})
++	restored := false
++	restoreHook := func() {
++		if !restored {
++			restored = true
++			restore()
++		}
++	}
++	t.Cleanup(restoreHook)
++
++	enqueueSettings := config.DefaultSettings()
++	enqueueSettings.General.DownloadCompleteNotification.Value = false
++	enqueueSettings.General.DefaultDownloadDir.Value = tmpDir
++	eventBus := orchestrator.NewEventBus()
++	enqueuePool := scheduler.New(eventBus.InputCh, 1)
++	enqueueMgr := orchestrator.NewLifecycleManager(enqueuePool, eventBus, enqueueSettings)
++	enqueueClosed := false
++	closeEnqueue := func() {
++		if enqueueClosed {
++			return
++		}
++		enqueueClosed = true
++		if err := runStartupSelectionBounded("enqueue lifecycle shutdown", enqueueMgr.Shutdown); err != nil {
++			t.Errorf("%v", err)
++		}
++	}
++	defer closeEnqueue()
++
++	const (
++		id       = "startup-selection-ambiguous"
++		filename = "ambiguous.bin"
++	)
++	targetDir := filepath.Join(tmpDir, "downloads")
++	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
++	defer cancel()
++	gotID, gotFilename, err := enqueueMgr.EnqueueWithID(ctx, &orchestrator.DownloadRequest{
++		URL:      srv.server.URL + "/" + id,
++		Path:     targetDir,
++		Filename: filename,
++		Headers:  map[string]string{"X-Startup-Test": "1"},
++	}, id)
++	if err == nil {
++		t.Fatal("ambiguous enqueue unexpectedly succeeded")
++	}
++	if gotID != "" || gotFilename != "" {
++		t.Fatalf("ambiguous enqueue returned id=%q filename=%q", gotID, gotFilename)
++	}
++	if !strings.Contains(err.Error(), "download admission outcome is unknown") {
++		t.Fatalf("ambiguous enqueue error = %q", err.Error())
++	}
++	if calls := admissionSyncCalls.Load(); calls != 2 {
++		t.Fatalf("admission registry sync calls = %d, want 2", calls)
++	}
++	restoreHook()
++	closeEnqueue()
++
++	store.CloseDB()
++	store.Configure(dbPath)
++	state, err := store.AdmissionState(id)
++	if err != nil || state != store.AdmissionCommitted {
++		t.Fatalf("reopened admission state = %q, %v; want committed", state, err)
++	}
++	record, err := store.GetDownloadStrict(id)
++	if err != nil || record == nil || !record.AdmissionManaged || record.Status != "queued" {
++		t.Fatalf("reopened ambiguous record = %#v, %v; want managed queued", record, err)
++	}
++
++	startupSettings := config.DefaultSettings()
++	startupSettings.General.AutoResume.Value = true
++	startupSettings.General.DefaultDownloadDir.Value = tmpDir
++	pool, _ := installStartupSelectionRuntime(t, startupSettings)
++
++	resumePausedDownloads()
++
++	if status := pool.GetStatus(id); status == nil {
++		t.Fatal("in-process reopened-store startup path did not schedule reopened committed advisory record")
++	}
++	waitStartupSelectionScheduled(t, srv)
++}
++
++func TestStartupSelection_RemoteMixedVersionMissingProvenanceConnects(t *testing.T) {
++	setupIsolatedCmdState(t)
++	restoreStartupSelectionSystemRoot(t)
++	setTUITestMode(t)
++
++	var mu sync.Mutex
++	var paused []string
++	var resumed []string
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		switch r.URL.Path {
++		case "/list":
++			w.Header().Set("Content-Type", "application/json")
++			_, _ = io.WriteString(w, `[{"id":"old-queued","filename":"old.bin","status":"queued"}]`)
++		case "/resume":
++			mu.Lock()
++			resumed = append(resumed, r.URL.Query().Get("id"))
++			mu.Unlock()
++			w.WriteHeader(http.StatusOK)
++		case "/pause":
++			mu.Lock()
++			paused = append(paused, r.URL.Query().Get("id"))
++			mu.Unlock()
++			w.WriteHeader(http.StatusOK)
++		default:
++			http.NotFound(w, r)
++		}
++	}))
++	t.Cleanup(func() {
++		done := make(chan struct{})
++		go func() {
++			defer close(done)
++			server.Close()
++		}()
++		select {
++		case <-done:
++		case <-time.After(10 * time.Second):
++			server.CloseClientConnections()
++			select {
++			case <-done:
++			case <-time.After(5 * time.Second):
++				t.Errorf("remote mixed-version test server did not close within bound")
++			}
++		}
++	})
++
++	remote, err := service.NewRemoteDownloadService(server.URL, "startup-selection-token", service.HTTPClientOptions{
++		Timeout:               5 * time.Second,
++		ResponseHeaderTimeout: 5 * time.Second,
++	})
++	if err != nil {
++		t.Fatalf("NewRemoteDownloadService: %v", err)
++	}
++	defer func() { _ = remote.Shutdown() }()
++
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	statuses, err := loadRemoteStartupStatuses(ctx, remote)
++	cancel()
++	if err != nil {
++		t.Fatalf("older daemon without queued provenance must remain connectable: %v", err)
++	}
++	if len(statuses) != 1 || statuses[0].ID != "old-queued" || statuses[0].Status != "queued" ||
++		statuses[0].AdmissionManaged != nil || statuses[0].SchedulerMember != nil {
++		t.Fatalf("older daemon statuses = %+v, want queued with absent provenance and membership", statuses)
++	}
++
++	settings := config.DefaultSettings()
++	settings.General.AutoResume.Value = true
++	settings.General.SkipUpdateCheck.Value = true
++	m := newRemoteRootModel(server.URL, remote, statuses, settings)
++	m.UpdateListItems()
++	if selected := m.GetSelectedDownload(); selected == nil || selected.ID != "old-queued" {
++		t.Fatalf("selected remote download = %#v, want old-queued for manual control", selected)
++	}
++	if _, cmd := m.Update(tea.KeyPressMsg{Code: 'p', Text: "p"}); cmd == nil {
++		t.Fatal("manual Resume on older daemon did not start spinner")
++	}
++	mu.Lock()
++	gotPaused := append([]string(nil), paused...)
++	gotResumed := append([]string(nil), resumed...)
++	mu.Unlock()
++	if len(gotPaused) != 0 || len(gotResumed) != 1 || gotResumed[0] != "old-queued" {
++		t.Fatalf("manual remote control pause=%v resume=%v, want Resume for old-queued", gotPaused, gotResumed)
++	}
++}
 --- a/docs/ARCHITECTURE.md
 +++ b/docs/ARCHITECTURE.md
 @@ -248,7 +248,7 @@
@@ -140,6 +679,32 @@
  
  ## Canonical data structures
  
+--- a/docs/SETTINGS.md
++++ b/docs/SETTINGS.md
+@@ -114,12 +114,22 @@
+ | `allow_remote_open_actions` | bool | Allow `/open-file` and `/open-folder` API requests from remote clients. Keep disabled unless you trust your network and auth setup. | `false` |
+ | `warn_on_duplicate`    | bool   | Show a warning when adding a download that already exists in the list.                             | `true`  |
+ | `extension_prompt`     | bool   | Prompt for confirmation in the TUI when adding downloads via the browser extension.                | `false` |
+-| `auto_resume`          | bool   | Automatically resume paused downloads when Surge starts.                                           | `false` |
++| `auto_resume`          | bool   | Automatically resume paused downloads and admission-managed queued downloads when Surge starts; queued records already resident in the running scheduler are never auto-resumed (legacy unmarked queued behavior is unchanged). | `false` |
+ | `auto_start`           | bool   | Install the current user's Surge service and start it with that user's login session. (See [Run Surge as a service](guides/run-as-a-service.md)). | `false` |
+ | `skip_update_check`    | bool   | Disable automatic check for new versions on startup.                                               | `false` |
+ | `clipboard_monitor`    | bool   | Watch the system clipboard for URLs and prompt to download them.                                   | `true`  |
+ | `log_retention_count`  | int    | Number of recent log files to keep.                                                                | `5`     |
+ 
++Live TUI startup and event-loss resync use optional `scheduler_member` status
++evidence to distinguish queued records resident in the running scheduler from
++persisted-only held queued records. Scheduler-resident queued records toggle
++Pause and are never auto-resumed; persisted-only held queued records toggle
++Resume and remain subject to the admission/`auto_resume` startup policy. Older
++or mixed-version servers that omit membership preserve prior behavior without
++claiming exact scheduler control. The snapshot race remains, and failed stale
++commands are reported explicitly rather than hidden or retried with an automatic
++fallback action.
++
+ ### Appearance Settings
+ 
+ These options are stored in the `[general]` section of the configuration file.
 --- a/docs/USAGE.md
 +++ b/docs/USAGE.md
 @@ -32,7 +32,7 @@
@@ -2850,7 +3415,22 @@
  	// StreamEvents returns a channel that receives real-time download types.
 --- a/internal/service/local_service.go
 +++ b/internal/service/local_service.go
-@@ -326,37 +326,14 @@
+@@ -30,6 +30,14 @@
+ 	return 0
+ }
+ 
++func admissionManagedPointer(value bool) *bool {
++	return &value
++}
++
++func schedulerMemberPointer(value bool) *bool {
++	return &value
++}
++
+ type LocalDownloadService struct {
+ 	lifecycle  *orchestrator.LifecycleManager
+ 	settingsMu sync.Mutex
+@@ -326,37 +334,14 @@
  		return changeErr
  	}
  	defer finish()
@@ -2868,9 +3448,7 @@
 -				}
 -			}
 -		}
-+	if s.lifecycle == nil {
-+		return types.ErrServiceUnavailable
- 	}
+-	}
 -	if err := s.Delete(id); err != nil {
 -		return err
 -	}
@@ -2885,7 +3463,9 @@
 -		if len(errs) > 0 {
 -			return fmt.Errorf("failed to delete files: %s", strings.Join(errs, ", "))
 -		}
--	}
++	if s.lifecycle == nil {
++		return types.ErrServiceUnavailable
+ 	}
 -	return nil
 +	// Exact file ownership through an actual unlink cannot be proven safely
 +	// across replacement, path reuse, and alias races. Keep record removal
@@ -2895,6 +3475,61 @@
  }
  
  func (s *LocalDownloadService) GetStatus(id string) (*types.DownloadStatus, error) {
+@@ -367,6 +352,7 @@
+ 		if status := s.lifecycle.GetScheduler().GetStatus(id); status != nil {
+ 			if entry, err := store.GetDownload(id); err == nil && entry != nil {
+ 				status.CategoryOverride = entry.CategoryOverride
++				status.AdmissionManaged = admissionManagedPointer(entry.AdmissionManaged)
+ 				if entry.Status == "completed" {
+ 					status.DestPath = entry.DestPath
+ 				}
+@@ -503,13 +489,14 @@
+ 				errStr = st.Error
+ 			}
+ 			status := types.DownloadStatus{
+-				ID:           cfg.ID,
+-				URL:          cfg.URL,
+-				Filename:     cfg.Filename,
+-				Status:       statusStr,
+-				Error:        errStr,
+-				RateLimit:    cfg.RateLimit,
+-				RateLimitSet: cfg.RateLimitSet,
++				ID:              cfg.ID,
++				URL:             cfg.URL,
++				Filename:        cfg.Filename,
++				Status:          statusStr,
++				Error:           errStr,
++				RateLimit:       cfg.RateLimit,
++				RateLimitSet:    cfg.RateLimitSet,
++				SchedulerMember: schedulerMemberPointer(true),
+ 			}
+ 			if cfg.ProgressState != nil {
+ 				cp := progress.CfgProgress(&cfg)
+@@ -576,6 +563,8 @@
+ 			}
+ 			statuses = append(statuses, types.DownloadStatus{
+ 				CategoryOverride: d.CategoryOverride,
++				AdmissionManaged: admissionManagedPointer(d.AdmissionManaged),
++				SchedulerMember:  schedulerMemberPointer(false),
+ 				ID:               d.ID,
+ 				URL:              d.URL,
+ 				Filename:         d.Filename,
+@@ -601,6 +590,7 @@
+ 	for i := range statuses {
+ 		if entry, ok := persisted[statuses[i].ID]; ok {
+ 			statuses[i].CategoryOverride = entry.CategoryOverride
++			statuses[i].AdmissionManaged = admissionManagedPointer(entry.AdmissionManaged)
+ 			if entry.Status == "completed" {
+ 				statuses[i].DestPath = entry.DestPath
+ 			}
+@@ -700,6 +690,7 @@
+ 		HookError:        hook.Error,
+ 		Processed:        hook.Processed,
+ 		CategoryOverride: entry.CategoryOverride,
++		AdmissionManaged: admissionManagedPointer(entry.AdmissionManaged),
+ 		FileMissing:      completedFileMissing(entry.Status, entry.DestPath),
+ 		ID:               entry.ID,
+ 		URL:              entry.URL,
 --- a/internal/service/local_service_test.go
 +++ b/internal/service/local_service_test.go
 @@ -251,16 +251,18 @@
@@ -6333,6 +6968,1154 @@
 +	}
 +	return nil
 +}
+--- a/internal/tui/model.go
++++ b/internal/tui/model.go
+@@ -127,14 +127,15 @@
+ 	// No direct state access or polling reporter
+ 	state *engineprogress.DownloadProgress // Keep for now if needed for details view, but mostly passive
+ 
+-	phase       string
+-	done        bool
+-	started     bool // Engine has confirmed start
+-	err         error
+-	paused      bool
+-	pausing     bool // UI state: transitioning to pause
+-	resuming    bool // UI state: waiting for async resume
+-	rateLimited bool
++	phase         string
++	done          bool
++	started       bool // Engine has confirmed start
++	err           error
++	paused        bool
++	pausing       bool // UI state: transitioning to pause
++	resuming      bool // UI state: waiting for async resume
++	startupResume bool // Startup selection: pending automatic ResumeBatch
++	rateLimited   bool
+ }
+ 
+ type RootModel struct {
+@@ -595,30 +596,8 @@
+ 	}
+ 
+ 	// Async resume of downloads
+-	var resumeIDs []string
+-	for _, d := range m.downloads {
+-		if d.resuming {
+-			resumeIDs = append(resumeIDs, d.ID)
+-		}
+-	}
+-
+-	if len(resumeIDs) > 0 && m.Service != nil {
+-		cmds = append(cmds, func() tea.Msg {
+-			errs := m.Service.ResumeBatch(resumeIDs)
+-
+-			// Dispatch individual messages for UI updates
+-			batch := make([]tea.Cmd, 0, len(resumeIDs))
+-			for i, id := range resumeIDs {
+-				err := errs[i]
+-				// Capture for closure
+-				currentID := id
+-				currentErr := err
+-				batch = append(batch, func() tea.Msg {
+-					return resumeResultMsg{id: currentID, err: currentErr}
+-				})
+-			}
+-			return tea.Batch(batch...)()
+-		})
++	if resumeCmd := m.startupResumeCmd(); resumeCmd != nil {
++		cmds = append(cmds, resumeCmd)
+ 	}
+ 
+ 	// Emit any config warnings from startup into the activity log
+@@ -638,6 +617,39 @@
+ 	return tea.Batch(cmds...)
+ }
+ 
++func (m RootModel) startupResumeIDs() []string {
++	var resumeIDs []string
++	for _, d := range m.downloads {
++		if d.startupResume {
++			resumeIDs = append(resumeIDs, d.ID)
++		}
++	}
++	return resumeIDs
++}
++
++func (m RootModel) startupResumeCmd() tea.Cmd {
++	resumeIDs := m.startupResumeIDs()
++	if len(resumeIDs) == 0 || m.Service == nil {
++		return nil
++	}
++	return func() tea.Msg {
++		errs := m.Service.ResumeBatch(resumeIDs)
++
++		// Dispatch individual messages for UI updates
++		batch := make([]tea.Cmd, 0, len(resumeIDs))
++		for i, id := range resumeIDs {
++			err := errs[i]
++			// Capture for closure
++			currentID := id
++			currentErr := err
++			batch = append(batch, func() tea.Msg {
++				return resumeResultMsg{id: currentID, err: currentErr}
++			})
++		}
++		return tea.Batch(batch...)()
++	}
++}
++
+ // FindDownloadByID finds a download by its ID
+ func (m *RootModel) FindDownloadByID(id string) *DownloadModel {
+ 	for _, d := range m.downloads {
+@@ -872,8 +884,9 @@
+ 	return time.Since(m.lastResizeTime) < 200*time.Millisecond
+ }
+ 
+-// downloadModelFromStatus is shared by initial loading and event-loss recovery.
+-func downloadModelFromStatus(s types.DownloadStatus, autoResume bool) *DownloadModel {
++// downloadModelFromLiveStatus maps a live daemon status snapshot to interactive
++// UI state without applying startup auto-resume selection.
++func downloadModelFromLiveStatus(s types.DownloadStatus) *DownloadModel {
+ 	dm := NewDownloadModel(s.ID, s.URL, s.Filename, s.TotalSize)
+ 	dm.moving = s.Moving
+ 	dm.processing, dm.hookError = s.Processing, s.HookError
+@@ -891,7 +904,7 @@
+ 	} else {
+ 		dm.Destination = s.Filename // Fallback
+ 	}
+-	// Status mapping
++	// Status mapping for live/interactive state.
+ 	switch s.Status {
+ 	case "completed":
+ 		dm.done = true
+@@ -909,18 +922,16 @@
+ 		dm.pausing = true
+ 		dm.started = true
+ 	case "paused":
+-		if autoResume {
+-			dm.resuming = true
+-			dm.paused = true // Will update when resume event received
+-		} else {
+-			dm.paused = true
+-		}
++		dm.paused = true
+ 		dm.started = true
+ 	case "queued":
+-		// Always resume queued items
+-		dm.resuming = true
+-		dm.paused = true // Will update when resume event received
+ 		dm.started = false
++		if s.SchedulerMember != nil && !*s.SchedulerMember {
++			// Persisted-only queued records are held for manual resume rather
++			// than active in the live scheduler. Unknown membership preserves
++			// prior live mapping for older or mixed-version remotes.
++			dm.paused = true
++		}
+ 	case "downloading":
+ 		dm.started = true
+ 	}
+@@ -941,3 +952,40 @@
+ 
+ 	return dm
+ }
++
++// downloadModelFromStatus maps persisted startup status and separates automatic
++// startup selection from interactive paused/resuming state.
++func downloadModelFromStatus(s types.DownloadStatus, autoResume bool) *DownloadModel {
++	dm := downloadModelFromLiveStatus(s)
++	switch s.Status {
++	case "paused":
++		if autoResume {
++			dm.startupResume = true
++			dm.resuming = true
++			dm.paused = true // Will update when resume event received
++		} else {
++			dm.paused = true
++		}
++	case "queued":
++		if s.SchedulerMember != nil && *s.SchedulerMember {
++			// Already resident in the running scheduler: never auto-resume,
++			// and keep live queued state so manual toggle pauses it.
++			dm.startupResume = false
++			dm.resuming = false
++			dm.paused = false
++			dm.pausing = false
++		} else if s.ShouldAutoResumeAtStartup(autoResume) {
++			dm.startupResume = true
++			dm.resuming = true
++			dm.paused = true // Will update when resume event received
++		} else {
++			// Held queued records stay manually resumable through the
++			// Pause/Resume toggle but are not selected for automatic startup.
++			dm.startupResume = false
++			dm.resuming = false
++			dm.paused = true
++		}
++		dm.started = false
++	}
++	return dm
++}
+--- /dev/null
++++ b/internal/tui/startup_selection_test.go
+@@ -0,0 +1,947 @@
++package tui
++
++import (
++	"context"
++	"fmt"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"path/filepath"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	tea "charm.land/bubbletea/v2"
++	"github.com/SurgeDM/Surge/internal/config"
++	"github.com/SurgeDM/Surge/internal/orchestrator"
++	"github.com/SurgeDM/Surge/internal/scheduler"
++	downloadservice "github.com/SurgeDM/Surge/internal/service"
++	"github.com/SurgeDM/Surge/internal/store"
++	"github.com/SurgeDM/Surge/internal/types"
++)
++
++type recordingStartupService struct {
++	downloadservice.DownloadService
++	mu      sync.Mutex
++	batches [][]string
++}
++
++func (s *recordingStartupService) ResumeBatch(ids []string) []error {
++	s.mu.Lock()
++	s.batches = append(s.batches, append([]string(nil), ids...))
++	s.mu.Unlock()
++	errs := make([]error, len(ids))
++	return errs
++}
++
++func (s *recordingStartupService) resumeBatches() [][]string {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	out := make([][]string, len(s.batches))
++	for i := range s.batches {
++		out[i] = append([]string(nil), s.batches[i]...)
++	}
++	return out
++}
++
++func startupBoolPtr(value bool) *bool {
++	return &value
++}
++
++type startupToggleService struct {
++	downloadservice.DownloadService
++	mu      sync.Mutex
++	paused  []string
++	resumed []string
++}
++
++func (s *startupToggleService) Pause(id string) error {
++	s.mu.Lock()
++	s.paused = append(s.paused, id)
++	s.mu.Unlock()
++	return nil
++}
++
++func (s *startupToggleService) Resume(id string) error {
++	s.mu.Lock()
++	s.resumed = append(s.resumed, id)
++	s.mu.Unlock()
++	return nil
++}
++
++func (s *startupToggleService) ResumeBatch(ids []string) []error {
++	return make([]error, len(ids))
++}
++
++func (s *startupToggleService) toggleCalls() (paused, resumed []string) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	return append([]string(nil), s.paused...), append([]string(nil), s.resumed...)
++}
++
++func useTUIStartupSelectionTestMode(t *testing.T) {
++	t.Helper()
++	previous := IsTestMode
++	IsTestMode = true
++	t.Cleanup(func() { IsTestMode = previous })
++}
++
++func TestTUIStartupSelection_QueuedProvenanceAndSetting(t *testing.T) {
++	useTUIStartupSelectionTestMode(t)
++	cases := []struct {
++		name         string
++		status       string
++		managed      *bool
++		autoResume   bool
++		noResume     bool
++		wantResuming bool
++	}{
++		{name: "managed queued setting on", status: "queued", managed: startupBoolPtr(true), autoResume: true, wantResuming: true},
++		{name: "managed queued setting off", status: "queued", managed: startupBoolPtr(true), autoResume: false, wantResuming: false},
++		{name: "legacy queued unchanged setting off", status: "queued", managed: startupBoolPtr(false), autoResume: false, wantResuming: true},
++		{name: "legacy queued unchanged setting on", status: "queued", managed: startupBoolPtr(false), autoResume: true, wantResuming: true},
++		{name: "unknown queued never resumes setting on", status: "queued", managed: nil, autoResume: true, wantResuming: false},
++		{name: "unknown queued never resumes setting off", status: "queued", managed: nil, autoResume: false, wantResuming: false},
++		{name: "paused setting on", status: "paused", managed: startupBoolPtr(true), autoResume: true, wantResuming: true},
++		{name: "paused setting off", status: "paused", managed: startupBoolPtr(true), autoResume: false, wantResuming: false},
++		{name: "managed queued no-resume suppresses", status: "queued", managed: startupBoolPtr(true), autoResume: true, noResume: true, wantResuming: false},
++		{name: "paused no-resume suppresses", status: "paused", managed: startupBoolPtr(true), autoResume: true, noResume: true, wantResuming: false},
++		{name: "legacy queued no-resume unchanged", status: "queued", managed: startupBoolPtr(false), autoResume: true, noResume: true, wantResuming: true},
++	}
++
++	for _, tc := range cases {
++		tc := tc
++		t.Run(tc.name, func(t *testing.T) {
++			settings := config.DefaultSettings()
++			settings.General.AutoResume.Value = tc.autoResume
++			settings.General.SkipUpdateCheck.Value = true
++			statuses := []types.DownloadStatus{{
++				ID:               "startup-tui-job",
++				Filename:         "startup-tui-job.bin",
++				Status:           tc.status,
++				AdmissionManaged: tc.managed,
++			}}
++			svc := &recordingStartupService{}
++			model := InitialRootModelWithStatuses(1700, "test", svc, nil, settings, tc.noResume, statuses)
++			defer model.cancelEnqueue()
++
++			download := model.FindDownloadByID("startup-tui-job")
++			if download == nil {
++				t.Fatal("startup model did not load job")
++			}
++			if download.resuming != tc.wantResuming {
++				t.Fatalf("resuming = %v, want %v", download.resuming, tc.wantResuming)
++			}
++			if download.startupResume != tc.wantResuming {
++				t.Fatalf("startupResume = %v, want %v", download.startupResume, tc.wantResuming)
++			}
++			if !download.paused {
++				t.Fatal("startup queued or paused download must remain paused/manually resumable")
++			}
++			ids := model.startupResumeIDs()
++			cmd := model.startupResumeCmd()
++			if tc.wantResuming {
++				if len(ids) != 1 || ids[0] != "startup-tui-job" {
++					t.Fatalf("startup resume IDs = %v, want [startup-tui-job]", ids)
++				}
++				if cmd == nil {
++					t.Fatal("expected startup resume command")
++				}
++				_ = cmd()
++				batches := svc.resumeBatches()
++				if len(batches) != 1 || len(batches[0]) != 1 || batches[0][0] != "startup-tui-job" {
++					t.Fatalf("ResumeBatch calls = %v, want [[startup-tui-job]]", batches)
++				}
++			} else {
++				if len(ids) != 0 {
++					t.Fatalf("startup resume IDs = %v, want none", ids)
++				}
++				if cmd != nil {
++					t.Fatal("unexpected startup resume command")
++				}
++				if batches := svc.resumeBatches(); len(batches) != 0 {
++					t.Fatalf("unexpected ResumeBatch calls: %v", batches)
++				}
++			}
++		})
++	}
++}
++
++func TestTUIStartupSelection_HeldQueuedManualToggle(t *testing.T) {
++	useTUIStartupSelectionTestMode(t)
++	cases := []struct {
++		name       string
++		managed    *bool
++		autoResume bool
++	}{
++		{name: "managed queued setting off", managed: startupBoolPtr(true), autoResume: false},
++		{name: "unknown provenance setting on", managed: nil, autoResume: true},
++		{name: "unknown provenance setting off", managed: nil, autoResume: false},
++	}
++	for _, tc := range cases {
++		tc := tc
++		t.Run(tc.name, func(t *testing.T) {
++			settings := config.DefaultSettings()
++			settings.General.AutoResume.Value = tc.autoResume
++			settings.General.SkipUpdateCheck.Value = true
++			statuses := []types.DownloadStatus{{
++				ID:               "held-queued",
++				Filename:         "held.bin",
++				Status:           "queued",
++				AdmissionManaged: tc.managed,
++			}}
++			svc := &startupToggleService{}
++			model := InitialRootModelWithStatuses(1700, "test", svc, nil, settings, false, statuses)
++			defer model.cancelEnqueue()
++
++			download := model.FindDownloadByID("held-queued")
++			if download == nil {
++				t.Fatal("startup model did not load held queued job")
++			}
++			if !download.paused || download.resuming || download.startupResume {
++				t.Fatalf("held queued state paused=%v resuming=%v startupResume=%v; want manually resumable without startup selection", download.paused, download.resuming, download.startupResume)
++			}
++			if ids := model.startupResumeIDs(); len(ids) != 0 {
++				t.Fatalf("held queued startup IDs = %v, want none", ids)
++			}
++			if cmd := model.startupResumeCmd(); cmd != nil {
++				t.Fatal("held queued must not have a startup resume command")
++			}
++
++			model.SelectedDownloadID = download.ID
++			model.UpdateListItems()
++			if selected := model.GetSelectedDownload(); selected == nil || selected.ID != download.ID {
++				t.Fatalf("selected download = %#v, want held queued job", selected)
++			}
++			_, cmd := model.updateDashboard(tea.KeyPressMsg{Code: 'p', Text: "p"})
++			paused, resumed := svc.toggleCalls()
++			if len(paused) != 0 || len(resumed) != 1 || resumed[0] != download.ID {
++				t.Fatalf("toggle called pause=%v resume=%v, want manual Resume for %s", paused, resumed, download.ID)
++			}
++			if cmd == nil {
++				t.Fatal("manual Resume did not start spinner")
++			}
++			if !download.resuming || download.paused || download.done {
++				t.Fatalf("manual Resume state paused=%v resuming=%v done=%v", download.paused, download.resuming, download.done)
++			}
++			if download.startupResume {
++				t.Fatal("manual Resume must not mark startup auto-resume selection")
++			}
++		})
++	}
++}
++
++func TestTUIStartupSelection_ResyncLiveMappingAndToggle(t *testing.T) {
++	useTUIStartupSelectionTestMode(t)
++	svc := &startupToggleService{}
++	settings := config.DefaultSettings()
++	settings.General.AutoResume.Value = true
++	settings.General.SkipUpdateCheck.Value = true
++	model := InitialRootModelWithStatuses(1700, "test", svc, nil, settings, false, nil)
++	defer model.cancelEnqueue()
++
++	statuses := []types.DownloadStatus{
++		{ID: "resync-managed", Filename: "managed.bin", Status: "queued", AdmissionManaged: startupBoolPtr(true)},
++		{ID: "resync-legacy", Filename: "legacy.bin", Status: "queued", AdmissionManaged: startupBoolPtr(false)},
++		{ID: "resync-unknown", Filename: "unknown.bin", Status: "queued", AdmissionManaged: nil},
++	}
++	updated, cmd := model.updateEvents(resyncDownloadsMsg{statuses: statuses})
++	if cmd != nil {
++		t.Fatal("resync should not issue a startup resume command")
++	}
++	resynced := updated.(RootModel)
++	for _, id := range []string{"resync-managed", "resync-legacy", "resync-unknown"} {
++		download := resynced.FindDownloadByID(id)
++		if download == nil {
++			t.Fatalf("resync did not load %s", id)
++		}
++		if download.paused || download.resuming || download.startupResume || download.started {
++			t.Fatalf("resync %s state paused=%v resuming=%v startupResume=%v started=%v; want live active queued state", id, download.paused, download.resuming, download.startupResume, download.started)
++		}
++	}
++	if ids := resynced.startupResumeIDs(); len(ids) != 0 {
++		t.Fatalf("resync startup resume IDs = %v, want none", ids)
++	}
++	if resumeCmd := resynced.startupResumeCmd(); resumeCmd != nil {
++		t.Fatal("resync must never run the startup selector")
++	}
++
++	resynced.keys = config.DefaultKeyMap()
++	resynced.SelectedDownloadID = "resync-managed"
++	resynced.UpdateListItems()
++	if selected := resynced.GetSelectedDownload(); selected == nil || selected.ID != "resync-managed" {
++		t.Fatalf("selected resynced download = %#v, want resync-managed", selected)
++	}
++	_, cmd = resynced.updateDashboard(tea.KeyPressMsg{Code: 'p', Text: "p"})
++	if cmd != nil {
++		t.Fatal("pausing active queued download should not issue a command")
++	}
++	paused, resumed := svc.toggleCalls()
++	if len(resumed) != 0 || len(paused) != 1 || paused[0] != "resync-managed" {
++		t.Fatalf("resync toggle called pause=%v resume=%v, want Pause for active queued download", paused, resumed)
++	}
++	download := resynced.FindDownloadByID("resync-managed")
++	if !download.pausing || download.paused || download.resuming {
++		t.Fatalf("active queued Pause state paused=%v pausing=%v resuming=%v", download.paused, download.pausing, download.resuming)
++	}
++}
++
++type tuiMembershipServer struct {
++	server      *httptest.Server
++	started     chan string
++	release     chan struct{}
++	releaseOnce sync.Once
++}
++
++func newTUIMembershipServer() *tuiMembershipServer {
++	s := &tuiMembershipServer{
++		started: make(chan string, 16),
++		release: make(chan struct{}),
++	}
++	s.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.Header().Set("Accept-Ranges", "bytes")
++		if r.Method == http.MethodHead {
++			w.Header().Set("Content-Length", "4")
++			w.WriteHeader(http.StatusOK)
++			return
++		}
++		select {
++		case s.started <- r.URL.Path:
++		default:
++		}
++		select {
++		case <-r.Context().Done():
++			return
++		case <-s.release:
++		}
++		w.Header().Set("Content-Length", "4")
++		w.WriteHeader(http.StatusOK)
++		_, _ = w.Write([]byte("data"))
++	}))
++	return s
++}
++
++func (s *tuiMembershipServer) waitStarted(t *testing.T, path string) {
++	t.Helper()
++	timer := time.NewTimer(10 * time.Second)
++	defer timer.Stop()
++	for {
++		select {
++		case got := <-s.started:
++			if got == path {
++				return
++			}
++		case <-timer.C:
++			t.Fatalf("synthetic membership HTTP request %s was not observed within bound", path)
++		}
++	}
++}
++
++func (s *tuiMembershipServer) closeBounded(t *testing.T) {
++	t.Helper()
++	if s == nil {
++		return
++	}
++	s.releaseOnce.Do(func() { close(s.release) })
++	closeTUIStartupServer(t, s.server)
++}
++
++func shutdownTUIStartupManagerBounded(t *testing.T, mgr *orchestrator.LifecycleManager) {
++	t.Helper()
++	if mgr == nil {
++		return
++	}
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		mgr.Shutdown()
++	}()
++	select {
++	case <-done:
++	case <-time.After(10 * time.Second):
++		t.Errorf("startup membership lifecycle shutdown timed out")
++	}
++}
++
++func enqueueTUIStartupMembership(t *testing.T, mgr *orchestrator.LifecycleManager, targetURL, targetDir, filename, id string) {
++	t.Helper()
++	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
++	defer cancel()
++	gotID, _, err := mgr.EnqueueWithID(ctx, &orchestrator.DownloadRequest{
++		URL:      targetURL,
++		Path:     targetDir,
++		Filename: filename,
++		Headers:  map[string]string{"X-TUI-Membership-Test": "1"},
++	}, id)
++	if err != nil {
++		t.Fatalf("enqueue %s through lifecycle: %v", id, err)
++	}
++	if gotID != id {
++		t.Fatalf("enqueue id = %q, want %q", gotID, id)
++	}
++}
++
++type tuiStartupMembershipFixture struct {
++	manager    *orchestrator.LifecycleManager
++	service    *downloadservice.LocalDownloadService
++	statuses   []types.DownloadStatus
++	heldID     string
++	residentID string
++}
++
++func newTUIStartupMembershipFixture(t *testing.T) *tuiStartupMembershipFixture {
++	t.Helper()
++	tmpDir := t.TempDir()
++	setupTestEnv(t, tmpDir)
++
++	settings := config.DefaultSettings()
++	settings.General.AutoResume.Value = false
++	settings.General.SkipUpdateCheck.Value = true
++	settings.General.DefaultDownloadDir.Value = tmpDir
++	targetDir := filepath.Join(tmpDir, "downloads")
++
++	srv := newTUIMembershipServer()
++	t.Cleanup(func() { srv.closeBounded(t) })
++
++	progress1 := make(chan types.DownloadEvent, 64)
++	pool1 := scheduler.New(progress1, 1)
++	mgr1 := orchestrator.NewLifecycleManager(pool1, nil, settings)
++	t.Cleanup(func() { shutdownTUIStartupManagerBounded(t, mgr1) })
++
++	const blocker1ID = "tui-membership-blocker-1"
++	enqueueTUIStartupMembership(t, mgr1, srv.server.URL+"/block1", targetDir, blocker1ID+".bin", blocker1ID)
++	srv.waitStarted(t, "/block1")
++
++	const heldID = "tui-membership-held"
++	enqueueTUIStartupMembership(t, mgr1, srv.server.URL+"/held", targetDir, heldID+".bin", heldID)
++	if status := pool1.GetStatus(heldID); status == nil || status.Status != "queued" {
++		t.Fatalf("held record was not queued in first scheduler: %+v", status)
++	}
++	if record, err := store.GetDownloadStrict(heldID); err != nil || record == nil || !record.AdmissionManaged || record.Status != "queued" {
++		t.Fatalf("held persisted record = %#v, %v; want managed queued", record, err)
++	}
++	if state, err := store.AdmissionState(heldID); err != nil || state != store.AdmissionCommitted {
++		t.Fatalf("held admission state = %q, %v; want committed", state, err)
++	}
++	shutdownTUIStartupManagerBounded(t, mgr1)
++	if status := pool1.GetStatus(heldID); status != nil {
++		t.Fatalf("held record remained in first scheduler after shutdown: %+v", status)
++	}
++	if record, err := store.GetDownloadStrict(heldID); err != nil || record == nil || record.Status != "queued" {
++		t.Fatalf("held persisted record changed across runtime shutdown = %#v, %v", record, err)
++	}
++
++	progress2 := make(chan types.DownloadEvent, 64)
++	pool2 := scheduler.New(progress2, 1)
++	mgr2 := orchestrator.NewLifecycleManager(pool2, nil, settings)
++	t.Cleanup(func() { shutdownTUIStartupManagerBounded(t, mgr2) })
++
++	const blocker2ID = "tui-membership-blocker-2"
++	enqueueTUIStartupMembership(t, mgr2, srv.server.URL+"/block2", targetDir, blocker2ID+".bin", blocker2ID)
++	srv.waitStarted(t, "/block2")
++
++	const residentID = "tui-membership-resident"
++	enqueueTUIStartupMembership(t, mgr2, srv.server.URL+"/resident", targetDir, residentID+".bin", residentID)
++	if status := pool2.GetStatus(residentID); status == nil || status.Status != "queued" {
++		t.Fatalf("resident record was not queued in live scheduler: %+v", status)
++	}
++	if record, err := store.GetDownloadStrict(residentID); err != nil || record == nil || !record.AdmissionManaged || record.Status != "queued" {
++		t.Fatalf("resident persisted record = %#v, %v; want managed queued", record, err)
++	}
++
++	svc := downloadservice.NewLocalDownloadService(mgr2)
++	statuses, err := svc.List()
++	if err != nil {
++		t.Fatalf("LocalDownloadService.List: %v", err)
++	}
++	var heldStatus, residentStatus *types.DownloadStatus
++	for i := range statuses {
++		switch statuses[i].ID {
++		case heldID:
++			heldStatus = &statuses[i]
++		case residentID:
++			residentStatus = &statuses[i]
++		}
++	}
++	if heldStatus == nil || residentStatus == nil {
++		t.Fatalf("LocalDownloadService.List missing held or resident status: %+v", statuses)
++	}
++	if heldStatus.Status != "queued" || heldStatus.AdmissionManaged == nil || !*heldStatus.AdmissionManaged ||
++		heldStatus.SchedulerMember == nil || *heldStatus.SchedulerMember {
++		t.Fatalf("persisted-only held status = %+v, want managed queued with scheduler_member=false", *heldStatus)
++	}
++	if residentStatus.Status != "queued" || residentStatus.AdmissionManaged == nil || !*residentStatus.AdmissionManaged ||
++		residentStatus.SchedulerMember == nil || !*residentStatus.SchedulerMember {
++		t.Fatalf("scheduler-resident queued status = %+v, want managed queued with scheduler_member=true", *residentStatus)
++	}
++	return &tuiStartupMembershipFixture{
++		manager:    mgr2,
++		service:    svc,
++		statuses:   statuses,
++		heldID:     heldID,
++		residentID: residentID,
++	}
++}
++
++func tuiStartupIDsContain(ids []string, want string) bool {
++	for _, id := range ids {
++		if id == want {
++			return true
++		}
++	}
++	return false
++}
++
++func TestTUIStartupSelection_RealServiceSchedulerMembership(t *testing.T) {
++	useTUIStartupSelectionTestMode(t)
++
++	t.Run("initial view settings and key handling", func(t *testing.T) {
++		fixture := newTUIStartupMembershipFixture(t)
++		for _, autoResume := range []bool{false, true} {
++			settings := config.DefaultSettings()
++			settings.General.AutoResume.Value = autoResume
++			settings.General.SkipUpdateCheck.Value = true
++			model := InitialRootModelWithStatuses(1700, "test", fixture.service, fixture.manager, settings, false, fixture.statuses)
++
++			held := model.FindDownloadByID(fixture.heldID)
++			resident := model.FindDownloadByID(fixture.residentID)
++			if held == nil || resident == nil {
++				model.cancelEnqueue()
++				t.Fatalf("startup model missing held/resident: held=%+v resident=%+v", held, resident)
++			}
++			if !held.paused || held.resuming != autoResume || held.startupResume != autoResume {
++				model.cancelEnqueue()
++				t.Fatalf("autoResume=%v held state paused=%v resuming=%v startupResume=%v", autoResume, held.paused, held.resuming, held.startupResume)
++			}
++			if resident.paused || resident.resuming || resident.startupResume || resident.pausing || resident.started {
++				model.cancelEnqueue()
++				t.Fatalf("resident queued state paused=%v resuming=%v startupResume=%v pausing=%v started=%v", resident.paused, resident.resuming, resident.startupResume, resident.pausing, resident.started)
++			}
++			ids := model.startupResumeIDs()
++			if tuiStartupIDsContain(ids, fixture.residentID) {
++				model.cancelEnqueue()
++				t.Fatalf("autoResume=%v startup IDs %v included scheduler-resident queued download", autoResume, ids)
++			}
++			if got := tuiStartupIDsContain(ids, fixture.heldID); got != autoResume {
++				model.cancelEnqueue()
++				t.Fatalf("autoResume=%v startup IDs %v held selected=%v", autoResume, ids, got)
++			}
++			cmd := model.startupResumeCmd()
++			if (cmd != nil) != autoResume {
++				model.cancelEnqueue()
++				t.Fatalf("autoResume=%v startupResumeCmd nil=%v", autoResume, cmd == nil)
++			}
++			model.cancelEnqueue()
++		}
++
++		settings := config.DefaultSettings()
++		settings.General.AutoResume.Value = false
++		settings.General.SkipUpdateCheck.Value = true
++		model := InitialRootModelWithStatuses(1700, "test", fixture.service, fixture.manager, settings, false, fixture.statuses)
++		defer model.cancelEnqueue()
++		model.keys = config.DefaultKeyMap()
++
++		model.SelectedDownloadID = fixture.residentID
++		model.UpdateListItems()
++		updated, cmd := model.updateDashboard(tea.KeyPressMsg{Code: 'p', Text: "p"})
++		model = updated.(RootModel)
++		if cmd != nil {
++			t.Fatal("pausing live scheduler-resident queued download should not issue a resume command")
++		}
++		resident := model.FindDownloadByID(fixture.residentID)
++		if resident == nil {
++			t.Fatal("startup model missing resident queued download")
++		}
++		if !resident.pausing || resident.paused || resident.resuming {
++			t.Fatalf("resident Pause state paused=%v pausing=%v resuming=%v", resident.paused, resident.pausing, resident.resuming)
++		}
++		if status := fixture.manager.GetScheduler().GetStatus(fixture.residentID); status != nil {
++			t.Fatalf("resident queued download remained scheduled after Pause: %+v", status)
++		}
++
++		model.SelectedDownloadID = fixture.heldID
++		model.UpdateListItems()
++		updated, cmd = model.updateDashboard(tea.KeyPressMsg{Code: 'p', Text: "p"})
++		model = updated.(RootModel)
++		if cmd == nil {
++			t.Fatal("resuming persisted-only held queued download should start spinner")
++		}
++		held := model.FindDownloadByID(fixture.heldID)
++		if held == nil {
++			t.Fatal("startup model missing held queued download")
++		}
++		if !held.resuming || held.paused || held.pausing || held.done || held.startupResume {
++			t.Fatalf("held Resume state paused=%v pausing=%v resuming=%v done=%v startupResume=%v", held.paused, held.pausing, held.resuming, held.done, held.startupResume)
++		}
++		if status := fixture.manager.GetScheduler().GetStatus(fixture.heldID); status == nil || status.Status != "queued" {
++			t.Fatalf("held Resume did not schedule queued task: %+v", status)
++		}
++	})
++
++	t.Run("resync and key handling", func(t *testing.T) {
++		fixture := newTUIStartupMembershipFixture(t)
++		settings := config.DefaultSettings()
++		settings.General.AutoResume.Value = true
++		settings.General.SkipUpdateCheck.Value = true
++		model := InitialRootModelWithStatuses(1700, "test", fixture.service, fixture.manager, settings, false, nil)
++		defer model.cancelEnqueue()
++
++		updated, cmd := model.updateEvents(resyncDownloadsMsg{statuses: fixture.statuses})
++		if cmd != nil {
++			t.Fatal("resync should not issue a startup resume command")
++		}
++		resynced := updated.(RootModel)
++		held := resynced.FindDownloadByID(fixture.heldID)
++		if held == nil {
++			t.Fatal("resync missing held queued download")
++		}
++		if !held.paused || held.resuming || held.startupResume || held.pausing {
++			t.Fatalf("resynced held state paused=%v resuming=%v startupResume=%v pausing=%v", held.paused, held.resuming, held.startupResume, held.pausing)
++		}
++		resident := resynced.FindDownloadByID(fixture.residentID)
++		if resident == nil {
++			t.Fatal("resync missing resident queued download")
++		}
++		if resident.paused || resident.resuming || resident.startupResume || resident.pausing || resident.started {
++			t.Fatalf("resynced resident state paused=%v resuming=%v startupResume=%v pausing=%v started=%v", resident.paused, resident.resuming, resident.startupResume, resident.pausing, resident.started)
++		}
++		if ids := resynced.startupResumeIDs(); len(ids) != 0 {
++			t.Fatalf("resync startup resume IDs = %v, want none", ids)
++		}
++		if resumeCmd := resynced.startupResumeCmd(); resumeCmd != nil {
++			t.Fatal("resync must never run the startup selector")
++		}
++		resynced.keys = config.DefaultKeyMap()
++
++		resynced.SelectedDownloadID = fixture.residentID
++		resynced.UpdateListItems()
++		updated, cmd = resynced.updateDashboard(tea.KeyPressMsg{Code: 'p', Text: "p"})
++		resynced = updated.(RootModel)
++		if cmd != nil {
++			t.Fatal("pausing resynced live queued download should not issue a resume command")
++		}
++		resident = resynced.FindDownloadByID(fixture.residentID)
++		if resident == nil {
++			t.Fatal("resync key handling missing resident queued download")
++		}
++		if !resident.pausing || resident.paused || resident.resuming {
++			t.Fatalf("resynced resident Pause state paused=%v pausing=%v resuming=%v", resident.paused, resident.pausing, resident.resuming)
++		}
++		if status := fixture.manager.GetScheduler().GetStatus(fixture.residentID); status != nil {
++			t.Fatalf("resynced resident queued download remained scheduled after Pause: %+v", status)
++		}
++
++		resynced.SelectedDownloadID = fixture.heldID
++		resynced.UpdateListItems()
++		updated, cmd = resynced.updateDashboard(tea.KeyPressMsg{Code: 'p', Text: "p"})
++		resynced = updated.(RootModel)
++		if cmd == nil {
++			t.Fatal("resuming resynced held queued download should start spinner")
++		}
++		held = resynced.FindDownloadByID(fixture.heldID)
++		if held == nil {
++			t.Fatal("resync key handling missing held queued download")
++		}
++		if !held.resuming || held.paused || held.pausing || held.done || held.startupResume {
++			t.Fatalf("resynced held Resume state paused=%v pausing=%v resuming=%v done=%v startupResume=%v", held.paused, held.pausing, held.resuming, held.done, held.startupResume)
++		}
++		if status := fixture.manager.GetScheduler().GetStatus(fixture.heldID); status == nil || status.Status != "queued" {
++			t.Fatalf("resynced held Resume did not schedule queued task: %+v", status)
++		}
++	})
++
++	t.Run("stale failed command remains explicit", func(t *testing.T) {
++		fixture := newTUIStartupMembershipFixture(t)
++		if err := fixture.service.Resume(fixture.heldID); err != nil {
++			t.Fatalf("external resume of held record: %v", err)
++		}
++		if status := fixture.manager.GetScheduler().GetStatus(fixture.heldID); status == nil || status.Status != "queued" {
++			t.Fatalf("external resume did not schedule held record: %+v", status)
++		}
++		settings := config.DefaultSettings()
++		settings.General.AutoResume.Value = false
++		settings.General.SkipUpdateCheck.Value = true
++		model := InitialRootModelWithStatuses(1700, "test", fixture.service, fixture.manager, settings, false, fixture.statuses)
++		defer model.cancelEnqueue()
++		model.keys = config.DefaultKeyMap()
++		model.SelectedDownloadID = fixture.heldID
++		model.UpdateListItems()
++
++		updated, cmd := model.updateDashboard(tea.KeyPressMsg{Code: 'p', Text: "p"})
++		model = updated.(RootModel)
++		if cmd != nil {
++			t.Fatal("stale Resume failure should not issue a spinner command")
++		}
++		held := model.FindDownloadByID(fixture.heldID)
++		if held == nil {
++			t.Fatal("stale command model missing held queued download")
++		}
++		if !held.paused || held.resuming || held.pausing {
++			t.Fatalf("stale Resume changed held state paused=%v pausing=%v resuming=%v", held.paused, held.pausing, held.resuming)
++		}
++		if joined := strings.Join(model.logEntries, "\n"); !strings.Contains(joined, "Resume failed") {
++			t.Fatalf("stale Resume failure was not explicit in activity log: %q", joined)
++		}
++	})
++}
++
++func TestTUIStartupSelection_LocalServiceProvenance(t *testing.T) {
++	useTUIStartupSelectionTestMode(t)
++	tmpDir := t.TempDir()
++	setupTestEnv(t, tmpDir)
++
++	const (
++		managedID = "startup-tui-local-managed"
++		legacyID  = "startup-tui-local-legacy"
++	)
++	for _, record := range []types.DownloadRecord{
++		{
++			ID:               managedID,
++			URL:              "https://example.invalid/startup-tui-managed",
++			URLHash:          store.URLHash("https://example.invalid/startup-tui-managed"),
++			Filename:         managedID + ".bin",
++			DestPath:         filepath.Join(tmpDir, managedID+".bin"),
++			Status:           "queued",
++			AdmissionManaged: true,
++		},
++		{
++			ID:       legacyID,
++			URL:      "https://example.invalid/startup-tui-legacy",
++			URLHash:  store.URLHash("https://example.invalid/startup-tui-legacy"),
++			Filename: legacyID + ".bin",
++			DestPath: filepath.Join(tmpDir, legacyID+".bin"),
++			Status:   "queued",
++		},
++	} {
++		if err := store.AddToMasterListStrict(record); err != nil {
++			t.Fatalf("seed master record %s: %v", record.ID, err)
++		}
++	}
++
++	svc := &recordingStartupService{DownloadService: downloadservice.NewLocalDownloadService(nil)}
++
++	settingsOff := config.DefaultSettings()
++	settingsOff.General.AutoResume.Value = false
++	settingsOff.General.SkipUpdateCheck.Value = true
++	modelOff := InitialRootModel(1700, "test", svc, nil, settingsOff, false)
++	defer modelOff.cancelEnqueue()
++	if download := modelOff.FindDownloadByID(managedID); download == nil || download.resuming {
++		t.Fatalf("managed queued download should not resume with setting off: %+v", download)
++	}
++	if download := modelOff.FindDownloadByID(legacyID); download == nil || !download.resuming {
++		t.Fatalf("legacy queued download should retain unconditional resume: %+v", download)
++	}
++	offIDs := modelOff.startupResumeIDs()
++	if len(offIDs) != 1 || offIDs[0] != legacyID {
++		t.Fatalf("setting-off startup IDs = %v, want [%s]", offIDs, legacyID)
++	}
++	if cmd := modelOff.startupResumeCmd(); cmd == nil {
++		t.Fatal("expected legacy startup resume command")
++	} else {
++		_ = cmd()
++	}
++	batches := svc.resumeBatches()
++	if len(batches) != 1 || len(batches[0]) != 1 || batches[0][0] != legacyID {
++		t.Fatalf("setting-off ResumeBatch calls = %v, want [[%s]]", batches, legacyID)
++	}
++
++	settingsOn := config.DefaultSettings()
++	settingsOn.General.AutoResume.Value = true
++	settingsOn.General.SkipUpdateCheck.Value = true
++	modelOn := InitialRootModel(1700, "test", svc, nil, settingsOn, false)
++	defer modelOn.cancelEnqueue()
++	onIDs := modelOn.startupResumeIDs()
++	if len(onIDs) != 2 || onIDs[0] != managedID || onIDs[1] != legacyID {
++		t.Fatalf("setting-on startup IDs = %v, want [%s %s]", onIDs, managedID, legacyID)
++	}
++}
++
++func closeTUIStartupServer(t *testing.T, server *httptest.Server) {
++	t.Helper()
++	if server == nil {
++		return
++	}
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		server.Close()
++	}()
++	select {
++	case <-done:
++	case <-time.After(10 * time.Second):
++		server.CloseClientConnections()
++		select {
++		case <-done:
++		case <-time.After(5 * time.Second):
++			t.Errorf("synthetic TUI startup server did not close within bound")
++		}
++	}
++}
++
++func TestTUIStartupSelection_RemoteServiceProvenance(t *testing.T) {
++	useTUIStartupSelectionTestMode(t)
++
++	cases := []struct {
++		name                  string
++		listJSON              string
++		autoResume            bool
++		wantCount             int
++		wantStartupIDs        []string
++		wantResumed           []string
++		wantAdmission         map[string]bool
++		wantMissingAdmission  []string
++		wantMembership        map[string]bool
++		wantMissingMembership []string
++		wantResyncPaused      map[string]bool
++	}{
++		{
++			name:             "new server membership setting off",
++			listJSON:         `[{"id":"managed","filename":"managed.bin","status":"queued","admission_managed":true,"scheduler_member":false},{"id":"legacy","filename":"legacy.bin","status":"queued","admission_managed":false,"scheduler_member":false},{"id":"paused","filename":"paused.bin","status":"paused","admission_managed":true,"scheduler_member":true}]`,
++			autoResume:       false,
++			wantCount:        3,
++			wantStartupIDs:   []string{"legacy"},
++			wantResumed:      []string{"legacy"},
++			wantAdmission:    map[string]bool{"managed": true, "legacy": false, "paused": true},
++			wantMembership:   map[string]bool{"managed": false, "legacy": false, "paused": true},
++			wantResyncPaused: map[string]bool{"managed": true, "legacy": true, "paused": true},
++		},
++		{
++			name:             "new server live queued never auto resumes",
++			listJSON:         `[{"id":"live","filename":"live.bin","status":"queued","admission_managed":true,"scheduler_member":true},{"id":"held","filename":"held.bin","status":"queued","admission_managed":true,"scheduler_member":false}]`,
++			autoResume:       true,
++			wantCount:        2,
++			wantStartupIDs:   []string{"held"},
++			wantResumed:      []string{"held"},
++			wantAdmission:    map[string]bool{"live": true, "held": true},
++			wantMembership:   map[string]bool{"live": true, "held": false},
++			wantResyncPaused: map[string]bool{"live": false, "held": true},
++		},
++		{
++			name:                  "old server absent provenance never guesses",
++			listJSON:              `[{"id":"old","filename":"old.bin","status":"queued"}]`,
++			autoResume:            true,
++			wantCount:             1,
++			wantStartupIDs:        nil,
++			wantResumed:           nil,
++			wantMissingAdmission:  []string{"old"},
++			wantMissingMembership: []string{"old"},
++			wantResyncPaused:      map[string]bool{"old": false},
++		},
++		{
++			name:                  "mixed server missing membership preserves prior behavior",
++			listJSON:              `[{"id":"legacy","filename":"legacy.bin","status":"queued","admission_managed":false},{"id":"managed","filename":"managed.bin","status":"queued","admission_managed":true}]`,
++			autoResume:            false,
++			wantCount:             2,
++			wantStartupIDs:        []string{"legacy"},
++			wantResumed:           []string{"legacy"},
++			wantAdmission:         map[string]bool{"legacy": false, "managed": true},
++			wantMissingMembership: []string{"legacy", "managed"},
++			wantResyncPaused:      map[string]bool{"legacy": false, "managed": false},
++		},
++	}
++
++	for _, tc := range cases {
++		tc := tc
++		t.Run(tc.name, func(t *testing.T) {
++			var mu sync.Mutex
++			var resumed []string
++			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				switch r.URL.Path {
++				case "/list":
++					w.Header().Set("Content-Type", "application/json")
++					_, _ = io.WriteString(w, tc.listJSON)
++				case "/resume":
++					mu.Lock()
++					resumed = append(resumed, r.URL.Query().Get("id"))
++					mu.Unlock()
++					w.WriteHeader(http.StatusOK)
++				default:
++					http.NotFound(w, r)
++				}
++			}))
++			t.Cleanup(func() { closeTUIStartupServer(t, server) })
++
++			remote, err := downloadservice.NewRemoteDownloadService(server.URL, "startup-selection-token", downloadservice.HTTPClientOptions{
++				Timeout:               5 * time.Second,
++				ResponseHeaderTimeout: 5 * time.Second,
++			})
++			if err != nil {
++				t.Fatalf("NewRemoteDownloadService: %v", err)
++			}
++			defer func() { _ = remote.Shutdown() }()
++
++			statuses, err := remote.List()
++			if err != nil {
++				t.Fatalf("remote List: %v", err)
++			}
++			if len(statuses) != tc.wantCount {
++				t.Fatalf("remote statuses = %+v, want %d entries", statuses, tc.wantCount)
++			}
++			for _, status := range statuses {
++				if want, ok := tc.wantAdmission[status.ID]; ok {
++					if status.AdmissionManaged == nil || *status.AdmissionManaged != want {
++						t.Fatalf("status %s admission_managed = %v, want %v", status.ID, status.AdmissionManaged, want)
++					}
++				}
++				if tuiStartupIDsContain(tc.wantMissingAdmission, status.ID) && status.AdmissionManaged != nil {
++					t.Fatalf("status %s admission_managed = %v, want absent", status.ID, *status.AdmissionManaged)
++				}
++				if want, ok := tc.wantMembership[status.ID]; ok {
++					if status.SchedulerMember == nil || *status.SchedulerMember != want {
++						t.Fatalf("status %s scheduler_member = %v, want %v", status.ID, status.SchedulerMember, want)
++					}
++				}
++				if tuiStartupIDsContain(tc.wantMissingMembership, status.ID) && status.SchedulerMember != nil {
++					t.Fatalf("status %s scheduler_member = %v, want absent", status.ID, *status.SchedulerMember)
++				}
++			}
++
++			settings := config.DefaultSettings()
++			settings.General.AutoResume.Value = tc.autoResume
++			settings.General.SkipUpdateCheck.Value = true
++			model := InitialRootModelWithStatuses(1700, "test", remote, nil, settings, false, statuses)
++			defer model.cancelEnqueue()
++
++			updated, resyncCmd := model.updateEvents(resyncDownloadsMsg{statuses: statuses})
++			if resyncCmd != nil {
++				t.Fatal("resync should not issue a command")
++			}
++			resynced := updated.(RootModel)
++			for id, wantPaused := range tc.wantResyncPaused {
++				download := resynced.FindDownloadByID(id)
++				if download == nil {
++					t.Fatalf("resync missing download %s", id)
++				}
++				if download.paused != wantPaused || download.resuming || download.startupResume {
++					t.Fatalf("resync %s paused=%v resuming=%v startupResume=%v, want paused=%v", id, download.paused, download.resuming, download.startupResume, wantPaused)
++				}
++			}
++			if resumeCmd := resynced.startupResumeCmd(); resumeCmd != nil {
++				t.Fatal("resync must not run the startup selector")
++			}
++
++			ids := model.startupResumeIDs()
++			if fmt.Sprint(ids) != fmt.Sprint(tc.wantStartupIDs) {
++				t.Fatalf("startup resume IDs = %v, want %v", ids, tc.wantStartupIDs)
++			}
++			cmd := model.startupResumeCmd()
++			if len(tc.wantStartupIDs) == 0 {
++				if cmd != nil {
++					t.Fatal("unexpected startup resume command")
++				}
++			} else {
++				if cmd == nil {
++					t.Fatal("expected startup resume command")
++				}
++				_ = cmd()
++			}
++			mu.Lock()
++			gotResumed := append([]string(nil), resumed...)
++			mu.Unlock()
++			if fmt.Sprint(gotResumed) != fmt.Sprint(tc.wantResumed) {
++				t.Fatalf("remote resumed IDs = %v, want %v", gotResumed, tc.wantResumed)
++			}
++		})
++	}
++}
+--- a/internal/tui/update_events.go
++++ b/internal/tui/update_events.go
+@@ -66,7 +66,7 @@
+ 		m.resyncRetryDelay = 0
+ 		downloads := make([]*DownloadModel, 0, len(msg.statuses))
+ 		for _, status := range msg.statuses {
+-			downloads = append(downloads, downloadModelFromStatus(status, false))
++			downloads = append(downloads, downloadModelFromLiveStatus(status))
+ 		}
+ 		m.downloads = downloads
+ 		m.cachedTotalSpeed = m.calcTotalSpeedBps()
 --- a/internal/types/errors.go
 +++ b/internal/types/errors.go
 @@ -9,21 +9,24 @@
@@ -6395,7 +8178,87 @@
  	// Identity & Core Info
  	ID         string `json:"id"`
  	URLHash    string `json:"url_hash"`
-@@ -131,11 +132,12 @@
+@@ -109,33 +110,75 @@
+ 	Moving           bool           `json:"moving,omitempty"`
+ 	FileMissing      bool           `json:"file_missing,omitempty"`
+ 	CategoryOverride *string        `json:"category_override,omitempty"`
+-	ID               string         `json:"id"`
+-	URL              string         `json:"url"`
+-	Filename         string         `json:"filename"`
+-	DestPath         string         `json:"dest_path,omitempty"`
+-	TotalSize        int64          `json:"total_size"`
+-	Downloaded       int64          `json:"downloaded"`
+-	Progress         float64        `json:"progress"`
+-	Speed            float64        `json:"speed"`
+-	Status           string         `json:"status"`
+-	Error            string         `json:"error,omitempty"`
+-	ETA              int64          `json:"eta"`
+-	Connections      int            `json:"connections"`
+-	AddedAt          int64          `json:"added_at"`
+-	TimeTaken        int64          `json:"time_taken"`
+-	AvgSpeed         float64        `json:"avg_speed"`
+-	RateLimit        int64          `json:"rate_limit,omitempty"`
+-	RateLimitSet     bool           `json:"rate_limit_set,omitempty"`
++	// AdmissionManaged carries only the non-sensitive admission provenance
++	// marker. A nil pointer means the source did not report provenance (for
++	// example an older remote daemon) and must not be treated as legacy-unmarked.
++	AdmissionManaged *bool `json:"admission_managed,omitempty"`
++	// SchedulerMember reports whether the source's live scheduler snapshot
++	// contained this record. A nil pointer means the source did not report
++	// membership (for example an older or mixed-version remote daemon) and must
++	// not be treated as either scheduler-resident or persisted-only.
++	SchedulerMember *bool   `json:"scheduler_member,omitempty"`
++	ID              string  `json:"id"`
++	URL             string  `json:"url"`
++	Filename        string  `json:"filename"`
++	DestPath        string  `json:"dest_path,omitempty"`
++	TotalSize       int64   `json:"total_size"`
++	Downloaded      int64   `json:"downloaded"`
++	Progress        float64 `json:"progress"`
++	Speed           float64 `json:"speed"`
++	Status          string  `json:"status"`
++	Error           string  `json:"error,omitempty"`
++	ETA             int64   `json:"eta"`
++	Connections     int     `json:"connections"`
++	AddedAt         int64   `json:"added_at"`
++	TimeTaken       int64   `json:"time_taken"`
++	AvgSpeed        float64 `json:"avg_speed"`
++	RateLimit       int64   `json:"rate_limit,omitempty"`
++	RateLimitSet    bool    `json:"rate_limit_set,omitempty"`
++}
++
++// ShouldAutoResumeAtStartup reports whether automatic startup selection may
++// attempt to resume a record. A nil provenance pointer for a queued record is
++// unknown, not legacy-unmarked, and is never guessed. Explicit manual resume
++// does not use this startup policy.
++func ShouldAutoResumeAtStartup(status string, admissionManaged *bool, autoResume bool) bool {
++	switch status {
++	case "paused":
++		return autoResume
++	case "queued":
++		if admissionManaged == nil {
++			return false
++		}
++		if *admissionManaged {
++			return autoResume
++		}
++		return true
++	default:
++		return false
++	}
++}
++
++// ShouldAutoResumeAtStartup applies the startup policy to a status snapshot.
++// A queued record already resident in the live scheduler snapshot is never
++// selected for automatic resume; unknown membership preserves the provenance
++// policy without guessing scheduler state.
++func (s DownloadStatus) ShouldAutoResumeAtStartup(autoResume bool) bool {
++	if s.Status == "queued" && s.SchedulerMember != nil && *s.SchedulerMember {
++		return false
++	}
++	return ShouldAutoResumeAtStartup(s.Status, s.AdmissionManaged, autoResume)
+ }
+ 
  // CancelResult carries enough metadata for callers to emit lifecycle events
  // without creating an import cycle back to the worker pool.
  type CancelResult struct {

@@ -120,9 +120,55 @@ preserves `errors.Is` classification and omits paths while leaving master,
 detail, and working bytes unchanged and starting no event or worker. Legacy
 unmarked records keep empty-or-committed behavior, but intent state and
 admission-registry errors are rejected for any ID. The same guard applies to
-explicit `Resume`/`ResumeBatch` and startup resume selection; default flags and
-resume selection are unchanged, and the guard is not conflated with
-`auto_resume`. Startup `NormalizeStaleDownloads` and `ValidateIntegrity` run
+explicit `Resume`/`ResumeBatch` and automatic startup selection; the guard is
+not conflated with `auto_resume`. Startup selection is logic-only (no visual
+UI/control changes and no claim of user-visible recovery): paused records
+follow `general.auto_resume`; queued records marked `AdmissionManaged` also
+follow `general.auto_resume`, so setting off never auto-schedules them and
+setting on still requires durably confirmed committed admission (intent,
+missing, corrupt, or sync-uncertain admission never schedules); legacy
+unmarked queued records retain existing unconditional queue resume. Explicit
+manual `Resume`/`ResumeBatch` remains independent of the setting. Headless and
+managed servers share `resumePausedDownloads`; TUI startup computes its
+`ResumeBatch` selection after settings are applied. `--no-resume` semantics are
+preserved: standard server `--no-resume` still skips the startup pass, and TUI
+`--no-resume` still disables AutoResume (which now also suppresses
+admission-managed queued records) while legacy unmarked queued behavior is
+unchanged. `DownloadStatus`/`/list` expose only the non-sensitive
+`admission_managed` and optional `scheduler_member` booleans (`true`/`false`;
+absent `admission_managed` means provenance unknown and absent
+`scheduler_member` means scheduler-membership unknown) and no paths or
+admission-registry details. `LocalDownloadService.List` populates
+`scheduler_member` from its actual scheduler `GetAll` membership snapshot:
+known `true` for scheduler entries and known `false` for persisted-only
+entries. TUI startup and live event-loss resync use that evidence: known live
+queued records toggle Pause and are never auto-resumed, known persisted-only
+held queued records toggle Resume and follow the admission/`auto_resume`
+startup policy, and managed or unknown provenance preserves autoResume safety.
+If a remote TUI receives a queued record with absent provenance or membership
+from an older/mixed-version server, the connection remains available for
+manual inspection and control without claiming exact scheduler control;
+automatic startup selection suppresses unknown-provenance queued records
+instead of guessing or disconnecting, missing membership preserves prior
+status/provenance behavior, and no destructive or fallback action is issued
+automatically. Held queued records remain manually resumable, and event-loss
+resync uses the same live status/membership mapping rather than the startup
+selector. The scheduler-membership snapshot race remains, and failed stale
+Pause/Resume commands remain explicit errors. Focused startup selection tests
+cover the shared server startup function and TUI model `Init`/`ResumeBatch`,
+manual Pause/Resume key handling, and live resync mapping, including real
+`LocalDownloadService` plus real scheduler fixtures created through the
+intended lifecycle route for persisted-only held versus scheduler-resident
+queued records on initial view and resync, actual key handling, settings and
+mixed-version JSON controls, and an ambiguous enqueue with a
+post-rename directory-sync failure followed by store close/reconfigure,
+confirmed committed state, and the in-process reopened-store startup selection
+path (not a true process restart), using synthetic local HTTP and bounded
+worker/handler cleanup on both Linux and Windows with exact no-skip gates. The
+full interactive TUI event loop, a full managed-server process, and real
+process restart are not launched or exercised by tests; those process-level
+limitations are reported rather than claimed verified. Startup
+`NormalizeStaleDownloads` and `ValidateIntegrity` run
 earlier than this resume guard, read master with the strict nonmutating parser,
 and check every row's admission state under the same `masterMu` before any
 write, deletion, path validation, or mutation. If any row is `AdmissionManaged`
@@ -823,9 +869,10 @@ the daemon's own configuration as the source of truth.
   while retaining byte-identical master/detail/working metadata and starting no
   event or scheduler worker. Legacy unmarked records preserve
   empty-or-committed behavior, but intent and admission-registry errors fail
-  closed for any ID. Explicit `Resume` and `ResumeBatch` share this guard;
-  default flags and startup selection are unchanged (the guard is not
-  conflated with `auto_resume`). Deterministic actual
+  closed for any ID. Explicit `Resume` and `ResumeBatch` share this guard and
+  remain independent of `auto_resume`; automatic startup selection follows the
+  admission-managed policy above (the guard is not conflated with
+  `auto_resume`). Deterministic actual
   manager+store+scheduler tests cover marked committed success, marked
   intent/missing-whole-registry/missing-entry/corrupt/sync-failure rejection,
   unmarked missing and committed legacy success, unmarked intent/corrupt
