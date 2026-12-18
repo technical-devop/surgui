@@ -9675,7 +9675,7 @@ func TestSurguiAttemptResumeRejectsUnreadableOrCorruptDetail(t *testing.T) {
 	})
 
 	t.Run("missing_detail_fresh_record_without_working_bytes", func(t *testing.T) {
-		root := setupEventStateDB(t)
+		setupEventStateDB(t)
 		const id = "surgui-attempt-missing-detail-fresh"
 		dir := t.TempDir()
 		target := filepath.Join(dir, "fresh.bin")
