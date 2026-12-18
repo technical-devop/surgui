@@ -47,6 +47,7 @@ jobs:
         # teardown, and no full isolation is claimed.
         env:
           SURGUI_CI_STARTUP_DIAGNOSTIC: '1'
+          SURGUI_CI_COLLISION_FAILED_TEST_DIAGNOSTIC: '1'
         run: pwsh -NoProfile -File scripts/build-surge-windows.ps1
 
       - name: Install frontend dependencies

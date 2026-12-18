@@ -59,6 +59,7 @@ jobs:
         # diagnostics are skipped entirely.
         env:
           SURGUI_CI_COLLISION_COMPILE_DIAGNOSTIC: '1'
+          SURGUI_CI_COLLISION_FAILED_TEST_DIAGNOSTIC: '1'
         run: bash scripts/build-surge-linux.sh
 
       - name: Install frontend dependencies

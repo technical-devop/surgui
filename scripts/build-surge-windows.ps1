@@ -72,6 +72,10 @@ $ErrorActionPreference = 'Stop'
 # diagnostic (setup, copy, run, marker handling) is skipped below and the
 # build keeps its original, probe-free behavior.
 $DiagnosticEnabled = ([string]$env:SURGUI_CI_STARTUP_DIAGNOSTIC -ceq '1') -and ([string]$env:GITHUB_ACTIONS -ceq 'true')
+# Collision failed-test diagnostics opt-in: requires both the explicit
+# workflow flag SURGUI_CI_COLLISION_FAILED_TEST_DIAGNOSTIC=1 and
+# GITHUB_ACTIONS=true. Otherwise failed-test names are not emitted.
+$CollisionFailedTestDiagnosticEnabled = ([string]$env:SURGUI_CI_COLLISION_FAILED_TEST_DIAGNOSTIC -ceq '1') -and ([string]$env:GITHUB_ACTIONS -ceq 'true')
 
 # PowerShell 7 is required for bounded process-tree cleanup (Kill($true)):
 # the state-lock gate always uses it, and the startup diagnostic uses it when
@@ -1035,6 +1039,28 @@ function Invoke-SurguiCleanGoTest {
   }
 }
 
+function Write-SurguiCollisionFailedTestNames {
+  param(
+    [string]$Suite,
+    [string[]]$AllowedNames,
+    [string[]]$OutputLines
+  )
+  if (-not $CollisionFailedTestDiagnosticEnabled) { return }
+  $failedCount = 0
+  foreach ($name in $AllowedNames) {
+    $pattern = '^--- FAIL: ' + [regex]::Escape($name) + ' \('
+    $matched = $false
+    foreach ($line in $OutputLines) {
+      if ($line -cmatch $pattern) { $matched = $true; break }
+    }
+    if ($matched) {
+      Write-Host "SURGUI_FAILED_TEST platform=windows suite=$Suite name=$name"
+      $failedCount++
+    }
+  }
+  Write-Host "SURGUI_FAILED_TEST_SUMMARY platform=windows suite=$Suite count=$failedCount"
+}
+
 Write-Host 'Copying collision naming regression test into staged orchestrator (no overwrite)...'
 if (-not (Test-Path -LiteralPath $CollisionTest -PathType Leaf)) {
   throw "Collision naming test source missing: $CollisionTest. Refusing to build."
@@ -1186,7 +1212,10 @@ foreach ($name in $CollisionTestNames) {
     throw "collision naming go test did not run expected test: $name (zero-match guard). Refusing to build."
   }
 }
-if ($CollisionTestExit -ne 0) { throw "collision naming go test failed with exit code $CollisionTestExit" }
+if ($CollisionTestExit -ne 0) {
+  Write-SurguiCollisionFailedTestNames -Suite 'collision_naming' -AllowedNames $CollisionTestNames -OutputLines $CollisionTestOutput
+  throw "collision naming go test failed with exit code $CollisionTestExit"
+}
 foreach ($name in $AttemptOrchTestNames) {
   $runCount = @($CollisionTestOutput | Where-Object { $_.TrimEnd() -eq ('=== RUN   ' + $name) }).Count
   $passCount = @($CollisionTestOutput | Where-Object { $_.TrimEnd() -match ('^--- PASS: ' + [regex]::Escape($name) + ' \([0-9]+\.[0-9]+s\)$') }).Count
@@ -1208,7 +1237,10 @@ foreach ($name in $CollisionAPITestNames) {
     throw "collision API go test did not run expected test: $name (zero-match guard). Refusing to build."
   }
 }
-if ($CollisionAPITestExit -ne 0) { throw "collision API go test failed with exit code $CollisionAPITestExit" }
+if ($CollisionAPITestExit -ne 0) {
+  Write-SurguiCollisionFailedTestNames -Suite 'collision_api' -AllowedNames $CollisionAPITestNames -OutputLines $CollisionAPITestOutput
+  throw "collision API go test failed with exit code $CollisionAPITestExit"
+}
 foreach ($name in $AttemptAPITestNames) {
   $runCount = @($CollisionAPITestOutput | Where-Object { $_.TrimEnd() -eq ('=== RUN   ' + $name) }).Count
   $passCount = @($CollisionAPITestOutput | Where-Object { $_.TrimEnd() -match ('^--- PASS: ' + [regex]::Escape($name) + ' \([0-9]+\.[0-9]+s\)$') }).Count

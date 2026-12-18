@@ -137,6 +137,13 @@ COLLISION_COMPILE_DIAGNOSTIC_ENABLED=false
 if [ "${GITHUB_ACTIONS:-}" = "true" ] && [ "${SURGUI_CI_COLLISION_COMPILE_DIAGNOSTIC:-}" = "1" ]; then
   COLLISION_COMPILE_DIAGNOSTIC_ENABLED=true
 fi
+# CI-only collision failed-test diagnostics opt-in: requires BOTH the explicit
+# workflow flag SURGUI_CI_COLLISION_FAILED_TEST_DIAGNOSTIC=1 AND
+# GITHUB_ACTIONS=true. Otherwise failed-test names are not emitted.
+COLLISION_FAILED_TEST_DIAGNOSTIC_ENABLED=false
+if [ "${GITHUB_ACTIONS:-}" = "true" ] && [ "${SURGUI_CI_COLLISION_FAILED_TEST_DIAGNOSTIC:-}" = "1" ]; then
+  COLLISION_FAILED_TEST_DIAGNOSTIC_ENABLED=true
+fi
 # Exactly six no-child in-process state-lock tests. The subprocess fixture is
 # retained in state_lock_test.go but is not invoked in production build gates
 # because whole process-tree/parent-child teardown cannot be guaranteed on
@@ -640,6 +647,24 @@ emit_collision_compile_diagnostic_before_run() {
     return 0
   fi
   emit_collision_compile_diagnostic "$label" "$log_path"
+}
+emit_collision_failed_test_names() {
+  if [ "$COLLISION_FAILED_TEST_DIAGNOSTIC_ENABLED" != "true" ]; then
+    return 0
+  fi
+  local suite="$1"
+  local log_path="$2"
+  shift 2
+  local name failed_count=0
+  if [ -f "$log_path" ]; then
+    for name in "$@"; do
+      if LC_ALL=C grep -Eq -- "^--- FAIL: ${name} \\(" "$log_path" 2>/dev/null; then
+        printf 'SURGUI_FAILED_TEST platform=linux suite=%s name=%s\n' "$suite" "$name"
+        failed_count=$((failed_count + 1))
+      fi
+    done
+  fi
+  printf 'SURGUI_FAILED_TEST_SUMMARY platform=linux suite=%s count=%d\n' "$suite" "$failed_count"
 }
 
 echo "Downloading pinned Surge source archive (in-repo staging only)..."
@@ -1205,6 +1230,7 @@ for name in "${COLLISION_TEST_NAMES[@]}"; do
   fi
 done
 if [ "$COLLISION_TEST_STATUS" -ne 0 ]; then
+  emit_collision_failed_test_names collision_naming "$COLLISION_TEST_LOG" "${COLLISION_TEST_NAMES[@]}"
   echo "ERROR: collision naming go test failed with exit code ${COLLISION_TEST_STATUS}." >&2
   exit 1
 fi
@@ -1258,6 +1284,7 @@ for name in "${COLLISION_API_TEST_NAMES[@]}"; do
   fi
 done
 if [ "$COLLISION_API_TEST_STATUS" -ne 0 ]; then
+  emit_collision_failed_test_names collision_api "$COLLISION_API_TEST_LOG" "${COLLISION_API_TEST_NAMES[@]}"
   echo "ERROR: collision API go test failed with exit code ${COLLISION_API_TEST_STATUS}." >&2
   exit 1
 fi
