@@ -143,13 +143,14 @@ failure preserve both source and target bytes and report unconfirmed failure
 instead of deleting a possibly referenced copy. Queue and resume announcements
 publish from a non-lock-holding scheduler pre-start reservation under the
 per-attempt publication authority before the task is runnable, with a bounded
-ingress wait. Failed queued or resumed publication propagates through admission:
-the task never starts and queued admission rolls back persisted record metadata
-and its working reservation. Queued rollback durably records a pending
-retirement before deleting metadata; an incomplete or ambiguous rollback retains
-the working file and fences later admission/resume/restart until recovery proves
-metadata deletion safe, otherwise startup fails closed with the pending marker
-preserved. Resume validates persisted detail before admission: unreadable,
+ingress wait. Queued enqueue durably commits admission before publishing the
+queued event; a failed queued publication returns an explicit sanitized
+committed-but-not-scheduled error, removes the scheduler reservation without
+starting the task, and retains the committed admission state, persisted queued
+record/header metadata, and byte-identical working reservation (no rollback or
+restart/resume enforcement is claimed for that committed row). Failed resumed
+publication propagates through admission: the task never starts and the paused
+record and working bytes are retained. Resume validates persisted detail before admission: unreadable,
 permission/I/O, corrupt, empty, or misidentified detail fails closed; missing
 detail is accepted only for a strict master record with no recorded hash or
 progress and no existing working file, while any existing working file without
@@ -182,8 +183,11 @@ no claim is made that only owned bytes are affected or that the path is
 race-free. Admission
 intent failures return sanitized errors that omit raw causes and state paths,
 preserve `errors.Is`/outcome-unknown classification, and explicitly state the
-working reservation was retained. Other existing enqueue/lifecycle cleanup paths
-(record-build, replacement binding, ID recheck, queued-admission rollback, and
+working reservation was retained. A failed queued publication after that commit
+returns the exact committed-but-not-scheduled result and retains the committed
+admission state, queued record/header metadata, and byte-identical working
+reservation. Other existing enqueue/lifecycle cleanup paths
+(record-build, replacement binding, ID recheck, and
 rejection cleanup) retain their prior pathname-based unlink behavior for now and
 remain fail-closed limitations rather than object-identity proofs. Its focused
 API redaction test uses a dedicated fixture with bounded worker/server teardown
@@ -222,8 +226,12 @@ queued non-inflight cancel settlement, held retry EventQueued pause/cancel
 authority, terminal-aware queued/resumed event ordering, deterministic fast
 completion and Pause-vs-Cancel/Pause-vs-Resume publication barriers with
 unrelated progress and teardown, exact pause-before-resume event order,
-bus-full/shutdown/timeout queued and resumed admission failures with no started
-task or hidden effects, explicit unconfirmed Pause/Resume failures,
+bus-full/shutdown/timeout queued and resumed admission failures with queued
+failures returning the exact committed-but-not-scheduled result and retaining
+admission state, queued record/header metadata, and byte-identical working
+reservation, resumed failures retaining paused bytes, no started task or hidden
+transfer, held queued-publication concurrent Resume/Cancel serialization with
+bounded teardown, explicit unconfirmed Pause/Resume failures,
 retired-shortcut directory-sync failure/retry, startup integrity retaining
 removed `.surge` bytes beside another record and preserving shared-pathname
 retained bytes while retiring a hash-mismatched record, metadata rename-then-

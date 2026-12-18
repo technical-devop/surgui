@@ -102,14 +102,15 @@ aid, not a power-loss ordering claim. Delayed queued/started/paused/error/
 completion events for retiring or retired attempts are ignored. Queue and
 resume announcements are published from the scheduler's non-lock-holding
 pre-start reservation under the bounded per-attempt publication authority before
-the task is runnable. A failed queued or resumed publication propagates out of
-the admission callback: the scheduler removes the reservation without starting
-the task, and queued admission rolls back its persisted record metadata and
-working reservation so no hidden job remains. Queued rollback durably records a
-pending retirement before deleting metadata; an incomplete or ambiguous rollback
-retains the working file and fences later admission, resume, and restart until
-recovery confirms metadata deletion, otherwise startup fails closed with the
-pending marker preserved. Resume validates persisted detail before admission:
+the task is runnable. Queued enqueue durably commits admission before publishing
+the queued event; if that publication fails, the scheduler removes the
+reservation without starting the task and returns an explicit sanitized
+committed-but-not-scheduled error while retaining the committed admission state,
+persisted queued record/header metadata, and byte-identical working reservation
+(no rollback or restart/resume enforcement is claimed for that committed row).
+A failed resumed publication propagates out of the admission callback: the
+scheduler removes the reservation without starting the task and retains the
+paused record and working bytes. Resume validates persisted detail before admission:
 unreadable, permission/I/O, corrupt, empty, or misidentified detail fails
 closed; missing detail is accepted only for a strict master record with no
 recorded hash or progress and no existing working file, while any existing
@@ -691,8 +692,12 @@ the daemon's own configuration as the source of truth.
   deterministic fast-completion queued/resumed ordering, Pause-vs-Cancel and
   Pause-then-Resume publication barrier ordering with unrelated progress and
   teardown, exact observed pause-before-resume event sequence, queued/resumed
-  publication failure and timeout propagation through real admission with no
-  started task or hidden record/working reservation, explicit unconfirmed Pause
+  publication failure and timeout propagation through real admission with queued
+  failures returning the exact committed-but-not-scheduled error while retaining
+  the committed admission state, queued record/header metadata, and byte-identical
+  working reservation, resumed failures retaining paused bytes, no started task,
+  and held queued-publication concurrent Resume/Cancel serialization with bounded
+  teardown, explicit unconfirmed Pause
   and Resume failures for full/shut-down buses, resume versus removal
   serialization and stale resume after restart, pre-admission ID recheck, record
   removal retaining completed and incomplete/user files, startup integrity
@@ -736,8 +741,11 @@ the daemon's own configuration as the source of truth.
   failures are reported with sanitized errors that explicitly state the working
   reservation was retained,
   omit raw causes and state paths, and preserve `errors.Is`/outcome-unknown
-  classification. Other existing enqueue/lifecycle failure paths (including
-  record-build, replacement binding, ID recheck, queued-admission rollback, and
+  classification. A failed queued publication after that commit returns the
+  exact committed-but-not-scheduled result and retains the committed admission
+  state, queued record/header metadata, and byte-identical working reservation.
+  Other existing enqueue/lifecycle failure paths (including
+  record-build, replacement binding, ID recheck, and
   rejection cleanup) keep their prior pathname-based unlink behavior for now;
   those paths remain fail-closed limitations, are not proven object-identity
   safe, and are not changed by this slice. Deterministic enqueue subtests inject
