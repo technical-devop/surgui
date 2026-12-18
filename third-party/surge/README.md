@@ -168,10 +168,12 @@ older binaries, direct file writers, path aliases, and external filesystem
 writers remain out of scope and are disclosed in the top-level README.
 
 The same patch adds an `internal/store` admission-commit storage primitive and
-only the first enqueue integration checkpoint (`BeginAdmission` only, no UI
-changes). Enqueue records a durable admission intent under existing per-ID
-authority before any master, queued detail, or header persistence and aborts
-before metadata or scheduler admission if intent storage fails. On this new
+the enqueue integration checkpoints (no UI changes). Enqueue records a durable
+admission intent under existing per-ID authority before any master, queued
+detail, or header persistence and aborts before metadata or scheduler admission
+if intent storage fails. The enqueue path also calls `CommitAdmission` before
+publishing the queued event as DRAFT wiring; that enqueue commit wiring is
+unverified. On this new
 `BeginAdmission` failure path the pre-created `.surge` working reservation is
 deliberately left in place and is not unlinked because the pathname cannot be
 proven to still refer to the object created; the retained artifact (including
@@ -186,9 +188,9 @@ rejection cleanup) retain their prior pathname-based unlink behavior for now and
 remain fail-closed limitations rather than object-identity proofs. Its focused
 API redaction test uses a dedicated fixture with bounded worker/server teardown
 and does not restore global hooks while goroutines may still be live.
-`CommitAdmission` is not wired, and restart/Resume handling, API status mapping,
-end-to-end tests, and whole-protocol safety are explicitly not done in this
-slice. Its registry uses an
+Enqueue `CommitAdmission` wiring is DRAFT only and unverified; restart/Resume
+handling, public API status mapping, end-to-end tests, and whole-protocol
+safety remain NOT wired and NOT verified in this slice. Its registry uses an
 admission-specific bounded binary frame with magic, version, exact payload
 length, canonically sorted entries, and a SHA-256 integrity digest. Decoding
 rejects corrupted bytes, truncation, trailing data, and garbage inside a

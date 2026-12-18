@@ -721,11 +721,13 @@ the daemon's own configuration as the source of truth.
   substitute while skipping FIFO construction. A separate mapping case only
   proves pre-existing-FIFO rejection, not the former `Lstat`-to-open window.
   Both build scripts register and zero-match-guard the same top-level test names.
-- Admission-commit first integration checkpoint (checkpoint-only, not shippable;
+- Admission-commit integration checkpoints (checkpoint-only, not shippable;
   no UI changes). The enqueue path records a durable intent via
   `BeginAdmission(cfg.ID)` under existing per-ID authority before any
   master/detail/header write and aborts before metadata or scheduler admission if
-  intent storage fails. On this new `BeginAdmission` failure path the pre-created
+  intent storage fails. The enqueue path also calls `CommitAdmission(cfg.ID)`
+  before publishing the queued event as DRAFT wiring; that enqueue commit wiring
+  is unverified. On this new `BeginAdmission` failure path the pre-created
   `.surge` working reservation is deliberately left in place and is not
   unlinked: the path cannot prove that the object currently at that pathname is
   still the one it created, so it retains the artifact (or any substituted
@@ -747,9 +749,9 @@ the daemon's own configuration as the source of truth.
   focused API test with bounded worker/server teardown exercises redaction
   through the real `/download` endpoint, asserts the sync hook was invoked once,
   the exact sanitized admission result is returned, and sentinel paths/causes
-  are absent. `CommitAdmission` is not wired, and
-  restart/Resume handling, API status mapping, end-to-end tests, and
-  whole-protocol safety are explicitly not done in this slice.
+  are absent. Enqueue `CommitAdmission` wiring is DRAFT only and unverified;
+  restart/Resume handling, public API status mapping, end-to-end tests, and
+  whole-protocol safety remain NOT wired and NOT verified in this slice.
   Storage primitive tests cover durable begin/commit, injected pre-rename
   failure, post-rename directory-sync uncertainty and retry, strict
   admission-specific bounded frame validation with a SHA-256 integrity check

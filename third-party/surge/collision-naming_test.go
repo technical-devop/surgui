@@ -7487,6 +7487,238 @@ func TestSurguiAttemptEnqueueIntentFailureAbortsBeforeMetadata(t *testing.T) {
 	})
 }
 
+func TestSurguiAttemptCommitUncertainPreservesState(t *testing.T) {
+	root := setupEventStateDB(t)
+	const (
+		id       = "surgui-attempt-commit-uncertain"
+		filename = "commit-uncertain.bin"
+		keepID   = "surgui-attempt-commit-uncertain-keep"
+	)
+	keepURL := "https://example.invalid/commit-uncertain-keep"
+	keepDir := t.TempDir()
+	keepPath := filepath.Join(keepDir, "keep.bin")
+	keepWorking := keepPath + types.IncompleteSuffix
+	keepFinalBytes := []byte("unrelated final bytes must remain after commit uncertainty")
+	keepWorkingBytes := []byte("unrelated working bytes must remain after commit uncertainty")
+	if err := os.WriteFile(keepPath, keepFinalBytes, 0o600); err != nil {
+		t.Fatalf("seed unrelated final bytes: %v", err)
+	}
+	if err := os.WriteFile(keepWorking, keepWorkingBytes, 0o600); err != nil {
+		t.Fatalf("seed unrelated working bytes: %v", err)
+	}
+	keep := types.DownloadRecord{
+		ID: keepID, URL: keepURL, URLHash: store.URLHash(keepURL),
+		Filename: "keep.bin", OutputPath: keepDir, DestPath: keepPath, Status: "paused",
+	}
+	if err := store.AddToMasterList(keep); err != nil {
+		t.Fatalf("seed unrelated master record: %v", err)
+	}
+	if err := store.SaveStateWithOptions(keepURL, keepPath, &keep, store.SaveStateOptions{SkipFileHash: true}); err != nil {
+		t.Fatalf("seed unrelated detail record: %v", err)
+	}
+
+	targetDir := t.TempDir()
+	userPath := filepath.Join(targetDir, "unrelated-user.bin")
+	userBytes := []byte("unrelated target directory user bytes must remain")
+	if err := os.WriteFile(userPath, userBytes, 0o600); err != nil {
+		t.Fatalf("seed unrelated target user bytes: %v", err)
+	}
+
+	var probeGets atomic.Int32
+	probeFired := make(chan struct{})
+	var probeOnce sync.Once
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "1")
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if probeGets.Add(1) == 1 {
+			probeOnce.Do(func() { close(probeFired) })
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("x"))
+	}))
+	t.Cleanup(func() { closeSurguiCollisionNamingTestServer(t, origin) })
+	targetURL := origin.URL + "/commit-uncertain"
+
+	targetPath := filepath.Join(targetDir, filename)
+	workingPath := targetPath + types.IncompleteSuffix
+	workingBytes := []byte("reserved working bytes must remain after commit uncertainty")
+	previousBeforeAdmission := attemptBeforeAdmissionHook
+	attemptBeforeAdmissionHook = func(candidate string) {
+		if candidate != id {
+			return
+		}
+		if err := os.WriteFile(workingPath, workingBytes, 0o600); err != nil {
+			t.Errorf("seed working bytes before admission: %v", err)
+		}
+	}
+
+	admissionPath := filepath.Join(root, "admission-commit.gob")
+	const sentinel = "SURGUI_SENSITIVE_COMMIT_STATE_SENTINEL_6e4c"
+	sensitivePath := filepath.Join(root, "private-state-dir", sentinel+".gob")
+	var admissionSyncCalls atomic.Int32
+	restoreHook := store.SetParentDirSyncHookForTest(func(syncPath string, real func(string) error) error {
+		if syncPath != admissionPath {
+			return real(syncPath)
+		}
+		if admissionSyncCalls.Add(1) == 2 {
+			return fmt.Errorf("%w: %s at %s: injected commit parent sync failure", store.ErrParentSyncUncertain, sentinel, sensitivePath)
+		}
+		return real(syncPath)
+	})
+	var mgr *LifecycleManager
+	t.Cleanup(func() {
+		if mgr != nil && !shutdownSurguiCollisionNamingManager(t, mgr) {
+			t.Error("scheduler workers still live; leaving global test hooks installed")
+			return
+		}
+		attemptBeforeAdmissionHook = previousBeforeAdmission
+		if restoreHook != nil {
+			restoreHook()
+			restoreHook = nil
+		}
+	})
+
+	settings := config.DefaultSettings()
+	settings.General.DownloadCompleteNotification.Value = false
+	bus := NewEventBus()
+	pool := scheduler.New(bus.InputCh, 1)
+	mgr = NewLifecycleManager(pool, bus, settings)
+	var queuedBroadcasts atomic.Int32
+	mgr.beforeQueuedPublish = func() { queuedBroadcasts.Add(1) }
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	gotID, gotFilename, err := mgr.EnqueueWithID(ctx, &DownloadRequest{
+		URL:      targetURL,
+		Path:     targetDir,
+		Filename: filename,
+	}, id)
+	if err == nil {
+		t.Fatal("EnqueueWithID succeeded despite injected second admission sync failure")
+	}
+	if gotID != "" || gotFilename != "" {
+		t.Fatalf("failed enqueue returned id=%q filename=%q", gotID, gotFilename)
+	}
+	if calls := admissionSyncCalls.Load(); calls != 2 {
+		t.Fatalf("admission registry parent sync calls = %d, want 2", calls)
+	}
+	if !errors.Is(err, store.ErrAdmissionOutcomeUnknown) ||
+		!errors.Is(err, store.ErrParentSyncUncertain) ||
+		!store.IsAdmissionOutcomeUnknown(err) {
+		t.Fatalf("commit uncertainty error = %v, want admission-outcome-unknown + parent-sync-uncertain", err)
+	}
+	message := err.Error()
+	if want := "download admission outcome is unknown; working reservation was retained"; message != want {
+		t.Fatalf("commit uncertainty error = %q, want %q", message, want)
+	}
+	for _, sensitive := range []string{sentinel, sensitivePath, root, targetDir, workingPath, "injected commit"} {
+		if strings.Contains(message, sensitive) {
+			t.Fatalf("commit uncertainty error leaked sensitive value %q in %q", sensitive, message)
+		}
+	}
+	if calls := queuedBroadcasts.Load(); calls != 0 {
+		t.Fatalf("commit uncertainty triggered %d queued broadcast call(s), want 0", calls)
+	}
+	select {
+	case <-probeFired:
+	case <-time.After(10 * time.Second):
+		t.Fatal("pre-enqueue probe GET never fired")
+	}
+	probeBaseline := probeGets.Load()
+	if probeBaseline != 1 {
+		t.Fatalf("completed probe GET baseline = %d, want exactly 1", probeBaseline)
+	}
+	if status := pool.GetStatus(id); status != nil {
+		t.Fatalf("commit uncertainty entered scheduler status: %#v", status)
+	}
+	if all := pool.GetAll(); len(all) != 0 {
+		t.Fatalf("commit uncertainty entered scheduler: %#v", all)
+	}
+	if count := pool.ActiveCount(); count != 0 {
+		t.Fatalf("commit uncertainty left %d active scheduler workers", count)
+	}
+	if !shutdownSurguiCollisionNamingManager(t, mgr) {
+		t.Fatal("scheduler workers did not complete after commit uncertainty")
+	}
+	if got := probeGets.Load(); got != probeBaseline {
+		t.Fatalf("commit uncertainty started %d subsequent GETs (total=%d baseline=%d)", got-probeBaseline, got, probeBaseline)
+	}
+
+	if info, statErr := os.Lstat(workingPath); statErr != nil || !info.Mode().IsRegular() {
+		t.Fatalf("commit uncertainty did not retain working reservation: %v %v", info, statErr)
+	}
+	if data, readErr := os.ReadFile(workingPath); readErr != nil || !bytes.Equal(data, workingBytes) {
+		t.Fatalf("commit uncertainty changed or removed working bytes: %q %v", data, readErr)
+	}
+	if _, statErr := os.Lstat(targetPath); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("commit uncertainty created final destination: %v", statErr)
+	}
+	entries, readErr := os.ReadDir(targetDir)
+	if readErr != nil || len(entries) != 2 {
+		t.Fatalf("commit uncertainty changed target directory entries: %v %v", entries, readErr)
+	}
+	seenUser, seenReservation := false, false
+	for _, entry := range entries {
+		switch entry.Name() {
+		case "unrelated-user.bin":
+			seenUser = true
+		case filename + types.IncompleteSuffix:
+			seenReservation = true
+		}
+	}
+	if !seenUser || !seenReservation {
+		t.Fatalf("commit uncertainty target directory entries = %v, want unrelated user file and retained reservation", entries)
+	}
+
+	master, err := store.LoadMasterList()
+	if err != nil {
+		t.Fatalf("load master after commit uncertainty: %v", err)
+	}
+	foundTarget, foundKeep := false, false
+	for _, record := range master.Downloads {
+		if record.ID == id {
+			foundTarget = true
+			if record.URL != targetURL || record.URLHash != store.URLHash(targetURL) ||
+				record.Filename != filename || record.DestPath != targetPath || record.Status != "queued" {
+				t.Fatalf("persisted target master record = %#v, want queued target %s", record, targetPath)
+			}
+		}
+		if record.ID == keepID && record.URL == keep.URL && record.URLHash == keep.URLHash &&
+			record.Filename == keep.Filename && record.DestPath == keep.DestPath && record.Status == keep.Status {
+			foundKeep = true
+		}
+	}
+	if !foundTarget {
+		t.Fatal("commit uncertainty lost the persisted master row")
+	}
+	if !foundKeep {
+		t.Fatalf("commit uncertainty changed unrelated master record: %#v", master.Downloads)
+	}
+	states, err := store.LoadStates([]string{id, keepID})
+	if err != nil {
+		t.Fatalf("load detail rows after commit uncertainty: %v", err)
+	}
+	if states[id] != nil {
+		t.Fatalf("commit uncertainty persisted unexpected target detail state: %#v", states[id])
+	}
+	if state := states[keepID]; state == nil || state.URL != keep.URL || state.DestPath != keep.DestPath {
+		t.Fatalf("commit uncertainty changed unrelated detail state: %#v", state)
+	}
+
+	if data, err := os.ReadFile(keepPath); err != nil || !bytes.Equal(data, keepFinalBytes) {
+		t.Fatalf("unrelated final bytes changed: %q %v", data, err)
+	}
+	if data, err := os.ReadFile(keepWorking); err != nil || !bytes.Equal(data, keepWorkingBytes) {
+		t.Fatalf("unrelated working bytes changed: %q %v", data, err)
+	}
+	if data, err := os.ReadFile(userPath); err != nil || !bytes.Equal(data, userBytes) {
+		t.Fatalf("unrelated target user bytes changed: %q %v", data, err)
+	}
+}
+
 func TestSurguiAttemptUnsupportedMasterPreservesHistoryAndRejectsAdmission(t *testing.T) {
 	root := setupEventStateDB(t)
 
