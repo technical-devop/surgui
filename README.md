@@ -110,7 +110,22 @@ persisted queued record/header metadata, and byte-identical working reservation
 (no rollback or restart/resume enforcement is claimed for that committed row).
 A failed resumed publication propagates out of the admission callback: the
 scheduler removes the reservation without starting the task and retains the
-paused record and working bytes. Resume validates persisted detail before admission:
+paused record and working bytes. Resume also checks admission state under the
+per-attempt authority before validating detail, extracting paused config,
+publishing EventResumed, or admitting to the scheduler. A record marked
+`AdmissionManaged` resumes only when admission is `committed` with confirmed
+directory sync; missing whole registry, missing entry, intent, corrupt or
+unreadable registry, and sync uncertainty return a stable sanitized error that
+preserves `errors.Is` classification and omits paths while leaving master,
+detail, and working bytes unchanged and starting no event or worker. Legacy
+unmarked records keep empty-or-committed behavior, but intent state and
+admission-registry errors are rejected for any ID. The same guard applies to
+explicit `Resume`/`ResumeBatch` and startup resume selection; default flags and
+resume selection are unchanged, and the guard is not conflated with
+`auto_resume`. Startup `NormalizeStaleDownloads` and `ValidateIntegrity` still
+run earlier and may mutate metadata before this guard; marker resurrection and
+public API outcome mapping remain incomplete and unverified. Resume validates
+persisted detail before admission:
 unreadable, permission/I/O, corrupt, empty, or misidentified detail fails
 closed; missing detail is accepted only for a strict master record with no
 recorded hash or progress and no existing working file, while any existing
@@ -763,9 +778,10 @@ the daemon's own configuration as the source of truth.
   focused API test with bounded worker/server teardown exercises redaction
   through the real `/download` endpoint, asserts the sync hook was invoked once,
   the exact sanitized admission result is returned, and sentinel paths/causes
-  are absent.   Enqueue `CommitAdmission` wiring is DRAFT only and unverified;
-  restart/Resume handling, public API status mapping, end-to-end tests, and
-  whole-protocol safety remain NOT wired and NOT verified in this slice.
+  are absent.   Enqueue `CommitAdmission` wiring is DRAFT only and unverified; the narrow
+  `resumeOne` admission guard described below is wired, while startup/restart
+  cleanup, marker resurrection, public API status mapping, end-to-end tests,
+  and whole-protocol safety remain NOT wired and NOT verified in this slice.
   `types.DownloadRecord` carries a persistent, JSON-hidden `AdmissionManaged`
   provenance marker that defaults false on legacy gob records without the
   field and is set true only on the actual new Enqueue master record after
@@ -777,11 +793,34 @@ the daemon's own configuration as the source of truth.
   `SaveState` updates, and ordinary store updates preserve the marker. The
   `TestSurguiAttemptCommitUncertainPreservesState` regression also asserts the
   actual persisted target row carries `AdmissionManaged` true after the master
-  write. The marker is DRAFT provenance only and never itself authorizes
-  startup or resume; marker-driven resume/startup, public API mapping, and
-  whole lifecycle safety remain NOT implemented or verified, and event-style
-  upserts can still recreate a deleted marked record unmarked (an explicit
-  open limitation not addressed by this checkpoint).
+  write. The marker is DRAFT provenance used by the narrow resume guard below;
+  startup and restart cleanup enforcement, marker resurrection, public API
+  mapping, and whole lifecycle safety remain NOT implemented or verified, and
+  event-style upserts can still recreate a deleted marked record unmarked (an
+  explicit open limitation not addressed by this checkpoint).
+  Resume admission guard checkpoint (startup cleanup remains separate):
+  `resumeOne` reads the strict master record and admission state under the
+  existing per-ID authority before `ValidateResumeState`,
+  `ExtractPausedConfig`, any resumed event, or scheduler admission. A record
+  marked `AdmissionManaged` requires `committed` state with successful
+  directory sync; marked missing whole registry, missing entry, intent,
+  corrupt/unreadable registry, and sync uncertainty return one stable sanitized
+  error that preserves `errors.Is` classifications and never exposes paths
+  while retaining byte-identical master/detail/working metadata and starting no
+  event or scheduler worker. Legacy unmarked records preserve
+  empty-or-committed behavior, but intent and admission-registry errors fail
+  closed for any ID. Explicit `Resume` and `ResumeBatch` share this guard;
+  default flags and startup selection are unchanged (the guard is not
+  conflated with `auto_resume`). Deterministic actual
+  manager+store+scheduler tests cover marked committed success, marked
+  intent/missing-whole-registry/missing-entry/corrupt/sync-failure rejection,
+  unmarked missing and committed legacy success, unmarked intent/corrupt
+  rejection, and batch rejection/success isolation with byte-identical
+  rejection bytes, unrelated controls, synthetic state roots, and bounded
+  worker/server cleanup. Startup `NormalizeStaleDownloads` and
+  `ValidateIntegrity` still run earlier and may mutate metadata;
+  marker resurrection, startup/restart cleanup enforcement, and public API
+  outcome mapping remain incomplete and are not verified.
   Storage primitive tests cover durable begin/commit, injected pre-rename
   failure, post-rename directory-sync uncertainty and retry, strict
   admission-specific bounded frame validation with a SHA-256 integrity check

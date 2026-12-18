@@ -1450,7 +1450,15 @@
  }
 --- a/internal/orchestrator/pause_resume.go
 +++ b/internal/orchestrator/pause_resume.go
-@@ -8,7 +8,6 @@
+@@ -1,6 +1,7 @@
+ package orchestrator
+ 
+ import (
++	"errors"
+ 	"maps"
+ 	"time"
+ 
+@@ -8,7 +9,6 @@
  	"github.com/SurgeDM/Surge/internal/progress"
  	"github.com/SurgeDM/Surge/internal/store"
  	"github.com/SurgeDM/Surge/internal/types"
@@ -1458,7 +1466,7 @@
  )
  
  // removed EngineHooks
-@@ -22,9 +21,54 @@
+@@ -22,9 +22,54 @@
  		return types.ErrEngineNotInit
  	}
  
@@ -1515,7 +1523,7 @@
  				Type:         types.EventPaused,
  				DownloadID:   id,
  				Downloaded:   result.QueuedConfig.Downloaded,
-@@ -42,17 +86,14 @@
+@@ -42,17 +87,14 @@
  		if entry.Status == "completed" || entry.Status == "paused" || entry.Status == "error" {
  			return nil // A stopped record must not be rewritten as a fresh pause.
  		}
@@ -1541,7 +1549,7 @@
  	}
  
  	return types.ErrNotFound
-@@ -86,19 +127,46 @@
+@@ -86,19 +128,73 @@
  	}
  }
  
@@ -1549,6 +1557,33 @@
 -//
 -// Hot path: download is still in pool memory (same session) - extract config directly.
 -// Cold path: download was paused in a prior session, only stored in DB.
++const resumeAdmissionGuardMessage = "download admission is not committed or could not be verified; resume was not started"
++
++var errResumeAdmissionNotCommitted = errors.New("download admission is not committed")
++
++// resumeAdmissionGuard runs under the caller's per-attempt authority before
++// persisted detail validation, paused-config extraction, resumed publication,
++// or scheduler admission. Strict master reads never rewrite unsupported or
++// corrupt records; admission registry errors and intents fail closed for every
++// ID, while legacy unmarked records retain empty or committed behavior.
++func (mgr *LifecycleManager) resumeAdmissionGuard(id string) (*types.DownloadRecord, error) {
++	record, err := store.GetDownloadStrict(id)
++	if err != nil {
++		return nil, &sanitizedAdmissionError{message: resumeAdmissionGuardMessage, cause: err}
++	}
++	admissionState, err := store.AdmissionState(id)
++	if err != nil {
++		return nil, &sanitizedAdmissionError{message: resumeAdmissionGuardMessage, cause: err}
++	}
++	if admissionState != "" && admissionState != store.AdmissionCommitted {
++		return nil, &sanitizedAdmissionError{message: resumeAdmissionGuardMessage, cause: errResumeAdmissionNotCommitted}
++	}
++	if record != nil && record.AdmissionManaged && admissionState != store.AdmissionCommitted {
++		return nil, &sanitizedAdmissionError{message: resumeAdmissionGuardMessage, cause: errResumeAdmissionNotCommitted}
++	}
++	return record, nil
++}
++
 +// Resume resumes a paused download while holding the common per-attempt
 +// authority through record checks and scheduler reservation. EventResumed is
 +// published from the scheduler before the task becomes runnable, without
@@ -1595,7 +1630,7 @@
  	if st := mgr.pool.GetStatus(id); st != nil {
  		switch st.Status {
  		case "pausing":
-@@ -108,26 +176,39 @@
+@@ -108,26 +204,39 @@
  		}
  	}
  
@@ -1610,7 +1645,7 @@
 -		if mgr.eventBus != nil {
 -			cfg.ProgressCh = mgr.eventBus.InputCh
 -		}
-+	record, err := store.GetDownload(id)
++	record, err := mgr.resumeAdmissionGuard(id)
 +	if err != nil {
 +		return err
 +	}
@@ -1651,7 +1686,7 @@
  		if resumeErr != nil {
  			return resumeErr
  		}
-@@ -137,57 +218,43 @@
+@@ -137,57 +246,43 @@
  		return nil
  	}
  
@@ -1726,7 +1761,7 @@
  	if mgr.pool == nil {
  		for i := range errs {
  			errs[i] = types.ErrEngineNotInit
-@@ -195,215 +262,166 @@
+@@ -195,215 +290,166 @@
  		return errs
  	}
  
@@ -1874,18 +1909,12 @@
 -		if savedState == nil && entry == nil {
 -			errs[idx] = types.ErrNotFound
 -			continue
--		}
--
--		if entry != nil && entry.Status == "completed" {
--			errs[idx] = types.ErrCompleted
--			continue
 +			mgr.clearAttemptState(id)
 +			return nil
  		}
 -
--		cfg := buildResumeConfig(id, outputPath, entry, savedState, settings)
--		if !replacementResumeAllowed(id, cfg.Artifact) {
--			errs[idx] = errReplacementNotAuthorized
+-		if entry != nil && entry.Status == "completed" {
+-			errs[idx] = types.ErrCompleted
 -			continue
 +		event, found, err := mgr.removalEvent(id, types.CancelResult{})
 +		if err != nil {
@@ -1918,13 +1947,19 @@
 +			return types.ErrRemovalUnconfirmed
  		}
 -
--		if mgr.eventBus != nil {
--			cfg.ProgressCh = mgr.eventBus.InputCh
+-		cfg := buildResumeConfig(id, outputPath, entry, savedState, settings)
+-		if !replacementResumeAllowed(id, cfg.Artifact) {
+-			errs[idx] = errReplacementNotAuthorized
+-			continue
 +		event, found, err := mgr.removalEvent(id, result)
 +		if err != nil {
 +			mgr.setAttemptCancelInProgress(id, false)
 +			return err
  		}
+-
+-		if mgr.eventBus != nil {
+-			cfg.ProgressCh = mgr.eventBus.InputCh
+-		}
 -
 -		accepted, resumeErr := mgr.pool.AddWithBeforeStart(cfg, func() error {
 -			if mgr.eventBus != nil {
@@ -1939,11 +1974,11 @@
 -		if resumeErr != nil {
 -			errs[idx] = resumeErr
 -			continue
- 		}
+-		}
 -		if !accepted {
 -			errs[idx] = types.ErrAlreadyActive
 -			continue
--		}
+ 		}
 -		errs[idx] = nil
 +		mgr.setAttemptState(id, attemptLifecycleState{phase: attemptPhaseRemovalPending})
 +		release()
@@ -2898,7 +2933,7 @@
  	if err != nil {
 --- /dev/null
 +++ b/internal/store/admission_commit.go
-@@ -0,0 +1,498 @@
+@@ -0,0 +1,500 @@
 +package store
 +
 +import (
@@ -2916,8 +2951,10 @@
 +// Admission intent/committed metadata is intentionally separate from attempt
 +// retirement state. BeginAdmission is wired into enqueue, and the enqueue path
 +// calls CommitAdmission before the queued event as DRAFT wiring that remains
-+// unverified. Restart/Resume handling, public API status mapping, end-to-end
-+// protocol handling, and end-to-end safety remain NOT wired and NOT verified.
++// unverified. The resume path reads AdmissionState through a narrow guard
++// before detail validation or scheduler admission. Startup/restart cleanup,
++// marker resurrection, public API status mapping, end-to-end protocol handling,
++// and whole-protocol safety remain NOT wired or NOT verified.
 +//
 +// Concurrency: masterMu is only an in-process guard. This primitive assumes an
 +// external owner holds the store's advisory cross-process lock for the
