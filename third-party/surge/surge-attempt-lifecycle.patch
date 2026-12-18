@@ -267,7 +267,7 @@
  commands affect jobs only through their explicit requests; they do not change
 --- /dev/null
 +++ b/internal/orchestrator/attempt_lifecycle.go
-@@ -0,0 +1,601 @@
+@@ -0,0 +1,611 @@
 +package orchestrator
 +
 +import (
@@ -524,8 +524,8 @@
 +}
 +
 +// attemptIDUnavailable fails closed when an ID is owned by an in-process
-+// lifecycle operation, the scheduler, persisted history, detail state, or the
-+// durable attempt retirement registry.
++// lifecycle operation, the scheduler, persisted history, detail state, the
++// durable attempt retirement registry, or the durable admission registry.
 +func (mgr *LifecycleManager) attemptIDUnavailable(id string) (bool, error) {
 +	if strings.TrimSpace(id) == "" {
 +		return true, nil
@@ -537,6 +537,16 @@
 +		return true, nil
 +	}
 +	if mgr.pool != nil && !mgr.pool.RemovalSettled(id) {
++		return true, nil
++	}
++	admissionState, err := store.AdmissionState(id)
++	if err != nil {
++		return true, &sanitizedAdmissionError{
++			message: "unable to check download admission state",
++			cause:   err,
++		}
++	}
++	if admissionState != "" {
 +		return true, nil
 +	}
 +	return store.AttemptIDUnavailable(id)
@@ -1178,7 +1188,7 @@
  			Mirrors:      append([]string(nil), req.Mirrors...),
  			RateLimit:    cfg.RateLimit,
  			RateLimitSet: cfg.RateLimitSet,
-@@ -697,21 +745,67 @@
+@@ -697,21 +745,71 @@
  		if replacement {
  			if err := req.replacementAuth.bind(cfg.ID); err != nil {
  				_ = os.Remove(surgePath)
@@ -1196,14 +1206,18 @@
 +		}
 +		unavailable, checkErr := mgr.attemptIDUnavailable(cfg.ID)
 +		if checkErr != nil {
-+			_ = os.Remove(surgePath)
 +			releaseAttempt()
-+			return "", "", checkErr
++			return "", "", &sanitizedAdmissionError{
++				message: "unable to check download admission state; working reservation may require inspection",
++				cause:   checkErr,
++			}
 +		}
 +		if unavailable {
-+			_ = os.Remove(surgePath)
 +			releaseAttempt()
-+			return "", "", types.ErrIDExists
++			return "", "", &sanitizedAdmissionError{
++				message: "download ID already exists; working reservation may require inspection",
++				cause:   types.ErrIDExists,
++			}
 +		}
 +		if err := store.BeginAdmission(cfg.ID); err != nil {
 +			releaseAttempt()
@@ -1256,7 +1270,7 @@
  				ID:           queuedEvent.DownloadID,
  				URL:          queuedEvent.URL,
  				URLHash:      store.URLHash(queuedEvent.URL),
-@@ -724,10 +818,14 @@
+@@ -724,10 +822,14 @@
  				Workers:      queuedEvent.Workers,
  				MinChunkSize: queuedEvent.MinChunkSize,
  			}); err != nil {
@@ -1272,7 +1286,7 @@
  			}
  			if len(cfg.Headers) > 0 {
  				snapshot := &types.DownloadRecord{Artifact: cfg.Artifact,
-@@ -745,44 +843,55 @@
+@@ -745,44 +847,55 @@
  					Headers:      maps.Clone(cfg.Headers),
  				}
  				if err := store.SaveStateWithOptions(cfg.URL, queuedEvent.DestPath, snapshot, store.SaveStateOptions{SkipFileHash: true}); err != nil {
@@ -1354,7 +1368,7 @@
  		}
  
  		return cfg.ID, finalFilename, nil
-@@ -797,21 +906,12 @@
+@@ -797,21 +910,12 @@
  	return mgr.buildIsNameActive()(dir, name)
  }
  
@@ -3190,7 +3204,7 @@
 +	if errors.Is(err, ErrParentSyncUncertain) {
 +		return fmt.Errorf("%w: admission %s for %s: %w", ErrAdmissionOutcomeUnknown, action, id, err)
 +	}
-+	return fmt.Errorf("%w: admission %s for %s: %w: %v", ErrAdmissionOutcomeUnknown, action, id, ErrParentSyncUncertain, err)
++	return fmt.Errorf("%w: admission %s for %s: %w: %w", ErrAdmissionOutcomeUnknown, action, id, ErrParentSyncUncertain, err)
 +}
 +
 +func syncAdmissionRegistryDirLocked(action, id string, requireFile bool) error {
