@@ -3452,7 +3452,7 @@
 +}
 --- /dev/null
 +++ b/internal/store/admission_commit_test.go
-@@ -0,0 +1,1819 @@
+@@ -0,0 +1,1834 @@
 +package store
 +
 +import (
@@ -4783,6 +4783,9 @@
 +	if err := atomicWrite(getMasterPath(), MasterState{Version: 2, Downloads: rows}); err != nil {
 +		t.Fatalf("seed startup cleanup master: %v", err)
 +	}
++	if err := os.MkdirAll(filepath.Join(root, "details"), 0700); err != nil {
++		t.Fatalf("seed startup cleanup details directory: %v", err)
++	}
 +	paths := []string{getMasterPath()}
 +	for _, row := range rows {
 +		detailPath, err := getDetailPath(root, row.ID)
@@ -4961,6 +4964,9 @@
 +		if err := atomicWrite(getMasterPath(), MasterState{Version: 2, Downloads: rows}); err != nil {
 +			t.Fatalf("seed invalid-id master: %v", err)
 +		}
++		if err := os.MkdirAll(filepath.Join(root, "details"), 0700); err != nil {
++			t.Fatalf("seed invalid-id details directory: %v", err)
++		}
 +		detailPath, err := getDetailPath(root, validID)
 +		if err != nil {
 +			t.Fatalf("detail path for valid control: %v", err)
@@ -5005,6 +5011,9 @@
 +		}
 +		if err := atomicWrite(getMasterPath(), MasterState{Version: 2, Downloads: rows}); err != nil {
 +			t.Fatalf("seed duplicate-id master: %v", err)
++		}
++		if err := os.MkdirAll(filepath.Join(root, "details"), 0700); err != nil {
++			t.Fatalf("seed duplicate-id details directory: %v", err)
 +		}
 +		detailPath, err := getDetailPath(root, duplicateID)
 +		if err != nil {
@@ -5107,6 +5116,9 @@
 +		if err := atomicWrite(getMasterPath(), MasterState{Version: 2, Downloads: rows}); err != nil {
 +			t.Fatalf("seed integrity control master: %v", err)
 +		}
++		if err := os.MkdirAll(filepath.Join(root, "details"), 0700); err != nil {
++			t.Fatalf("seed integrity control details directory: %v", err)
++		}
 +		for _, id := range ids {
 +			detailPath, err := getDetailPath(root, id)
 +			if err != nil {
@@ -5164,6 +5176,9 @@
 +		}},
 +	}); err != nil {
 +		t.Fatalf("seed unsupported master: %v", err)
++	}
++	if err := os.MkdirAll(filepath.Join(root, "details"), 0700); err != nil {
++		t.Fatalf("seed unsupported master details directory: %v", err)
 +	}
 +	detailPath, err := getDetailPath(root, id)
 +	if err != nil {
