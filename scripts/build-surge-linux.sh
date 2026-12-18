@@ -64,6 +64,79 @@ UPSTREAM_LICENSE_NAME="LICENSE"
 COLLISION_TEST="$REPO_ROOT/third-party/surge/collision-naming_test.go"
 COLLISION_API_TEST="$REPO_ROOT/third-party/surge/collision-api_test.go"
 STATE_LOCK_TEST="$REPO_ROOT/third-party/surge/state_lock_test.go"
+COLLISION_CHECKED_IN_SOURCES=(
+  "$COLLISION_TEST"
+  "$COLLISION_API_TEST"
+  "$STATE_LOCK_TEST"
+  "$REPO_ROOT/third-party/surge/windows-startup-diagnostic_test.go"
+)
+# Fixed compile-time literal allowlist of public repository/upstream Go source
+# basenames for CI-only collision compile diagnostics. Any other compiler path
+# basename is reported as OTHER so arbitrary basenames cannot leak.
+COLLISION_DIAG_ALLOWED_BASENAMES=(
+  "collision-naming_test.go"
+  "collision-api_test.go"
+  "events.go"
+  "manager.go"
+  "pause_resume.go"
+  "attempt_lifecycle.go"
+  "attempt_identity.go"
+  "scheduler.go"
+  "db.go"
+  "state.go"
+  "models.go"
+  "errors.go"
+  "event_bus.go"
+  "artifact.go"
+  "cmd_test.go"
+  "collision_prompt.go"
+  "duplicate.go"
+  "fetch_session.go"
+  "file_utils.go"
+  "filename_test.go"
+  "http_api.go"
+  "interface.go"
+  "local_service.go"
+  "local_service_test.go"
+  "manager_test.go"
+  "removal_publication_test.go"
+  "replacement_recovery.go"
+  "replacement_recovery_open_unix.go"
+  "replacement_recovery_open_windows.go"
+  "replacement_recovery_perms_unix.go"
+  "replacement_recovery_perms_windows.go"
+  "replacement_working_open_unix.go"
+  "replacement_working_open_windows.go"
+  "restart_handoff_unix.go"
+  "restart_handoff_windows.go"
+  "resume_concurrency_test.go"
+  "resume_publication_test.go"
+  "rm.go"
+  "root.go"
+  "root_downloads.go"
+  "root_http_server.go"
+  "root_startup.go"
+  "server.go"
+  "settings.go"
+  "shutdown.go"
+  "state_lock_test.go"
+  "state_ownership.go"
+  "state_store_lock.go"
+  "state_store_lock_unix.go"
+  "state_store_lock_windows.go"
+  "state_test.go"
+  "sync_dir_unix.go"
+  "sync_dir_windows.go"
+  "windows-startup-diagnostic_test.go"
+)
+# CI-only compile diagnostics opt-in: requires BOTH the explicit workflow flag
+# SURGUI_CI_COLLISION_COMPILE_DIAGNOSTIC=1 (set solely by the Linux workflow
+# build step) AND GITHUB_ACTIONS=true (set by the runner). Otherwise all
+# diagnostics are skipped and the normal fail-closed gates are unchanged.
+COLLISION_COMPILE_DIAGNOSTIC_ENABLED=false
+if [ "${GITHUB_ACTIONS:-}" = "true" ] && [ "${SURGUI_CI_COLLISION_COMPILE_DIAGNOSTIC:-}" = "1" ]; then
+  COLLISION_COMPILE_DIAGNOSTIC_ENABLED=true
+fi
 # Exactly six no-child in-process state-lock tests. The subprocess fixture is
 # retained in state_lock_test.go but is not invoked in production build gates
 # because whole process-tree/parent-child teardown cannot be guaranteed on
@@ -437,6 +510,136 @@ run_clean_bounded_test() {
     return 1
   fi
   return "$test_status"
+}
+
+emit_collision_compile_diagnostic() {
+  if [ "$COLLISION_COMPILE_DIAGNOSTIC_ENABLED" != "true" ]; then
+    return 0
+  fi
+  local label="$1"
+  local log_path="$2"
+  local total=0 emitted=0 suppressed=0 max_errors=64
+  local c_undefined=0 c_type=0 c_cannot_use=0 c_missing_import=0 c_syntax=0 c_other=0
+  local cat base safe_base allowed_base lnum cnum ident candidate file
+  while IFS=$'\t' read -r cat base lnum cnum ident; do
+    case "$cat" in
+      undefined|type|cannot_use|missing_import|syntax|other) ;;
+      *) continue ;;
+    esac
+    if [ "${#base}" -gt 64 ] || [[ ! "$base" =~ ^[A-Za-z0-9_-][A-Za-z0-9._-]*\.go$ ]]; then
+      continue
+    fi
+    if [[ ! "$lnum" =~ ^[1-9][0-9]{0,5}$ ]] || [[ ! "$cnum" =~ ^[1-9][0-9]{0,5}$ ]]; then
+      continue
+    fi
+    safe_base="OTHER"
+    for allowed_base in "${COLLISION_DIAG_ALLOWED_BASENAMES[@]}"; do
+      if [ "$base" = "$allowed_base" ]; then
+        safe_base="$allowed_base"
+        break
+      fi
+    done
+    total=$((total + 1))
+    case "$cat" in
+      undefined) c_undefined=$((c_undefined + 1)) ;;
+      type) c_type=$((c_type + 1)) ;;
+      cannot_use) c_cannot_use=$((c_cannot_use + 1)) ;;
+      missing_import) c_missing_import=$((c_missing_import + 1)) ;;
+      syntax) c_syntax=$((c_syntax + 1)) ;;
+      other) c_other=$((c_other + 1)) ;;
+    esac
+    candidate="$ident"
+    ident="NONE"
+    if [ "$cat" = "undefined" ] || [ "$cat" = "type" ]; then
+      if [ -n "$candidate" ] && [ "$candidate" != "-" ] && [ "${#candidate}" -le 64 ] && [[ "$candidate" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+        for file in "${COLLISION_CHECKED_IN_SOURCES[@]}"; do
+          if [ -f "$file" ] && LC_ALL=C grep -Fqw -- "$candidate" "$file" 2>/dev/null; then
+            ident="$candidate"
+            break
+          fi
+        done
+      fi
+    fi
+    if [ "$emitted" -lt "$max_errors" ]; then
+      printf 'SURGUI_COLLISION_COMPILE_DIAG label=%s category=%s basename=%s line=%s column=%s identifier=%s\n' \
+        "$label" "$cat" "$safe_base" "$lnum" "$cnum" "$ident"
+      emitted=$((emitted + 1))
+    fi
+  done < <(
+    LC_ALL=C awk '
+      function valid_base(s) {
+        return length(s) <= 64 && s ~ /^[A-Za-z0-9_-][A-Za-z0-9._-]*\.go$/
+      }
+      function valid_ident(s) {
+        return length(s) <= 64 && s ~ /^[A-Za-z_][A-Za-z0-9_]*$/
+      }
+      {
+        line = $0
+        sub(/\r$/, "", line)
+        if (line ~ /^vet: /) line = substr(line, 6)
+        if (line !~ /^[^:]+:[0-9]+:[0-9]+: /) next
+        p1 = index(line, ":")
+        if (p1 <= 1) next
+        path = substr(line, 1, p1 - 1)
+        rest = substr(line, p1 + 1)
+        p2 = index(rest, ":")
+        if (p2 <= 1) next
+        lnum = substr(rest, 1, p2 - 1)
+        rest = substr(rest, p2 + 1)
+        p3 = index(rest, ":")
+        if (p3 <= 1) next
+        cnum = substr(rest, 1, p3 - 1)
+        msg = substr(rest, p3 + 1)
+        if (substr(msg, 1, 1) == " ") msg = substr(msg, 2)
+        if (length(lnum) > 6 || lnum !~ /^[1-9][0-9]*$/) next
+        if (length(cnum) > 6 || cnum !~ /^[1-9][0-9]*$/) next
+        n = split(path, parts, "/")
+        base = parts[n]
+        if (!valid_base(base)) next
+        cat = "other"
+        ident = ""
+        if (msg ~ /^undefined: /) {
+          cat = "undefined"
+          tok = substr(msg, 12)
+          sub(/[ \t].*$/, "", tok)
+          if (valid_ident(tok)) ident = tok
+        } else if (msg ~ /^[A-Za-z_][A-Za-z0-9_]* is not a type/) {
+          cat = "type"
+          tok = msg
+          sub(/ .*$/, "", tok)
+          if (valid_ident(tok)) ident = tok
+        } else if (msg ~ /^unknown type [A-Za-z_]/) {
+          cat = "type"
+          tok = substr(msg, 14)
+          sub(/[^A-Za-z0-9_].*$/, "", tok)
+          if (valid_ident(tok)) ident = tok
+        } else if (msg ~ /^cannot use /) {
+          cat = "cannot_use"
+        } else if (msg ~ /imported and not used/ || msg ~ /no required module provides package/ || msg ~ /missing import/ || msg ~ /cannot find package/ || msg ~ /could not import/ || msg ~ /is not in std/) {
+          cat = "missing_import"
+        } else if (msg ~ /syntax error/ || msg ~ /^expected / || msg ~ /^unexpected /) {
+          cat = "syntax"
+        }
+        printf "%s\t%s\t%s\t%s\t%s\n", cat, base, lnum, cnum, (ident == "" ? "-" : ident)
+      }
+    ' "$log_path"
+  )
+  suppressed=$((total - emitted))
+  printf 'SURGUI_COLLISION_COMPILE_DIAG_SUMMARY label=%s errors_total=%d errors_emitted=%d errors_suppressed=%d count_undefined=%d count_type=%d count_cannot_use=%d count_missing_import=%d count_syntax=%d count_other=%d\n' \
+    "$label" "$total" "$emitted" "$suppressed" "$c_undefined" "$c_type" "$c_cannot_use" "$c_missing_import" "$c_syntax" "$c_other"
+}
+emit_collision_compile_diagnostic_before_run() {
+  if [ "$COLLISION_COMPILE_DIAGNOSTIC_ENABLED" != "true" ]; then
+    return 0
+  fi
+  local label="$1" status="$2" log_path="$3"
+  if [ "$status" -eq 0 ] || [ -n "$BOUNDED_PROCESS_ERROR" ] || [ ! -f "$log_path" ]; then
+    return 0
+  fi
+  if LC_ALL=C grep -Fq '=== RUN   ' "$log_path" 2>/dev/null; then
+    return 0
+  fi
+  emit_collision_compile_diagnostic "$label" "$log_path"
 }
 
 echo "Downloading pinned Surge source archive (in-repo staging only)..."
@@ -994,6 +1197,7 @@ done
 echo "Running collision naming regression tests (fail closed, clean env, bounded log)..."
 COLLISION_TEST_STATUS=0
 run_clean_bounded_test "$COLLISION_TEST_LOG" go test -p 1 ./internal/orchestrator -run "^(${COLLISION_RUN_PATTERN})$" -count=1 -v || COLLISION_TEST_STATUS=$?
+emit_collision_compile_diagnostic_before_run collision_naming "$COLLISION_TEST_STATUS" "$COLLISION_TEST_LOG"
 for name in "${COLLISION_TEST_NAMES[@]}"; do
   if ! grep -Fq "=== RUN   ${name}" "$COLLISION_TEST_LOG"; then
     echo "ERROR: go test did not run expected collision naming test: $name (zero-match guard)." >&2
@@ -1046,6 +1250,7 @@ done
 echo "Running collision API regression tests (fail closed, clean env, bounded log)..."
 COLLISION_API_TEST_STATUS=0
 run_clean_bounded_test "$COLLISION_API_TEST_LOG" go test -p 1 ./cmd -run "^(${COLLISION_API_RUN_PATTERN})$" -count=1 -v || COLLISION_API_TEST_STATUS=$?
+emit_collision_compile_diagnostic_before_run collision_api "$COLLISION_API_TEST_STATUS" "$COLLISION_API_TEST_LOG"
 for name in "${COLLISION_API_TEST_NAMES[@]}"; do
   if ! grep -Fq "=== RUN   ${name}" "$COLLISION_API_TEST_LOG"; then
     echo "ERROR: go test did not run expected collision API test: $name (zero-match guard)." >&2

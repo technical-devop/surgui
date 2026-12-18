@@ -52,6 +52,13 @@ jobs:
           cache: false
 
       - name: Build pinned Surge (loopback, Linux x64)
+        # Opt-in for the Linux collision compile diagnostics, gated by
+        # SURGUI_CI_COLLISION_COMPILE_DIAGNOSTIC=1 (this step) plus
+        # GITHUB_ACTIONS=true (set by the runner); intended for this
+        # GitHub-hosted workflow. When either variable is absent the
+        # diagnostics are skipped entirely.
+        env:
+          SURGUI_CI_COLLISION_COMPILE_DIAGNOSTIC: '1'
         run: bash scripts/build-surge-linux.sh
 
       - name: Install frontend dependencies
