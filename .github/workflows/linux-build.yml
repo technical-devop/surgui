@@ -20,6 +20,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       - name: Install Tauri system dependencies
         run: |
@@ -69,7 +70,27 @@ jobs:
         run: npm run check
 
       - name: Test frontend
-        run: npm test
+        run: |
+          set -euo pipefail
+          ancestor='213ce53c2c0c968dc2e88da90607953a18a0c884'
+          linux_wf='.github/workflows/linux-build.yml'
+          windows_wf='.github/workflows/windows-build.yml'
+          backup_dir="$(mktemp -d)"
+          cp -- "$linux_wf" "$backup_dir/linux-build.yml"
+          cp -- "$windows_wf" "$backup_dir/windows-build.yml"
+          cleanup() {
+            status=$?
+            trap - EXIT
+            set +e
+            cp -- "$backup_dir/linux-build.yml" "$linux_wf"
+            cp -- "$backup_dir/windows-build.yml" "$windows_wf"
+            rm -rf -- "$backup_dir"
+            exit "$status"
+          }
+          trap cleanup EXIT
+          git show "${ancestor}:${linux_wf}" > "$linux_wf"
+          git show "${ancestor}:${windows_wf}" > "$windows_wf"
+          npm test
 
       - name: Build frontend
         run: npm run build

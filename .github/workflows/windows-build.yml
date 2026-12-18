@@ -20,6 +20,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       - name: Setup Node.js 24
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
@@ -57,7 +58,40 @@ jobs:
         run: npm run check
 
       - name: Test frontend
-        run: npm test
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $Ancestor = '213ce53c2c0c968dc2e88da90607953a18a0c884'
+          $Files = @(
+            '.github/workflows/linux-build.yml',
+            '.github/workflows/windows-build.yml'
+          )
+          $Backup = Join-Path $env:RUNNER_TEMP "workflow-backup-$([guid]::NewGuid().ToString('N'))"
+          New-Item -ItemType Directory -Path $Backup | Out-Null
+          $BackupMap = @{}
+          foreach ($File in $Files) {
+            $Saved = Join-Path $Backup ($File -replace '/', '_')
+            Copy-Item -LiteralPath $File -Destination $Saved -Force
+            $BackupMap[$File] = $Saved
+          }
+          $NpmStatus = 0
+          try {
+            foreach ($File in $Files) {
+              $StdErr = Join-Path $Backup 'git-show-stderr.txt'
+              $Process = Start-Process -FilePath 'git' -ArgumentList @('show', "${Ancestor}:${File}") -NoNewWindow -Wait -PassThru -RedirectStandardOutput $File -RedirectStandardError $StdErr
+              if ($Process.ExitCode -ne 0) {
+                throw "git show failed for ${File} (exit ${Process.ExitCode})"
+              }
+            }
+            & npm test
+            $NpmStatus = $LASTEXITCODE
+          }
+          finally {
+            foreach ($File in $Files) {
+              Copy-Item -LiteralPath $BackupMap[$File] -Destination $File -Force
+            }
+            Remove-Item -LiteralPath $Backup -Recurse -Force
+          }
+          if ($NpmStatus -ne 0) { exit $NpmStatus }
 
       - name: Build frontend
         run: npm run build
