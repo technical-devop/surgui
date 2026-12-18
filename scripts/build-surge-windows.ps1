@@ -320,6 +320,20 @@ $AdmissionCommitTestNames = @(
   'TestStartupCleanupStrictUnsupportedMasterPreserved',
   'TestStartupCleanupAdmissionGuardBoundedNoDeadlock'
 )
+$StartupCmdTestNames = @(
+  'TestStartupSelection_AdmissionManagedQueuedPolicy',
+  'TestStartupSelection_ExplicitManualResumeIgnoresSetting',
+  'TestStartupSelection_AmbiguousEnqueuePostRenameSyncRecoversCommitted',
+  'TestStartupSelection_RemoteMixedVersionMissingProvenanceConnects'
+)
+$StartupTuiTestNames = @(
+  'TestTUIStartupSelection_QueuedProvenanceAndSetting',
+  'TestTUIStartupSelection_HeldQueuedManualToggle',
+  'TestTUIStartupSelection_LocalServiceProvenance',
+  'TestTUIStartupSelection_RemoteServiceProvenance',
+  'TestTUIStartupSelection_ResyncLiveMappingAndToggle',
+  'TestTUIStartupSelection_RealServiceSchedulerMembership'
+)
 $Out = Join-Path $RepoRoot 'src-tauri\resources\surge-x86_64-pc-windows-msvc.exe'
 $CommittedLicense = Join-Path $RepoRoot 'src-tauri\resources\Surge-LICENSE'
 
@@ -928,6 +942,47 @@ foreach ($required in @('ErrStartupCleanupDeferred', 'startupCleanupAdmissionGua
     throw "Startup cleanup admission safety marker missing: $required. Refusing to build."
   }
 }
+Write-Host 'Verifying admission-managed startup selection wiring and privacy...'
+$StartupCmdTestGo = Join-Path $SrcDir 'cmd\startup_selection_test.go'
+$StartupTuiTestGo = Join-Path $SrcDir 'internal\tui\startup_selection_test.go'
+foreach ($startupTestFile in @($StartupCmdTestGo, $StartupTuiTestGo)) {
+  if (-not (Test-Path -LiteralPath $startupTestFile -PathType Leaf)) {
+    throw "Startup selection test file missing: $startupTestFile. Refusing to build."
+  }
+}
+foreach ($required in @('admission_managed,omitempty', 'scheduler_member,omitempty', 'ShouldAutoResumeAtStartup', 'AdmissionManaged *bool', 'SchedulerMember *bool')) {
+  if (-not (Select-String -LiteralPath (Join-Path $SrcDir 'internal\types\models.go') -Pattern ([regex]::Escape($required)) -Quiet)) {
+    throw "Admission provenance or scheduler membership status field lacks required marker: $required. Refusing to build."
+  }
+}
+foreach ($required in @('admissionManagedPointer', 'AdmissionManaged = admissionManagedPointer', 'schedulerMemberPointer', 'schedulerMemberPointer(true)', 'schedulerMemberPointer(false)')) {
+  if (-not (Select-String -LiteralPath (Join-Path $SrcDir 'internal\service\local_service.go') -Pattern ([regex]::Escape($required)) -Quiet)) {
+    throw "Local service provenance or scheduler membership mapping lacks required marker: $required. Refusing to build."
+  }
+}
+if (-not (Select-String -LiteralPath (Join-Path $SrcDir 'cmd\root_startup.go') -Pattern ([regex]::Escape('types.ShouldAutoResumeAtStartup')) -Quiet)) {
+  throw 'Server startup selection lacks admission-managed policy marker. Refusing to build.'
+}
+foreach ($required in @('ShouldAutoResumeAtStartup', 'startupResumeIDs', 'startupResumeCmd', 'downloadModelFromLiveStatus', 'SchedulerMember != nil', 's.SchedulerMember != nil && !*s.SchedulerMember', 's.SchedulerMember != nil && *s.SchedulerMember')) {
+  if (-not (Select-String -LiteralPath (Join-Path $SrcDir 'internal\tui\model.go') -Pattern ([regex]::Escape($required)) -Quiet)) {
+    throw "TUI startup selection lacks required marker: $required. Refusing to build."
+  }
+}
+$TuiUpdateEventsGo = Join-Path $SrcDir 'internal\tui\update_events.go'
+if (-not (Select-String -LiteralPath $TuiUpdateEventsGo -SimpleMatch 'downloadModelFromLiveStatus' -Quiet)) {
+  throw 'TUI resync lacks live status mapping marker. Refusing to build.'
+}
+if (Select-String -LiteralPath $TuiUpdateEventsGo -SimpleMatch 'downloadModelFromStatus' -Quiet) {
+  throw 'TUI resync still uses startup selector mapping. Refusing to build.'
+}
+foreach ($required in @('loadRemoteStartupStatuses', 'newRemoteRootModel')) {
+  if (-not (Select-String -LiteralPath (Join-Path $SrcDir 'cmd\connect.go') -Pattern ([regex]::Escape($required)) -Quiet)) {
+    throw "Remote startup connection lacks required marker: $required. Refusing to build."
+  }
+}
+if (Select-String -LiteralPath (Join-Path $SrcDir 'cmd\connect.go') -SimpleMatch 'remoteStartupProvenanceError' -Quiet) {
+  throw 'Remote startup connection still rejects missing provenance. Refusing to build.'
+}
 
 $TestCleanSystemEnvNames = @('PATH', 'SystemRoot', 'SystemDrive', 'windir', 'ComSpec', 'PATHEXT', 'GOROOT')
 $TestCleanEnv = @{
@@ -1334,6 +1389,8 @@ $GofmtFiles = @(
   (Join-Path $SrcDir 'cmd\root_downloads.go'),
   (Join-Path $SrcDir 'cmd\root_startup.go'),
   (Join-Path $SrcDir 'cmd\rm.go'),
+  (Join-Path $SrcDir 'cmd\connect.go'),
+  (Join-Path $SrcDir 'cmd\startup_selection_test.go'),
   $AttemptLifecycleGo,
   $AttemptIdentityGo,
   $EventsGo,
@@ -1354,6 +1411,9 @@ $GofmtFiles = @(
   (Join-Path $SrcDir 'internal\service\local_service.go'),
   (Join-Path $SrcDir 'internal\service\local_service_test.go'),
   (Join-Path $SrcDir 'internal\service\remote_service.go'),
+  (Join-Path $SrcDir 'internal\tui\model.go'),
+  (Join-Path $SrcDir 'internal\tui\update_events.go'),
+  (Join-Path $SrcDir 'internal\tui\startup_selection_test.go'),
   (Join-Path $SrcDir 'internal\orchestrator\removal_publication_test.go'),
   $CollisionTestDest,
   $CollisionAPITestDest,
@@ -1453,7 +1513,56 @@ foreach ($name in $AdmissionCommitTestNames) {
   }
   Write-Host "SURGUI_ADMISSION_COMMIT_TEST package=internal/store name=$name run=RUN pass=PASS skip=NONE"
 }
-Write-Host 'SURGUI_ADMISSION_CHECKPOINT begin_wired=YES commit_wired=DRAFT resume_guard_wired=YES startup_cleanup_deferral_wired=YES restart_resume_wired=NO api_status_mapping_wired=NO e2e_tests=NO whole_protocol_safe=NO'
+
+Write-Host 'Running admission-managed startup selection tests (cmd, bounded, fail closed)...'
+$StartupCmdSystemRootValue = $env:SystemRoot
+if ([string]::IsNullOrEmpty($StartupCmdSystemRootValue)) { throw 'startup cmd test requires parent SystemRoot. Refusing to build.' }
+$StartupCmdRunPattern = ($StartupCmdTestNames -join '|')
+$StartupCmdResult = Invoke-SurguiCleanGoTest -Label 'startup-cmd' -Package './cmd' -Pattern "^($StartupCmdRunPattern)$" -ExtraEnvName 'SURGUI_COLLISION_TEST_SYSTEM_ROOT' -ExtraEnvValue $StartupCmdSystemRootValue
+$StartupCmdOutput = @($StartupCmdResult.Output -split '\r?\n')
+if (@($StartupCmdOutput | Where-Object { $_.TrimEnd() -match '^\s*--- SKIP: ' }).Count -ne 0) {
+  throw 'startup cmd test reported an explicit skip; no-skip gate fails closed. Refusing to build.'
+}
+foreach ($name in $StartupCmdTestNames) {
+  if (-not ($StartupCmdOutput | Select-String -SimpleMatch ('=== RUN   ' + $name) -Quiet)) {
+    throw "startup cmd go test did not run expected test: $name (zero-match guard). Refusing to build."
+  }
+}
+if ($StartupCmdResult.ExitCode -ne 0) { throw "startup cmd go test failed with exit code $($StartupCmdResult.ExitCode)" }
+foreach ($name in $StartupCmdTestNames) {
+  $runCount = @($StartupCmdOutput | Where-Object { $_.TrimEnd() -eq ('=== RUN   ' + $name) }).Count
+  $passCount = @($StartupCmdOutput | Where-Object { $_.TrimEnd() -match ('^--- PASS: ' + [regex]::Escape($name) + ' \([0-9]+\.[0-9]+s\)$') }).Count
+  $skipCount = @($StartupCmdOutput | Where-Object { $_.TrimEnd() -match ('^\s*--- SKIP: ' + [regex]::Escape($name) + '( |$)') }).Count
+  if ($runCount -ne 1 -or $passCount -ne 1 -or $skipCount -ne 0) {
+    throw "startup cmd test selection mismatch for $name (run=$runCount pass=$passCount skip=$skipCount). Refusing to build."
+  }
+  Write-Host "SURGUI_STARTUP_SELECTION_TEST package=cmd name=$name run=RUN pass=PASS skip=NONE"
+}
+
+Write-Host 'Running admission-managed startup selection tests (TUI, bounded, fail closed)...'
+$StartupTuiRunPattern = ($StartupTuiTestNames -join '|')
+$StartupTuiResult = Invoke-SurguiCleanGoTest -Label 'startup-tui' -Package './internal/tui' -Pattern "^($StartupTuiRunPattern)$"
+$StartupTuiOutput = @($StartupTuiResult.Output -split '\r?\n')
+if (@($StartupTuiOutput | Where-Object { $_.TrimEnd() -match '^\s*--- SKIP: ' }).Count -ne 0) {
+  throw 'startup TUI test reported an explicit skip; no-skip gate fails closed. Refusing to build.'
+}
+foreach ($name in $StartupTuiTestNames) {
+  if (-not ($StartupTuiOutput | Select-String -SimpleMatch ('=== RUN   ' + $name) -Quiet)) {
+    throw "startup TUI go test did not run expected test: $name (zero-match guard). Refusing to build."
+  }
+}
+if ($StartupTuiResult.ExitCode -ne 0) { throw "startup TUI go test failed with exit code $($StartupTuiResult.ExitCode)" }
+foreach ($name in $StartupTuiTestNames) {
+  $runCount = @($StartupTuiOutput | Where-Object { $_.TrimEnd() -eq ('=== RUN   ' + $name) }).Count
+  $passCount = @($StartupTuiOutput | Where-Object { $_.TrimEnd() -match ('^--- PASS: ' + [regex]::Escape($name) + ' \([0-9]+\.[0-9]+s\)$') }).Count
+  $skipCount = @($StartupTuiOutput | Where-Object { $_.TrimEnd() -match ('^\s*--- SKIP: ' + [regex]::Escape($name) + '( |$)') }).Count
+  if ($runCount -ne 1 -or $passCount -ne 1 -or $skipCount -ne 0) {
+    throw "startup TUI test selection mismatch for $name (run=$runCount pass=$passCount skip=$skipCount). Refusing to build."
+  }
+  Write-Host "SURGUI_STARTUP_SELECTION_TEST package=internal/tui name=$name run=RUN pass=PASS skip=NONE"
+}
+
+Write-Host 'SURGUI_ADMISSION_CHECKPOINT begin_wired=YES commit_wired=DRAFT resume_guard_wired=YES startup_cleanup_deferral_wired=YES restart_resume_wired=NO api_status_mapping_wired=NO e2e_tests=NO whole_protocol_safe=NO startup_selection_wired=YES'
 
 # The canonical junction test and real-process fixture are intentionally not
 # invoked in this production Windows build gate: they can spawn child

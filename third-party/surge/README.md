@@ -232,9 +232,40 @@ stable sanitized error preserving `errors.Is` classifications and omitting
 paths, with master/detail/working bytes retained and no event or worker
 started. Legacy unmarked records preserve empty-or-committed behavior, but
 intent state and admission-registry errors fail closed for any ID. Explicit
-`Resume` and `ResumeBatch` share the guard and default flags/startup selection
-are unchanged; the guard is not conflated with `auto_resume`. Deterministic
-actual manager+store+scheduler regressions cover marked committed success,
+`Resume` and `ResumeBatch` share the guard and remain independent of
+`auto_resume`. Automatic startup selection is logic-only (no visual UI/control
+changes and no claim of user-visible recovery): paused records follow
+`general.auto_resume`; queued records marked `AdmissionManaged` also follow
+`general.auto_resume`, so setting off never auto-schedules them and setting on
+still requires durably confirmed committed admission (intent, missing, corrupt,
+or sync-uncertain admission never schedules); legacy unmarked queued records
+retain existing unconditional queue resume. Headless and managed servers share
+`resumePausedDownloads`; TUI startup computes its `ResumeBatch` selection
+after settings are applied. `--no-resume` semantics are preserved: standard
+server `--no-resume` still skips the startup pass, and TUI `--no-resume` still
+disables AutoResume (which now also suppresses admission-managed queued
+records) while legacy unmarked queued behavior is unchanged. `DownloadStatus`
+and `/list` expose only the non-sensitive `admission_managed` and optional
+`scheduler_member` booleans (`true`/`false`; absent `admission_managed` means
+provenance unknown and absent `scheduler_member` means scheduler-membership
+unknown) with no paths or admission-registry details. `LocalDownloadService.List`
+populates `scheduler_member` from its actual scheduler `GetAll` membership
+snapshot: known `true` for scheduler entries and known `false` for persisted-only
+entries. TUI startup and live event-loss resync use that evidence: known live
+queued records toggle Pause and are never auto-resumed, known persisted-only
+held queued records toggle Resume and follow the admission/`auto_resume`
+startup policy, and managed or unknown provenance preserves autoResume safety.
+A remote TUI receiving a queued record with absent provenance or membership
+from an older/mixed-version server remains connected for manual inspection and
+control without claiming exact scheduler control; automatic startup selection
+suppresses unknown-provenance queued records instead of guessing or
+disconnecting, missing membership preserves prior status/provenance behavior,
+and no destructive or fallback action is issued automatically. Held queued
+records remain manually resumable, and event-loss resync uses the same live
+status/membership mapping rather than the startup selector. The
+scheduler-membership snapshot race remains, and failed stale Pause/Resume
+commands remain explicit errors.
+Deterministic actual manager+store+scheduler regressions cover marked committed success,
 marked intent/missing-whole-registry/missing-entry/corrupt/sync-failure
 rejection, unmarked missing and committed legacy success, unmarked intent and
 corrupt-registry rejection, and batch rejection/success isolation with
@@ -255,8 +286,23 @@ legacy+managed intent/missing/corrupt/sync failures, committed/legacy
 controls, byte retention, strict unsupported-master non-deletion, invalid and
 duplicate IDs, and bounded no-deadlock; a real `cmd` `runStartupIntegrityCheck`
 integration covers a downloading managed row with a missing working file plus
-an unrelated legacy row. Marker resurrection, restart cleanup enforcement, and
-public API outcome mapping remain incomplete and are not verified. Its registry uses an
+an unrelated legacy row. Focused startup selection tests cover the shared server
+startup function and TUI model `Init`/`ResumeBatch` plus manual Pause/Resume
+key handling and live resync mapping on Linux and Windows with exact no-skip
+gates, including settings on/off managed committed records, managed
+intent/missing never scheduling, unchanged legacy unmarked queued behavior,
+explicit manual resume with the setting off, real `LocalDownloadService` plus
+real scheduler fixtures created through the intended lifecycle route for
+persisted-only held versus scheduler-resident queued records on initial view
+and resync with actual key handling and mixed-version JSON controls, and an
+ambiguous enqueue with post-rename directory-sync failure followed by store
+close/reconfigure, confirmed committed state, and the in-process reopened-store
+startup selection path (not a true process restart), using synthetic local HTTP
+and bounded worker/handler cleanup. Marker resurrection, restart cleanup enforcement, and
+public API outcome mapping remain incomplete and are not verified. The full
+interactive TUI event loop, a full managed-server process, and real process
+restart are not launched or exercised by tests; those process-level
+limitations are reported rather than claimed verified. Its registry uses an
 admission-specific bounded binary frame with magic, version, exact payload
 length, canonically sorted entries, and a SHA-256 integrity digest. Decoding
 rejects corrupted bytes, truncation, trailing data, and garbage inside a
@@ -298,7 +344,12 @@ retired-shortcut directory-sync failure/retry, startup integrity retaining
 removed `.surge` bytes beside another record and preserving shared-pathname
 retained bytes while retiring a hash-mismatched record, metadata rename-then-
 sync uncertainty preserving both copies, disabled purge fail-closed behavior,
-rm help consistency, and held retry-publication cancellation settlement. Windows stages all collision-containment, collision
+rm help consistency, and held retry-publication cancellation settlement. Both
+build gates also run the focused admission-managed startup selection tests for
+`./cmd` and `./internal/tui` with exact single-`RUN`/`PASS`/no-`SKIP` checks,
+bounded clean environments/output, synthetic local HTTP, and bounded worker/
+handler teardown; Windows restores the trusted `SystemRoot` for the networking
+startup tests. Windows stages all collision-containment, collision
 API, and state-lock Go tests before its gofmt gate and the gate covers all new
 or modified Go sources plus those staged tests. Linux bounds every Go test,
 state-lock compile/test-binary, and final build process with a per-process
