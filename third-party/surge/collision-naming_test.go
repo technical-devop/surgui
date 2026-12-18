@@ -8918,7 +8918,36 @@ func TestSurguiAttemptEventOrderingTerminalAware(t *testing.T) {
 	})
 
 	t.Run("queued_publication_bus_shutdown", func(t *testing.T) {
-		_ = setupEventStateDB(t)
+		root := setupEventStateDB(t)
+		const (
+			id       = "surgui-attempt-queued-bus-shutdown"
+			filename = "queued-bus-shutdown.bin"
+			keepID   = "surgui-attempt-queued-bus-shutdown-keep"
+		)
+		keepURL := "https://example.invalid/queued-shutdown-keep"
+		keepDir := t.TempDir()
+		keepPath := filepath.Join(keepDir, "keep.bin")
+		keepWorking := keepPath + types.IncompleteSuffix
+		keepFinalBytes := []byte("unrelated final bytes must remain after queued publication failure")
+		keepWorkingBytes := []byte("unrelated working bytes must remain after queued publication failure")
+		if err := os.WriteFile(keepPath, keepFinalBytes, 0o600); err != nil {
+			t.Fatalf("seed unrelated final bytes: %v", err)
+		}
+		if err := os.WriteFile(keepWorking, keepWorkingBytes, 0o600); err != nil {
+			t.Fatalf("seed unrelated working bytes: %v", err)
+		}
+		keep := types.DownloadRecord{
+			ID: keepID, URL: keepURL, URLHash: store.URLHash(keepURL),
+			Filename: "keep.bin", OutputPath: keepDir, DestPath: keepPath, Status: "paused",
+		}
+		if err := store.AddToMasterList(keep); err != nil {
+			t.Fatalf("seed unrelated master record: %v", err)
+		}
+		if err := store.SaveStateWithOptions(keepURL, keepPath, &keep, store.SaveStateOptions{SkipFileHash: true}); err != nil {
+			t.Fatalf("seed unrelated detail record: %v", err)
+		}
+
+		var probeGets atomic.Int32
 		var actualGets atomic.Int32
 		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Length", "3")
@@ -8926,6 +8955,7 @@ func TestSurguiAttemptEventOrderingTerminalAware(t *testing.T) {
 				return
 			}
 			if r.Header.Get("Range") != "" {
+				probeGets.Add(1)
 				w.WriteHeader(http.StatusOK)
 				_, _ = w.Write([]byte("abc"))
 				return
@@ -8934,48 +8964,176 @@ func TestSurguiAttemptEventOrderingTerminalAware(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte("abc"))
 		}))
-		t.Cleanup(origin.Close)
-		const id = "surgui-attempt-queued-bus-shutdown"
-		const filename = "queued-bus-shutdown.bin"
+		t.Cleanup(func() { closeSurguiCollisionNamingTestServer(t, origin) })
 		dir := t.TempDir()
+		target := filepath.Join(dir, filename)
+		working := target + types.IncompleteSuffix
+		reservationBytes := []byte("queued working reservation bytes must remain byte-identical after publication failure")
+		userPath := filepath.Join(dir, "unrelated-user.bin")
+		userBytes := []byte("unrelated target directory user bytes must remain after queued publication failure")
+		if err := os.WriteFile(userPath, userBytes, 0o600); err != nil {
+			t.Fatalf("seed unrelated target user bytes: %v", err)
+		}
+
+		previousBeforeAdmission := attemptBeforeAdmissionHook
+		attemptBeforeAdmissionHook = func(candidate string) {
+			if candidate != id {
+				return
+			}
+			if err := os.WriteFile(working, reservationBytes, 0o600); err != nil {
+				t.Errorf("seed queued admission reservation bytes: %v", err)
+			}
+		}
+
 		bus := NewEventBus()
 		bus.Shutdown()
 		pool := scheduler.New(bus.InputCh, 1)
-		t.Cleanup(pool.GracefulShutdown)
 		mgr := NewLifecycleManager(pool, bus, config.DefaultSettings())
-		t.Cleanup(mgr.Shutdown)
+		var shutdownOnce sync.Once
+		shutdown := func() {
+			shutdownOnce.Do(func() {
+				if !shutdownSurguiCollisionNamingManager(t, mgr) {
+					t.Error("scheduler workers still live; leaving global test hook installed")
+					return
+				}
+				attemptBeforeAdmissionHook = previousBeforeAdmission
+			})
+		}
+		t.Cleanup(shutdown)
+
+		url := origin.URL + "/queued-shutdown"
 		returnedID, returnedName, err := mgr.EnqueueWithID(context.Background(), &DownloadRequest{
-			URL: origin.URL + "/queued-shutdown", Path: dir, Filename: filename,
+			URL:      url,
+			Path:     dir,
+			Filename: filename,
+			Headers:  map[string]string{"Authorization": "Bearer queued-shutdown-test"},
 		}, id)
 		if err == nil || !errors.Is(err, types.ErrLifecycleEventUnconfirmed) || !errors.Is(err, context.Canceled) {
-			t.Fatalf("enqueue with stopped bus = %q %q %v, want unconfirmed publication error", returnedID, returnedName, err)
+			t.Fatalf("enqueue with stopped bus = %q %q %v, want committed-but-not-scheduled unconfirmed publication error", returnedID, returnedName, err)
+		}
+		if got, want := err.Error(), "download admission was committed but not scheduled; working reservation was retained"; got != want {
+			t.Fatalf("queued publication failure error = %q, want %q", got, want)
 		}
 		if returnedID != "" || returnedName != "" {
 			t.Fatalf("failed admission returned id=%q filename=%q, want empty", returnedID, returnedName)
 		}
+		if state, err := store.AdmissionState(id); err != nil || state != store.AdmissionCommitted {
+			t.Fatalf("queued publication failure admission state = %q (%v), want %q", state, err, store.AdmissionCommitted)
+		}
+		record, err := store.GetDownloadStrict(id)
+		if err != nil || record == nil || record.URL != url || record.URLHash != store.URLHash(url) ||
+			record.Filename != filename || record.DestPath != target || record.Status != "queued" {
+			t.Fatalf("queued publication failure changed persisted record: %#v %v", record, err)
+		}
+		states, err := store.LoadStates([]string{id, keepID})
+		if err != nil {
+			t.Fatalf("load detail rows after queued publication failure: %v", err)
+		}
+		state := states[id]
+		if state == nil || state.URL != url || state.DestPath != target || state.Filename != filename ||
+			state.Status != "queued" || len(state.Headers) != 1 || state.Headers["Authorization"] != "Bearer queued-shutdown-test" {
+			t.Fatalf("queued publication failure lost or changed queued header detail: %#v", state)
+		}
+		if keepState := states[keepID]; keepState == nil || keepState.URL != keep.URL || keepState.DestPath != keep.DestPath {
+			t.Fatalf("queued publication failure changed unrelated detail state: %#v", keepState)
+		}
+		detailPath := filepath.Join(root, "details", id+".gob")
+		detailBefore, err := os.ReadFile(detailPath)
+		if err != nil || len(detailBefore) == 0 {
+			t.Fatalf("read queued detail after publication failure: len=%d err=%v", len(detailBefore), err)
+		}
+		if info, err := os.Lstat(working); err != nil || !info.Mode().IsRegular() {
+			t.Fatalf("queued publication failure did not retain working reservation: %v %v", info, err)
+		}
+		if data, err := os.ReadFile(working); err != nil || !bytes.Equal(data, reservationBytes) {
+			t.Fatalf("queued publication failure changed or removed working bytes: %q %v", data, err)
+		}
+		if _, err := os.Lstat(target); !os.IsNotExist(err) {
+			t.Fatalf("queued publication failure created final destination: %v", err)
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil || len(entries) != 2 {
+			t.Fatalf("queued publication failure changed target directory entries: %v %v", entries, err)
+		}
+		seenUser, seenReservation := false, false
+		for _, entry := range entries {
+			switch entry.Name() {
+			case "unrelated-user.bin":
+				seenUser = true
+			case filename + types.IncompleteSuffix:
+				seenReservation = true
+			}
+		}
+		if !seenUser || !seenReservation {
+			t.Fatalf("queued publication failure target directory entries = %v, want unrelated user file and retained reservation", entries)
+		}
+		if data, err := os.ReadFile(keepPath); err != nil || !bytes.Equal(data, keepFinalBytes) {
+			t.Fatalf("queued publication failure changed unrelated final bytes: %q %v", data, err)
+		}
+		if data, err := os.ReadFile(keepWorking); err != nil || !bytes.Equal(data, keepWorkingBytes) {
+			t.Fatalf("queued publication failure changed unrelated working bytes: %q %v", data, err)
+		}
+		if data, err := os.ReadFile(userPath); err != nil || !bytes.Equal(data, userBytes) {
+			t.Fatalf("queued publication failure changed unrelated user bytes: %q %v", data, err)
+		}
+		if got := probeGets.Load(); got != 1 {
+			t.Fatalf("queued publication failure preflight GET count = %d, want exactly 1", got)
+		}
 		if got := actualGets.Load(); got != 0 {
-			t.Fatalf("failed queued admission started %d transfers", got)
+			t.Fatalf("queued publication failure started %d worker GETs beyond preflight", got)
 		}
-		if status := pool.GetStatus(id); status != nil || len(pool.GetAll()) != 0 {
-			t.Fatalf("failed queued admission left scheduler task: status=%#v all=%#v", status, pool.GetAll())
+		if status := pool.GetStatus(id); status != nil || len(pool.GetAll()) != 0 || pool.ActiveCount() != 0 {
+			t.Fatalf("queued publication failure left scheduler task: status=%#v all=%#v active=%d", status, pool.GetAll(), pool.ActiveCount())
 		}
-		if record, err := store.GetDownloadStrict(id); err != nil || record != nil {
-			t.Fatalf("failed queued admission left persisted record: %#v %v", record, err)
+		if identityState, err := store.AttemptIdentityState(id); err != nil || identityState != "" {
+			t.Fatalf("queued publication failure unexpectedly retired identity: %q %v", identityState, err)
 		}
-		if states, err := store.LoadStates([]string{id}); err != nil || states[id] != nil {
-			t.Fatalf("failed queued admission left detail state: %#v %v", states, err)
+		shutdown()
+		if got := probeGets.Load(); got != 1 || actualGets.Load() != 0 {
+			t.Fatalf("queued publication failure after shutdown had probe=%d worker=%d GETs", got, actualGets.Load())
 		}
-		working := filepath.Join(dir, filename) + types.IncompleteSuffix
-		if _, err := os.Stat(working); !os.IsNotExist(err) {
-			t.Fatalf("failed queued admission left working reservation: %v", err)
+		if state, err := store.AdmissionState(id); err != nil || state != store.AdmissionCommitted {
+			t.Fatalf("queued publication failure post-shutdown admission state = %q (%v), want %q", state, err, store.AdmissionCommitted)
 		}
-		if _, err := os.Stat(filepath.Join(dir, filename)); !os.IsNotExist(err) {
-			t.Fatalf("failed queued admission created final destination: %v", err)
+		if data, err := os.ReadFile(detailPath); err != nil || !bytes.Equal(data, detailBefore) {
+			t.Fatalf("queued publication failure post-shutdown changed queued detail bytes: %q %v", data, err)
+		}
+		if data, err := os.ReadFile(working); err != nil || !bytes.Equal(data, reservationBytes) {
+			t.Fatalf("queued publication failure post-shutdown changed working bytes: %q %v", data, err)
 		}
 	})
 
 	t.Run("queued_publication_bus_full_timeout", func(t *testing.T) {
-		_ = setupEventStateDB(t)
+		root := setupEventStateDB(t)
+		const (
+			id       = "surgui-attempt-queued-bus-full"
+			filename = "queued-bus-full.bin"
+			keepID   = "surgui-attempt-queued-bus-full-keep"
+		)
+		keepURL := "https://example.invalid/queued-full-keep"
+		keepDir := t.TempDir()
+		keepPath := filepath.Join(keepDir, "keep.bin")
+		keepWorking := keepPath + types.IncompleteSuffix
+		keepFinalBytes := []byte("unrelated final bytes must remain after queued publication timeout")
+		keepWorkingBytes := []byte("unrelated working bytes must remain after queued publication timeout")
+		if err := os.WriteFile(keepPath, keepFinalBytes, 0o600); err != nil {
+			t.Fatalf("seed unrelated final bytes: %v", err)
+		}
+		if err := os.WriteFile(keepWorking, keepWorkingBytes, 0o600); err != nil {
+			t.Fatalf("seed unrelated working bytes: %v", err)
+		}
+		keep := types.DownloadRecord{
+			ID: keepID, URL: keepURL, URLHash: store.URLHash(keepURL),
+			Filename: "keep.bin", OutputPath: keepDir, DestPath: keepPath, Status: "paused",
+		}
+		if err := store.AddToMasterList(keep); err != nil {
+			t.Fatalf("seed unrelated master record: %v", err)
+		}
+		if err := store.SaveStateWithOptions(keepURL, keepPath, &keep, store.SaveStateOptions{SkipFileHash: true}); err != nil {
+			t.Fatalf("seed unrelated detail record: %v", err)
+		}
+
+		var probeGets atomic.Int32
 		var actualGets atomic.Int32
 		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Length", "3")
@@ -8983,6 +9141,7 @@ func TestSurguiAttemptEventOrderingTerminalAware(t *testing.T) {
 				return
 			}
 			if r.Header.Get("Range") != "" {
+				probeGets.Add(1)
 				w.WriteHeader(http.StatusOK)
 				_, _ = w.Write([]byte("abc"))
 				return
@@ -8991,10 +9150,27 @@ func TestSurguiAttemptEventOrderingTerminalAware(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte("abc"))
 		}))
-		t.Cleanup(origin.Close)
-		const id = "surgui-attempt-queued-bus-full"
-		const filename = "queued-bus-full.bin"
+		t.Cleanup(func() { closeSurguiCollisionNamingTestServer(t, origin) })
 		dir := t.TempDir()
+		target := filepath.Join(dir, filename)
+		working := target + types.IncompleteSuffix
+		reservationBytes := []byte("queued working reservation bytes must remain byte-identical after publication timeout")
+		userPath := filepath.Join(dir, "unrelated-user.bin")
+		userBytes := []byte("unrelated target directory user bytes must remain after queued publication timeout")
+		if err := os.WriteFile(userPath, userBytes, 0o600); err != nil {
+			t.Fatalf("seed unrelated target user bytes: %v", err)
+		}
+
+		previousBeforeAdmission := attemptBeforeAdmissionHook
+		attemptBeforeAdmissionHook = func(candidate string) {
+			if candidate != id {
+				return
+			}
+			if err := os.WriteFile(working, reservationBytes, 0o600); err != nil {
+				t.Errorf("seed queued admission reservation bytes: %v", err)
+			}
+		}
+
 		bus := NewEventBus()
 		pool := scheduler.New(bus.InputCh, 1)
 		mgr := NewLifecycleManager(pool, bus, config.DefaultSettings())
@@ -9005,41 +9181,121 @@ func TestSurguiAttemptEventOrderingTerminalAware(t *testing.T) {
 			t.Fatal("reliable lifecycle subscription was not registered")
 		}
 		fillerDones := collisionStartBackpressureFillers(bus, "attempt-queued-full", 1)
-		t.Cleanup(func() {
-			stopCore()
-			mgr.Shutdown()
-			collisionWaitForFillers(t, fillerDones)
-		})
+		var shutdownOnce sync.Once
+		shutdown := func() {
+			shutdownOnce.Do(func() {
+				stopCore()
+				if !shutdownSurguiCollisionNamingManager(t, mgr) {
+					t.Error("scheduler workers still live; leaving global test hook installed")
+					return
+				}
+				collisionWaitForFillers(t, fillerDones)
+				attemptBeforeAdmissionHook = previousBeforeAdmission
+			})
+		}
+		t.Cleanup(shutdown)
 		if !collisionWaitForSaturatedBus(t, bus, sub, 3*time.Second) {
 			t.Fatalf("event ingress did not saturate (ingress=%d/%d reliable=%d/%d)", len(bus.InputCh), cap(bus.InputCh), len(sub.critical), cap(sub.critical))
 		}
+		url := origin.URL + "/queued-full"
 		returnedID, returnedName, err := mgr.EnqueueWithID(context.Background(), &DownloadRequest{
-			URL: origin.URL + "/queued-full", Path: dir, Filename: filename,
+			URL:      url,
+			Path:     dir,
+			Filename: filename,
+			Headers:  map[string]string{"Authorization": "Bearer queued-full-test"},
 		}, id)
 		if err == nil || !errors.Is(err, types.ErrLifecycleEventUnconfirmed) || !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("enqueue with full bus = %q %q %v, want bounded unconfirmed publication timeout", returnedID, returnedName, err)
+			t.Fatalf("enqueue with full bus = %q %q %v, want committed-but-not-scheduled bounded unconfirmed publication timeout", returnedID, returnedName, err)
+		}
+		if got, want := err.Error(), "download admission was committed but not scheduled; working reservation was retained"; got != want {
+			t.Fatalf("queued publication timeout error = %q, want %q", got, want)
 		}
 		if returnedID != "" || returnedName != "" {
 			t.Fatalf("timed-out admission returned id=%q filename=%q, want empty", returnedID, returnedName)
 		}
+		if state, err := store.AdmissionState(id); err != nil || state != store.AdmissionCommitted {
+			t.Fatalf("queued publication timeout admission state = %q (%v), want %q", state, err, store.AdmissionCommitted)
+		}
+		record, err := store.GetDownloadStrict(id)
+		if err != nil || record == nil || record.URL != url || record.URLHash != store.URLHash(url) ||
+			record.Filename != filename || record.DestPath != target || record.Status != "queued" {
+			t.Fatalf("queued publication timeout changed persisted record: %#v %v", record, err)
+		}
+		states, err := store.LoadStates([]string{id, keepID})
+		if err != nil {
+			t.Fatalf("load detail rows after queued publication timeout: %v", err)
+		}
+		state := states[id]
+		if state == nil || state.URL != url || state.DestPath != target || state.Filename != filename ||
+			state.Status != "queued" || len(state.Headers) != 1 || state.Headers["Authorization"] != "Bearer queued-full-test" {
+			t.Fatalf("queued publication timeout lost or changed queued header detail: %#v", state)
+		}
+		if keepState := states[keepID]; keepState == nil || keepState.URL != keep.URL || keepState.DestPath != keep.DestPath {
+			t.Fatalf("queued publication timeout changed unrelated detail state: %#v", keepState)
+		}
+		detailPath := filepath.Join(root, "details", id+".gob")
+		detailBefore, err := os.ReadFile(detailPath)
+		if err != nil || len(detailBefore) == 0 {
+			t.Fatalf("read queued detail after publication timeout: len=%d err=%v", len(detailBefore), err)
+		}
+		if info, err := os.Lstat(working); err != nil || !info.Mode().IsRegular() {
+			t.Fatalf("queued publication timeout did not retain working reservation: %v %v", info, err)
+		}
+		if data, err := os.ReadFile(working); err != nil || !bytes.Equal(data, reservationBytes) {
+			t.Fatalf("queued publication timeout changed or removed working bytes: %q %v", data, err)
+		}
+		if _, err := os.Lstat(target); !os.IsNotExist(err) {
+			t.Fatalf("queued publication timeout created final destination: %v", err)
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil || len(entries) != 2 {
+			t.Fatalf("queued publication timeout changed target directory entries: %v %v", entries, err)
+		}
+		seenUser, seenReservation := false, false
+		for _, entry := range entries {
+			switch entry.Name() {
+			case "unrelated-user.bin":
+				seenUser = true
+			case filename + types.IncompleteSuffix:
+				seenReservation = true
+			}
+		}
+		if !seenUser || !seenReservation {
+			t.Fatalf("queued publication timeout target directory entries = %v, want unrelated user file and retained reservation", entries)
+		}
+		if data, err := os.ReadFile(keepPath); err != nil || !bytes.Equal(data, keepFinalBytes) {
+			t.Fatalf("queued publication timeout changed unrelated final bytes: %q %v", data, err)
+		}
+		if data, err := os.ReadFile(keepWorking); err != nil || !bytes.Equal(data, keepWorkingBytes) {
+			t.Fatalf("queued publication timeout changed unrelated working bytes: %q %v", data, err)
+		}
+		if data, err := os.ReadFile(userPath); err != nil || !bytes.Equal(data, userBytes) {
+			t.Fatalf("queued publication timeout changed unrelated user bytes: %q %v", data, err)
+		}
+		if got := probeGets.Load(); got != 1 {
+			t.Fatalf("queued publication timeout preflight GET count = %d, want exactly 1", got)
+		}
 		if got := actualGets.Load(); got != 0 {
-			t.Fatalf("timed-out queued admission started %d transfers", got)
+			t.Fatalf("queued publication timeout started %d worker GETs beyond preflight", got)
 		}
-		if status := pool.GetStatus(id); status != nil || len(pool.GetAll()) != 0 {
-			t.Fatalf("timed-out queued admission left scheduler task: status=%#v all=%#v", status, pool.GetAll())
+		if status := pool.GetStatus(id); status != nil || len(pool.GetAll()) != 0 || pool.ActiveCount() != 0 {
+			t.Fatalf("queued publication timeout left scheduler task: status=%#v all=%#v active=%d", status, pool.GetAll(), pool.ActiveCount())
 		}
-		if record, err := store.GetDownloadStrict(id); err != nil || record != nil {
-			t.Fatalf("timed-out queued admission left persisted record: %#v %v", record, err)
+		if identityState, err := store.AttemptIdentityState(id); err != nil || identityState != "" {
+			t.Fatalf("queued publication timeout unexpectedly retired identity: %q %v", identityState, err)
 		}
-		if states, err := store.LoadStates([]string{id}); err != nil || states[id] != nil {
-			t.Fatalf("timed-out queued admission left detail state: %#v %v", states, err)
+		shutdown()
+		if got := probeGets.Load(); got != 1 || actualGets.Load() != 0 {
+			t.Fatalf("queued publication timeout after shutdown had probe=%d worker=%d GETs", got, actualGets.Load())
 		}
-		working := filepath.Join(dir, filename) + types.IncompleteSuffix
-		if _, err := os.Stat(working); !os.IsNotExist(err) {
-			t.Fatalf("timed-out queued admission left working reservation: %v", err)
+		if state, err := store.AdmissionState(id); err != nil || state != store.AdmissionCommitted {
+			t.Fatalf("queued publication timeout post-shutdown admission state = %q (%v), want %q", state, err, store.AdmissionCommitted)
 		}
-		if _, err := os.Stat(filepath.Join(dir, filename)); !os.IsNotExist(err) {
-			t.Fatalf("timed-out queued admission created final destination: %v", err)
+		if data, err := os.ReadFile(detailPath); err != nil || !bytes.Equal(data, detailBefore) {
+			t.Fatalf("queued publication timeout post-shutdown changed queued detail bytes: %q %v", data, err)
+		}
+		if data, err := os.ReadFile(working); err != nil || !bytes.Equal(data, reservationBytes) {
+			t.Fatalf("queued publication timeout post-shutdown changed working bytes: %q %v", data, err)
 		}
 	})
 
@@ -10223,162 +10479,305 @@ func TestSurguiAttemptEventOrderingFastCompletionAndPauseCancel(t *testing.T) {
 		}
 	})
 
-	t.Run("queued_announcement_failure_rollback_serialized", func(t *testing.T) {
-		_ = setupEventStateDB(t)
-		const id = "surgui-attempt-queued-rollback-race"
-		const filename = "queued-rollback-race.bin"
+	t.Run("queued_publication_failure_waits_for_concurrent_resume", func(t *testing.T) {
+		root := setupEventStateDB(t)
+		const id = "surgui-attempt-queued-held-resume"
+		const filename = "queued-held-resume.bin"
 		dir := t.TempDir()
 		target := filepath.Join(dir, filename)
 		working := target + types.IncompleteSuffix
-		reservationBytes := []byte("owned working reservation bytes must survive until cleanup")
+		reservationBytes := []byte("owned working reservation bytes must survive held queued publication failure")
 		unrelatedWorking := filepath.Join(dir, "other-owned.bin") + types.IncompleteSuffix
-		ownedBytes := []byte("other attempt owned bytes must stay intact")
+		ownedBytes := []byte("other attempt owned bytes must stay intact through queued publication")
 		if err := os.WriteFile(unrelatedWorking, ownedBytes, 0o600); err != nil {
 			t.Fatalf("seed unrelated owned working bytes: %v", err)
 		}
+		userPath := filepath.Join(dir, "unrelated-user.bin")
+		userBytes := []byte("unrelated user bytes must stay intact through queued publication")
+		if err := os.WriteFile(userPath, userBytes, 0o600); err != nil {
+			t.Fatalf("seed unrelated target user bytes: %v", err)
+		}
+
+		var probeGets atomic.Int32
 		var actualGets atomic.Int32
 		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Length", "3")
-			w.WriteHeader(http.StatusOK)
-			if r.Method != http.MethodHead {
-				actualGets.Add(1)
+			if r.Method == http.MethodHead {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			if r.Header.Get("Range") != "" {
+				probeGets.Add(1)
+				w.WriteHeader(http.StatusOK)
 				_, _ = w.Write([]byte("abc"))
+				return
 			}
+			actualGets.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("abc"))
 		}))
-		t.Cleanup(origin.Close)
+		t.Cleanup(func() { closeSurguiCollisionNamingTestServer(t, origin) })
 
-		bus := NewEventBus()
-		healthyBus := NewEventBus()
-		pool := scheduler.New(bus.InputCh, 1)
-		mgr := NewLifecycleManager(pool, bus, config.DefaultSettings())
-		rollbackEntered := make(chan struct{})
-		releaseRollback := make(chan struct{})
-		var rollbackOnce sync.Once
-		var releaseOnce sync.Once
-		releaseCleanup := func() { releaseOnce.Do(func() { close(releaseRollback) }) }
-		origReserve := reserveWorkingFile
-		t.Cleanup(func() {
-			releaseCleanup()
-			attemptBeforeQueuedRollbackHook = nil
-			reserveWorkingFile = origReserve
-			mgr.Shutdown()
-			healthyBus.Shutdown()
-			bus.Shutdown()
-		})
-
-		reserveWorkingFile = func(destPath, name string) error {
-			if err := origReserve(destPath, name); err != nil {
-				return err
-			}
-			return os.WriteFile(filepath.Join(destPath, name)+types.IncompleteSuffix, reservationBytes, 0o600)
-		}
-		attemptBeforeQueuedRollbackHook = func(candidate string) {
+		previousBeforeAdmission := attemptBeforeAdmissionHook
+		attemptBeforeAdmissionHook = func(candidate string) {
 			if candidate != id {
 				return
 			}
-			rollbackOnce.Do(func() {
-				// Make later Resume publication healthy so an incorrectly
-				// admitted Resume can actually start and touch working bytes.
-				mgr.eventBus = healthyBus
-				close(rollbackEntered)
-				<-releaseRollback
+			if err := os.WriteFile(working, reservationBytes, 0o600); err != nil {
+				t.Errorf("seed held queued reservation bytes: %v", err)
+			}
+		}
+
+		bus := NewEventBus()
+		pool := scheduler.New(bus.InputCh, 1)
+		mgr := NewLifecycleManager(pool, bus, config.DefaultSettings())
+		held := make(chan struct{})
+		releaseHeld := make(chan struct{})
+		var heldOnce sync.Once
+		var releaseHeldOnce sync.Once
+		releasePublication := func() { releaseHeldOnce.Do(func() { close(releaseHeld) }) }
+		var shutdownOnce sync.Once
+		shutdown := func() {
+			shutdownOnce.Do(func() {
+				releasePublication()
+				if !shutdownSurguiCollisionNamingManager(t, mgr) {
+					t.Error("scheduler workers still live; leaving global test hook installed")
+					return
+				}
+				attemptBeforeAdmissionHook = previousBeforeAdmission
 			})
 		}
-		var publishFailOnce sync.Once
+		t.Cleanup(shutdown)
 		mgr.beforeQueuedPublish = func() {
-			publishFailOnce.Do(func() { bus.cancel() })
+			heldOnce.Do(func() {
+				close(held)
+				<-releaseHeld
+			})
 		}
 
-		enqueued := make(chan error, 1)
+		url := origin.URL + "/queued-held-resume"
+		type enqueueResult struct {
+			id       string
+			filename string
+			err      error
+		}
+		enqueued := make(chan enqueueResult, 1)
 		go func() {
-			_, _, err := mgr.EnqueueWithID(context.Background(), &DownloadRequest{
-				URL: origin.URL + "/queued-rollback", Path: dir, Filename: filename,
+			gotID, gotFilename, err := mgr.EnqueueWithID(context.Background(), &DownloadRequest{
+				URL:      url,
+				Path:     dir,
+				Filename: filename,
+				Headers:  map[string]string{"Authorization": "Bearer queued-held-resume-test"},
 			}, id)
-			enqueued <- err
+			enqueued <- enqueueResult{id: gotID, filename: gotFilename, err: err}
 		}()
 		select {
-		case <-rollbackEntered:
+		case <-held:
 		case <-time.After(10 * time.Second):
-			t.Fatal("enqueue never reached the queued rollback barrier")
+			t.Fatal("enqueue never reached held queued publication")
 		}
-		probeBaseline := actualGets.Load()
-		if probeBaseline != 1 {
-			t.Fatalf("expected exactly one pre-enqueue probe GET before rollback barrier, got %d", probeBaseline)
+		if got := probeGets.Load(); got != 1 {
+			t.Fatalf("held queued publication preflight GET count = %d, want exactly 1", got)
+		}
+		if got := actualGets.Load(); got != 0 {
+			t.Fatalf("held queued publication started %d worker GETs beyond preflight", got)
+		}
+		if state, err := store.AdmissionState(id); err != nil || state != store.AdmissionCommitted {
+			t.Fatalf("held queued publication admission state = %q (%v), want %q", state, err, store.AdmissionCommitted)
+		}
+		record, err := store.GetDownloadStrict(id)
+		if err != nil || record == nil || record.URL != url || record.URLHash != store.URLHash(url) ||
+			record.Filename != filename || record.DestPath != target || record.Status != "queued" {
+			t.Fatalf("held queued publication record = %#v %v", record, err)
+		}
+		states, err := store.LoadStates([]string{id})
+		if err != nil {
+			t.Fatalf("load held queued detail: %v", err)
+		}
+		state := states[id]
+		if state == nil || state.URL != url || state.DestPath != target || state.Filename != filename ||
+			state.Status != "queued" || len(state.Headers) != 1 || state.Headers["Authorization"] != "Bearer queued-held-resume-test" {
+			t.Fatalf("held queued publication lost or changed header detail: %#v", state)
+		}
+		detailPath := filepath.Join(root, "details", id+".gob")
+		detailBefore, err := os.ReadFile(detailPath)
+		if err != nil || len(detailBefore) == 0 {
+			t.Fatalf("read held queued detail: len=%d err=%v", len(detailBefore), err)
 		}
 		if data, err := os.ReadFile(working); err != nil || !bytes.Equal(data, reservationBytes) {
-			t.Fatalf("owned reservation bytes changed before rollback cleanup: %q %v", data, err)
+			t.Fatalf("held queued publication changed reservation bytes: %q %v", data, err)
 		}
-		if record, err := store.GetDownloadStrict(id); err != nil || record == nil || record.Status != "queued" {
-			t.Fatalf("queued record missing at rollback barrier: %#v %v", record, err)
+		if data, err := os.ReadFile(unrelatedWorking); err != nil || !bytes.Equal(data, ownedBytes) {
+			t.Fatalf("held queued publication changed unrelated owned bytes: %q %v", data, err)
+		}
+		if data, err := os.ReadFile(userPath); err != nil || !bytes.Equal(data, userBytes) {
+			t.Fatalf("held queued publication changed unrelated user bytes: %q %v", data, err)
+		}
+		if _, err := os.Lstat(target); !os.IsNotExist(err) {
+			t.Fatalf("held queued publication created final destination: %v", err)
+		}
+		if !mgr.attemptPublicationPending(id) {
+			t.Fatal("held queued publication was not registered")
+		}
+		if users := collisionDownloadLockUsers(mgr, id); users != 0 {
+			t.Fatalf("held queued publication retained %d download lock user(s), want 0", users)
+		}
+		if status := pool.GetStatus(id); status == nil || status.Status != "queued" {
+			t.Fatalf("held queued publication scheduler status = %#v, want non-runnable queued task", status)
 		}
 
+		testUnlock := mgr.lockDownload(id)
+		testLockHeld := true
+		defer func() {
+			if testLockHeld {
+				testUnlock()
+			}
+		}()
 		resumed := make(chan error, 1)
 		go func() { resumed <- mgr.Resume(id) }()
 		deadline := time.Now().Add(5 * time.Second)
 		for collisionDownloadLockUsers(mgr, id) < 2 {
 			select {
 			case err := <-resumed:
-				t.Fatalf("Resume completed before rollback cleanup: %v", err)
+				t.Fatalf("concurrent Resume completed while queued publication was held: %v", err)
 			default:
 			}
 			if time.Now().After(deadline) {
-				t.Fatalf("concurrent Resume never reached rollback authority (users=%d)", collisionDownloadLockUsers(mgr, id))
+				t.Fatalf("concurrent Resume never reached download authority (users=%d)", collisionDownloadLockUsers(mgr, id))
 			}
 			time.Sleep(time.Millisecond)
 		}
-		time.Sleep(50 * time.Millisecond)
+		testUnlock()
+		testLockHeld = false
+		for collisionDownloadLockUsers(mgr, id) > 0 {
+			select {
+			case err := <-resumed:
+				t.Fatalf("concurrent Resume completed while queued publication was held: %v", err)
+			default:
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("concurrent Resume did not release download lock while awaiting publication (users=%d)", collisionDownloadLockUsers(mgr, id))
+			}
+			time.Sleep(time.Millisecond)
+		}
 		select {
 		case err := <-resumed:
-			t.Fatalf("Resume completed during rollback barrier: %v", err)
-		default:
+			t.Fatalf("concurrent Resume completed while queued publication was held: %v", err)
+		case <-time.After(100 * time.Millisecond):
 		}
-		if got := actualGets.Load(); got != probeBaseline {
-			t.Fatalf("resumed task ran during rollback barrier: new GETs=%d total=%d (pre-enqueue probe=%d)", got-probeBaseline, got, probeBaseline)
+		if got := actualGets.Load(); got != 0 {
+			t.Fatalf("concurrent Resume started %d worker GETs during held publication", got)
 		}
-		if status := pool.GetStatus(id); status != nil {
-			t.Fatalf("Resume admitted task during rollback barrier: %+v", status)
+		if record, err := store.GetDownloadStrict(id); err != nil || record == nil || record.Status != "queued" {
+			t.Fatalf("held queued publication lost queued record during Resume wait: %#v %v", record, err)
 		}
 		if data, err := os.ReadFile(working); err != nil || !bytes.Equal(data, reservationBytes) {
-			t.Fatalf("rollback barrier changed owned reservation bytes: %q %v", data, err)
+			t.Fatalf("concurrent Resume changed reservation bytes during held publication: %q %v", data, err)
+		}
+		if data, err := os.ReadFile(detailPath); err != nil || !bytes.Equal(data, detailBefore) {
+			t.Fatalf("concurrent Resume changed queued detail bytes during held publication: %q %v", data, err)
+		}
+		var resumeErr error
+		select {
+		case resumeErr = <-resumed:
+		case <-time.After(10 * time.Second):
+			t.Fatal("concurrent Resume did not finish its bounded publication wait")
+		}
+		if !errors.Is(resumeErr, types.ErrRemovalUnconfirmed) {
+			t.Fatalf("concurrent Resume during held queued publication = %v, want ErrRemovalUnconfirmed", resumeErr)
+		}
+		if got := actualGets.Load(); got != 0 {
+			t.Fatalf("concurrent Resume timeout started %d worker GETs", got)
+		}
+		if status := pool.GetStatus(id); status == nil || status.Status != "queued" {
+			t.Fatalf("concurrent Resume timeout changed scheduler status: %#v", status)
+		}
+		if data, err := os.ReadFile(working); err != nil || !bytes.Equal(data, reservationBytes) {
+			t.Fatalf("concurrent Resume timeout changed reservation bytes: %q %v", data, err)
+		}
+		if data, err := os.ReadFile(detailPath); err != nil || !bytes.Equal(data, detailBefore) {
+			t.Fatalf("concurrent Resume timeout changed queued detail bytes: %q %v", data, err)
 		}
 		if data, err := os.ReadFile(unrelatedWorking); err != nil || !bytes.Equal(data, ownedBytes) {
-			t.Fatalf("rollback barrier changed unrelated owned bytes: %q %v", data, err)
+			t.Fatalf("concurrent Resume timeout changed unrelated owned bytes: %q %v", data, err)
 		}
-
-		releaseCleanup()
-		select {
-		case err := <-enqueued:
-			if !errors.Is(err, types.ErrLifecycleEventUnconfirmed) {
-				t.Fatalf("queued announcement failure = %v, want ErrLifecycleEventUnconfirmed", err)
-			}
-		case <-time.After(10 * time.Second):
-			t.Fatal("enqueue did not finish rollback")
-		}
-		select {
-		case err := <-resumed:
-			if err == nil {
-				t.Fatal("Resume was admitted after failed queued announcement rollback")
-			}
-		case <-time.After(10 * time.Second):
-			t.Fatal("Resume did not finish after rollback")
-		}
-		if _, err := os.Lstat(working); !os.IsNotExist(err) {
-			t.Fatalf("failed enqueue left its working reservation: %v", err)
-		}
-		if record, err := store.GetDownloadStrict(id); err != nil || record != nil {
-			t.Fatalf("failed enqueue left persisted queued record: %#v %v", record, err)
-		}
-		if data, err := os.ReadFile(unrelatedWorking); err != nil || !bytes.Equal(data, ownedBytes) {
-			t.Fatalf("rollback changed unrelated owned bytes: %q %v", data, err)
+		if data, err := os.ReadFile(userPath); err != nil || !bytes.Equal(data, userBytes) {
+			t.Fatalf("concurrent Resume timeout changed unrelated user bytes: %q %v", data, err)
 		}
 		if _, err := os.Lstat(target); !os.IsNotExist(err) {
-			t.Fatalf("failed enqueue rollback created final destination: %v", err)
+			t.Fatalf("concurrent Resume timeout created final destination: %v", err)
 		}
-		if got := actualGets.Load(); got != probeBaseline {
-			t.Fatalf("failed enqueue rollback admitted download: new GETs=%d total=%d (pre-enqueue probe=%d)", got-probeBaseline, got, probeBaseline)
+
+		bus.cancel()
+		releasePublication()
+		var result enqueueResult
+		select {
+		case result = <-enqueued:
+		case <-time.After(10 * time.Second):
+			t.Fatal("enqueue did not finish held queued publication failure")
 		}
-		if status := pool.GetStatus(id); status != nil || len(pool.GetAll()) != 0 {
-			t.Fatalf("failed enqueue rollback left scheduler task: status=%#v all=%#v", status, pool.GetAll())
+		if result.id != "" || result.filename != "" {
+			t.Fatalf("failed held queued publication returned id=%q filename=%q, want empty", result.id, result.filename)
+		}
+		if result.err == nil || !errors.Is(result.err, types.ErrLifecycleEventUnconfirmed) || !errors.Is(result.err, context.Canceled) {
+			t.Fatalf("held queued publication failure = %v, want unconfirmed canceled publication error", result.err)
+		}
+		if got, want := result.err.Error(), "download admission was committed but not scheduled; working reservation was retained"; got != want {
+			t.Fatalf("held queued publication failure error = %q, want %q", got, want)
+		}
+		if mgr.attemptPublicationPending(id) {
+			t.Fatal("held queued publication failure left publication authority registered")
+		}
+		if state, err := store.AdmissionState(id); err != nil || state != store.AdmissionCommitted {
+			t.Fatalf("held queued publication failure admission state = %q (%v), want %q", state, err, store.AdmissionCommitted)
+		}
+		record, err = store.GetDownloadStrict(id)
+		if err != nil || record == nil || record.URL != url || record.URLHash != store.URLHash(url) ||
+			record.Filename != filename || record.DestPath != target || record.Status != "queued" {
+			t.Fatalf("held queued publication failure changed persisted record: %#v %v", record, err)
+		}
+		states, err = store.LoadStates([]string{id})
+		if err != nil {
+			t.Fatalf("load held queued detail after failure: %v", err)
+		}
+		state = states[id]
+		if state == nil || state.URL != url || state.DestPath != target || state.Filename != filename ||
+			state.Status != "queued" || len(state.Headers) != 1 || state.Headers["Authorization"] != "Bearer queued-held-resume-test" {
+			t.Fatalf("held queued publication failure lost or changed header detail: %#v", state)
+		}
+		if data, err := os.ReadFile(detailPath); err != nil || !bytes.Equal(data, detailBefore) {
+			t.Fatalf("held queued publication failure changed queued detail bytes: %q %v", data, err)
+		}
+		if data, err := os.ReadFile(working); err != nil || !bytes.Equal(data, reservationBytes) {
+			t.Fatalf("held queued publication failure changed or removed working bytes: %q %v", data, err)
+		}
+		if data, err := os.ReadFile(unrelatedWorking); err != nil || !bytes.Equal(data, ownedBytes) {
+			t.Fatalf("held queued publication failure changed unrelated owned bytes: %q %v", data, err)
+		}
+		if data, err := os.ReadFile(userPath); err != nil || !bytes.Equal(data, userBytes) {
+			t.Fatalf("held queued publication failure changed unrelated user bytes: %q %v", data, err)
+		}
+		if _, err := os.Lstat(target); !os.IsNotExist(err) {
+			t.Fatalf("held queued publication failure created final destination: %v", err)
+		}
+		if got := probeGets.Load(); got != 1 {
+			t.Fatalf("held queued publication failure preflight GET count = %d, want exactly 1", got)
+		}
+		if got := actualGets.Load(); got != 0 {
+			t.Fatalf("held queued publication failure started %d worker GETs beyond preflight", got)
+		}
+		if status := pool.GetStatus(id); status != nil || len(pool.GetAll()) != 0 || pool.ActiveCount() != 0 {
+			t.Fatalf("held queued publication failure left scheduler task: status=%#v all=%#v active=%d", status, pool.GetAll(), pool.ActiveCount())
+		}
+		if identityState, err := store.AttemptIdentityState(id); err != nil || identityState != "" {
+			t.Fatalf("held queued publication failure changed identity state: %q %v", identityState, err)
+		}
+		shutdown()
+		if got := probeGets.Load(); got != 1 || actualGets.Load() != 0 {
+			t.Fatalf("held queued publication failure after shutdown had probe=%d worker=%d GETs", got, actualGets.Load())
+		}
+		if data, err := os.ReadFile(working); err != nil || !bytes.Equal(data, reservationBytes) {
+			t.Fatalf("held queued publication failure post-shutdown changed working bytes: %q %v", data, err)
 		}
 	})
 }
@@ -10564,14 +10963,31 @@ func TestSurguiAttemptResumeRejectsUnreadableOrCorruptDetail(t *testing.T) {
 	})
 }
 
-func TestSurguiAttemptQueuedRollbackFailureRetainsFileAndRestartFence(t *testing.T) {
+func TestSurguiAttemptHeldQueuedPublicationCancelRetainsFiles(t *testing.T) {
 	root := setupEventStateDB(t)
-	const id = "surgui-attempt-queued-rollback-failure"
-	const filename = "queued-rollback-failure.bin"
+	const (
+		id            = "surgui-attempt-held-queued-cancel"
+		filename      = "held-queued-cancel.bin"
+		blockerID     = "surgui-attempt-held-queued-cancel-blocker"
+		blockerName   = "held-queued-cancel-blocker.bin"
+		authorization = "Bearer held-queued-cancel-test"
+	)
 	dir := t.TempDir()
 	target := filepath.Join(dir, filename)
 	working := target + types.IncompleteSuffix
-	reservationBytes := []byte("owned working bytes must survive incomplete rollback cleanup")
+	reservationBytes := []byte("owned working bytes must survive held queued publication cancel")
+	unrelatedWorking := filepath.Join(dir, "other-owned.bin") + types.IncompleteSuffix
+	ownedBytes := []byte("other attempt owned working bytes must stay intact")
+	if err := os.WriteFile(unrelatedWorking, ownedBytes, 0o600); err != nil {
+		t.Fatalf("seed unrelated owned working bytes: %v", err)
+	}
+	userPath := filepath.Join(dir, "unrelated-user.bin")
+	userBytes := []byte("unrelated target user bytes must stay intact")
+	if err := os.WriteFile(userPath, userBytes, 0o600); err != nil {
+		t.Fatalf("seed unrelated target user bytes: %v", err)
+	}
+
+	var probeGets atomic.Int32
 	var actualGets atomic.Int32
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Length", "3")
@@ -10579,62 +10995,99 @@ func TestSurguiAttemptQueuedRollbackFailureRetainsFileAndRestartFence(t *testing
 			w.WriteHeader(http.StatusOK)
 			return
 		}
+		if r.Header.Get("Range") != "" {
+			probeGets.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("abc"))
+			return
+		}
 		actualGets.Add(1)
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("abc"))
 	}))
-	t.Cleanup(origin.Close)
+	t.Cleanup(func() { closeSurguiCollisionNamingTestServer(t, origin) })
 
-	bus := NewEventBus()
-	healthyBus := NewEventBus()
-	pool := scheduler.New(bus.InputCh, 1)
-	mgr := NewLifecycleManager(pool, bus, config.DefaultSettings())
-
-	origReserve := reserveWorkingFile
-	originalDelete := deleteAttemptRecordState
-	rollbackEntered := make(chan struct{})
-	releaseRollback := make(chan struct{})
-	var rollbackOnce sync.Once
-	var releaseOnce sync.Once
-	releaseCleanup := func() { releaseOnce.Do(func() { close(releaseRollback) }) }
-	var publishFailOnce sync.Once
+	blockerRelease := make(chan struct{})
+	var blockerReleaseOnce sync.Once
+	releaseBlocker := func() { blockerReleaseOnce.Do(func() { close(blockerRelease) }) }
+	blockerOrigin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead || r.Header.Get("Range") != "" {
+			w.Header().Set("Content-Length", "3")
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				_, _ = w.Write([]byte("abc"))
+			}
+			return
+		}
+		w.Header().Set("Content-Length", "100")
+		w.WriteHeader(http.StatusOK)
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		select {
+		case <-blockerRelease:
+			_, _ = w.Write(bytes.Repeat([]byte("b"), 100))
+		case <-r.Context().Done():
+		}
+	}))
 	t.Cleanup(func() {
-		releaseCleanup()
-		attemptBeforeQueuedRollbackHook = nil
-		reserveWorkingFile = origReserve
-		deleteAttemptRecordState = originalDelete
-		mgr.Shutdown()
-		healthyBus.Shutdown()
-		bus.Shutdown()
-		pool.GracefulShutdown()
+		releaseBlocker()
+		closeSurguiCollisionNamingTestServer(t, blockerOrigin)
 	})
 
-	reserveWorkingFile = func(destPath, name string) error {
-		if err := origReserve(destPath, name); err != nil {
-			return err
-		}
-		return os.WriteFile(filepath.Join(destPath, name)+types.IncompleteSuffix, reservationBytes, 0o600)
-	}
-	deleteAttemptRecordState = func(candidate string) error {
-		if candidate == id {
-			return errors.New("injected queued rollback metadata delete failure")
-		}
-		return originalDelete(candidate)
-	}
-	attemptBeforeQueuedRollbackHook = func(candidate string) {
+	pool := scheduler.New(make(chan types.DownloadEvent, 1), 1)
+	mgr := newSurguiTestLifecycleWithWorker(t, pool, config.DefaultSettings())
+	bus := mgr.eventBus
+	observer, stopObserver := bus.Subscribe()
+	t.Cleanup(stopObserver)
+
+	previousBeforeAdmission := attemptBeforeAdmissionHook
+	attemptBeforeAdmissionHook = func(candidate string) {
 		if candidate != id {
 			return
 		}
-		rollbackOnce.Do(func() {
-			mgr.eventBus = healthyBus
-			close(rollbackEntered)
-			<-releaseRollback
+		if err := os.WriteFile(working, reservationBytes, 0o600); err != nil {
+			t.Errorf("seed held queued reservation bytes: %v", err)
+		}
+	}
+	held := make(chan struct{})
+	releaseHeld := make(chan struct{})
+	var heldOnce sync.Once
+	var releaseHeldOnce sync.Once
+	releasePublication := func() { releaseHeldOnce.Do(func() { close(releaseHeld) }) }
+	var shutdownOnce sync.Once
+	shutdown := func() {
+		shutdownOnce.Do(func() {
+			releasePublication()
+			releaseBlocker()
+			if !shutdownSurguiCollisionNamingManager(t, mgr) {
+				t.Error("scheduler workers still live; leaving global test hook installed")
+				return
+			}
+			attemptBeforeAdmissionHook = previousBeforeAdmission
 		})
 	}
+	t.Cleanup(shutdown)
+
+	if _, _, err := mgr.EnqueueWithID(context.Background(), &DownloadRequest{
+		URL:      blockerOrigin.URL + "/blocker",
+		Path:     t.TempDir(),
+		Filename: blockerName,
+	}, blockerID); err != nil {
+		t.Fatalf("enqueue blocker: %v", err)
+	}
+	waitSurguiAttemptCondition(t, "blocker active", func() bool {
+		status := pool.GetStatus(blockerID)
+		return status != nil && status.Status == "downloading"
+	})
 	mgr.beforeQueuedPublish = func() {
-		publishFailOnce.Do(func() { bus.cancel() })
+		heldOnce.Do(func() {
+			close(held)
+			<-releaseHeld
+		})
 	}
 
+	url := origin.URL + "/held-cancel"
 	type enqueueResult struct {
 		id       string
 		filename string
@@ -10643,190 +11096,208 @@ func TestSurguiAttemptQueuedRollbackFailureRetainsFileAndRestartFence(t *testing
 	enqueued := make(chan enqueueResult, 1)
 	go func() {
 		gotID, gotFilename, err := mgr.EnqueueWithID(context.Background(), &DownloadRequest{
-			URL:      origin.URL + "/queued-rollback-failure",
+			URL:      url,
 			Path:     dir,
 			Filename: filename,
-			Headers:  map[string]string{"Authorization": "Bearer queued-rollback-test"},
+			Headers:  map[string]string{"Authorization": authorization},
 		}, id)
 		enqueued <- enqueueResult{id: gotID, filename: gotFilename, err: err}
 	}()
 	select {
-	case <-rollbackEntered:
+	case <-held:
 	case <-time.After(10 * time.Second):
-		t.Fatal("enqueue never reached the queued rollback barrier")
+		t.Fatal("enqueue never reached held queued publication")
 	}
-	probeBaseline := actualGets.Load()
-	if probeBaseline != 1 {
-		t.Fatalf("expected exactly one pre-enqueue probe GET before rollback barrier, got %d", probeBaseline)
+	if got := probeGets.Load(); got != 1 {
+		t.Fatalf("held queued publication preflight GET count = %d, want exactly 1", got)
 	}
-	expectedGets := probeBaseline
-	if data, err := os.ReadFile(working); err != nil || !bytes.Equal(data, reservationBytes) {
-		t.Fatalf("owned reservation bytes changed before rollback: %q %v", data, err)
+	if got := actualGets.Load(); got != 0 {
+		t.Fatalf("held queued publication started %d worker GETs beyond preflight", got)
 	}
-	if record, err := store.GetDownloadStrict(id); err != nil || record == nil || record.Status != "queued" {
-		t.Fatalf("queued record missing at rollback barrier: %#v %v", record, err)
+	if state, err := store.AdmissionState(id); err != nil || state != store.AdmissionCommitted {
+		t.Fatalf("held queued publication admission state = %q (%v), want %q", state, err, store.AdmissionCommitted)
+	}
+	record, err := store.GetDownloadStrict(id)
+	if err != nil || record == nil || record.URL != url || record.URLHash != store.URLHash(url) ||
+		record.Filename != filename || record.DestPath != target || record.Status != "queued" {
+		t.Fatalf("held queued publication record = %#v %v", record, err)
+	}
+	states, err := store.LoadStates([]string{id})
+	if err != nil {
+		t.Fatalf("load held queued detail: %v", err)
+	}
+	state := states[id]
+	if state == nil || state.URL != url || state.DestPath != target || state.Filename != filename ||
+		state.Status != "queued" || len(state.Headers) != 1 || state.Headers["Authorization"] != authorization {
+		t.Fatalf("held queued publication lost or changed header detail: %#v", state)
 	}
 	detailPath := filepath.Join(root, "details", id+".gob")
 	detailBefore, err := os.ReadFile(detailPath)
-	if err != nil {
-		t.Fatalf("read queued detail before failed rollback: %v", err)
+	if err != nil || len(detailBefore) == 0 {
+		t.Fatalf("read held queued detail: len=%d err=%v", len(detailBefore), err)
+	}
+	if data, err := os.ReadFile(working); err != nil || !bytes.Equal(data, reservationBytes) {
+		t.Fatalf("held queued publication changed reservation bytes: %q %v", data, err)
+	}
+	if data, err := os.ReadFile(unrelatedWorking); err != nil || !bytes.Equal(data, ownedBytes) {
+		t.Fatalf("held queued publication changed unrelated owned bytes: %q %v", data, err)
+	}
+	if data, err := os.ReadFile(userPath); err != nil || !bytes.Equal(data, userBytes) {
+		t.Fatalf("held queued publication changed unrelated user bytes: %q %v", data, err)
+	}
+	if _, err := os.Lstat(target); !os.IsNotExist(err) {
+		t.Fatalf("held queued publication created final destination: %v", err)
+	}
+	if !mgr.attemptPublicationPending(id) {
+		t.Fatal("held queued publication was not registered")
+	}
+	if users := collisionDownloadLockUsers(mgr, id); users != 0 {
+		t.Fatalf("held queued publication retained %d download lock user(s), want 0", users)
+	}
+	if status := pool.GetStatus(id); status == nil || status.Status != "queued" {
+		t.Fatalf("held queued publication scheduler status = %#v, want non-runnable queued task", status)
 	}
 
-	resumed := make(chan error, 1)
-	go func() { resumed <- mgr.Resume(id) }()
+	testUnlock := mgr.lockDownload(id)
+	testLockHeld := true
+	defer func() {
+		if testLockHeld {
+			testUnlock()
+		}
+	}()
+	cancelled := make(chan error, 1)
+	go func() { cancelled <- mgr.Cancel(id) }()
 	deadline := time.Now().Add(5 * time.Second)
 	for collisionDownloadLockUsers(mgr, id) < 2 {
 		select {
-		case err := <-resumed:
-			t.Fatalf("Resume completed before rollback cleanup: %v", err)
+		case err := <-cancelled:
+			t.Fatalf("concurrent Cancel completed while queued publication was held: %v", err)
 		default:
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("concurrent Resume never reached rollback authority (users=%d)", collisionDownloadLockUsers(mgr, id))
+			t.Fatalf("concurrent Cancel never reached download authority (users=%d)", collisionDownloadLockUsers(mgr, id))
 		}
 		time.Sleep(time.Millisecond)
 	}
-	releaseCleanup()
-	select {
-	case result := <-enqueued:
-		if result.id != "" || result.filename != "" {
-			t.Fatalf("failed rollback returned id=%q filename=%q, want empty", result.id, result.filename)
+	testUnlock()
+	testLockHeld = false
+	for collisionDownloadLockUsers(mgr, id) > 0 {
+		select {
+		case err := <-cancelled:
+			t.Fatalf("concurrent Cancel completed while queued publication was held: %v", err)
+		default:
 		}
-		if !errors.Is(result.err, types.ErrLifecycleEventUnconfirmed) {
-			t.Fatalf("queued announcement failure = %v, want ErrLifecycleEventUnconfirmed", result.err)
+		if time.Now().After(deadline) {
+			t.Fatalf("concurrent Cancel did not release download lock while awaiting publication (users=%d)", collisionDownloadLockUsers(mgr, id))
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("enqueue did not finish failed rollback")
+		time.Sleep(time.Millisecond)
 	}
 	select {
-	case err := <-resumed:
-		if !errors.Is(err, types.ErrRemovalUnconfirmed) {
-			t.Fatalf("concurrent Resume after incomplete rollback = %v, want ErrRemovalUnconfirmed", err)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("concurrent Resume did not finish after failed rollback")
+	case err := <-cancelled:
+		t.Fatalf("concurrent Cancel overtook held queued publication: %v", err)
+	case <-time.After(100 * time.Millisecond):
 	}
-	if mgr.attemptPublicationPending(id) {
-		t.Fatal("failed rollback left publication gate registered")
+	if state, err := store.AdmissionState(id); err != nil || state != store.AdmissionCommitted {
+		t.Fatalf("held queued publication Cancel wait admission state = %q (%v), want %q", state, err, store.AdmissionCommitted)
 	}
-	if state, err := store.AttemptIdentityState(id); err != nil || state != store.AttemptRetirementPending {
-		t.Fatalf("failed rollback identity state = %q (%v), want pending", state, err)
+	if identityState, err := store.AttemptIdentityState(id); err != nil || identityState != "" {
+		t.Fatalf("concurrent Cancel changed identity state during held publication: %q %v", identityState, err)
 	}
 	if record, err := store.GetDownloadStrict(id); err != nil || record == nil || record.Status != "queued" {
-		t.Fatalf("failed rollback lost hidden queued record: %#v %v", record, err)
+		t.Fatalf("concurrent Cancel removed queued record during held publication: %#v %v", record, err)
 	}
 	if data, err := os.ReadFile(detailPath); err != nil || !bytes.Equal(data, detailBefore) {
-		t.Fatalf("failed rollback changed queued detail bytes: %q %v", data, err)
+		t.Fatalf("concurrent Cancel changed queued detail bytes during held publication: %q %v", data, err)
 	}
 	if data, err := os.ReadFile(working); err != nil || !bytes.Equal(data, reservationBytes) {
-		t.Fatalf("failed rollback removed or changed working bytes: %q %v", data, err)
+		t.Fatalf("concurrent Cancel changed reservation bytes during held publication: %q %v", data, err)
+	}
+	if data, err := os.ReadFile(unrelatedWorking); err != nil || !bytes.Equal(data, ownedBytes) {
+		t.Fatalf("concurrent Cancel changed unrelated owned bytes during held publication: %q %v", data, err)
+	}
+	if data, err := os.ReadFile(userPath); err != nil || !bytes.Equal(data, userBytes) {
+		t.Fatalf("concurrent Cancel changed unrelated user bytes during held publication: %q %v", data, err)
+	}
+	if got := actualGets.Load(); got != 0 {
+		t.Fatalf("held queued publication admitted %d worker GETs during Cancel wait", got)
+	}
+	if status := pool.GetStatus(id); status == nil || status.Status != "queued" {
+		t.Fatalf("held queued publication scheduler status changed during Cancel wait: %#v", status)
+	}
+
+	releasePublication()
+	var result enqueueResult
+	select {
+	case result = <-enqueued:
+	case <-time.After(10 * time.Second):
+		t.Fatal("enqueue did not finish after releasing held queued publication")
+	}
+	if result.err != nil || result.id != id || result.filename != filename {
+		t.Fatalf("held queued publication result = id %q filename %q err %v, want %q %q nil", result.id, result.filename, result.err, id, filename)
+	}
+	select {
+	case err := <-cancelled:
+		if err != nil {
+			t.Fatalf("Cancel after held queued publication = %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Cancel did not finish after releasing held queued publication")
+	}
+	waitSurguiAttemptStoredRecordAbsent(t, id)
+	waitSurguiAttemptIdentityState(t, id, store.AttemptRetirementRetired)
+	if _, err := os.Lstat(detailPath); !os.IsNotExist(err) {
+		t.Fatalf("authorized Cancel left queued detail after retirement: %v", err)
+	}
+	if mgr.attemptPublicationPending(id) {
+		t.Fatal("held queued publication cancel left publication authority registered")
+	}
+	seq := waitSurguiAttemptObserverSequence(t, bus, observer, id, types.EventRemoved, "held-queued-cancel-barrier")
+	wantSeq := []types.EventType{types.EventQueued, types.EventRemoved}
+	if len(seq) != len(wantSeq) {
+		t.Fatalf("held queued publication observer sequence = %v, want exact %v", seq, wantSeq)
+	}
+	for i := range wantSeq {
+		if seq[i] != wantSeq[i] {
+			t.Fatalf("held queued publication observer sequence = %v, want exact %v", seq, wantSeq)
+		}
+	}
+	if data, err := os.ReadFile(working); err != nil || !bytes.Equal(data, reservationBytes) {
+		t.Fatalf("authorized Cancel changed or removed retained working bytes: %q %v", data, err)
+	}
+	if data, err := os.ReadFile(unrelatedWorking); err != nil || !bytes.Equal(data, ownedBytes) {
+		t.Fatalf("authorized Cancel changed unrelated owned bytes: %q %v", data, err)
+	}
+	if data, err := os.ReadFile(userPath); err != nil || !bytes.Equal(data, userBytes) {
+		t.Fatalf("authorized Cancel changed unrelated user bytes: %q %v", data, err)
 	}
 	if _, err := os.Lstat(target); !os.IsNotExist(err) {
-		t.Fatalf("failed rollback created final destination: %v", err)
+		t.Fatalf("authorized Cancel created final destination: %v", err)
 	}
-	if got := actualGets.Load(); got != probeBaseline {
-		t.Fatalf("failed rollback admitted %d transfers: new GETs=%d total=%d (pre-enqueue probe=%d)", got-probeBaseline, got-probeBaseline, got, probeBaseline)
+	if states, err := store.LoadStates([]string{id}); err != nil || states[id] != nil {
+		t.Fatalf("authorized Cancel left detail state: %#v %v", states, err)
 	}
-	if status := pool.GetStatus(id); status != nil || len(pool.GetAll()) != 0 {
-		t.Fatalf("failed rollback left scheduler task: status=%#v all=%#v", status, pool.GetAll())
+	if status := pool.GetStatus(id); status != nil {
+		t.Fatalf("authorized Cancel left scheduler status: %#v", status)
 	}
-
-	store.CloseDB()
-	store.Configure(filepath.Join(root, "surge.db"))
-	if state, err := store.AttemptIdentityState(id); err != nil || state != store.AttemptRetirementPending {
-		t.Fatalf("pending rollback fence did not survive restart: %q %v", state, err)
-	}
-	restartPool := scheduler.New(make(chan types.DownloadEvent, 4), 1)
-	t.Cleanup(restartPool.GracefulShutdown)
-	restartMgr := newSurguiTestLifecycleWithWorker(t, restartPool, config.DefaultSettings())
-	if err := restartMgr.Resume(id); !errors.Is(err, types.ErrRemovalUnconfirmed) {
-		t.Fatalf("Resume after restart of pending rollback = %v, want ErrRemovalUnconfirmed", err)
-	}
-	if got := actualGets.Load(); got != expectedGets {
-		t.Fatalf("restart before recovery admitted %d transfers: GETs=%d want probe baseline=%d", got-expectedGets, got, expectedGets)
-	}
-	reuseDir := t.TempDir()
-	if _, _, err := restartMgr.EnqueueWithID(context.Background(), &DownloadRequest{
-		URL: origin.URL + "/reuse-after-rollback", Path: reuseDir, Filename: "reuse.bin",
-	}, id); !errors.Is(err, types.ErrIDExists) {
-		t.Fatalf("admission of pending rollback ID after restart = %v, want ErrIDExists", err)
-	}
-	if got := actualGets.Load(); got != expectedGets+1 {
-		t.Fatalf("rejected pending rollback admission made %d GETs, want exactly one pre-enqueue probe", got-expectedGets)
-	}
-	expectedGets++
-	if entries, err := os.ReadDir(reuseDir); err != nil || len(entries) != 0 {
-		t.Fatalf("rejected pending rollback admission left artifacts: %v %v", entries, err)
-	}
-	if data, err := os.ReadFile(working); err != nil || !bytes.Equal(data, reservationBytes) {
-		t.Fatalf("restart before recovery changed working bytes: %q %v", data, err)
-	}
-	if status := restartPool.GetStatus(id); status != nil || len(restartPool.GetAll()) != 0 {
-		t.Fatalf("restart before recovery admitted task: status=%#v all=%#v", status, restartPool.GetAll())
-	}
-
-	restoreSync := store.SetParentDirSyncHookForTest(func(path string, real func(string) error) error {
-		if path == detailPath {
-			return errors.New("injected restart recovery detail sync failure")
+	for _, cfg := range pool.GetAll() {
+		if cfg.ID == id {
+			t.Fatalf("authorized Cancel left scheduler task: %#v", cfg)
 		}
-		return real(path)
-	})
-	recoveryErr := store.RecoverAttemptRetirements()
-	restoreSync()
-	if recoveryErr == nil {
-		t.Fatal("restart recovery with injected sync failure succeeded")
 	}
-	if state, err := store.AttemptIdentityState(id); err != nil || state != store.AttemptRetirementPending {
-		t.Fatalf("failed restart recovery lost pending fence: %q %v", state, err)
+	if got := probeGets.Load(); got != 1 {
+		t.Fatalf("held queued publication cancel preflight GET count = %d, want exactly 1", got)
 	}
-	if record, err := store.GetDownloadStrict(id); err != nil || record == nil || record.Status != "queued" {
-		t.Fatalf("failed restart recovery lost hidden queued record: %#v %v", record, err)
+	if got := actualGets.Load(); got != 0 {
+		t.Fatalf("held queued publication cancel started %d worker GETs beyond preflight", got)
 	}
-	if err := restartMgr.Resume(id); !errors.Is(err, types.ErrRemovalUnconfirmed) {
-		t.Fatalf("Resume after failed restart recovery = %v, want ErrRemovalUnconfirmed", err)
+	if state, err := store.AdmissionState(id); err != nil || state != store.AdmissionCommitted {
+		t.Fatalf("held queued publication cancel admission state = %q (%v), want %q", state, err, store.AdmissionCommitted)
+	}
+	shutdown()
+	if got := probeGets.Load(); got != 1 || actualGets.Load() != 0 {
+		t.Fatalf("held queued publication cancel after shutdown had probe=%d worker=%d GETs", got, actualGets.Load())
 	}
 	if data, err := os.ReadFile(working); err != nil || !bytes.Equal(data, reservationBytes) {
-		t.Fatalf("failed restart recovery changed working bytes: %q %v", data, err)
-	}
-
-	if err := store.RecoverAttemptRetirements(); err != nil {
-		t.Fatalf("restart recovery retry = %v, want nil", err)
-	}
-	if state, err := store.AttemptIdentityState(id); err != nil || state != store.AttemptRetirementRetired {
-		t.Fatalf("recovered rollback identity state = %q (%v), want retired", state, err)
-	}
-	if record, err := store.GetDownloadStrict(id); err != nil || record != nil {
-		t.Fatalf("recovered rollback retained hidden queued record: %#v %v", record, err)
-	}
-	if _, err := os.Lstat(detailPath); !os.IsNotExist(err) {
-		t.Fatalf("recovered rollback retained detail: %v", err)
-	}
-	if data, err := os.ReadFile(working); err != nil || !bytes.Equal(data, reservationBytes) {
-		t.Fatalf("restart recovery changed working bytes: %q %v", data, err)
-	}
-	if err := restartMgr.Resume(id); !errors.Is(err, types.ErrNotFound) {
-		t.Fatalf("Resume after recovered rollback = %v, want ErrNotFound", err)
-	}
-	if got := actualGets.Load(); got != expectedGets {
-		t.Fatalf("restart recovery admitted %d transfers: GETs=%d want probe baseline=%d", got-expectedGets, got, expectedGets)
-	}
-	reuseAfterDir := t.TempDir()
-	if _, _, err := restartMgr.EnqueueWithID(context.Background(), &DownloadRequest{
-		URL: origin.URL + "/reuse-after-recovery", Path: reuseAfterDir, Filename: "reuse.bin",
-	}, id); !errors.Is(err, types.ErrIDExists) {
-		t.Fatalf("admission after recovered rollback = %v, want ErrIDExists", err)
-	}
-	if got := actualGets.Load(); got != expectedGets+1 {
-		t.Fatalf("recovered rollback admission made %d GETs, want exactly one pre-enqueue probe", got-expectedGets)
-	}
-	expectedGets++
-	if entries, err := os.ReadDir(reuseAfterDir); err != nil || len(entries) != 0 {
-		t.Fatalf("recovered rollback admission left artifacts: %v %v", entries, err)
-	}
-	if got := actualGets.Load(); got != expectedGets {
-		t.Fatalf("queued rollback failure recovery started %d transfers: new GETs=%d total=%d (probe baseline=%d)", got-expectedGets, got-expectedGets, got, expectedGets)
-	}
-	if status := restartPool.GetStatus(id); status != nil || len(restartPool.GetAll()) != 0 {
-		t.Fatalf("queued rollback failure recovery left scheduler task: status=%#v all=%#v", status, restartPool.GetAll())
+		t.Fatalf("held queued publication cancel post-shutdown changed retained working bytes: %q %v", data, err)
 	}
 }

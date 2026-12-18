@@ -219,7 +219,7 @@ COLLISION_TEST_NAMES=(
   "TestSurguiAttemptMetadataWriteUncertainPreservesBothCopies"
   "TestSurguiAttemptEventOrderingFastCompletionAndPauseCancel"
   "TestSurguiAttemptResumeRejectsUnreadableOrCorruptDetail"
-  "TestSurguiAttemptQueuedRollbackFailureRetainsFileAndRestartFence"
+  "TestSurguiAttemptHeldQueuedPublicationCancelRetainsFiles"
 )
 ATTEMPT_API_TEST_NAMES=(
   "TestSurguiAttemptSameURLUniqueIDsAndSafeRemoval"
@@ -252,7 +252,7 @@ ATTEMPT_ORCH_TEST_NAMES=(
   "TestSurguiAttemptMetadataWriteUncertainPreservesBothCopies"
   "TestSurguiAttemptEventOrderingFastCompletionAndPauseCancel"
   "TestSurguiAttemptResumeRejectsUnreadableOrCorruptDetail"
-  "TestSurguiAttemptQueuedRollbackFailureRetainsFileAndRestartFence"
+  "TestSurguiAttemptHeldQueuedPublicationCancelRetainsFiles"
 )
 ADMISSION_COMMIT_TEST_NAMES=(
   "TestAdmissionCommitDurableBeginCommit"

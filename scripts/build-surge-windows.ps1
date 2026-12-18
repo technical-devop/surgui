@@ -248,7 +248,7 @@ $CollisionTestNames = @(
   'TestSurguiAttemptMetadataWriteUncertainPreservesBothCopies',
   'TestSurguiAttemptEventOrderingFastCompletionAndPauseCancel',
   'TestSurguiAttemptResumeRejectsUnreadableOrCorruptDetail',
-  'TestSurguiAttemptQueuedRollbackFailureRetainsFileAndRestartFence'
+  'TestSurguiAttemptHeldQueuedPublicationCancelRetainsFiles'
 )
 $AttemptAPITestNames = @(
   'TestSurguiAttemptSameURLUniqueIDsAndSafeRemoval',
@@ -281,7 +281,7 @@ $AttemptOrchTestNames = @(
   'TestSurguiAttemptMetadataWriteUncertainPreservesBothCopies',
   'TestSurguiAttemptEventOrderingFastCompletionAndPauseCancel',
   'TestSurguiAttemptResumeRejectsUnreadableOrCorruptDetail',
-  'TestSurguiAttemptQueuedRollbackFailureRetainsFileAndRestartFence'
+  'TestSurguiAttemptHeldQueuedPublicationCancelRetainsFiles'
 )
 $AdmissionCommitTestNames = @(
   'TestAdmissionCommitDurableBeginCommit',
