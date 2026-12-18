@@ -167,8 +167,28 @@ the state lock remains advisory, no pathname check proves object identity, and
 older binaries, direct file writers, path aliases, and external filesystem
 writers remain out of scope and are disclosed in the top-level README.
 
-The same patch adds an unwired `internal/store` admission-commit storage
-primitive (no caller integration or UI changes). Its registry uses an
+The same patch adds an `internal/store` admission-commit storage primitive and
+only the first enqueue integration checkpoint (`BeginAdmission` only, no UI
+changes). Enqueue records a durable admission intent under existing per-ID
+authority before any master, queued detail, or header persistence and aborts
+before metadata or scheduler admission if intent storage fails. On this new
+`BeginAdmission` failure path the pre-created `.surge` working reservation is
+deliberately left in place and is not unlinked because the pathname cannot be
+proven to still refer to the object created; the retained artifact (including
+any substituted object at that pathname) is disclosed for manual inspection, and
+no claim is made that only owned bytes are affected or that the path is
+race-free. Admission
+intent failures return sanitized errors that omit raw causes and state paths,
+preserve `errors.Is`/outcome-unknown classification, and explicitly state the
+working reservation was retained. Other existing enqueue/lifecycle cleanup paths
+(record-build, replacement binding, ID recheck, queued-admission rollback, and
+rejection cleanup) retain their prior pathname-based unlink behavior for now and
+remain fail-closed limitations rather than object-identity proofs. Its focused
+API redaction test uses a dedicated fixture with bounded worker/server teardown
+and does not restore global hooks while goroutines may still be live.
+`CommitAdmission` is not wired, and restart/Resume handling, API status mapping,
+end-to-end tests, and whole-protocol safety are explicitly not done in this
+slice. Its registry uses an
 admission-specific bounded binary frame with magic, version, exact payload
 length, canonically sorted entries, and a SHA-256 integrity digest. Decoding
 rejects corrupted bytes, truncation, trailing data, and garbage inside a

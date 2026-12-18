@@ -197,6 +197,7 @@ COLLISION_API_TEST_NAMES=(
   "TestSurguiCollisionRecoveryLookupAfterRestart"
   "TestSurguiCollisionDecisionReplayActiveDuplicateBlocked"
   "TestSurguiAttemptSameURLUniqueIDsAndSafeRemoval"
+  "TestSurguiAttemptEnqueueIntentFailureAPIRedaction"
   "TestSurguiAttemptRetirementFenceAndNewerArtifactProtection"
   "TestSurguiAttemptLegacyRestartAndSafeRemoval"
   "TestSurguiAttemptDefaultFinalizationRejectsLateDestinationAndRetainsFiles"
@@ -282,6 +283,7 @@ COLLISION_TEST_NAMES=(
   "TestSurguiAttemptRemovalRetainsFilesAndRetriesFailedDelete"
   "TestSurguiAttemptResumeDeleteSerialized"
   "TestSurguiAttemptEnqueueIDRecheckUnderAuthority"
+  "TestSurguiAttemptEnqueueIntentFailureAbortsBeforeMetadata"
   "TestSurguiAttemptUnsupportedMasterPreservesHistoryAndRejectsAdmission"
   "TestSurguiAttemptRemovalUnconfirmedWhenBusUnavailable"
   "TestSurguiAttemptPendingTombstoneRestartRecovery"
@@ -300,6 +302,7 @@ COLLISION_TEST_NAMES=(
 )
 ATTEMPT_API_TEST_NAMES=(
   "TestSurguiAttemptSameURLUniqueIDsAndSafeRemoval"
+  "TestSurguiAttemptEnqueueIntentFailureAPIRedaction"
   "TestSurguiAttemptRetirementFenceAndNewerArtifactProtection"
   "TestSurguiAttemptLegacyRestartAndSafeRemoval"
   "TestSurguiAttemptDefaultFinalizationRejectsLateDestinationAndRetainsFiles"
@@ -312,6 +315,7 @@ ATTEMPT_ORCH_TEST_NAMES=(
   "TestSurguiAttemptRemovalRetainsFilesAndRetriesFailedDelete"
   "TestSurguiAttemptResumeDeleteSerialized"
   "TestSurguiAttemptEnqueueIDRecheckUnderAuthority"
+  "TestSurguiAttemptEnqueueIntentFailureAbortsBeforeMetadata"
   "TestSurguiAttemptUnsupportedMasterPreservesHistoryAndRejectsAdmission"
   "TestSurguiAttemptRemovalUnconfirmedWhenBusUnavailable"
   "TestSurguiAttemptPendingTombstoneRestartRecovery"
@@ -1099,7 +1103,7 @@ for required in \
     exit 1
   fi
 done
-echo "Verifying admission commit storage primitive (unwired; no caller integration)..."
+echo "Verifying admission checkpoint wiring (BeginAdmission only; commit/restart/API mapping/e2e not wired)..."
 ADMISSION_COMMIT_GO="$SRC_DIR/internal/store/admission_commit.go"
 ADMISSION_COMMIT_TEST_GO="$SRC_DIR/internal/store/admission_commit_test.go"
 for required_file in "$ADMISSION_COMMIT_GO" "$ADMISSION_COMMIT_TEST_GO"; do
@@ -1168,7 +1172,9 @@ done
 for required in \
   'acquireAttemptAdmission' \
   'attemptBeforeAdmissionHook' \
-  'attemptIDUnavailable(cfg.ID)'; do
+  'attemptIDUnavailable(cfg.ID)' \
+  'store.BeginAdmission(cfg.ID)' \
+  'working reservation was retained'; do
   if ! grep -Fq "$required" "$SRC_DIR/internal/orchestrator/manager.go"; then
     echo "ERROR: enqueue admission lacks required marker: $required" >&2
     exit 1
@@ -1372,7 +1378,7 @@ for name in "${ATTEMPT_API_TEST_NAMES[@]}"; do
   printf 'SURGUI_ATTEMPT_TEST package=cmd name=%s run=RUN pass=PASS skip=NONE\n' "$name"
 done
 
-echo "Running admission commit storage primitive tests (unwired primitive; bounded, fail closed)..."
+echo "Running admission storage primitive and enqueue intent checkpoint tests (bounded, fail closed)..."
 ADMISSION_COMMIT_RUN_PATTERN=""
 for name in "${ADMISSION_COMMIT_TEST_NAMES[@]}"; do
   if ! grep -Fq "func ${name}(t *testing.T)" "$ADMISSION_COMMIT_TEST_GO"; then
@@ -1405,7 +1411,7 @@ if [ "$ADMISSION_COMMIT_TEST_STATUS" -ne 0 ]; then
   echo "ERROR: admission commit store go test failed with exit code ${ADMISSION_COMMIT_TEST_STATUS}." >&2
   exit 1
 fi
-printf 'SURGUI_ADMISSION_COMMIT_PRIMITIVE wired=NO restart_safe_app=NO storage_primitive_only=YES\n'
+printf 'SURGUI_ADMISSION_CHECKPOINT begin_wired=YES commit_wired=NO restart_resume_wired=NO api_status_mapping_wired=NO e2e_tests=NO whole_protocol_safe=NO\n'
 
 state_lock_fail() {
   echo "ERROR: SURGUI_STATE_LOCK_TEST_FAIL enum=$1" >&2

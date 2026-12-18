@@ -150,6 +150,7 @@ $CollisionAPITestNames = @(
   'TestSurguiCollisionRecoveryLookupAfterRestart',
   'TestSurguiCollisionDecisionReplayActiveDuplicateBlocked',
   'TestSurguiAttemptSameURLUniqueIDsAndSafeRemoval',
+  'TestSurguiAttemptEnqueueIntentFailureAPIRedaction',
   'TestSurguiAttemptRetirementFenceAndNewerArtifactProtection',
   'TestSurguiAttemptLegacyRestartAndSafeRemoval',
   'TestSurguiAttemptDefaultFinalizationRejectsLateDestinationAndRetainsFiles',
@@ -235,6 +236,7 @@ $CollisionTestNames = @(
   'TestSurguiAttemptRemovalRetainsFilesAndRetriesFailedDelete',
   'TestSurguiAttemptResumeDeleteSerialized',
   'TestSurguiAttemptEnqueueIDRecheckUnderAuthority',
+  'TestSurguiAttemptEnqueueIntentFailureAbortsBeforeMetadata',
   'TestSurguiAttemptUnsupportedMasterPreservesHistoryAndRejectsAdmission',
   'TestSurguiAttemptRemovalUnconfirmedWhenBusUnavailable',
   'TestSurguiAttemptPendingTombstoneRestartRecovery',
@@ -253,6 +255,7 @@ $CollisionTestNames = @(
 )
 $AttemptAPITestNames = @(
   'TestSurguiAttemptSameURLUniqueIDsAndSafeRemoval',
+  'TestSurguiAttemptEnqueueIntentFailureAPIRedaction',
   'TestSurguiAttemptRetirementFenceAndNewerArtifactProtection',
   'TestSurguiAttemptLegacyRestartAndSafeRemoval',
   'TestSurguiAttemptDefaultFinalizationRejectsLateDestinationAndRetainsFiles',
@@ -265,6 +268,7 @@ $AttemptOrchTestNames = @(
   'TestSurguiAttemptRemovalRetainsFilesAndRetriesFailedDelete',
   'TestSurguiAttemptResumeDeleteSerialized',
   'TestSurguiAttemptEnqueueIDRecheckUnderAuthority',
+  'TestSurguiAttemptEnqueueIntentFailureAbortsBeforeMetadata',
   'TestSurguiAttemptUnsupportedMasterPreservesHistoryAndRejectsAdmission',
   'TestSurguiAttemptRemovalUnconfirmedWhenBusUnavailable',
   'TestSurguiAttemptPendingTombstoneRestartRecovery',
@@ -817,7 +821,7 @@ foreach ($required in @(
     throw "Durable attempt identity store lacks required marker: $required. Refusing to build."
   }
 }
-Write-Host 'Verifying admission commit storage primitive (unwired; no caller integration)...'
+Write-Host 'Verifying admission checkpoint wiring (BeginAdmission only; commit/restart/API mapping/e2e not wired)...'
 $AdmissionCommitGo = Join-Path $SrcDir 'internal\store\admission_commit.go'
 $AdmissionCommitTestGo = Join-Path $SrcDir 'internal\store\admission_commit_test.go'
 foreach ($admissionFile in @($AdmissionCommitGo, $AdmissionCommitTestGo)) {
@@ -874,7 +878,7 @@ foreach ($required in @('StopUnconfirmed', 'RemovalUnconfirmed')) {
   }
 }
 $ManagerGo = Join-Path $SrcDir 'internal\orchestrator\manager.go'
-foreach ($required in @('acquireAttemptAdmission', 'attemptBeforeAdmissionHook', 'attemptIDUnavailable(cfg.ID)')) {
+foreach ($required in @('acquireAttemptAdmission', 'attemptBeforeAdmissionHook', 'attemptIDUnavailable(cfg.ID)', 'store.BeginAdmission(cfg.ID)', 'working reservation was retained')) {
   if (-not (Select-String -LiteralPath $ManagerGo -Pattern ([regex]::Escape($required)) -Quiet)) {
     throw "Enqueue admission lacks required marker: $required. Refusing to build."
   }
@@ -1315,7 +1319,7 @@ foreach ($name in $AttemptAPITestNames) {
   Write-Host "SURGUI_ATTEMPT_TEST package=cmd name=$name run=RUN pass=PASS skip=NONE"
 }
 
-Write-Host 'Running admission commit storage primitive tests (unwired primitive; bounded, fail closed)...'
+Write-Host 'Running admission storage primitive and enqueue intent checkpoint tests (bounded, fail closed)...'
 $AdmissionCommitRunPattern = ($AdmissionCommitTestNames -join '|')
 $AdmissionCommitResult = Invoke-SurguiCleanGoTest -Label 'admission-commit' -Package './internal/store' -Pattern "^($AdmissionCommitRunPattern)$"
 $AdmissionCommitExit = $AdmissionCommitResult.ExitCode
@@ -1339,7 +1343,7 @@ foreach ($name in $AdmissionCommitTestNames) {
   }
   Write-Host "SURGUI_ADMISSION_COMMIT_TEST package=internal/store name=$name run=RUN pass=PASS skip=NONE"
 }
-Write-Host 'SURGUI_ADMISSION_COMMIT_PRIMITIVE wired=NO restart_safe_app=NO storage_primitive_only=YES'
+Write-Host 'SURGUI_ADMISSION_CHECKPOINT begin_wired=YES commit_wired=NO restart_resume_wired=NO api_status_mapping_wired=NO e2e_tests=NO whole_protocol_safe=NO'
 
 # The canonical junction test and real-process fixture are intentionally not
 # invoked in this production Windows build gate: they can spawn child

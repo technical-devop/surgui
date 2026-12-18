@@ -1097,7 +1097,40 @@
  	collisionGuarded bool
  }
  
-@@ -656,9 +663,23 @@
+@@ -337,6 +344,32 @@
+ 	return nil
+ }
+ 
++type sanitizedAdmissionError struct {
++	message string
++	cause   error
++}
++
++func (err *sanitizedAdmissionError) Error() string {
++	return err.message
++}
++
++func (err *sanitizedAdmissionError) Unwrap() error {
++	return err.cause
++}
++
++// sanitizeAdmissionFailure never removes the working reservation: this failure
++// path cannot prove the object at the pathname is still the one it created.
++func sanitizeAdmissionFailure(cause error) error {
++	message := "download admission could not be recorded; working reservation was retained"
++	if errors.Is(cause, store.ErrAdmissionOutcomeUnknown) {
++		message = "download admission outcome is unknown; working reservation was retained"
++	}
++	return &sanitizedAdmissionError{
++		message: message,
++		cause:   cause,
++	}
++}
++
+ // replacementEnqueueFailure sanitizes a replacement enqueue failure and turns a
+ // retained working file into an explicit cleanup-required result. It never
+ // includes the path or the underlying filesystem error.
+@@ -656,9 +689,23 @@
  			}
  		}
  
@@ -1121,7 +1154,7 @@
  			if errors.Is(err, os.ErrExist) {
  				if collisionPolicy == "ask" {
  					return "", "", &DestinationCollisionError{Directory: finalPath, Filename: finalFilename}
-@@ -671,11 +692,12 @@
+@@ -671,11 +718,12 @@
  			return "", "", err
  		}
  
@@ -1136,7 +1169,7 @@
  			return "", "", err
  		}
  
-@@ -684,7 +706,7 @@
+@@ -684,7 +732,7 @@
  			DownloadID:   cfg.ID,
  			Filename:     finalFilename,
  			URL:          req.URL,
@@ -1145,7 +1178,7 @@
  			Mirrors:      append([]string(nil), req.Mirrors...),
  			RateLimit:    cfg.RateLimit,
  			RateLimitSet: cfg.RateLimitSet,
-@@ -697,20 +719,54 @@
+@@ -697,20 +745,58 @@
  		if replacement {
  			if err := req.replacementAuth.bind(cfg.ID); err != nil {
  				_ = os.Remove(surgePath)
@@ -1171,6 +1204,10 @@
 +			_ = os.Remove(surgePath)
 +			releaseAttempt()
 +			return "", "", types.ErrIDExists
++		}
++		if err := store.BeginAdmission(cfg.ID); err != nil {
++			releaseAttempt()
++			return "", "", sanitizeAdmissionFailure(err)
 +		}
  
  		// Reject duplicates and shutdown before touching persistence or publishing.
@@ -1209,7 +1246,7 @@
  			if err := store.AddToMasterList(types.DownloadRecord{Artifact: cfg.Artifact,
  				ID:           queuedEvent.DownloadID,
  				URL:          queuedEvent.URL,
-@@ -745,14 +801,17 @@
+@@ -745,14 +831,17 @@
  					Headers:      maps.Clone(cfg.Headers),
  				}
  				if err := store.SaveStateWithOptions(cfg.URL, queuedEvent.DestPath, snapshot, store.SaveStateOptions{SkipFileHash: true}); err != nil {
@@ -1230,7 +1267,7 @@
  						}
  						return errReplacementFailed
  					}
-@@ -763,27 +822,59 @@
+@@ -763,27 +852,59 @@
  				}
  			}
  			return nil
@@ -1303,7 +1340,7 @@
  
  		return cfg.ID, finalFilename, nil
  	}
-@@ -797,21 +888,12 @@
+@@ -797,21 +918,12 @@
  	return mgr.buildIsNameActive()(dir, name)
  }
  
@@ -2816,7 +2853,7 @@
  	if err != nil {
 --- /dev/null
 +++ b/internal/store/admission_commit.go
-@@ -0,0 +1,496 @@
+@@ -0,0 +1,497 @@
 +package store
 +
 +import (
@@ -2832,8 +2869,9 @@
 +)
 +
 +// Admission intent/committed metadata is intentionally separate from attempt
-+// retirement state. This first slice is a storage primitive only; callers are
-+// not wired to it yet.
++// retirement state. Only BeginAdmission is wired into enqueue as a first
++// checkpoint; CommitAdmission, restart/Resume handling, API status mapping, and
++// end-to-end protocol handling are not wired yet.
 +//
 +// Concurrency: masterMu is only an in-process guard. This primitive assumes an
 +// external owner holds the store's advisory cross-process lock for the

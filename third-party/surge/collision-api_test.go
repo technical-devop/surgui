@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -4656,6 +4657,253 @@ func TestSurguiAttemptSameURLUniqueIDsAndSafeRemoval(t *testing.T) {
 	}
 	if len(entries) != 0 {
 		t.Fatalf("reused provided id left artifacts in rejected destination")
+	}
+}
+
+const surguiAttemptAdmissionAPITeardownTimeout = 10 * time.Second
+
+type surguiAttemptAdmissionAPIFixture struct {
+	daemon           *httptest.Server
+	origin           *httptest.Server
+	authToken        string
+	stateRoot        string
+	stateDir         string
+	downloadDir      string
+	admissionPath    string
+	restoreStoreHook func()
+}
+
+type surguiSavedEnvValue struct {
+	value string
+	set   bool
+}
+
+func setupSurguiAttemptAdmissionAPIFixture(t *testing.T, authToken string) *surguiAttemptAdmissionAPIFixture {
+	t.Helper()
+	stateRoot, err := os.MkdirTemp("", "surgui-admission-api-*")
+	if err != nil {
+		t.Fatalf("create admission API fixture state root: %v", err)
+	}
+	envKeys := []string{
+		"APPDATA", "USERPROFILE", "SystemRoot",
+		"XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR", "HOME",
+	}
+	savedEnv := make(map[string]surguiSavedEnvValue, len(envKeys))
+	for _, key := range envKeys {
+		value, set := os.LookupEnv(key)
+		savedEnv[key] = surguiSavedEnvValue{value: value, set: set}
+		if err := os.Setenv(key, stateRoot); err != nil {
+			t.Fatalf("set admission API fixture env %s: %v", key, err)
+		}
+	}
+	if runtime.GOOS == "windows" {
+		systemRoot := os.Getenv("SURGUI_COLLISION_TEST_SYSTEM_ROOT")
+		if systemRoot == "" {
+			t.Fatal("admission API test requires saved system root")
+		}
+		if err := os.Setenv("SystemRoot", systemRoot); err != nil {
+			t.Fatalf("set admission API fixture Windows SystemRoot: %v", err)
+		}
+	}
+
+	previousSettings := globalSettings
+	previousLifecycle := GlobalLifecycle
+	previousService := GlobalService
+	previousPool := GlobalPool
+	previousProgressCh := GlobalProgressCh
+	previousCleanup := GlobalLifecycleCleanup
+	previousProgram := serverProgram
+	previousCheckUserService := checkUserServiceRunning
+
+	checkUserServiceRunning = func() bool { return false }
+	serverProgram = nil
+	resetGlobalShutdownCoordinatorForTest(nil)
+	resetGlobalEnqueueContext()
+	if err := config.EnsureDirs(); err != nil {
+		t.Fatalf("EnsureDirs failed: %v", err)
+	}
+	store.CloseDB()
+	store.Configure(filepath.Join(config.GetStateDir(), "surge.db"))
+
+	stateDir := config.GetStateDir()
+	downloadDir := filepath.Join(stateRoot, "downloads")
+	settings := config.DefaultSettings()
+	settings.General.WarnOnDuplicate.Value = false
+	settings.Extension.ExtensionPrompt.Value = false
+	settings.General.DownloadCompleteNotification.Value = false
+	setGlobalSettings(settings)
+
+	eventBus := orchestrator.NewEventBus()
+	pool := scheduler.New(eventBus.InputCh, 1)
+	getAll := func() []types.DownloadRecord { return pool.GetAll() }
+	lifecycle := orchestrator.NewLifecycleManager(pool, eventBus, settings, buildActiveDownloadChecker(getAll))
+	localService := service.NewLocalDownloadService(lifecycle)
+	streamCounter := &surguiCollisionLifecycleStreamCounter{LocalDownloadService: localService}
+	stream, closeStream, err := streamCounter.StreamLifecycleEvents(context.Background())
+	if err != nil {
+		t.Fatalf("start admission API lifecycle stream: %v", err)
+	}
+	workerDone := make(chan struct{})
+	go func() {
+		defer close(workerDone)
+		lifecycle.StartEventWorker(stream)
+	}()
+	var cleanupWorkerOnce sync.Once
+	cleanupWorker := func() { cleanupWorkerOnce.Do(closeStream) }
+	GlobalProgressCh = eventBus.InputCh
+	GlobalPool = pool
+	GlobalLifecycle = lifecycle
+	GlobalService = streamCounter
+	setLifecycleCleanupForTest(cleanupWorker)
+
+	mux := http.NewServeMux()
+	registerHTTPRoutes(mux, 0, "", streamCounter)
+	daemon := httptest.NewServer(corsMiddleware(authMiddleware(authToken, limitAPIRequestBody(mux))))
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "1")
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("x"))
+	}))
+	fixture := &surguiAttemptAdmissionAPIFixture{
+		daemon:        daemon,
+		origin:        origin,
+		authToken:     authToken,
+		stateRoot:     stateRoot,
+		stateDir:      stateDir,
+		downloadDir:   downloadDir,
+		admissionPath: filepath.Join(stateDir, "admission-commit.gob"),
+	}
+	t.Cleanup(func() {
+		bounded := func(what string, fn func()) bool {
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				fn()
+			}()
+			timer := time.NewTimer(surguiAttemptAdmissionAPITeardownTimeout)
+			defer timer.Stop()
+			select {
+			case <-done:
+				return true
+			case <-timer.C:
+				t.Errorf("timed out waiting for %s; leaving global hooks and state un-restored while goroutines may be live", what)
+				return false
+			}
+		}
+		if !bounded("daemon server close", daemon.Close) {
+			return
+		}
+		if !bounded("origin server close", origin.Close) {
+			return
+		}
+		if !bounded("lifecycle stream cleanup", cleanupWorker) {
+			return
+		}
+		if !bounded("lifecycle event worker shutdown", func() { <-workerDone }) {
+			return
+		}
+		if !bounded("lifecycle manager shutdown", lifecycle.Shutdown) {
+			return
+		}
+		if fixture.restoreStoreHook != nil {
+			fixture.restoreStoreHook()
+			fixture.restoreStoreHook = nil
+		}
+		resetGlobalShutdownCoordinatorForTest(nil)
+		globalSettingsMu.Lock()
+		globalSettings = previousSettings
+		globalSettingsMu.Unlock()
+		GlobalLifecycle = previousLifecycle
+		GlobalService = previousService
+		GlobalPool = previousPool
+		GlobalProgressCh = previousProgressCh
+		GlobalLifecycleCleanup = previousCleanup
+		serverProgram = previousProgram
+		checkUserServiceRunning = previousCheckUserService
+		for key, saved := range savedEnv {
+			if saved.set {
+				if err := os.Setenv(key, saved.value); err != nil {
+					t.Errorf("restore admission API fixture env %s: %v", key, err)
+				}
+			} else if err := os.Unsetenv(key); err != nil {
+				t.Errorf("unset admission API fixture env %s: %v", key, err)
+			}
+		}
+		store.CloseDB()
+		if err := resetSharedStateDB(); err != nil {
+			t.Errorf("restore shared Surge test state: %v", err)
+		}
+		if err := os.RemoveAll(stateRoot); err != nil {
+			t.Errorf("remove admission API fixture state root: %v", err)
+		}
+	})
+	assertSurguiCollisionLifecycleWorkerStartsOnce(t, streamCounter, lifecycle)
+	return fixture
+}
+
+func TestSurguiAttemptEnqueueIntentFailureAPIRedaction(t *testing.T) {
+	const authToken = "surgui-test-token-attempt-intent-api-redaction-0123456789abcdef"
+	const (
+		requestID = "surgui-attempt-api-redaction"
+		filename  = "api-redacted-admission.bin"
+	)
+	fixture := setupSurguiAttemptAdmissionAPIFixture(t, authToken)
+	const (
+		redactionSentinel = "SURGUI_SENSITIVE_API_ADMISSION_SENTINEL_2c55"
+		causeSentinel     = "SURGUI_SENSITIVE_API_ADMISSION_CAUSE_SENTINEL_8d4e"
+	)
+	sensitivePath := filepath.Join(fixture.stateDir, "private-state-dir", redactionSentinel+".gob")
+	var syncHookCalls atomic.Int32
+	fixture.restoreStoreHook = store.SetParentDirSyncHookForTest(func(syncPath string, real func(string) error) error {
+		if syncPath != fixture.admissionPath {
+			return real(syncPath)
+		}
+		syncHookCalls.Add(1)
+		return fmt.Errorf("%w: %s at %s", store.ErrParentSyncUncertain, causeSentinel, sensitivePath)
+	})
+
+	code, raw := postSurguiAttemptDownload(t, fixture.daemon, fixture.authToken, requestID, map[string]interface{}{
+		"url":                    fixture.origin.URL + "/api-redacted-admission",
+		"path":                   fixture.downloadDir,
+		"filename":               filename,
+		"skip_approval":          false,
+		"skip_duplicate_warning": true,
+	})
+	if calls := syncHookCalls.Load(); calls != 1 {
+		t.Fatalf("admission sync hook calls = %d, want exactly 1", calls)
+	}
+	if code != http.StatusInternalServerError {
+		t.Fatalf("download API admission failure returned %d, want 500 (body %q)", code, raw)
+	}
+	const expectedMessage = "download admission outcome is unknown; working reservation was retained"
+	if got := string(raw); got != expectedMessage+"\n" {
+		t.Fatalf("download API admission failure response = %q, want exact sanitized admission result %q", got, expectedMessage+"\n")
+	}
+	for _, sensitive := range []string{redactionSentinel, sensitivePath, fixture.stateRoot, fixture.stateDir, causeSentinel, "injected admission"} {
+		if bytes.Contains(raw, []byte(sensitive)) {
+			t.Fatalf("download API leaked sensitive value %q in %q", sensitive, raw)
+		}
+	}
+	workingPath := filepath.Join(fixture.downloadDir, filename) + types.IncompleteSuffix
+	if info, err := os.Lstat(workingPath); err != nil || !info.Mode().IsRegular() {
+		t.Fatalf("download API admission failure did not retain working reservation: %v %v", info, err)
+	}
+	if _, err := os.Lstat(filepath.Join(fixture.downloadDir, filename)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("download API admission failure created final destination: %v", err)
+	}
+	entries, err := os.ReadDir(fixture.downloadDir)
+	if err != nil || len(entries) != 1 || entries[0].Name() != filename+types.IncompleteSuffix {
+		t.Fatalf("download API admission failure changed destination artifacts: %v %v", entries, err)
+	}
+	if record, err := store.GetDownload(requestID); err != nil || record != nil {
+		t.Fatalf("download API admission failure persisted target record: %#v %v", record, err)
+	}
+	if _, err := os.Lstat(filepath.Join(fixture.stateDir, "details", requestID+".gob")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("download API admission failure persisted target detail: %v", err)
 	}
 }
 
