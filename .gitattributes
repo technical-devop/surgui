@@ -5,3 +5,6 @@ third-party/surge/surge-collision-replace.patch text eol=lf
 third-party/surge/surge-collision-prompt.patch text eol=lf
 third-party/surge/surge-state-lock.patch text eol=lf
 third-party/surge/surge-attempt-lifecycle.patch text eol=lf
+third-party/surge/collision-naming_test.go text eol=lf
+third-party/surge/collision-api_test.go text eol=lf
+third-party/surge/state_lock_test.go text eol=lf
