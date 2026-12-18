@@ -136,7 +136,7 @@
  On pause or a resumable failure, the concurrent downloader snapshots all queued, active, and abandoned ranges. On completion, the lifecycle event worker atomically renames the working file. If source and destination cross filesystem boundaries, it falls back to copy, sync, and removal.
  
 -At startup, Surge normalizes downloads left in `downloading` state, validates persisted records against their working files, removes corrupt or orphaned state, and optionally resumes paused downloads.
-+At startup, Surge normalizes downloads left in `downloading` state, validates persisted records against their working files, retires records whose working file is missing or whose stored hash no longer matches, and optionally resumes paused downloads. A hash-mismatched record is made unavailable instead of resumed, but the `.surge` bytes are always preserved: another removed attempt may have intentionally retained that same pathname. Startup never deletes unattributed `.surge` working files automatically because pathname alone does not prove ownership, especially after record removal or when another record shares the directory or pathname.
++At startup, Surge normalizes downloads left in `downloading` state, validates persisted records against their working files, retires records whose working file is missing or whose stored hash no longer matches, and optionally resumes paused downloads. A hash-mismatched record is made unavailable instead of resumed, but the `.surge` bytes are always preserved: another removed attempt may have intentionally retained that same pathname. Startup never deletes unattributed `.surge` working files automatically because pathname alone does not prove ownership, especially after record removal or when another record shares the directory or pathname. Normalization and integrity cleanup use strict nonmutating master reads and check admission provenance for every row under the store lock before validating paths or mutating metadata/files. If any managed row lacks durably confirmed committed admission, any row is only at intent, registry read/decode/sync fails, or IDs are invalid or duplicated, the entire operation defers with a sanitized typed error and preserves all master, detail, and working bytes; unrelated legacy rows are intentionally left for a later clean startup instead of being partially cleaned. A deferred cleanup is not a completed recovery or a resume admission decision.
  
  ## Canonical data structures
  
@@ -242,7 +242,7 @@
  
 --- a/docs/reference/commands/lifecycle.md
 +++ b/docs/reference/commands/lifecycle.md
-@@ -37,12 +37,16 @@
+@@ -37,12 +37,20 @@
  accepted as a request receipt. `/cancel` requires a server with this feature;
  the CLI does not substitute `/delete` when it is unsupported.
  
@@ -258,7 +258,11 @@
 +including files retained after record removal beside another record or sharing
 +the same pathname; a paused or queued record whose stored hash mismatches such
 +retained bytes is made unavailable instead of resumed, and those bytes remain
-+untouched. `rm ID --purge` is disabled and fails closed without removing the
++untouched. Startup normalization and integrity cleanup check admission
++provenance first; when any row cannot be durably confirmed they defer the entire
++operation without mutating metadata or files, intentionally delaying unrelated
++legacy cleanup. Deferred cleanup is not a completed recovery (and is separate
++from manual or auto-resume admission guards). `rm ID --purge` is disabled and fails closed without removing the
 +record or any files. `kill` remains a legacy alias for `rm`; it does not mean
 +non-destructive cancel. Use `cancel` when retaining resumable data matters. Bulk
 +cleanup flags cannot be combined with an ID or `--purge`.
@@ -2933,7 +2937,7 @@
  	if err != nil {
 --- /dev/null
 +++ b/internal/store/admission_commit.go
-@@ -0,0 +1,500 @@
+@@ -0,0 +1,512 @@
 +package store
 +
 +import (
@@ -3351,18 +3355,15 @@
 +	return nil
 +}
 +
-+// AdmissionState returns "", "intent", or "committed" for id. A missing
-+// registry is treated as legacy no-record state. An existing intent/committed
-+// entry is returned only after confirming its parent-directory sync, and a
-+// sync failure returns ErrAdmissionOutcomeUnknown so callers never mistake a
-+// visible but not-yet-durable rename for durable state. Corrupt or unsupported
-+// registries fail closed without mutating persisted bytes.
-+func AdmissionState(id string) (string, error) {
++// admissionStateLocked implements the AdmissionState read while the caller
++// already holds masterMu. Startup cleanup uses it under its write lock so the
++// master rows and admission state are checked together without re-locking.
++// A visible entry is never treated as confirmed until its parent-directory
++// sync succeeds; failures return ErrAdmissionOutcomeUnknown.
++func admissionStateLocked(id string) (string, error) {
 +	if err := verifyAttemptID(id); err != nil {
 +		return "", err
 +	}
-+	masterMu.RLock()
-+	defer masterMu.RUnlock()
 +	registry, err := loadAdmissionRegistryLocked()
 +	if err != nil {
 +		return "", err
@@ -3375,6 +3376,21 @@
 +		return "", err
 +	}
 +	return state, nil
++}
++
++// AdmissionState returns "", "intent", or "committed" for id. A missing
++// registry is treated as legacy no-record state. An existing intent/committed
++// entry is returned only after confirming its parent-directory sync, and a
++// sync failure returns ErrAdmissionOutcomeUnknown so callers never mistake a
++// visible but not-yet-durable rename for durable state. Corrupt or unsupported
++// registries fail closed without mutating persisted bytes.
++func AdmissionState(id string) (string, error) {
++	if err := verifyAttemptID(id); err != nil {
++		return "", err
++	}
++	masterMu.RLock()
++	defer masterMu.RUnlock()
++	return admissionStateLocked(id)
 +}
 +
 +// BeginAdmission durably records an admission intent for id without touching
@@ -3436,7 +3452,7 @@
 +}
 --- /dev/null
 +++ b/internal/store/admission_commit_test.go
-@@ -0,0 +1,1220 @@
+@@ -0,0 +1,1819 @@
 +package store
 +
 +import (
@@ -3453,6 +3469,7 @@
 +	"strings"
 +	"sync/atomic"
 +	"testing"
++	"time"
 +
 +	"github.com/SurgeDM/Surge/internal/types"
 +)
@@ -4202,6 +4219,12 @@
 +		t.Fatalf("public JSON exposed internal AdmissionManaged marker: %s", encoded)
 +	}
 +
++	if err := BeginAdmission(id); err != nil {
++		t.Fatalf("BeginAdmission before normalization: %v", err)
++	}
++	if err := CommitAdmission(id); err != nil {
++		t.Fatalf("CommitAdmission before normalization: %v", err)
++	}
 +	normalized, err := NormalizeStaleDownloads()
 +	if err != nil || normalized != 1 {
 +		t.Fatalf("NormalizeStaleDownloads() = %d, %v; want 1, nil", normalized, err)
@@ -4655,6 +4678,598 @@
 +	got, err = GetDownloadStrict(id)
 +	if err != nil || got == nil || got.AdmissionManaged {
 +		t.Fatalf("legacy record after marked strict sparse upsert = %#v, %v; want unmarked", got, err)
++	}
++}
++
++type startupCleanupPathState struct {
++	exists bool
++	data   []byte
++}
++
++func snapshotStartupCleanupPaths(t *testing.T, paths ...string) map[string]startupCleanupPathState {
++	t.Helper()
++	snapshot := make(map[string]startupCleanupPathState, len(paths))
++	for _, path := range paths {
++		data, err := os.ReadFile(path)
++		if os.IsNotExist(err) {
++			snapshot[path] = startupCleanupPathState{}
++			continue
++		}
++		if err != nil {
++			t.Fatalf("read startup cleanup snapshot path %s: %v", path, err)
++		}
++		snapshot[path] = startupCleanupPathState{exists: true, data: append([]byte(nil), data...)}
++	}
++	return snapshot
++}
++
++func assertStartupCleanupPathsUnchanged(t *testing.T, before map[string]startupCleanupPathState) {
++	t.Helper()
++	for path, want := range before {
++		got, err := os.ReadFile(path)
++		if os.IsNotExist(err) {
++			if want.exists {
++				t.Fatalf("startup cleanup removed persisted path %s", path)
++			}
++			continue
++		}
++		if err != nil {
++			t.Fatalf("read startup cleanup path after operation %s: %v", path, err)
++		}
++		if !want.exists || !bytes.Equal(want.data, got) {
++			t.Fatalf("startup cleanup changed persisted bytes for %s", path)
++		}
++	}
++}
++
++func requireStartupCleanupDeferred(t *testing.T, operation string, count int, err error, root string) {
++	t.Helper()
++	if count != 0 || err == nil {
++		t.Fatalf("%s = %d, %v; want 0, deferred error", operation, count, err)
++	}
++	if !errors.Is(err, ErrStartupCleanupDeferred) {
++		t.Fatalf("%s error = %v; want ErrStartupCleanupDeferred", operation, err)
++	}
++	if err.Error() != ErrStartupCleanupDeferred.Error() || strings.Contains(err.Error(), root) {
++		t.Fatalf("%s error = %q; want stable sanitized message without paths", operation, err.Error())
++	}
++}
++
++type startupCleanupFixture struct {
++	root                string
++	paths               []string
++	managedID           string
++	legacyDownloadingID string
++	legacyPausedID      string
++	managedDest         string
++	legacyDest          string
++}
++
++func setupStartupCleanupFixture(t *testing.T, managed bool) *startupCleanupFixture {
++	t.Helper()
++	root := setupTestDB(t)
++	t.Cleanup(func() {
++		CloseDB()
++		_ = os.RemoveAll(root)
++	})
++	const (
++		managedID           = "startup-cleanup-managed"
++		legacyDownloadingID = "startup-cleanup-legacy-downloading"
++		legacyPausedID      = "startup-cleanup-legacy-paused-missing"
++	)
++	managedDest := filepath.Join(root, "startup-managed.bin")
++	legacyDownloadingDest := filepath.Join(root, "startup-legacy-downloading.bin")
++	legacyPausedDest := filepath.Join(root, "startup-legacy-paused.bin")
++	managedURL := "https://example.invalid/" + managedID
++	legacyDownloadingURL := "https://example.invalid/" + legacyDownloadingID
++	legacyPausedURL := "https://example.invalid/" + legacyPausedID
++	rows := []types.DownloadRecord{
++		{
++			ID: managedID, URL: managedURL, URLHash: URLHash(managedURL),
++			Filename: "startup-managed.bin", DestPath: managedDest,
++			Status: "downloading", AdmissionManaged: managed,
++		},
++		{
++			ID: legacyDownloadingID, URL: legacyDownloadingURL, URLHash: URLHash(legacyDownloadingURL),
++			Filename: "startup-legacy-downloading.bin", DestPath: legacyDownloadingDest,
++			Status: "downloading",
++		},
++		{
++			ID: legacyPausedID, URL: legacyPausedURL, URLHash: URLHash(legacyPausedURL),
++			Filename: "startup-legacy-paused.bin", DestPath: legacyPausedDest,
++			Status: "paused",
++		},
++	}
++	if err := atomicWrite(getMasterPath(), MasterState{Version: 2, Downloads: rows}); err != nil {
++		t.Fatalf("seed startup cleanup master: %v", err)
++	}
++	paths := []string{getMasterPath()}
++	for _, row := range rows {
++		detailPath, err := getDetailPath(root, row.ID)
++		if err != nil {
++			t.Fatalf("detail path for %s: %v", row.ID, err)
++		}
++		if err := atomicWrite(detailPath, DetailState{
++			Version: 2,
++			State:   &persistedDetailRecord{ID: row.ID, Status: row.Status},
++		}); err != nil {
++			t.Fatalf("seed startup cleanup detail %s: %v", row.ID, err)
++		}
++		paths = append(paths, detailPath)
++	}
++	reservationPath := legacyDownloadingDest + types.IncompleteSuffix
++	if err := os.WriteFile(reservationPath, []byte("legacy working reservation bytes"), 0o600); err != nil {
++		t.Fatalf("seed startup cleanup reservation: %v", err)
++	}
++	paths = append(paths, reservationPath, admissionCommitPath(t, root))
++	return &startupCleanupFixture{
++		root:                root,
++		paths:               paths,
++		managedID:           managedID,
++		legacyDownloadingID: legacyDownloadingID,
++		legacyPausedID:      legacyPausedID,
++		managedDest:         managedDest,
++		legacyDest:          legacyPausedDest,
++	}
++}
++
++func runStartupCleanupDeferralChecks(t *testing.T, fixture *startupCleanupFixture, checkCause func(error)) {
++	t.Helper()
++	before := snapshotStartupCleanupPaths(t, fixture.paths...)
++	normalized, err := NormalizeStaleDownloads()
++	requireStartupCleanupDeferred(t, "NormalizeStaleDownloads", normalized, err, fixture.root)
++	if checkCause != nil {
++		checkCause(err)
++	}
++	removed, err := ValidateIntegrity()
++	requireStartupCleanupDeferred(t, "ValidateIntegrity", removed, err, fixture.root)
++	if checkCause != nil {
++		checkCause(err)
++	}
++	assertStartupCleanupPathsUnchanged(t, before)
++	for _, row := range []struct {
++		id     string
++		status string
++	}{
++		{fixture.managedID, "downloading"},
++		{fixture.legacyDownloadingID, "downloading"},
++		{fixture.legacyPausedID, "paused"},
++	} {
++		got, err := GetDownloadStrict(row.id)
++		if err != nil || got == nil || got.Status != row.status {
++			t.Fatalf("deferred cleanup changed row %s: %#v %v; want status %s", row.id, got, err, row.status)
++		}
++	}
++}
++
++func TestStartupCleanupAdmissionGuardDefersMixedRows(t *testing.T) {
++	t.Run("managed_intent_defers_mixed_store", func(t *testing.T) {
++		fixture := setupStartupCleanupFixture(t, true)
++		if err := BeginAdmission(fixture.managedID); err != nil {
++			t.Fatalf("seed managed admission intent: %v", err)
++		}
++		runStartupCleanupDeferralChecks(t, fixture, nil)
++	})
++
++	t.Run("managed_missing_registry_defers_mixed_store", func(t *testing.T) {
++		fixture := setupStartupCleanupFixture(t, true)
++		runStartupCleanupDeferralChecks(t, fixture, nil)
++	})
++
++	t.Run("managed_missing_entry_defers_mixed_store", func(t *testing.T) {
++		fixture := setupStartupCleanupFixture(t, true)
++		if err := BeginAdmission("other-admitted-row"); err != nil {
++			t.Fatalf("seed other admission intent: %v", err)
++		}
++		if err := CommitAdmission("other-admitted-row"); err != nil {
++			t.Fatalf("seed other admission commit: %v", err)
++		}
++		runStartupCleanupDeferralChecks(t, fixture, nil)
++	})
++
++	t.Run("unmarked_intent_defers_regardless_marker", func(t *testing.T) {
++		fixture := setupStartupCleanupFixture(t, false)
++		if err := BeginAdmission(fixture.legacyDownloadingID); err != nil {
++			t.Fatalf("seed unmarked admission intent: %v", err)
++		}
++		runStartupCleanupDeferralChecks(t, fixture, nil)
++	})
++
++	t.Run("corrupt_registry_defers_mixed_store", func(t *testing.T) {
++		fixture := setupStartupCleanupFixture(t, true)
++		if err := os.WriteFile(admissionCommitPath(t, fixture.root), []byte("corrupt admission registry bytes"), 0o600); err != nil {
++			t.Fatalf("seed corrupt admission registry: %v", err)
++		}
++		runStartupCleanupDeferralChecks(t, fixture, nil)
++	})
++
++	t.Run("corrupt_registry_defers_regardless_marker", func(t *testing.T) {
++		fixture := setupStartupCleanupFixture(t, false)
++		if err := os.WriteFile(admissionCommitPath(t, fixture.root), []byte("corrupt admission registry bytes"), 0o600); err != nil {
++			t.Fatalf("seed corrupt admission registry: %v", err)
++		}
++		runStartupCleanupDeferralChecks(t, fixture, nil)
++	})
++
++	t.Run("sync_failure_defers_and_preserves_cause", func(t *testing.T) {
++		fixture := setupStartupCleanupFixture(t, true)
++		if err := BeginAdmission(fixture.managedID); err != nil {
++			t.Fatalf("seed managed admission intent: %v", err)
++		}
++		if err := CommitAdmission(fixture.managedID); err != nil {
++			t.Fatalf("seed managed admission commit: %v", err)
++		}
++		registryPath := admissionCommitPath(t, fixture.root)
++		restore := SetParentDirSyncHookForTest(func(syncPath string, real func(string) error) error {
++			if syncPath == registryPath {
++				return fmt.Errorf("%w: injected startup cleanup admission sync failure", ErrParentSyncUncertain)
++			}
++			return real(syncPath)
++		})
++		t.Cleanup(restore)
++		runStartupCleanupDeferralChecks(t, fixture, func(err error) {
++			if !errors.Is(err, ErrAdmissionOutcomeUnknown) || !errors.Is(err, ErrParentSyncUncertain) {
++				t.Fatalf("deferred error = %v; want ErrAdmissionOutcomeUnknown and ErrParentSyncUncertain causes", err)
++			}
++		})
++	})
++
++	t.Run("sync_failure_unmarked_committed_defers_regardless_marker", func(t *testing.T) {
++		fixture := setupStartupCleanupFixture(t, false)
++		if err := BeginAdmission(fixture.legacyDownloadingID); err != nil {
++			t.Fatalf("seed unmarked admission intent: %v", err)
++		}
++		if err := CommitAdmission(fixture.legacyDownloadingID); err != nil {
++			t.Fatalf("seed unmarked admission commit: %v", err)
++		}
++		registryPath := admissionCommitPath(t, fixture.root)
++		restore := SetParentDirSyncHookForTest(func(syncPath string, real func(string) error) error {
++			if syncPath == registryPath {
++				return fmt.Errorf("%w: injected unmarked startup cleanup admission sync failure", ErrParentSyncUncertain)
++			}
++			return real(syncPath)
++		})
++		t.Cleanup(restore)
++		runStartupCleanupDeferralChecks(t, fixture, func(err error) {
++			if !errors.Is(err, ErrAdmissionOutcomeUnknown) || !errors.Is(err, ErrParentSyncUncertain) {
++				t.Fatalf("deferred error = %v; want ErrAdmissionOutcomeUnknown and ErrParentSyncUncertain causes", err)
++			}
++		})
++	})
++
++	t.Run("invalid_id_fails_closed_before_path_validation", func(t *testing.T) {
++		root := setupTestDB(t)
++		t.Cleanup(func() {
++			CloseDB()
++			_ = os.RemoveAll(root)
++		})
++		const validID = "startup-cleanup-invalid-control"
++		validDest := filepath.Join(root, "invalid-control.bin")
++		rows := []types.DownloadRecord{
++			{
++				ID: "../escape", URL: "https://example.invalid/invalid",
++				Filename: "escape.bin", DestPath: filepath.Join(root, "escape.bin"),
++				Status: "downloading",
++			},
++			{
++				ID: validID, URL: "https://example.invalid/invalid-control",
++				URLHash:  URLHash("https://example.invalid/invalid-control"),
++				Filename: "invalid-control.bin", DestPath: validDest,
++				Status: "downloading",
++			},
++		}
++		if err := atomicWrite(getMasterPath(), MasterState{Version: 2, Downloads: rows}); err != nil {
++			t.Fatalf("seed invalid-id master: %v", err)
++		}
++		detailPath, err := getDetailPath(root, validID)
++		if err != nil {
++			t.Fatalf("detail path for valid control: %v", err)
++		}
++		if err := atomicWrite(detailPath, DetailState{
++			Version: 2,
++			State:   &persistedDetailRecord{ID: validID, Status: "downloading"},
++		}); err != nil {
++			t.Fatalf("seed invalid-id detail: %v", err)
++		}
++		reservation := validDest + types.IncompleteSuffix
++		if err := os.WriteFile(reservation, []byte("invalid-id reservation bytes"), 0o600); err != nil {
++			t.Fatalf("seed invalid-id reservation: %v", err)
++		}
++		before := snapshotStartupCleanupPaths(t, getMasterPath(), detailPath, reservation, admissionCommitPath(t, root))
++		normalized, err := NormalizeStaleDownloads()
++		requireStartupCleanupDeferred(t, "NormalizeStaleDownloads", normalized, err, root)
++		removed, err := ValidateIntegrity()
++		requireStartupCleanupDeferred(t, "ValidateIntegrity", removed, err, root)
++		assertStartupCleanupPathsUnchanged(t, before)
++	})
++
++	t.Run("duplicate_id_fails_closed", func(t *testing.T) {
++		root := setupTestDB(t)
++		t.Cleanup(func() {
++			CloseDB()
++			_ = os.RemoveAll(root)
++		})
++		const duplicateID = "startup-cleanup-duplicate"
++		dest := filepath.Join(root, "duplicate.bin")
++		rows := []types.DownloadRecord{
++			{
++				ID: duplicateID, URL: "https://example.invalid/duplicate-one",
++				URLHash:  URLHash("https://example.invalid/duplicate-one"),
++				Filename: "duplicate.bin", DestPath: dest, Status: "downloading",
++			},
++			{
++				ID: duplicateID, URL: "https://example.invalid/duplicate-two",
++				URLHash:  URLHash("https://example.invalid/duplicate-two"),
++				Filename: "duplicate.bin", DestPath: dest, Status: "paused",
++			},
++		}
++		if err := atomicWrite(getMasterPath(), MasterState{Version: 2, Downloads: rows}); err != nil {
++			t.Fatalf("seed duplicate-id master: %v", err)
++		}
++		detailPath, err := getDetailPath(root, duplicateID)
++		if err != nil {
++			t.Fatalf("detail path for duplicate: %v", err)
++		}
++		if err := atomicWrite(detailPath, DetailState{
++			Version: 2,
++			State:   &persistedDetailRecord{ID: duplicateID, Status: "paused"},
++		}); err != nil {
++			t.Fatalf("seed duplicate-id detail: %v", err)
++		}
++		reservation := dest + types.IncompleteSuffix
++		if err := os.WriteFile(reservation, []byte("duplicate-id reservation bytes"), 0o600); err != nil {
++			t.Fatalf("seed duplicate-id reservation: %v", err)
++		}
++		before := snapshotStartupCleanupPaths(t, getMasterPath(), detailPath, reservation, admissionCommitPath(t, root))
++		normalized, err := NormalizeStaleDownloads()
++		requireStartupCleanupDeferred(t, "NormalizeStaleDownloads", normalized, err, root)
++		removed, err := ValidateIntegrity()
++		requireStartupCleanupDeferred(t, "ValidateIntegrity", removed, err, root)
++		assertStartupCleanupPathsUnchanged(t, before)
++	})
++}
++
++func TestStartupCleanupCommittedAndLegacyControls(t *testing.T) {
++	t.Run("normalize_continues_for_committed_managed_and_legacy", func(t *testing.T) {
++		root := setupTestDB(t)
++		t.Cleanup(func() {
++			CloseDB()
++			_ = os.RemoveAll(root)
++		})
++		const (
++			managedCommittedID = "startup-control-managed-committed"
++			legacyNoEntryID    = "startup-control-legacy-no-entry"
++			legacyCommittedID  = "startup-control-legacy-committed"
++		)
++		rows := []types.DownloadRecord{
++			{
++				ID: managedCommittedID, URL: "https://example.invalid/managed-committed",
++				URLHash:  URLHash("https://example.invalid/managed-committed"),
++				Filename: "managed-committed.bin", DestPath: filepath.Join(root, "managed-committed.bin"),
++				Status: "downloading", AdmissionManaged: true,
++			},
++			{
++				ID: legacyNoEntryID, URL: "https://example.invalid/legacy-no-entry",
++				URLHash:  URLHash("https://example.invalid/legacy-no-entry"),
++				Filename: "legacy-no-entry.bin", DestPath: filepath.Join(root, "legacy-no-entry.bin"),
++				Status: "downloading",
++			},
++			{
++				ID: legacyCommittedID, URL: "https://example.invalid/legacy-committed",
++				URLHash:  URLHash("https://example.invalid/legacy-committed"),
++				Filename: "legacy-committed.bin", DestPath: filepath.Join(root, "legacy-committed.bin"),
++				Status: "downloading",
++			},
++		}
++		if err := atomicWrite(getMasterPath(), MasterState{Version: 2, Downloads: rows}); err != nil {
++			t.Fatalf("seed normalization control master: %v", err)
++		}
++		for _, id := range []string{managedCommittedID, legacyCommittedID} {
++			if err := BeginAdmission(id); err != nil {
++				t.Fatalf("seed admission intent for %s: %v", id, err)
++			}
++			if err := CommitAdmission(id); err != nil {
++				t.Fatalf("seed admission commit for %s: %v", id, err)
++			}
++		}
++		normalized, err := NormalizeStaleDownloads()
++		if err != nil || normalized != len(rows) {
++			t.Fatalf("NormalizeStaleDownloads control = %d, %v; want %d, nil", normalized, err, len(rows))
++		}
++		for _, id := range []string{managedCommittedID, legacyNoEntryID, legacyCommittedID} {
++			got, err := GetDownloadStrict(id)
++			if err != nil || got == nil || got.Status != "paused" {
++				t.Fatalf("normalized control row %s = %#v, %v; want paused", id, got, err)
++			}
++		}
++	})
++
++	t.Run("integrity_continues_for_committed_managed_and_legacy", func(t *testing.T) {
++		root := setupTestDB(t)
++		t.Cleanup(func() {
++			CloseDB()
++			_ = os.RemoveAll(root)
++		})
++		const (
++			managedCommittedID = "startup-integrity-control-managed-committed"
++			legacyNoEntryID    = "startup-integrity-control-legacy-no-entry"
++			legacyCommittedID  = "startup-integrity-control-legacy-committed"
++		)
++		ids := []string{managedCommittedID, legacyNoEntryID, legacyCommittedID}
++		rows := make([]types.DownloadRecord, 0, len(ids))
++		for _, id := range ids {
++			rows = append(rows, types.DownloadRecord{
++				ID: id, URL: "https://example.invalid/" + id, URLHash: URLHash("https://example.invalid/" + id),
++				Filename: id + ".bin", DestPath: filepath.Join(root, id+".bin"),
++				Status: "paused", AdmissionManaged: id == managedCommittedID,
++			})
++		}
++		if err := atomicWrite(getMasterPath(), MasterState{Version: 2, Downloads: rows}); err != nil {
++			t.Fatalf("seed integrity control master: %v", err)
++		}
++		for _, id := range ids {
++			detailPath, err := getDetailPath(root, id)
++			if err != nil {
++				t.Fatalf("detail path for %s: %v", id, err)
++			}
++			if err := atomicWrite(detailPath, DetailState{
++				Version: 2,
++				State:   &persistedDetailRecord{ID: id, Status: "paused"},
++			}); err != nil {
++				t.Fatalf("seed integrity control detail %s: %v", id, err)
++			}
++		}
++		for _, id := range []string{managedCommittedID, legacyCommittedID} {
++			if err := BeginAdmission(id); err != nil {
++				t.Fatalf("seed admission intent for %s: %v", id, err)
++			}
++			if err := CommitAdmission(id); err != nil {
++				t.Fatalf("seed admission commit for %s: %v", id, err)
++			}
++		}
++		removed, err := ValidateIntegrity()
++		if err != nil || removed != len(ids) {
++			t.Fatalf("ValidateIntegrity control = %d, %v; want %d, nil", removed, err, len(ids))
++		}
++		for _, id := range ids {
++			got, err := GetDownloadStrict(id)
++			if err != nil || got != nil {
++				t.Fatalf("integrity control row %s = %#v, %v; want removed", id, got, err)
++			}
++			detailPath, err := getDetailPath(root, id)
++			if err != nil {
++				t.Fatalf("detail path for removed %s: %v", id, err)
++			}
++			if _, err := os.Stat(detailPath); !os.IsNotExist(err) {
++				t.Fatalf("integrity control detail %s still exists: %v", id, err)
++			}
++		}
++	})
++}
++
++func TestStartupCleanupStrictUnsupportedMasterPreserved(t *testing.T) {
++	root := setupTestDB(t)
++	t.Cleanup(func() {
++		CloseDB()
++		_ = os.RemoveAll(root)
++	})
++	const id = "startup-cleanup-unsupported-master"
++	dest := filepath.Join(root, "unsupported-master.bin")
++	if err := atomicWrite(getMasterPath(), MasterState{
++		Version: 3,
++		Downloads: []types.DownloadRecord{{
++			ID: id, URL: "https://example.invalid/unsupported-master",
++			URLHash:  URLHash("https://example.invalid/unsupported-master"),
++			Filename: "unsupported-master.bin", DestPath: dest, Status: "downloading",
++		}},
++	}); err != nil {
++		t.Fatalf("seed unsupported master: %v", err)
++	}
++	detailPath, err := getDetailPath(root, id)
++	if err != nil {
++		t.Fatalf("detail path for unsupported master: %v", err)
++	}
++	if err := atomicWrite(detailPath, DetailState{
++		Version: 2,
++		State:   &persistedDetailRecord{ID: id, Status: "downloading"},
++	}); err != nil {
++		t.Fatalf("seed unsupported master detail: %v", err)
++	}
++	reservation := dest + types.IncompleteSuffix
++	if err := os.WriteFile(reservation, []byte("unsupported master reservation bytes"), 0o600); err != nil {
++		t.Fatalf("seed unsupported master reservation: %v", err)
++	}
++	before := snapshotStartupCleanupPaths(t, getMasterPath(), detailPath, reservation, admissionCommitPath(t, root))
++	normalized, err := NormalizeStaleDownloads()
++	requireStartupCleanupDeferred(t, "NormalizeStaleDownloads", normalized, err, root)
++	removed, err := ValidateIntegrity()
++	requireStartupCleanupDeferred(t, "ValidateIntegrity", removed, err, root)
++	assertStartupCleanupPathsUnchanged(t, before)
++	if _, err := os.Stat(getMasterPath()); err != nil {
++		t.Fatalf("unsupported master was deleted or became unreadable: %v", err)
++	}
++}
++
++func TestStartupCleanupAdmissionGuardBoundedNoDeadlock(t *testing.T) {
++	root := setupTestDB(t)
++	t.Cleanup(func() {
++		CloseDB()
++		_ = os.RemoveAll(root)
++	})
++	const id = "startup-cleanup-nodeadlock"
++	dest := filepath.Join(root, "nodeadlock.bin")
++	working := dest + types.IncompleteSuffix
++	if err := os.WriteFile(working, []byte("nodeadlock working bytes"), 0o600); err != nil {
++		t.Fatalf("seed nodeadlock working file: %v", err)
++	}
++	if err := atomicWrite(getMasterPath(), MasterState{
++		Version: 2,
++		Downloads: []types.DownloadRecord{{
++			ID: id, URL: "https://example.invalid/nodeadlock",
++			URLHash:  URLHash("https://example.invalid/nodeadlock"),
++			Filename: "nodeadlock.bin", DestPath: dest, Status: "downloading",
++			AdmissionManaged: true,
++		}},
++	}); err != nil {
++		t.Fatalf("seed nodeadlock master: %v", err)
++	}
++	if err := BeginAdmission(id); err != nil {
++		t.Fatalf("seed nodeadlock admission intent: %v", err)
++	}
++	if err := CommitAdmission(id); err != nil {
++		t.Fatalf("seed nodeadlock admission commit: %v", err)
++	}
++	runBounded := func(name string, fn func() error) {
++		t.Helper()
++		done := make(chan error, 1)
++		go func() {
++			done <- fn()
++		}()
++		timer := time.NewTimer(2 * time.Second)
++		defer timer.Stop()
++		select {
++		case err := <-done:
++			if err != nil {
++				t.Fatalf("%s failed: %v", name, err)
++			}
++		case <-timer.C:
++			fmt.Fprintln(os.Stderr, "SURGUI_STARTUP_CLEANUP_ADMISSION_GUARD_TIMEOUT: hard exit without cleanup")
++			os.Exit(1)
++		}
++	}
++	runBounded("public AdmissionState", func() error {
++		state, err := AdmissionState(id)
++		if err != nil {
++			return err
++		}
++		if state != AdmissionCommitted {
++			return fmt.Errorf("state = %q; want %q", state, AdmissionCommitted)
++		}
++		return nil
++	})
++	runBounded("NormalizeStaleDownloads", func() error {
++		count, err := NormalizeStaleDownloads()
++		if err != nil {
++			return err
++		}
++		if count != 1 {
++			return fmt.Errorf("normalized = %d; want 1", count)
++		}
++		return nil
++	})
++	runBounded("ValidateIntegrity", func() error {
++		removed, err := ValidateIntegrity()
++		if err != nil {
++			return err
++		}
++		if removed != 0 {
++			return fmt.Errorf("removed = %d; want 0", removed)
++		}
++		return nil
++	})
++	got, err := GetDownloadStrict(id)
++	if err != nil || got == nil || got.Status != "paused" || !got.AdmissionManaged {
++		t.Fatalf("nodeadlock final record = %#v, %v; want managed paused", got, err)
 +	}
 +}
 --- /dev/null
@@ -5344,7 +5959,102 @@
  func loadMasterListWithUnsupportedVersionCleanupUnlocked(cleanupUnsupported bool) (*types.MasterList, error) {
  	if baseDir == "" {
  		return &types.MasterList{Downloads: []types.DownloadRecord{}}, nil
-@@ -959,7 +1132,12 @@
+@@ -936,13 +1109,92 @@
+ 	return saveMasterListLocked(list)
+ }
+ 
++// ErrStartupCleanupDeferred reports that startup cleanup left every persisted
++// record, detail file, and working reservation untouched because master or
++// admission state could not be safely confirmed. Deferral is operation-wide:
++// unrelated legacy rows are also delayed until a later startup can confirm the
++// store, rather than partially cleaning a mixed list. It is separate from the
++// manual/auto-resume admission guards and is not a completed recovery.
++var ErrStartupCleanupDeferred = errors.New("startup cleanup deferred without modifying persisted state")
++
++var (
++	errStartupCleanupDuplicateDownloadID  = errors.New("duplicate download ID in master list")
++	errStartupCleanupAdmissionUncommitted = errors.New("download admission is not durably committed")
++)
++
++type startupCleanupDeferredError struct {
++	cause error
++}
++
++func (e *startupCleanupDeferredError) Error() string {
++	return ErrStartupCleanupDeferred.Error()
++}
++
++func (e *startupCleanupDeferredError) Unwrap() error {
++	return e.cause
++}
++
++func (e *startupCleanupDeferredError) Is(target error) bool {
++	return target == ErrStartupCleanupDeferred
++}
++
++func deferStartupCleanup(cause error) error {
++	if cause == nil {
++		cause = ErrStartupCleanupDeferred
++	}
++	return &startupCleanupDeferredError{cause: cause}
++}
++
++// startupCleanupAdmissionGuardLocked checks every row under masterMu before
++// either startup cleanup validates paths, rewrites master metadata, or deletes
++// detail/metadata. Any invalid or duplicate ID, any row intent, any managed row
++// without a durably confirmed committed admission, or any admission registry
++// read/decode/sync error defers the entire operation. Legacy unmarked rows may
++// continue only with no registry entry or a durably confirmed committed entry.
++func startupCleanupAdmissionGuardLocked(list *types.MasterList) error {
++	seen := make(map[string]struct{}, len(list.Downloads))
++	for _, entry := range list.Downloads {
++		if err := verifyAttemptID(entry.ID); err != nil {
++			return deferStartupCleanup(err)
++		}
++		if _, duplicate := seen[entry.ID]; duplicate {
++			return deferStartupCleanup(errStartupCleanupDuplicateDownloadID)
++		}
++		seen[entry.ID] = struct{}{}
++	}
++	for _, entry := range list.Downloads {
++		state, err := admissionStateLocked(entry.ID)
++		if err != nil {
++			return deferStartupCleanup(err)
++		}
++		switch state {
++		case AdmissionCommitted:
++			continue
++		case "":
++			if entry.AdmissionManaged {
++				return deferStartupCleanup(errStartupCleanupAdmissionUncommitted)
++			}
++		case AdmissionIntent:
++			return deferStartupCleanup(errStartupCleanupAdmissionUncommitted)
++		default:
++			return deferStartupCleanup(errStartupCleanupAdmissionUncommitted)
++		}
++	}
++	return nil
++}
++
+ // NormalizeStaleDownloads resets downloads that were interrupted (e.g., app crash)
+-// and appear as dead/frozen items in the TUI.
++// and appear as dead/frozen items in the TUI. It reads master strictly without
++// unsupported-version deletion and defers before any mutation if admission
++// state cannot be durably confirmed for every row.
+ func NormalizeStaleDownloads() (int, error) {
+ 	masterMu.Lock()
+ 	defer masterMu.Unlock()
+-	list, err := loadMasterListUnlocked()
++	list, err := loadMasterListStrictUnlocked()
+ 	if err != nil {
++		return 0, deferStartupCleanup(err)
++	}
++	if err := startupCleanupAdmissionGuardLocked(list); err != nil {
+ 		return 0, err
+ 	}
+ 	count := 0
+@@ -959,13 +1211,24 @@
  }
  
  // ValidateIntegrity checks that paused .surge files still exist and haven't been tampered with.
@@ -5355,10 +6065,23 @@
 +// directory. Detail metadata, including recorded hashes, is retained until the
 +// master-list invalidation has been durably saved; any later error leaves the
 +// recorded hash/detail untouched so resume still fails closed.
++// It reads master strictly without unsupported-version deletion and defers the
++// entire operation before path validation, metadata writes, or deletion if
++// admission state cannot be durably confirmed for every row.
  // Returns the number of entries removed.
  func ValidateIntegrity() (int, error) {
  	masterMu.Lock()
-@@ -977,8 +1155,7 @@
+ 	defer masterMu.Unlock()
+-	list, err := loadMasterListUnlocked()
++	list, err := loadMasterListStrictUnlocked()
+ 	if err != nil {
++		return 0, deferStartupCleanup(err)
++	}
++	if err := startupCleanupAdmissionGuardLocked(list); err != nil {
+ 		return 0, err
+ 	}
+ 	detailPaths := make([]string, len(list.Downloads))
+@@ -977,8 +1240,7 @@
  	}
  
  	removed := 0
@@ -5368,7 +6091,7 @@
  
  	var out []types.DownloadRecord
  
-@@ -989,20 +1166,16 @@
+@@ -989,20 +1251,16 @@
  			continue
  		}
  
@@ -5392,7 +6115,7 @@
  				removed++
  				continue
  			}
-@@ -1018,10 +1191,11 @@
+@@ -1018,10 +1276,11 @@
  					return removed, fmt.Errorf("failed to verify hash for %s: %w", surgePath, err)
  				}
  				if !matches {
@@ -5408,7 +6131,7 @@
  					removed++
  					continue
  				}
-@@ -1037,30 +1211,9 @@
+@@ -1037,30 +1296,9 @@
  			return removed, err
  		}
  	}
@@ -5442,7 +6165,7 @@
  		}
  	}
  
-@@ -1090,6 +1243,12 @@
+@@ -1090,6 +1328,12 @@
  	return fmt.Errorf("%w: %s", types.ErrNotFound, id)
  }
  
@@ -5455,7 +6178,7 @@
  // CategoryMoveCleanupError reports a committed move whose original copy
  // could not be removed.
  type CategoryMoveCleanupError struct{ err error }
-@@ -1146,6 +1305,9 @@
+@@ -1146,6 +1390,9 @@
  		entry.CategoryAssigned = true
  		entry.CategoryOverride = &category
  		if err := saveMasterListLocked(list); err != nil {

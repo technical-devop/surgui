@@ -5378,6 +5378,102 @@ func TestSurguiAttemptRecordRemovalHelpRetainsIncompleteFile(t *testing.T) {
 	}
 }
 
+func TestSurguiAttemptStartupIntegrityDefersManagedCleanup(t *testing.T) {
+	const managedID = "surgui-startup-managed-deferred"
+	const legacyID = "surgui-startup-legacy-deferred"
+	const managedName = "startup-managed-deferred.bin"
+	const legacyName = "startup-legacy-deferred.bin"
+	dir := t.TempDir()
+	setupSurguiCollisionAPI(t, dir)
+	root := store.StateDirectory()
+	managedDest := filepath.Join(dir, managedName)
+	legacyDest := filepath.Join(dir, legacyName)
+	managedURL := "https://example.invalid/startup-managed-deferred"
+	legacyURL := "https://example.invalid/startup-legacy-deferred"
+	if err := store.AddToMasterListStrict(types.DownloadRecord{
+		ID: managedID, URL: managedURL, URLHash: store.URLHash(managedURL),
+		Filename: managedName, OutputPath: dir, DestPath: managedDest,
+		Status: "downloading", AdmissionManaged: true,
+	}); err != nil {
+		t.Fatalf("seed downloading managed master row: %v", err)
+	}
+	if err := store.AddToMasterList(types.DownloadRecord{
+		ID: legacyID, URL: legacyURL, URLHash: store.URLHash(legacyURL),
+		Filename: legacyName, OutputPath: dir, DestPath: legacyDest,
+		Status: "paused",
+	}); err != nil {
+		t.Fatalf("seed unrelated legacy master row: %v", err)
+	}
+	if err := store.SaveStateWithOptions(managedURL, managedDest, &types.DownloadRecord{
+		ID: managedID, URL: managedURL, URLHash: store.URLHash(managedURL),
+		Filename: managedName, DestPath: managedDest, Status: "downloading",
+	}, store.SaveStateOptions{SkipFileHash: true}); err != nil {
+		t.Fatalf("seed managed detail state: %v", err)
+	}
+	if err := store.SaveStateWithOptions(legacyURL, legacyDest, &types.DownloadRecord{
+		ID: legacyID, URL: legacyURL, URLHash: store.URLHash(legacyURL),
+		Filename: legacyName, DestPath: legacyDest, Status: "paused",
+	}, store.SaveStateOptions{SkipFileHash: true}); err != nil {
+		t.Fatalf("seed legacy detail state: %v", err)
+	}
+	legacyWorking := legacyDest + types.IncompleteSuffix
+	legacyWorkingBytes := []byte("unrelated legacy synthetic working bytes")
+	if err := os.WriteFile(legacyWorking, legacyWorkingBytes, 0o600); err != nil {
+		t.Fatalf("seed unrelated legacy working file: %v", err)
+	}
+	masterPath := filepath.Join(root, "master.gob")
+	managedDetailPath := filepath.Join(root, "details", managedID+".gob")
+	legacyDetailPath := filepath.Join(root, "details", legacyID+".gob")
+	paths := []string{masterPath, managedDetailPath, legacyDetailPath}
+	before := make(map[string][]byte, len(paths))
+	for _, path := range paths {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read startup deferral fixture before operation: %v", err)
+		}
+		before[path] = append([]byte(nil), data...)
+	}
+	normalized, err := store.NormalizeStaleDownloads()
+	if normalized != 0 || err == nil || !errors.Is(err, store.ErrStartupCleanupDeferred) {
+		t.Fatalf("NormalizeStaleDownloads() = %d, %v; want 0, ErrStartupCleanupDeferred", normalized, err)
+	}
+	if err.Error() != store.ErrStartupCleanupDeferred.Error() || strings.Contains(err.Error(), root) {
+		t.Fatalf("NormalizeStaleDownloads error = %q; want stable sanitized message without paths", err.Error())
+	}
+	msg := runStartupIntegrityCheck()
+	if !strings.Contains(msg, "Startup integrity check failed") || !strings.Contains(msg, store.ErrStartupCleanupDeferred.Error()) {
+		t.Fatalf("startup integrity deferral message = %q; want sanitized fail-closed deferral", msg)
+	}
+	if strings.Contains(msg, root) || strings.Contains(msg, dir) {
+		t.Fatalf("startup integrity deferral leaked a state or download path: %q", msg)
+	}
+	for _, path := range paths {
+		after, err := os.ReadFile(path)
+		if err != nil || !bytes.Equal(before[path], after) {
+			t.Fatalf("deferred startup cleanup changed persisted bytes for %s: %v", path, err)
+		}
+	}
+	managedRecord, err := store.GetDownloadStrict(managedID)
+	if err != nil || managedRecord == nil {
+		t.Fatalf("deferred startup cleanup lost managed record: %#v %v", managedRecord, err)
+	}
+	if managedRecord.Status != "downloading" || !managedRecord.AdmissionManaged {
+		t.Fatalf("deferred normalization changed managed record: %#v", managedRecord)
+	}
+	legacyRecord, err := store.GetDownloadStrict(legacyID)
+	if err != nil || legacyRecord == nil || legacyRecord.Status != "paused" {
+		t.Fatalf("deferred startup cleanup changed unrelated legacy record: %#v %v", legacyRecord, err)
+	}
+	managedWorking := managedDest + types.IncompleteSuffix
+	if _, err := os.Stat(managedWorking); !os.IsNotExist(err) {
+		t.Fatalf("deferred startup cleanup created or changed missing managed working file %s: %v", managedWorking, err)
+	}
+	legacyWorkingAfter, err := os.ReadFile(legacyWorking)
+	if err != nil || !bytes.Equal(legacyWorkingAfter, legacyWorkingBytes) {
+		t.Fatalf("deferred startup cleanup changed unrelated legacy working file %s: %q, err=%v", legacyWorking, legacyWorkingAfter, err)
+	}
+}
+
 func TestSurguiAttemptStartupIntegrityRetainsRemovedWorkingFileBesideActive(t *testing.T) {
 	t.Run("beside_active", func(t *testing.T) {
 		const activeID = "surgui-attempt-startup-integrity-active"
