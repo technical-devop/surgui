@@ -117,7 +117,40 @@
  }
 --- a/cmd/root_downloads.go
 +++ b/cmd/root_downloads.go
-@@ -161,7 +161,7 @@
+@@ -17,6 +17,7 @@
+ 	"github.com/SurgeDM/Surge/internal/config"
+ 	"github.com/SurgeDM/Surge/internal/orchestrator"
+ 	"github.com/SurgeDM/Surge/internal/service"
++	"github.com/SurgeDM/Surge/internal/store"
+ 	"github.com/SurgeDM/Surge/internal/types"
+ 	"github.com/SurgeDM/Surge/internal/utils"
+ 	"github.com/google/uuid"
+@@ -130,8 +131,23 @@
+ 		return
+ 	}
+ 
+-	newID, filename, err := enqueueDownloadRequest(r, service, resolved)
++	newID, filename, correlationID, err := enqueueDownloadRequest(r, service, resolved)
+ 	if err != nil {
++		code := ""
++		switch {
++		case errors.Is(err, store.ErrAdmissionOutcomeUnknown):
++			code = "admission_outcome_unknown"
++		case errors.Is(err, orchestrator.ErrAdmissionCommittedNotScheduled):
++			code = "admission_committed_not_scheduled"
++		}
++		if code != "" {
++			if correlationID != "" {
++				writeJSONResponse(w, http.StatusServiceUnavailable, map[string]string{"code": code, "id": correlationID})
++			} else {
++				http.Error(w, "download admission could not be confirmed", http.StatusServiceUnavailable)
++			}
++			return
++		}
+ 		var collision *orchestrator.DestinationCollisionError
+ 		if errors.As(err, &collision) {
+ 			decisionID, decisionErr := createPendingCollisionDecision(resolved, collision.Directory, collision.Filename, downloadEnqueueTimeout(r))
+@@ -161,7 +177,7 @@
  		switch {
  		case errors.As(err, &networkErr) && networkErr.Timeout():
  			status = http.StatusGatewayTimeout
@@ -126,6 +159,108 @@
  			status = http.StatusConflict
  		}
  		http.Error(w, err.Error(), status)
+@@ -380,7 +396,12 @@
+ 
+ 	queued := 0
+ 	var failures []map[string]string
+-	for _, item := range requests {
++	type priorResult struct {
++		Index   int    `json:"index"`
++		Outcome string `json:"outcome"`
++	}
++	priorResults := make([]priorResult, 0, len(requests))
++	for index, item := range requests {
+ 		resolved := &resolvedDownloadRequest{
+ 			request: DownloadRequest{
+ 				Artifact:           item.Artifact,
+@@ -399,16 +420,32 @@
+ 			urlForAdd:     item.URL,
+ 			mirrorsForAdd: item.Mirrors,
+ 		}
+-		if _, _, err := enqueueDownloadRequest(r, service, resolved); err != nil {
++		if _, _, _, err := enqueueDownloadRequest(r, service, resolved); err != nil {
++			code := ""
++			switch {
++			case errors.Is(err, store.ErrAdmissionOutcomeUnknown):
++				code = "admission_outcome_unknown"
++			case errors.Is(err, orchestrator.ErrAdmissionCommittedNotScheduled):
++				code = "admission_committed_not_scheduled"
++			}
++			if code != "" {
++				writeJSONResponse(w, http.StatusServiceUnavailable, map[string]interface{}{
++					"code": code, "index": index, "count": queued,
++					"message": "Batch admission interrupted; do not automatically retry.", "prior_results": priorResults,
++				})
++				return
++			}
+ 			recordPreflightDownloadError(item.URL, item.Path, err)
+ 			publishSystemLog(fmt.Sprintf("Error adding download from %s: %v", utils.URLHostForLog(item.URL), err))
+ 			failures = append(failures, map[string]string{
+ 				"url":   item.URL,
+ 				"error": err.Error(),
+ 			})
++			priorResults = append(priorResults, priorResult{Index: index, Outcome: "error_returned"})
+ 			continue
+ 		}
+ 		queued++
++		priorResults = append(priorResults, priorResult{Index: index, Outcome: "queued"})
+ 	}
+ 
+ 	if len(failures) > 0 {
+@@ -582,17 +619,17 @@
+ 		shouldRequireDownloadApproval(resolved)
+ }
+ 
+-func enqueueDownloadRequest(r *http.Request, service service.DownloadService, resolved *resolvedDownloadRequest) (string, string, error) {
++func enqueueDownloadRequest(r *http.Request, service service.DownloadService, resolved *resolvedDownloadRequest) (string, string, string, error) {
+ 	req := resolved.request
+ 	lifecycle, err := lifecycleForLocalService(service)
+ 	if err != nil {
+ 		if req.CollisionPolicy != "" {
+-			return "", "", errCollisionPolicyUnsupported
++			return "", "", "", errCollisionPolicyUnsupported
+ 		}
+-		return "", "", fmt.Errorf("failed to initialize lifecycle manager: %w", err)
++		return "", "", "", fmt.Errorf("failed to initialize lifecycle manager: %w", err)
+ 	}
+ 	if req.CollisionPolicy != "" && lifecycle == nil {
+-		return "", "", errCollisionPolicyUnsupported
++		return "", "", "", errCollisionPolicyUnsupported
+ 	}
+ 
+ 	reqID := r.URL.Query().Get("id")
+@@ -618,20 +655,26 @@
+ 		// failures on otherwise valid downloads.
+ 		ctx := currentEnqueueContext()
+ 		if reqID != "" {
+-			return lifecycle.EnqueueWithID(ctx, dlReq, reqID)
++			id, filename, err := lifecycle.EnqueueWithID(ctx, dlReq, reqID)
++			correlationID := ""
++			if parsed, parseErr := uuid.Parse(reqID); parseErr == nil && parsed.String() == reqID {
++				correlationID = reqID
++			}
++			return id, filename, correlationID, err
+ 		}
+-		return lifecycle.Enqueue(ctx, dlReq)
++		id, filename, err := lifecycle.Enqueue(ctx, dlReq)
++		return id, filename, "", err
+ 	}
+ 
+ 	if req.Artifact != (types.ArtifactPolicy{}) {
+-		return "", "", fmt.Errorf("server service does not support artifact policies")
++		return "", "", "", fmt.Errorf("server service does not support artifact policies")
+ 	}
+ 	if reqID != "" {
+ 		id, err := service.AddWithID(resolved.urlForAdd, resolved.outPath, req.Filename, resolved.mirrorsForAdd, req.Headers, reqID, req.IsExplicitCategory, req.Workers, req.MinChunkSize)
+-		return id, req.Filename, err
++		return id, req.Filename, "", err
+ 	}
+ 	id, err := service.Add(resolved.urlForAdd, resolved.outPath, req.Filename, resolved.mirrorsForAdd, req.Headers, req.IsExplicitCategory, req.Workers, req.MinChunkSize)
+-	return id, req.Filename, err
++	return id, req.Filename, "", err
+ }
+ 
+ // processDownloads handles the logic of adding downloads either to local pool or remote server
 --- a/cmd/root_startup.go
 +++ b/cmd/root_startup.go
 @@ -49,6 +49,9 @@
