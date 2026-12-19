@@ -387,6 +387,7 @@ ADMISSION_COMMIT_TEST_NAMES=(
   "TestStartupCleanupAdmissionGuardBoundedNoDeadlock"
 )
 STARTUP_CMD_TEST_NAMES=(
+  "TestAdmissionHTTPRouter"
   "TestStartupSelection_AdmissionManagedQueuedPolicy"
   "TestStartupSelection_ExplicitManualResumeIgnoresSetting"
   "TestStartupSelection_AmbiguousEnqueuePostRenameSyncRecoversCommitted"
@@ -1740,7 +1741,11 @@ fi
 echo "Running admission-managed startup selection tests (cmd, bounded, fail closed)..."
 STARTUP_CMD_RUN_PATTERN=""
 for name in "${STARTUP_CMD_TEST_NAMES[@]}"; do
-  if ! grep -Fq "func ${name}(t *testing.T)" "$STARTUP_CMD_TEST_GO"; then
+  test_source="$STARTUP_CMD_TEST_GO"
+  if [ "$name" = "TestAdmissionHTTPRouter" ]; then
+    test_source="$SRC_DIR/cmd/admission_http_test.go"
+  fi
+  if ! grep -Fq "func ${name}(t *testing.T)" "$test_source"; then
     echo "ERROR: startup cmd test source lacks expected test: $name" >&2
     exit 1
   fi
