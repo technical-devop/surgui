@@ -3358,9 +3358,7 @@ async fn correlated_add_http_outcomes_and_redaction() {
             }
             ("unknown", Ok(CorrelatedAddOutcome::AdmissionOutcomeUnknown)) => (),
             ("committed", Ok(CorrelatedAddOutcome::AdmissionCommittedNotScheduled)) => (),
-            ("ambiguous", Err(surge_desktop_lib::surge_client::CorrelatedAddError::Ambiguous)) => {
-                ()
-            }
+            ("ambiguous", Err(surge_desktop_lib::surge_client::CorrelatedAddError::Ambiguous)) => {}
             _ => panic!("unexpected correlated outcome"),
         }
         let (_, post) = server.join().expect("server");
