@@ -21,6 +21,15 @@ PALETTE = dict(zip(
      "7f7f7f", "ff0000", "00ff00", "ffff00", "5c5cff", "ff00ff", "00ffff", "ffffff"),
 ))
 SGR = re.compile(r"\x1b\[[0-9;]*m")
+# OSC 8 links carry an invisible click target, not text or a visual style.
+# These are the only URLs the synthetic fixture gives RootModel.
+LINK_TARGETS = frozenset(
+    "https://fixture.invalid/" + name
+    for name in ("synthetic-held-queue.iso", "synthetic-unknown-toggle.iso",
+                 "synthetic-retained-queue.iso", "synthetic-retained-paused.iso")
+)
+OSC8 = re.compile(r"\x1b\]8;([A-Za-z0-9=:_-]{0,80});([^\x07\x1b\r\n]{0,256})(?:\x07|\x1b\\)")
+CSI_DIAGNOSTIC = re.compile(r"\x1b\[[0-9;:]{0,24}[@-~]")
 HEX = re.compile(r"[0-9a-f]{6}\Z")
 SHA = re.compile(r"[0-9a-f]{64}\Z")
 FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"
@@ -38,6 +47,44 @@ def color(value, default):
     value = PALETTE.get(value, value)
     require(bool(HEX.fullmatch(value)), "unsupported terminal color")
     return "#" + value
+
+
+def terminal_content(text):
+    """Preserve SGR and text, interpreting only validated OSC 8 metadata.
+
+    PNGs are not interactive, so the link target has no pixel representation;
+    the linked characters and every SGR sequence still reach the emulator.
+    All other controls fail closed, with no OSC payload or surrounding text in
+    the diagnostic. The next CI run can identify any additional control.
+    """
+    output = []
+    i = 0
+    while i < len(text):
+        char = text[i]
+        if char == "\x1b":
+            match = SGR.match(text, i)
+            if match:
+                output.append(match.group())
+                i = match.end()
+                continue
+            match = OSC8.match(text, i)
+            if match:
+                require(match.group(2) == "" or match.group(2) in LINK_TARGETS,
+                        "unsupported OSC 8 target")
+                i = match.end()
+                continue
+            match = CSI_DIAGNOSTIC.match(text, i)
+            if match:
+                raise ValueError("unsupported CSI control hex=" + match.group().encode("ascii").hex())
+            if text.startswith("\x1b]", i):
+                raise ValueError("unsupported or malformed OSC control (payload withheld)")
+            raise ValueError("unsupported escape control (payload withheld)")
+        code = ord(char)
+        if char not in "\n\r" and (code < 32 or 0x7f <= code <= 0x9f):
+            raise ValueError(f"unsupported control codepoint=U+{code:04X}")
+        output.append(char)
+        i += 1
+    return "".join(output)
 
 
 def render(stage):
@@ -66,15 +113,14 @@ def render(stage):
         require(ev.get("sha256") == hashlib.sha256(raw).hexdigest(), "view digest")
         text = raw.decode("utf-8", errors="strict")
         require(ev.get("ansi_has_sgr") is True and ev.get("sgr_sequences", 0) > 0 and SGR.search(text), "missing ANSI colors")
-        # Refuse unsupported control protocols rather than silently altering the view.
-        plain = SGR.sub("", text)
-        require(all(ch in "\n\r" or (ord(ch) >= 32 and not 0x7f <= ord(ch) <= 0x9f) for ch in plain), "unsupported terminal control sequence")
+        content = terminal_content(text)
+        plain = SGR.sub("", content)
         for title in titles:
             require(title in plain, "title absent from captured view")
         screen = pyte.Screen(140, 36)
         stream = pyte.Stream(screen)
         # Bubble Tea's full-frame content uses newlines as line separators.
-        stream.feed(text.replace("\r\n", "\n").replace("\n", "\r\n"))
+        stream.feed(content.replace("\r\n", "\n").replace("\n", "\r\n"))
         displayed = "\n".join(screen.display)
         for title in titles:
             require(title in displayed, "title clipped from terminal screen")
