@@ -31,6 +31,8 @@ jobs:
           import subprocess
 
           allowed = {
+              b'src-tauri/src/commands.rs',
+              b'src-tauri/src/lib.rs',
               b'src-tauri/src/surge_client.rs',
               b'src-tauri/tests/surge_client.rs',
           }
@@ -45,6 +47,7 @@ jobs:
                   raise SystemExit('Formatting changed files outside the allowlist')
           PY
           git -C "$GITHUB_WORKSPACE" diff --binary -- \
+            src-tauri/src/commands.rs src-tauri/src/lib.rs \
             src-tauri/src/surge_client.rs src-tauri/tests/surge_client.rs \
             > "$RUNNER_TEMP/rustfmt.patch"
 
