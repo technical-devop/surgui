@@ -324,6 +324,7 @@ $AdmissionCommitTestNames = @(
   'TestStartupCleanupAdmissionGuardBoundedNoDeadlock'
 )
 $StartupCmdTestNames = @(
+  'TestAdmissionHTTPRouter',
   'TestStartupSelection_AdmissionManagedQueuedPolicy',
   'TestStartupSelection_ExplicitManualResumeIgnoresSetting',
   'TestStartupSelection_AmbiguousEnqueuePostRenameSyncRecoversCommitted',

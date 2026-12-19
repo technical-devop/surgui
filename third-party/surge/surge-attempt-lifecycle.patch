@@ -1,3 +1,98 @@
+--- a/cmd/admission_http_test.go
++++ b/cmd/admission_http_test.go
+@@ -0,0 +1,92 @@
++package cmd
++
++import (
++	"encoding/json"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"path/filepath"
++	"strings"
++	"testing"
++
++	"github.com/SurgeDM/Surge/internal/store"
++	"github.com/SurgeDM/Surge/internal/types"
++)
++
++func TestAdmissionHTTPRouter(t *testing.T) {
++	const id = "12345678-1234-1234-1234-123456789abc"
++	root := t.TempDir()
++	store.Configure(filepath.Join(root, "downloads.db"))
++	t.Cleanup(store.CloseDB)
++	handler := newSurguiManagedServer("test-token", 0, &httpAPITestService{}).Handler
++	request := func(method, target, token string) *httptest.ResponseRecorder {
++		t.Helper()
++		r := httptest.NewRequest(method, target, nil)
++		if token != "" {
++			r.Header.Set("Authorization", token)
++		}
++		w := httptest.NewRecorder()
++		handler.ServeHTTP(w, r)
++		if got := w.Header().Get("Cache-Control"); got != "no-store" {
++			t.Fatalf("Cache-Control = %q", got)
++		}
++		return w
++	}
++	checkState := func(w *httptest.ResponseRecorder, want string) {
++		t.Helper()
++		if w.Code != http.StatusOK {
++			t.Fatalf("status %d: %s", w.Code, w.Body.String())
++		}
++		var got map[string]string
++		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
++			t.Fatal(err)
++		}
++		if len(got) != 2 || got["id"] != id || got["state"] != want {
++			t.Fatalf("unexpected response: %s", w.Body.String())
++		}
++	}
++	target := "/download/admission?id=" + id
++	auth := "Bearer test-token"
++	checkState(request("GET", target, auth), "unavailable")
++	if err := store.BeginAdmission(id); err != nil {
++		t.Fatal(err)
++	}
++	checkState(request("GET", target, auth), "intent")
++	row := &types.DownloadRecord{ID: id, AdmissionManaged: true, URL: "https://secret.example/token", DestPath: filepath.Join(root, "private-file"), Filename: "private-file"}
++	if err := store.SaveStateWithOptions(row.URL, row.DestPath, row, store.SaveStateOptions{SkipFileHash: true}); err != nil {
++		t.Fatal(err)
++	}
++	if err := store.CommitAdmission(id); err != nil {
++		t.Fatal(err)
++	}
++	checkState(request("GET", target, auth), "committed")
++	restore := store.SetParentDirSyncHookForTest(func(string, func(string) error) error { return fmt.Errorf("secret failure") })
++	t.Cleanup(restore)
++	checkState(request("GET", target, auth), "unavailable")
++	restore()
++	for _, query := range []string{
++		"", "?id=", "?id=secret", "?id=" + strings.ToUpper(id),
++		"?id=" + id + "&id=" + id,
++		"?id=" + id + "&extra=value", "?extra=value&id=" + id,
++		"?id=" + id + "&bad=%zz", "?id=" + id + "%zz",
++		"?id=" + strings.ReplaceAll(id, "-", ""),
++	} {
++		w := request("GET", "/download/admission"+query, auth)
++		if w.Code != http.StatusBadRequest || w.Body.String() != "Invalid admission id\n" {
++			t.Fatalf("query %q: %d %q", query, w.Code, w.Body.String())
++		}
++	}
++	for _, token := range []string{"", "Bearer wrong"} {
++		w := request("GET", target, token)
++		if w.Code != http.StatusUnauthorized {
++			t.Fatalf("auth: %d", w.Code)
++		}
++	}
++	w := request("POST", target, auth)
++	if w.Code != http.StatusMethodNotAllowed {
++		t.Fatalf("method: %d", w.Code)
++	}
++	if w := request("OPTIONS", target, ""); w.Code != http.StatusOK {
++		t.Fatalf("preflight: %d", w.Code)
++	}
++}
 --- a/cmd/connect.go
 +++ b/cmd/connect.go
 @@ -40,6 +40,14 @@
@@ -38,7 +133,56 @@
  	mgr := orchestrator.NewLifecycleManager(pool, bus, settings)
 --- a/cmd/http_api.go
 +++ b/cmd/http_api.go
-@@ -215,7 +215,11 @@
+@@ -7,6 +7,7 @@
+ 	"io"
+ 	"net"
+ 	"net/http"
++	"net/url"
+ 	"path/filepath"
+ 	"sort"
+ 	"strconv"
+@@ -15,8 +16,10 @@
+ 
+ 	"github.com/SurgeDM/Surge/internal/config"
+ 	downloadservice "github.com/SurgeDM/Surge/internal/service"
++	"github.com/SurgeDM/Surge/internal/store"
+ 	"github.com/SurgeDM/Surge/internal/types"
+ 	"github.com/SurgeDM/Surge/internal/utils"
++	"github.com/google/uuid"
+ )
+ 
+ var (
+@@ -144,6 +147,29 @@
+ 	mux.HandleFunc("/download", func(w http.ResponseWriter, r *http.Request) {
+ 		handleDownload(w, r, defaultOutputDir, service)
+ 	})
++	mux.HandleFunc("/download/admission", func(w http.ResponseWriter, r *http.Request) {
++		w.Header().Set("Cache-Control", "no-store")
++		requireMethod(http.MethodGet, func(w http.ResponseWriter, r *http.Request) {
++			query, err := url.ParseQuery(r.URL.RawQuery)
++			ids := query["id"]
++			if err != nil || len(query) != 1 || len(ids) != 1 {
++				http.Error(w, "Invalid admission id", http.StatusBadRequest)
++				return
++			}
++			id := ids[0]
++			parsed, err := uuid.Parse(id)
++			if err != nil || parsed.String() != id {
++				http.Error(w, "Invalid admission id", http.StatusBadRequest)
++				return
++			}
++			// Unavailable is inconclusive, not authorization to retry. Committed
++			// certifies registry and managed row only, not scheduling or file safety.
++			writeJSONResponse(w, http.StatusOK, struct {
++				ID    string `json:"id"`
++				State string `json:"state"`
++			}{id, store.AdmissionRecoverySnapshot(id)})
++		})(w, r)
++	})
+ 	mux.HandleFunc("/download/result", requireMethod(http.MethodGet, withRequiredID(func(w http.ResponseWriter, _ *http.Request, id string) {
+ 		owner, ok := service.(downloadservice.ResultService)
+ 		if !ok {
+@@ -215,7 +241,11 @@
  
  	mux.HandleFunc("/delete", requireMethods(withRequiredID(func(w http.ResponseWriter, _ *http.Request, id string) {
  		if err := service.Delete(id); err != nil {
@@ -51,7 +195,7 @@
  			return
  		}
  		writeJSONResponse(w, http.StatusOK, map[string]string{"status": "deleted", "id": id})
-@@ -223,7 +227,11 @@
+@@ -223,7 +253,11 @@
  
  	mux.HandleFunc("/purge", requireMethods(withRequiredID(func(w http.ResponseWriter, _ *http.Request, id string) {
  		if err := service.Purge(id); err != nil {
@@ -64,7 +208,7 @@
  			return
  		}
  		writeJSONResponse(w, http.StatusOK, map[string]string{"status": "purged", "id": id})
-@@ -908,7 +916,7 @@
+@@ -908,7 +942,7 @@
  	switch {
  	case errors.Is(err, types.ErrNotFound):
  		return http.StatusNotFound
@@ -218,10 +362,9 @@
  	if err != nil {
  		if req.CollisionPolicy != "" {
 -			return "", "", errCollisionPolicyUnsupported
--		}
--		return "", "", fmt.Errorf("failed to initialize lifecycle manager: %w", err)
 +			return "", "", "", errCollisionPolicyUnsupported
-+		}
+ 		}
+-		return "", "", fmt.Errorf("failed to initialize lifecycle manager: %w", err)
 +		return "", "", "", fmt.Errorf("failed to initialize lifecycle manager: %w", err)
  	}
  	if req.CollisionPolicy != "" && lifecycle == nil {
@@ -235,15 +378,14 @@
  		ctx := currentEnqueueContext()
  		if reqID != "" {
 -			return lifecycle.EnqueueWithID(ctx, dlReq, reqID)
--		}
--		return lifecycle.Enqueue(ctx, dlReq)
 +			id, filename, err := lifecycle.EnqueueWithID(ctx, dlReq, reqID)
 +			correlationID := ""
 +			if parsed, parseErr := uuid.Parse(reqID); parseErr == nil && parsed.String() == reqID {
 +				correlationID = reqID
 +			}
 +			return id, filename, correlationID, err
-+		}
+ 		}
+-		return lifecycle.Enqueue(ctx, dlReq)
 +		id, filename, err := lifecycle.Enqueue(ctx, dlReq)
 +		return id, filename, "", err
  	}
@@ -263,6 +405,19 @@
  }
  
  // processDownloads handles the logic of adding downloads either to local pool or remote server
+--- a/cmd/root_http_server.go
++++ b/cmd/root_http_server.go
+@@ -135,6 +135,10 @@
+ 
+ func corsMiddleware(next http.Handler) http.Handler {
+ 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		// Authentication and CORS may respond before the route runs.
++		if r.URL.Path == "/download/admission" {
++			w.Header().Set("Cache-Control", "no-store")
++		}
+ 		// Set CORS headers
+ 		w.Header().Set("Access-Control-Allow-Origin", "*")
+ 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS, PUT, PATCH")
 --- a/cmd/root_startup.go
 +++ b/cmd/root_startup.go
 @@ -49,6 +49,9 @@
@@ -824,7 +979,7 @@
  
 --- a/docs/SETTINGS.md
 +++ b/docs/SETTINGS.md
-@@ -114,11 +114,26 @@
+@@ -114,12 +114,27 @@
  | `allow_remote_open_actions` | bool | Allow `/open-file` and `/open-folder` API requests from remote clients. Keep disabled unless you trust your network and auth setup. | `false` |
  | `warn_on_duplicate`    | bool   | Show a warning when adding a download that already exists in the list.                             | `true`  |
  | `extension_prompt`     | bool   | Prompt for confirmation in the TUI when adding downloads via the browser extension.                | `false` |
@@ -834,7 +989,7 @@
  | `skip_update_check`    | bool   | Disable automatic check for new versions on startup.                                               | `false` |
  | `clipboard_monitor`    | bool   | Watch the system clipboard for URLs and prompt to download them.                                   | `true`  |
  | `log_retention_count`  | int    | Number of recent log files to keep.                                                                | `5`     |
-+
+ 
 +Live TUI startup and event-loss resync use optional `scheduler_member` status
 +evidence to distinguish queued records resident in the running scheduler from
 +persisted-only held queued records. Scheduler-resident queued records toggle
@@ -849,9 +1004,10 @@
 +retains Pause or Resume without automatic fallback or mutation. The snapshot
 +race remains, and failed stale commands are reported explicitly rather than
 +hidden or retried with an automatic fallback action.
- 
++
  ### Appearance Settings
  
+ These options are stored in the `[general]` section of the configuration file.
 --- a/docs/USAGE.md
 +++ b/docs/USAGE.md
 @@ -32,7 +32,7 @@
@@ -1814,16 +1970,16 @@
  }
  
  type inflightEnqueue struct {
-@@ -71,6 +78,9 @@
- 	// NetworkSettings.MaxConcurrentProbes.
+@@ -72,6 +79,9 @@
  	defaultMaxConcurrentProbes = 3
  )
-+
+ 
 +// ErrAdmissionCommittedNotScheduled indicates that admission committed but scheduling failed.
 +var ErrAdmissionCommittedNotScheduled = errors.New("download admission was committed but not scheduled; working reservation was retained")
- 
++
  var reserveWorkingFile = precreateWorkingFile
  
+ // freeDiskBytes is injectable so precheck tests can simulate tight disks.
 @@ -228,7 +238,7 @@
  	MinChunkSize       int64
  	EnqueueTimeout     time.Duration
@@ -1833,12 +1989,10 @@
  	collisionGuarded bool
  }
  
-@@ -335,6 +345,32 @@
- 		return err
- 	}
+@@ -337,6 +347,32 @@
  	return nil
-+}
-+
+ }
+ 
 +type sanitizedAdmissionError struct {
 +	message string
 +	cause   error
@@ -1863,9 +2017,11 @@
 +		message: message,
 +		cause:   cause,
 +	}
- }
- 
++}
++
  // replacementEnqueueFailure sanitizes a replacement enqueue failure and turns a
+ // retained working file into an explicit cleanup-required result. It never
+ // includes the path or the underlying filesystem error.
 @@ -656,9 +692,23 @@
  			}
  		}
@@ -1895,10 +2051,9 @@
  		}
  
 -		surgePath := filepath.Join(finalPath, finalFilename) + types.IncompleteSuffix
--
--		cfg, err := mgr.buildDownloadRecord(req, requestID, finalPath, finalFilename, probeResult)
 +		surgePath := finalDest + types.IncompleteSuffix
-+
+ 
+-		cfg, err := mgr.buildDownloadRecord(req, requestID, finalPath, finalFilename, probeResult)
 +		cfg, err := mgr.buildDownloadRecord(req, attemptID, finalPath, finalFilename, probeResult)
  		if err != nil {
  			_ = os.Remove(surgePath)
@@ -2034,11 +2189,7 @@
  				}
  				if err := store.SaveStateWithOptions(cfg.URL, queuedEvent.DestPath, snapshot, store.SaveStateOptions{SkipFileHash: true}); err != nil {
 -					rollbackErr := store.DeleteState(cfg.ID)
-+					if errors.Is(err, store.ErrParentSyncUncertain) {
-+						commitOutcomeUnknown = true
-+						return sanitizeAdmissionFailure(fmt.Errorf("%w: %w", store.ErrAdmissionOutcomeUnknown, err))
-+					}
- 					if replacement {
+-					if replacement {
 -						// Never log the raw header-persistence or rollback error:
 -						// both can contain paths. Surface a stable cleanup signal
 -						// only when the rollback did not complete.
@@ -2047,11 +2198,15 @@
 -							return errReplacementCleanupRequired
 -						}
 -						return errReplacementFailed
-+						return fmt.Errorf("%w: %w", errReplacementCleanupRequired, sanitizeAdmissionFailure(err))
++					if errors.Is(err, store.ErrParentSyncUncertain) {
++						commitOutcomeUnknown = true
++						return sanitizeAdmissionFailure(fmt.Errorf("%w: %w", store.ErrAdmissionOutcomeUnknown, err))
  					}
 -					if rollbackErr != nil {
 -						utils.Debug("Lifecycle: Failed to roll back queued download after header persistence failure: %v", rollbackErr)
--					}
++					if replacement {
++						return fmt.Errorf("%w: %w", errReplacementCleanupRequired, sanitizeAdmissionFailure(err))
+ 					}
 -					return fmt.Errorf("persist queued download headers: %w", err)
 +					return sanitizeAdmissionFailure(err)
  				}
@@ -2062,15 +2217,14 @@
  		if err != nil {
 -			if replacement {
 -				return "", "", replacementEnqueueFailure(surgePath, err)
--			}
--			_ = os.Remove(surgePath)
 +			if finishPublication != nil {
 +				finishPublication(err)
 +				finishPublication = nil
 +			}
 +			if !attemptReleased {
 +				releaseAttempt()
-+			}
+ 			}
+-			_ = os.Remove(surgePath)
  			return "", "", err
  		}
  		if !accepted {
@@ -2080,11 +2234,6 @@
 -		if mgr.eventBus != nil {
 -			if mgr.beforeQueuedPublish != nil {
 -				mgr.beforeQueuedPublish()
--			}
--			_ = mgr.eventBus.Publish(queuedEvent)
--			if probeResult.Warning != "" {
--				_ = mgr.eventBus.Publish(types.DownloadEvent{Type: types.EventSystem, DownloadID: cfg.ID, Message: probeResult.Warning})
--			}
 +			var finalErr error
 +			if commitConfirmed {
 +				finalErr = &sanitizedAdmissionError{
@@ -2095,14 +2244,17 @@
 +				finalErr = sanitizeAdmissionFailure(store.ErrAdmissionOutcomeUnknown)
 +			} else {
 +				finalErr = types.ErrIDExists
-+			}
+ 			}
+-			_ = mgr.eventBus.Publish(queuedEvent)
+-			if probeResult.Warning != "" {
+-				_ = mgr.eventBus.Publish(types.DownloadEvent{Type: types.EventSystem, DownloadID: cfg.ID, Message: probeResult.Warning})
 +			if finishPublication != nil {
 +				finishPublication(finalErr)
 +				finishPublication = nil
 +			}
 +			if !attemptReleased {
 +				releaseAttempt()
-+			}
+ 			}
 +			return "", "", finalErr
 +		}
 +		if finishPublication != nil {
@@ -2154,34 +2306,29 @@
  	}
  	if errs[0] != nil {
 -		t.Errorf("expected no error for id-valid, got %v", errs[0])
--	}
++		t.Errorf("expected no error for id-valid missing-detail safe case, got %v", errs[0])
+ 	}
 -	if errs[1] != nil {
 -		// Even for the corrupt one, it should fallback to the master list and successfully enqueue a fresh resume
 -		t.Errorf("expected no error for id-corrupt, got %v", errs[1])
--	}
--
--	// Check that pool has both downloads enqueued/started
-+		t.Errorf("expected no error for id-valid missing-detail safe case, got %v", errs[0])
-+	}
 +	if !errors.Is(errs[1], types.ErrIntegrityMismatch) {
 +		t.Errorf("expected corrupt detail to fail closed with ErrIntegrityMismatch, got %v", errs[1])
-+	}
-+
+ 	}
+ 
+-	// Check that pool has both downloads enqueued/started
 +	// The missing-detail safe case may resume; corrupt detail must not be admitted.
  	if pool.GetStatus("id-valid") == nil {
  		t.Errorf("expected id-valid to be in pool")
  	}
 -	if pool.GetStatus("id-corrupt") == nil {
 -		t.Errorf("expected id-corrupt to be in pool")
--	}
--}
 +	if pool.GetStatus("id-corrupt") != nil {
 +		t.Errorf("corrupt detail must not be admitted to pool")
 +	}
 +	if data, err := os.ReadFile(corruptStateFile); err != nil || string(data) != string(corruptBytes) {
 +		t.Fatalf("corrupt detail bytes changed: %q %v", data, err)
-+	}
-+}
+ 	}
+ }
 --- a/internal/orchestrator/pause_resume.go
 +++ b/internal/orchestrator/pause_resume.go
 @@ -1,6 +1,7 @@
@@ -2355,21 +2502,30 @@
  	}
 -	if mgr.pool == nil {
 -		return types.ErrEngineNotInit
--	}
--
--	// Guard: still transitioning to paused
 +	if err := mgr.attemptCheckResume(id); err != nil {
 +		return err
-+	}
-+
+ 	}
+ 
+-	// Guard: still transitioning to paused
 +	// Guard: still transitioning to paused or already active.
  	if st := mgr.pool.GetStatus(id); st != nil {
  		switch st.Status {
  		case "pausing":
-@@ -108,6 +204,48 @@
+@@ -108,26 +204,39 @@
  		}
  	}
  
+-	// Hot path: pool still holds the paused download in memory.
+-	if cfg := mgr.pool.ExtractPausedConfig(id); cfg != nil {
+-		hydrateConfigFromDisk(cfg)
+-		cfg.IsResume = true
+-		if !replacementResumeAllowed(id, cfg.Artifact) {
+-			return errReplacementNotAuthorized
+-		}
+-
+-		if mgr.eventBus != nil {
+-			cfg.ProgressCh = mgr.eventBus.InputCh
+-		}
 +	record, err := mgr.resumeAdmissionGuard(id)
 +	if err != nil {
 +		return err
@@ -2386,61 +2542,35 @@
 +	if attemptResumeAfterCheckHook != nil {
 +		attemptResumeAfterCheckHook(id)
 +	}
-+
+ 
+-		accepted, resumeErr := mgr.pool.AddWithBeforeStart(*cfg, func() error {
 +	addResumed := func(cfg types.DownloadRecord, filename string) error {
 +		var finishPublication func(error)
 +		var publishErr error
 +		beforeStart := func() error {
-+			if mgr.eventBus != nil {
+ 			if mgr.eventBus != nil {
+-				if err := mgr.eventBus.Publish(types.DownloadEvent{Type: types.EventResumed, DownloadID: id, Filename: cfg.Filename}); err != nil {
+-					utils.Debug("Lifecycle: Failed to publish resumed event for %s: %v", id, err)
+-				}
 +				finishPublication = mgr.beginAttemptPublication(id)
 +				release()
 +				publishErr = mgr.publishAttemptEvent(types.DownloadEvent{Type: types.EventResumed, DownloadID: id, Filename: filename}, mgr.beforeResumedPublish)
 +				return publishErr
-+			}
-+			return nil
+ 			}
+ 			return nil
+-		})
 +		}
 +		accepted, resumeErr := mgr.pool.AddWithBeforeStart(cfg, beforeStart)
 +		if finishPublication != nil {
 +			finishPublication(publishErr)
 +		}
-+		if resumeErr != nil {
-+			return resumeErr
-+		}
-+		if !accepted {
-+			return types.ErrAlreadyActive
-+		}
-+		return nil
-+	}
-+
- 	// Hot path: pool still holds the paused download in memory.
- 	if cfg := mgr.pool.ExtractPausedConfig(id); cfg != nil {
- 		hydrateConfigFromDisk(cfg)
-@@ -115,295 +253,203 @@
- 		if !replacementResumeAllowed(id, cfg.Artifact) {
- 			return errReplacementNotAuthorized
+ 		if resumeErr != nil {
+ 			return resumeErr
  		}
--
- 		if mgr.eventBus != nil {
- 			cfg.ProgressCh = mgr.eventBus.InputCh
- 		}
--
--		accepted, resumeErr := mgr.pool.AddWithBeforeStart(*cfg, func() error {
--			if mgr.eventBus != nil {
--				if err := mgr.eventBus.Publish(types.DownloadEvent{Type: types.EventResumed, DownloadID: id, Filename: cfg.Filename}); err != nil {
--					utils.Debug("Lifecycle: Failed to publish resumed event for %s: %v", id, err)
--				}
--			}
--			return nil
--		})
--		if resumeErr != nil {
--			return resumeErr
--		}
--		if !accepted {
--			return types.ErrAlreadyActive
--		}
--		return nil
--	}
--
+@@ -137,57 +246,43 @@
+ 		return nil
+ 	}
+ 
 -	// Cold path: download from a prior session (only in DB).
 -	entry, err := store.GetDownload(id)
 -	if err != nil || entry == nil {
@@ -2449,28 +2579,42 @@
 -
 -	if entry.Status == "completed" {
 -		return types.ErrCompleted
--	}
++	// Hot path: pool still holds the paused download in memory.
++	if cfg := mgr.pool.ExtractPausedConfig(id); cfg != nil {
++		hydrateConfigFromDisk(cfg)
++		cfg.IsResume = true
++		if !replacementResumeAllowed(id, cfg.Artifact) {
++			return errReplacementNotAuthorized
++		}
++		if mgr.eventBus != nil {
++			cfg.ProgressCh = mgr.eventBus.InputCh
++		}
++		return addResumed(*cfg, cfg.Filename)
+ 	}
+ 
++	// Cold path: download from a prior session (only persisted state).
+ 	settings := mgr.GetSettings()
 -
--	settings := mgr.GetSettings()
--
--	outputPath := config.Resolve[string](settings.General.DefaultDownloadDir)
--	if outputPath == "" {
--		outputPath = "."
--	}
+ 	outputPath := config.Resolve[string](settings.General.DefaultDownloadDir)
+ 	if outputPath == "" {
+ 		outputPath = "."
+ 	}
 -
 -	savedState, stateErr := store.LoadState(entry.URL, entry.DestPath)
--	if stateErr != nil {
--		savedState = nil
--	}
++	savedState, stateErr := store.LoadState(record.URL, record.DestPath)
+ 	if stateErr != nil {
+ 		savedState = nil
+ 	}
 -
 -	cfg := buildResumeConfig(id, outputPath, entry, savedState, settings)
--	if !replacementResumeAllowed(id, cfg.Artifact) {
--		return errReplacementNotAuthorized
--	}
++	cfg := buildResumeConfig(id, outputPath, record, savedState, settings)
+ 	if !replacementResumeAllowed(id, cfg.Artifact) {
+ 		return errReplacementNotAuthorized
+ 	}
 -
--	if mgr.eventBus != nil {
--		cfg.ProgressCh = mgr.eventBus.InputCh
--	}
+ 	if mgr.eventBus != nil {
+ 		cfg.ProgressCh = mgr.eventBus.InputCh
+ 	}
 -	accepted, resumeErr := mgr.pool.AddWithBeforeStart(cfg, func() error {
 -		if mgr.eventBus != nil {
 -			if err := mgr.eventBus.Publish(types.DownloadEvent{Type: types.EventResumed, DownloadID: id, Filename: entry.Filename}); err != nil {
@@ -2486,59 +2630,33 @@
 -		return types.ErrAlreadyActive
 -	}
 -	return nil
--}
--
++	return addResumed(cfg, record.Filename)
+ }
+ 
 -// ResumeBatch resumes multiple paused downloads efficiently.
--func (mgr *LifecycleManager) ResumeBatch(ids []string) []error {
--	errs := make([]error, len(ids))
++// ResumeBatch resumes multiple paused downloads, acquiring and releasing the
++// common per-attempt authority independently for each ID.
+ func (mgr *LifecycleManager) ResumeBatch(ids []string) []error {
+ 	errs := make([]error, len(ids))
 -
--	if mgr.pool == nil {
--		for i := range errs {
--			errs[i] = types.ErrEngineNotInit
--		}
--		return errs
--	}
--
-+		return addResumed(*cfg, cfg.Filename)
-+	}
-+
-+	// Cold path: download from a prior session (only persisted state).
- 	settings := mgr.GetSettings()
- 	outputPath := config.Resolve[string](settings.General.DefaultDownloadDir)
- 	if outputPath == "" {
- 		outputPath = "."
+ 	if mgr.pool == nil {
+ 		for i := range errs {
+ 			errs[i] = types.ErrEngineNotInit
+@@ -195,215 +290,166 @@
+ 		return errs
  	}
+ 
+-	settings := mgr.GetSettings()
+-	outputPath := config.Resolve[string](settings.General.DefaultDownloadDir)
+-	if outputPath == "" {
+-		outputPath = "."
+-	}
 -
 -	// Partition: downloads still in pool memory (hot) vs cold (DB-only).
 -	var coldIDs []string
 -	coldIdx := make(map[string]int)
 -
 -	// Only the first occurrence of a duplicated ID goes through resume.
-+	savedState, stateErr := store.LoadState(record.URL, record.DestPath)
-+	if stateErr != nil {
-+		savedState = nil
-+	}
-+	cfg := buildResumeConfig(id, outputPath, record, savedState, settings)
-+	if !replacementResumeAllowed(id, cfg.Artifact) {
-+		return errReplacementNotAuthorized
-+	}
-+	if mgr.eventBus != nil {
-+		cfg.ProgressCh = mgr.eventBus.InputCh
-+	}
-+	return addResumed(cfg, record.Filename)
-+}
-+
-+// ResumeBatch resumes multiple paused downloads, acquiring and releasing the
-+// common per-attempt authority independently for each ID.
-+func (mgr *LifecycleManager) ResumeBatch(ids []string) []error {
-+	errs := make([]error, len(ids))
-+	if mgr.pool == nil {
-+		for i := range errs {
-+			errs[i] = types.ErrEngineNotInit
-+		}
-+		return errs
-+	}
-+
  	seen := make(map[string]struct{}, len(ids))
  	for i, id := range ids {
 -		if store.IsMoving(id) {
@@ -2550,7 +2668,11 @@
  			continue
  		}
  		seen[id] = struct{}{}
--
++		errs[i] = mgr.resumeOne(id)
++	}
++	return errs
++}
+ 
 -		if st := mgr.pool.GetStatus(id); st != nil {
 -			switch st.Status {
 -			case "pausing":
@@ -2573,7 +2695,43 @@
 -
 -			if mgr.eventBus != nil {
 -				cfg.ProgressCh = mgr.eventBus.InputCh
--			}
++// Cancel stops a download (both pool in-memory and DB) and emits a removal event.
++// The event worker durably deletes only record metadata; files are never
++// unlinked by record removal. Cancel reports success only after the lifecycle
++// worker confirms durable retirement; bus unavailability, worker failures, and
++// unsettled workers are explicitly unconfirmed.
++func (mgr *LifecycleManager) Cancel(id string) error {
++	var unlock = mgr.lockDownload(id)
++	released := false
++	release := func() {
++		if !released {
++			released = true
++			unlock()
++		}
++	}
++	defer release()
++
++	if mgr.attemptPublicationPending(id) {
++		// Do not hold the per-attempt authority across a blocking publish.
++		// Wait outside the lock, then reacquire and re-check authority.
++		release()
++		if err := mgr.waitAttemptPublication(id, attemptRemovalConfirmTimeout); err != nil {
++			return err
++		}
++		return mgr.Cancel(id)
++	}
++
++	phase := mgr.attemptSnapshot(id)
++	if phase.phase == attemptPhaseRemovalPending {
++		state, err := store.AttemptIdentityState(id)
++		if err != nil {
++			return err
++		}
++		if state == store.AttemptRetirementRetired {
++			detailPresent, detailErr := store.AttemptDetailExists(id)
++			if detailErr != nil {
++				return detailErr
+ 			}
 -
 -			accepted, resumeErr := mgr.pool.AddWithBeforeStart(*cfg, func() error {
 -				if mgr.eventBus != nil {
@@ -2586,11 +2744,15 @@
 -			if resumeErr != nil {
 -				errs[i] = resumeErr
 -				continue
--			}
++			if detailPresent {
++				return types.ErrRemovalUnconfirmed
+ 			}
 -			if !accepted {
 -				errs[i] = types.ErrAlreadyActive
 -				continue
--			}
++			if err := store.ConfirmAttemptRetirement(id); err != nil {
++				return types.ErrRemovalUnconfirmed
+ 			}
 -			errs[i] = nil
 -			continue
 -		}
@@ -2628,100 +2790,13 @@
 -		if savedState == nil && entry == nil {
 -			errs[idx] = types.ErrNotFound
 -			continue
--		}
++			mgr.clearAttemptState(id)
++			return nil
+ 		}
 -
 -		if entry != nil && entry.Status == "completed" {
 -			errs[idx] = types.ErrCompleted
 -			continue
--		}
--
--		cfg := buildResumeConfig(id, outputPath, entry, savedState, settings)
--		if !replacementResumeAllowed(id, cfg.Artifact) {
--			errs[idx] = errReplacementNotAuthorized
--			continue
--		}
--
--		if mgr.eventBus != nil {
--			cfg.ProgressCh = mgr.eventBus.InputCh
--		}
--
--		accepted, resumeErr := mgr.pool.AddWithBeforeStart(cfg, func() error {
--			if mgr.eventBus != nil {
--				if err := mgr.eventBus.Publish(types.DownloadEvent{Type: types.EventResumed, DownloadID: id, Filename: cfg.Filename}); err != nil {
--					utils.Debug("Lifecycle: Failed to publish resumed event for %s: %v", id, err)
--				}
--			}
-+		errs[i] = mgr.resumeOne(id)
-+	}
-+	return errs
-+}
-+
-+// Cancel stops a download (both pool in-memory and DB) and emits a removal event.
-+// The event worker durably deletes only record metadata; files are never
-+// unlinked by record removal. Cancel reports success only after the lifecycle
-+// worker confirms durable retirement; bus unavailability, worker failures, and
-+// unsettled workers are explicitly unconfirmed.
-+func (mgr *LifecycleManager) Cancel(id string) error {
-+	var unlock = mgr.lockDownload(id)
-+	released := false
-+	release := func() {
-+		if !released {
-+			released = true
-+			unlock()
-+		}
-+	}
-+	defer release()
-+
-+	if mgr.attemptPublicationPending(id) {
-+		// Do not hold the per-attempt authority across a blocking publish.
-+		// Wait outside the lock, then reacquire and re-check authority.
-+		release()
-+		if err := mgr.waitAttemptPublication(id, attemptRemovalConfirmTimeout); err != nil {
-+			return err
-+		}
-+		return mgr.Cancel(id)
-+	}
-+
-+	phase := mgr.attemptSnapshot(id)
-+	if phase.phase == attemptPhaseRemovalPending {
-+		state, err := store.AttemptIdentityState(id)
-+		if err != nil {
-+			return err
-+		}
-+		if state == store.AttemptRetirementRetired {
-+			detailPresent, detailErr := store.AttemptDetailExists(id)
-+			if detailErr != nil {
-+				return detailErr
-+			}
-+			if detailPresent {
-+				return types.ErrRemovalUnconfirmed
-+			}
-+			if err := store.ConfirmAttemptRetirement(id); err != nil {
-+				return types.ErrRemovalUnconfirmed
-+			}
-+			mgr.clearAttemptState(id)
- 			return nil
--		})
--		if resumeErr != nil {
--			errs[idx] = resumeErr
--			continue
--		}
--		if !accepted {
--			errs[idx] = types.ErrAlreadyActive
--			continue
--		}
--		errs[idx] = nil
--	}
--
--	return errs
--}
--
--// Cancel stops a download (both pool in-memory and DB) and emits a removal event.
--// The event worker handles file cleanup and DB removal via DownloadRemovedMsg.
--func (mgr *LifecycleManager) Cancel(id string) error {
--	unlock := mgr.lockDownload(id)
--	defer unlock()
-+		}
 +		event, found, err := mgr.removalEvent(id, types.CancelResult{})
 +		if err != nil {
 +			return err
@@ -2751,21 +2826,55 @@
 +				mgr.clearAttemptState(id)
 +			}
 +			return types.ErrRemovalUnconfirmed
-+		}
+ 		}
+-
+-		cfg := buildResumeConfig(id, outputPath, entry, savedState, settings)
+-		if !replacementResumeAllowed(id, cfg.Artifact) {
+-			errs[idx] = errReplacementNotAuthorized
+-			continue
 +		event, found, err := mgr.removalEvent(id, result)
 +		if err != nil {
 +			mgr.setAttemptCancelInProgress(id, false)
 +			return err
-+		}
+ 		}
+-
+-		if mgr.eventBus != nil {
+-			cfg.ProgressCh = mgr.eventBus.InputCh
+-		}
+-
+-		accepted, resumeErr := mgr.pool.AddWithBeforeStart(cfg, func() error {
+-			if mgr.eventBus != nil {
+-				if err := mgr.eventBus.Publish(types.DownloadEvent{Type: types.EventResumed, DownloadID: id, Filename: cfg.Filename}); err != nil {
+-					utils.Debug("Lifecycle: Failed to publish resumed event for %s: %v", id, err)
+-				}
+-			}
 +		if !found {
 +			mgr.clearAttemptState(id)
-+			return nil
-+		}
+ 			return nil
+-		})
+-		if resumeErr != nil {
+-			errs[idx] = resumeErr
+-			continue
+-		}
+-		if !accepted {
+-			errs[idx] = types.ErrAlreadyActive
+-			continue
+ 		}
+-		errs[idx] = nil
 +		mgr.setAttemptState(id, attemptLifecycleState{phase: attemptPhaseRemovalPending})
 +		release()
 +		return mgr.publishAttemptRemoval(event)
-+	}
+ 	}
  
+-	return errs
+-}
+-
+-// Cancel stops a download (both pool in-memory and DB) and emits a removal event.
+-// The event worker handles file cleanup and DB removal via DownloadRemovedMsg.
+-func (mgr *LifecycleManager) Cancel(id string) error {
+-	unlock := mgr.lockDownload(id)
+-	defer unlock()
+-
  	if store.IsMoving(id) {
  		return types.ErrMoving
  	}
@@ -2801,12 +2910,11 @@
 -	var filename, destPath string
 -	var completed bool
 -	var found bool
--
--	// Mechanical cancel via pool
 +	// Mark retiring authority before removing the scheduler slot.
 +	mgr.setAttemptState(id, attemptLifecycleState{phase: attemptPhaseRetiring, cancelInProgress: true})
 +	release()
-+
+ 
+-	// Mechanical cancel via pool
 +	var result types.CancelResult
  	if mgr.pool != nil {
 -		result := mgr.pool.Cancel(id)
@@ -2816,7 +2924,8 @@
 -			destPath = result.DestPath
 -			completed = result.Completed
 -		}
--	}
++		result = mgr.pool.Cancel(id)
+ 	}
 -
 -	// Supplement with DB info (covers DB-only / completed entries)
 -	if entry, err := store.GetDownload(id); err == nil && entry != nil {
@@ -2830,10 +2939,6 @@
 -		if entry.Status == "completed" {
 -			completed = true
 -		}
--	}
--
-+		result = mgr.pool.Cancel(id)
-+	}
 +	unlock = mgr.lockDownload(id)
 +	released = false
 +	if mgr.pool != nil && (result.StopUnconfirmed || mgr.pool.RemovalUnconfirmed(id)) {
@@ -2848,7 +2953,8 @@
 +	if err != nil {
 +		mgr.setAttemptCancelInProgress(id, false)
 +		return err
-+	}
+ 	}
+-
  	if !found {
 -		// It's safe to treat a missing download as success during cancellation
 -		// because it may have been deleted in a prior session or removed
@@ -2974,14 +3080,14 @@
 +	// done is closed only after post-outcome processing (including retry
 +	// decisions and event delivery) completes for this worker iteration.
  	done chan struct{}
-+}
-+
+ }
+ 
 +type cancelingDownload struct {
 +	ad     *activeDownload
 +	done   <-chan struct{}
 +	result types.CancelResult
- }
- 
++}
++
  // queuedTask wraps a download config with SQS-style visibility and retry state
  type queuedTask struct {
 -	cfg      types.DownloadRecord
@@ -3197,9 +3303,8 @@
 +	var queuedCfg queuedTask
  	if queuedExists {
 -		queuedCfg = qCfg.cfg
--	}
 +		queuedCfg = *qTask
-+	}
+ 	}
 +
 +	result := types.CancelResult{Found: activeExists || queuedExists, WasQueued: queuedExists && !activeExists}
 +	var cs *cancelingDownload
@@ -3254,40 +3359,6 @@
 -
 -	if !activeExists && !queuedExists {
 -		return types.CancelResult{}
--	}
--
--	result := types.CancelResult{Found: true, WasQueued: queuedExists && !activeExists}
--
--	if activeExists && ad != nil {
--		result.Filename = ad.config.Filename
--		result.DestPath = resolveDestPath(&ad.config)
--		result.Completed = ad.config.ProgressState != nil && progress.CfgProgress(&ad.config).Done.Load()
--
--		// Cancel the context to stop workers
--		if ad.cancel != nil {
--			ad.cancel()
--		}
--
--		// Best effort: wait for worker to exit so delete cleanup doesn't race with
--		// downloader startup that can recreate the .surge file after removal.
--		if ad.running.Load() {
--			deadline := time.NewTimer(cancelStopWaitTimeout)
--			select {
--			case <-ad.done:
--			case <-deadline.C:
--			}
--			deadline.Stop()
--		}
--
--		// Mark as done to stop polling
--		if ad.config.ProgressState != nil {
--			progress.CfgProgress(&ad.config).Done.Store(true)
--		}
--	} else if queuedExists {
--		result.Filename = queuedCfg.Filename
--		result.DestPath = resolveDestPath(&queuedCfg)
--	}
--
 +	if !result.Found {
 +		return result
 +	}
@@ -3299,8 +3370,9 @@
 +		}
 +		result.StopUnconfirmed = true
 +		return result
-+	}
-+
+ 	}
+ 
+-	result := types.CancelResult{Found: true, WasQueued: queuedExists && !activeExists}
 +	if cs.ad != nil && cs.ad.cancel != nil {
 +		cs.ad.cancel()
 +	}
@@ -3318,9 +3390,13 @@
 +	if !result.StopUnconfirmed && cs.ad != nil && cs.ad.config.ProgressState != nil {
 +		progress.CfgProgress(&cs.ad.config).Done.Store(true)
 +	}
- 	return result
++	return result
 +}
-+
+ 
+-	if activeExists && ad != nil {
+-		result.Filename = ad.config.Filename
+-		result.DestPath = resolveDestPath(&ad.config)
+-		result.Completed = ad.config.ProgressState != nil && progress.CfgProgress(&ad.config).Done.Load()
 +func (p *Scheduler) waitForCancelSettlement(done <-chan struct{}) bool {
 +	timer := time.NewTimer(cancelStopWaitTimeout)
 +	defer timer.Stop()
@@ -3331,7 +3407,11 @@
 +		return false
 +	}
 +}
-+
+ 
+-		// Cancel the context to stop workers
+-		if ad.cancel != nil {
+-			ad.cancel()
+-		}
 +// RemovalUnconfirmed reports whether a canceled active worker has not yet
 +// completed post-outcome settlement; removal must fail closed until it does.
 +func (p *Scheduler) RemovalUnconfirmed(downloadID string) bool {
@@ -3342,7 +3422,17 @@
 +	defer p.mu.RUnlock()
 +	return p.canceling[downloadID] != nil
 +}
-+
+ 
+-		// Best effort: wait for worker to exit so delete cleanup doesn't race with
+-		// downloader startup that can recreate the .surge file after removal.
+-		if ad.running.Load() {
+-			deadline := time.NewTimer(cancelStopWaitTimeout)
+-			select {
+-			case <-ad.done:
+-			case <-deadline.C:
+-			}
+-			deadline.Stop()
+-		}
 +// RemovalSettled reports whether scheduler ownership of id is fully settled:
 +// no active, queued, canceling/unconfirmed, or finalizing work remains.
 +func (p *Scheduler) RemovalSettled(downloadID string) bool {
@@ -3365,17 +3455,25 @@
 +	}
 +	return true
 +}
-+
+ 
+-		// Mark as done to stop polling
+-		if ad.config.ProgressState != nil {
+-			progress.CfgProgress(&ad.config).Done.Store(true)
+-		}
+-	} else if queuedExists {
+-		result.Filename = queuedCfg.Filename
+-		result.DestPath = resolveDestPath(&queuedCfg)
 +// SetWorkerDoneHookForTest installs the single-entry post-download,
 +// pre-outcome test seam. Pass nil to clear it.
 +func (p *Scheduler) SetWorkerDoneHookForTest(hook func()) {
 +	if hook == nil {
 +		p.workerDoneGate.Store(nil)
 +		return
-+	}
+ 	}
 +	p.workerDoneGate.Store(&hook)
 +}
-+
+ 
+-	return result
 +// SetRetryQueuedHookForTest installs a deterministic barrier immediately
 +// before a retry worker publishes EventQueued. Pass nil to clear it.
 +func (p *Scheduler) SetRetryQueuedHookForTest(hook func()) {
@@ -3528,10 +3626,9 @@
  			}
  			_, slotTaken := p.queued[localCfg.ID]
  			foreignActive := p.downloads[localCfg.ID] != nil
--
--			if shouldRetryFailedDownload(p.isShuttingDown, err, qt.retries) && !slotTaken && !foreignActive {
 +			cancelRequested = ad.cancelRequested.Load() || (p.canceling != nil && p.canceling[localCfg.ID] != nil)
-+
+ 
+-			if shouldRetryFailedDownload(p.isShuttingDown, err, qt.retries) && !slotTaken && !foreignActive {
 +			if !cancelRequested && shouldRetryFailedDownload(p.isShuttingDown, err, qt.retries) && !slotTaken && !foreignActive {
  				qt.retries++
  				retryDelay := time.Second * time.Duration(qt.retries)
@@ -3607,13 +3704,12 @@
 +			if errEvent != nil && !ad.cancelRequested.Load() {
  				safeSendProgress(localCfg.ProgressCh, *errEvent, p.progressDone)
  			}
--		}
--		// If paused, we keep it in downloads map for potential resume
--		p.wg.Done()
 +			p.settleActive(ad, localCfg.ID)
 +			p.wg.Done()
 +			continue
-+		}
+ 		}
+-		// If paused, we keep it in downloads map for potential resume
+-		p.wg.Done()
  	}
  }
  
@@ -3631,12 +3727,10 @@
  	// StreamEvents returns a channel that receives real-time download types.
 --- a/internal/service/local_service.go
 +++ b/internal/service/local_service.go
-@@ -28,6 +28,42 @@
- 		return float64(entry.TotalSize) * 1000 / float64(entry.TimeTaken)
- 	}
+@@ -30,6 +30,42 @@
  	return 0
-+}
-+
+ }
+ 
 +func admissionManagedPointer(value bool) *bool {
 +	return &value
 +}
@@ -3671,9 +3765,11 @@
 +		return ErrDownloadListUnavailable
 +	}
 +	return &sanitizedDownloadListError{cause: cause}
- }
- 
++}
++
  type LocalDownloadService struct {
+ 	lifecycle  *orchestrator.LifecycleManager
+ 	settingsMu sync.Mutex
 @@ -326,37 +362,14 @@
  		return changeErr
  	}
@@ -3707,11 +3803,10 @@
 -		if len(errs) > 0 {
 -			return fmt.Errorf("failed to delete files: %s", strings.Join(errs, ", "))
 -		}
--	}
--	return nil
 +	if s.lifecycle == nil {
 +		return types.ErrServiceUnavailable
-+	}
+ 	}
+-	return nil
 +	// Exact file ownership through an actual unlink cannot be proven safely
 +	// across replacement, path reuse, and alias races. Keep record removal
 +	// (/delete) intact, but fail closed before touching either metadata or
@@ -3857,22 +3952,7 @@
 -		for _, d := range dbDownloads {
 -			if existingIDs[d.ID] {
 -				continue
-+	if err != nil {
-+		return nil, sanitizeDownloadListError(err)
-+	}
-+	existingIDs := make(map[string]bool)
-+	for _, s := range statuses {
-+		existingIDs[s.ID] = true
-+	}
-+	for _, d := range dbDownloads {
-+		if existingIDs[d.ID] {
-+			continue
-+		}
-+		if d.Status == "completed" {
-+			if info, err := os.Stat(d.DestPath); err == nil && info.Mode().IsRegular() {
-+				d.TotalSize = info.Size()
-+				d.Downloaded = info.Size()
- 			}
+-			}
 -			if d.Status == "completed" {
 -				if info, err := os.Stat(d.DestPath); err == nil && info.Mode().IsRegular() {
 -					d.TotalSize = info.Size()
@@ -3904,6 +3984,22 @@
 -				RateLimitSet:     d.RateLimitSet,
 -			})
 -		}
++	if err != nil {
++		return nil, sanitizeDownloadListError(err)
++	}
++	existingIDs := make(map[string]bool)
++	for _, s := range statuses {
++		existingIDs[s.ID] = true
++	}
++	for _, d := range dbDownloads {
++		if existingIDs[d.ID] {
++			continue
++		}
++		if d.Status == "completed" {
++			if info, err := os.Stat(d.DestPath); err == nil && info.Mode().IsRegular() {
++				d.TotalSize = info.Size()
++				d.Downloaded = info.Size()
++			}
 +		}
 +		var progress float64
 +		if d.TotalSize > 0 {
@@ -3975,24 +4071,21 @@
  	err = svc.Purge(id)
 -	if err != nil {
 -		t.Errorf("Purge failed: %v", err)
--	}
--
++	if !errors.Is(err, types.ErrFileDeleteUnsupported) {
++		t.Errorf("Purge error = %v, want ErrFileDeleteUnsupported", err)
+ 	}
+ 
 -	// Check that the file was deleted
 -	if _, err := os.Stat(filepath.Join(tmpDir, "purge.txt")); !os.IsNotExist(err) {
 -		t.Errorf("file purge.txt was not deleted")
--	}
--	if _, err := os.Stat(filepath.Join(tmpDir, "purge.txt"+types.IncompleteSuffix)); !os.IsNotExist(err) {
--		t.Errorf("file purge.txt.surge was not deleted")
-+	if !errors.Is(err, types.ErrFileDeleteUnsupported) {
-+		t.Errorf("Purge error = %v, want ErrFileDeleteUnsupported", err)
-+	}
-+
 +	if status, statusErr := svc.GetStatus(id); statusErr != nil || status == nil {
 +		t.Fatalf("failed Purge removed record: %+v %v", status, statusErr)
 +	}
 +	if _, readErr := os.Stat(filepath.Join(tmpDir, "purge.txt"+types.IncompleteSuffix)); readErr != nil {
 +		t.Errorf("failed Purge removed incomplete working file: %v", readErr)
-+	}
+ 	}
+-	if _, err := os.Stat(filepath.Join(tmpDir, "purge.txt"+types.IncompleteSuffix)); !os.IsNotExist(err) {
+-		t.Errorf("file purge.txt.surge was not deleted")
 +	if _, readErr := os.Stat(filepath.Join(tmpDir, "purge.txt")); !os.IsNotExist(readErr) {
 +		t.Errorf("failed Purge unexpectedly changed final destination: %v", readErr)
  	}
@@ -7086,7 +7179,7 @@
 +}
 --- a/internal/store/db.go
 +++ b/internal/store/db.go
-@@ -10,12 +10,40 @@
+@@ -10,13 +10,41 @@
  )
  
  var (
@@ -7103,7 +7196,7 @@
 +	parentDirSyncMu   sync.Mutex
 +	parentDirSyncHook func(string, func(string) error) error
  )
-+
+ 
 +// SetParentDirSyncHookForTest installs a deterministic seam around parent
 +// directory syncs. The hook receives the target path and the real sync
 +// function so a test can inject a failure after rename and delegate retries to
@@ -7129,9 +7222,10 @@
 +	}
 +	return syncParentDir(path)
 +}
- 
++
  // Configure sets the base directory for the custom state backend.
  // It accepts a file path (e.g., legacy downloads.db) for backward compatibility,
+ // avoiding a massive refactor of all startup paths that pass a database file path.
 @@ -101,7 +129,13 @@
  	if err := f.Close(); err != nil {
  		return err
@@ -7459,9 +7553,8 @@
  	masterMu.Lock()
  	defer masterMu.Unlock()
 -	list, err := loadMasterListUnlocked()
--	if err != nil {
 +	list, err := loadMasterListStrictUnlocked()
-+	if err != nil {
+ 	if err != nil {
 +		return 0, deferStartupCleanup(err)
 +	}
 +	if err := startupCleanupAdmissionGuardLocked(list); err != nil {
@@ -7487,9 +7580,8 @@
  	masterMu.Lock()
  	defer masterMu.Unlock()
 -	list, err := loadMasterListUnlocked()
--	if err != nil {
 +	list, err := loadMasterListStrictUnlocked()
-+	if err != nil {
+ 	if err != nil {
 +		return 0, deferStartupCleanup(err)
 +	}
 +	if err := startupCleanupAdmissionGuardLocked(list); err != nil {
@@ -7580,19 +7672,19 @@
  		}
  	}
  
-@@ -1089,6 +1327,12 @@
- 	}
+@@ -1090,6 +1328,12 @@
  	return fmt.Errorf("%w: %s", types.ErrNotFound, id)
  }
-+
+ 
 +// ErrMetadataWriteUnconfirmed reports that a metadata write may have landed
 +// (for example, its rename succeeded but the parent-directory sync failed).
 +// Callers preserve both copied files instead of deleting a possibly referenced
 +// target.
 +var ErrMetadataWriteUnconfirmed = errors.New("metadata write could not be confirmed; source and target copies retained")
- 
++
  // CategoryMoveCleanupError reports a committed move whose original copy
  // could not be removed.
+ type CategoryMoveCleanupError struct{ err error }
 @@ -1146,6 +1390,9 @@
  		entry.CategoryAssigned = true
  		entry.CategoryOverride = &category
@@ -7802,12 +7894,10 @@
  	}
  
  	// Emit any config warnings from startup into the activity log
-@@ -636,6 +623,39 @@
- 	}
- 
+@@ -638,6 +625,39 @@
  	return tea.Batch(cmds...)
-+}
-+
+ }
+ 
 +func (m RootModel) startupResumeIDs() []string {
 +	var resumeIDs []string
 +	for _, d := range m.downloads {
@@ -7839,9 +7929,11 @@
 +		}
 +		return tea.Batch(batch...)()
 +	}
- }
- 
++}
++
  // FindDownloadByID finds a download by its ID
+ func (m *RootModel) FindDownloadByID(id string) *DownloadModel {
+ 	for _, d := range m.downloads {
 @@ -872,8 +892,9 @@
  	return time.Since(m.lastResizeTime) < 200*time.Millisecond
  }
@@ -7863,14 +7955,23 @@
  	switch s.Status {
  	case "completed":
  		dm.done = true
-@@ -909,35 +930,72 @@
+@@ -909,18 +930,17 @@
  		dm.pausing = true
  		dm.started = true
  	case "paused":
+-		if autoResume {
+-			dm.resuming = true
+-			dm.paused = true // Will update when resume event received
+-		} else {
+-			dm.paused = true
+-		}
 +		dm.paused = true
-+		dm.started = true
-+	case "queued":
-+		dm.started = false
+ 		dm.started = true
+ 	case "queued":
+-		// Always resume queued items
+-		dm.resuming = true
+-		dm.paused = true // Will update when resume event received
+ 		dm.started = false
 +		dm.schedulerMembershipUnknown = s.SchedulerMember == nil
 +		if s.SchedulerMember != nil && !*s.SchedulerMember {
 +			// Persisted-only queued records are held for manual resume rather
@@ -7878,26 +7979,13 @@
 +			// live queued display here but blocks manual toggle as unconfirmed.
 +			dm.paused = true
 +		}
-+	case "downloading":
-+		dm.started = true
-+	}
-+
-+	if s.TotalSize > 0 {
-+		dm.progress.SetPercent(s.Progress / 100.0)
-+	}
-+	if s.Status == "completed" && s.AvgSpeed > 0 {
-+		dm.Speed = s.AvgSpeed
-+	} else if s.Status == "downloading" && transferui.FiniteRate(s.Speed) {
-+		dm.Speed = s.Speed
-+	}
-+	if s.Status == "completed" && s.TimeTaken > 0 {
-+		dm.Elapsed = time.Duration(s.TimeTaken) * time.Millisecond
-+	}
-+	dm.RateLimit = s.RateLimit
-+	dm.RateLimitSet = s.RateLimitSet
-+
-+	return dm
-+}
+ 	case "downloading":
+ 		dm.started = true
+ 	}
+@@ -941,3 +961,41 @@
+ 
+ 	return dm
+ }
 +
 +// downloadModelFromStatus maps persisted startup status and separates automatic
 +// startup selection from interactive paused/resuming state.
@@ -7905,18 +7993,14 @@
 +	dm := downloadModelFromLiveStatus(s)
 +	switch s.Status {
 +	case "paused":
- 		if autoResume {
++		if autoResume {
 +			dm.startupResume = true
- 			dm.resuming = true
- 			dm.paused = true // Will update when resume event received
- 		} else {
- 			dm.paused = true
- 		}
--		dm.started = true
- 	case "queued":
--		// Always resume queued items
--		dm.resuming = true
--		dm.paused = true // Will update when resume event received
++			dm.resuming = true
++			dm.paused = true // Will update when resume event received
++		} else {
++			dm.paused = true
++		}
++	case "queued":
 +		if s.SchedulerMember != nil && *s.SchedulerMember {
 +			// Already resident in the running scheduler: never auto-resume,
 +			// and keep live queued state so manual toggle pauses it.
@@ -7936,28 +8020,10 @@
 +			dm.resuming = false
 +			dm.paused = true
 +		}
- 		dm.started = false
--	case "downloading":
--		dm.started = true
--	}
--
--	if s.TotalSize > 0 {
--		dm.progress.SetPercent(s.Progress / 100.0)
--	}
--	if s.Status == "completed" && s.AvgSpeed > 0 {
--		dm.Speed = s.AvgSpeed
--	} else if s.Status == "downloading" && transferui.FiniteRate(s.Speed) {
--		dm.Speed = s.Speed
--	}
--	if s.Status == "completed" && s.TimeTaken > 0 {
--		dm.Elapsed = time.Duration(s.TimeTaken) * time.Millisecond
--	}
--	dm.RateLimit = s.RateLimit
--	dm.RateLimitSet = s.RateLimitSet
--
++		dm.started = false
 +	}
- 	return dm
- }
++	return dm
++}
 --- a/internal/tui/startup_selection_test.go
 +++ b/internal/tui/startup_selection_test.go
 @@ -0,0 +1,1449 @@
