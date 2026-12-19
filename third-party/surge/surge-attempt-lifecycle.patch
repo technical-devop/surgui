@@ -181,7 +181,7 @@
  		if GlobalService == nil || entry.ID == "" {
 --- /dev/null
 +++ b/cmd/startup_selection_test.go
-@@ -0,0 +1,486 @@
+@@ -0,0 +1,492 @@
 +package cmd
 +
 +import (
@@ -655,17 +655,23 @@
 +	m := newRemoteRootModel(server.URL, remote, statuses, settings)
 +	m.UpdateListItems()
 +	if selected := m.GetSelectedDownload(); selected == nil || selected.ID != "old-queued" {
-+		t.Fatalf("selected remote download = %#v, want old-queued for manual control", selected)
++		t.Fatalf("selected remote download = %#v, want old-queued for manual inspection", selected)
 +	}
-+	if _, cmd := m.Update(tea.KeyPressMsg{Code: 'p', Text: "p"}); cmd == nil {
-+		t.Fatal("manual Resume on older daemon did not start spinner")
++	mu.Lock()
++	if len(paused) != 0 || len(resumed) != 0 {
++		mu.Unlock()
++		t.Fatalf("old remote startup issued pause=%v resume=%v, want no automatic controls", paused, resumed)
++	}
++	mu.Unlock()
++	if _, cmd := m.Update(tea.KeyPressMsg{Code: 'p', Text: "p"}); cmd != nil {
++		t.Fatal("manual toggle on older daemon with unknown membership must not send Pause or Resume")
 +	}
 +	mu.Lock()
 +	gotPaused := append([]string(nil), paused...)
 +	gotResumed := append([]string(nil), resumed...)
 +	mu.Unlock()
-+	if len(gotPaused) != 0 || len(gotResumed) != 1 || gotResumed[0] != "old-queued" {
-+		t.Fatalf("manual remote control pause=%v resume=%v, want Resume for old-queued", gotPaused, gotResumed)
++	if len(gotPaused) != 0 || len(gotResumed) != 0 {
++		t.Fatalf("manual remote control on unknown membership pause=%v resume=%v, want none", gotPaused, gotResumed)
 +	}
 +}
 --- a/docs/ARCHITECTURE.md
@@ -681,7 +687,7 @@
  
 --- a/docs/SETTINGS.md
 +++ b/docs/SETTINGS.md
-@@ -114,12 +114,22 @@
+@@ -114,12 +114,27 @@
  | `allow_remote_open_actions` | bool | Allow `/open-file` and `/open-folder` API requests from remote clients. Keep disabled unless you trust your network and auth setup. | `false` |
  | `warn_on_duplicate`    | bool   | Show a warning when adding a download that already exists in the list.                             | `true`  |
  | `extension_prompt`     | bool   | Prompt for confirmation in the TUI when adding downloads via the browser extension.                | `false` |
@@ -696,11 +702,16 @@
 +evidence to distinguish queued records resident in the running scheduler from
 +persisted-only held queued records. Scheduler-resident queued records toggle
 +Pause and are never auto-resumed; persisted-only held queued records toggle
-+Resume and remain subject to the admission/`auto_resume` startup policy. Older
-+or mixed-version servers that omit membership preserve prior behavior without
-+claiming exact scheduler control. The snapshot race remains, and failed stale
-+commands are reported explicitly rather than hidden or retried with an automatic
-+fallback action.
++Resume and remain subject to the admission/`auto_resume` startup policy. When no
++scheduler is available `LocalDownloadService.List` leaves membership absent
++instead of reporting persisted-only, and a persisted-list failure is reported
++as a sanitized error instead of a partial list. Queued records with unknown
++membership (including older or mixed-version servers that omit it) are never
++auto-resumed on startup; manual toggle does not guess or send Pause/Resume and
++shows a fixed sanitized actionable unconfirmed-state notice. Known membership
++retains Pause or Resume without automatic fallback or mutation. The snapshot
++race remains, and failed stale commands are reported explicitly rather than
++hidden or retried with an automatic fallback action.
 +
  ### Appearance Settings
  
@@ -3415,7 +3426,7 @@
  	// StreamEvents returns a channel that receives real-time download types.
 --- a/internal/service/local_service.go
 +++ b/internal/service/local_service.go
-@@ -30,6 +30,14 @@
+@@ -30,6 +30,42 @@
  	return 0
  }
  
@@ -3427,10 +3438,38 @@
 +	return &value
 +}
 +
++// ErrDownloadListUnavailable reports that persisted download records could not
++// be read. The concrete error text is fixed so filesystem paths cannot leak to
++// API clients or the TUI, while errors.Is still reaches the underlying cause.
++var ErrDownloadListUnavailable = errors.New("download list unavailable because persisted state could not be read")
++
++type sanitizedDownloadListError struct {
++	cause error
++}
++
++func (e *sanitizedDownloadListError) Error() string {
++	return ErrDownloadListUnavailable.Error()
++}
++
++func (e *sanitizedDownloadListError) Unwrap() error {
++	return e.cause
++}
++
++func (e *sanitizedDownloadListError) Is(target error) bool {
++	return target == ErrDownloadListUnavailable
++}
++
++func sanitizeDownloadListError(cause error) error {
++	if cause == nil {
++		return ErrDownloadListUnavailable
++	}
++	return &sanitizedDownloadListError{cause: cause}
++}
++
  type LocalDownloadService struct {
  	lifecycle  *orchestrator.LifecycleManager
  	settingsMu sync.Mutex
-@@ -326,37 +334,14 @@
+@@ -326,37 +362,14 @@
  		return changeErr
  	}
  	defer finish()
@@ -3475,7 +3514,7 @@
  }
  
  func (s *LocalDownloadService) GetStatus(id string) (*types.DownloadStatus, error) {
-@@ -367,6 +352,7 @@
+@@ -367,6 +380,7 @@
  		if status := s.lifecycle.GetScheduler().GetStatus(id); status != nil {
  			if entry, err := store.GetDownload(id); err == nil && entry != nil {
  				status.CategoryOverride = entry.CategoryOverride
@@ -3483,10 +3522,20 @@
  				if entry.Status == "completed" {
  					status.DestPath = entry.DestPath
  				}
-@@ -503,13 +489,14 @@
- 				errStr = st.Error
- 			}
- 			status := types.DownloadStatus{
+@@ -493,106 +507,118 @@
+ 
+ func (s *LocalDownloadService) List() ([]types.DownloadStatus, error) {
+ 	var statuses []types.DownloadStatus
+-	if s.lifecycle != nil && s.lifecycle.GetScheduler() != nil {
+-		activeConfigs := s.lifecycle.GetScheduler().GetAll()
+-		for _, cfg := range activeConfigs {
+-			statusStr := "downloading"
+-			var errStr string
+-			if st := s.lifecycle.GetScheduler().GetStatus(cfg.ID); st != nil {
+-				statusStr = st.Status
+-				errStr = st.Error
+-			}
+-			status := types.DownloadStatus{
 -				ID:           cfg.ID,
 -				URL:          cfg.URL,
 -				Filename:     cfg.Filename,
@@ -3494,27 +3543,197 @@
 -				Error:        errStr,
 -				RateLimit:    cfg.RateLimit,
 -				RateLimitSet: cfg.RateLimitSet,
-+				ID:              cfg.ID,
-+				URL:             cfg.URL,
-+				Filename:        cfg.Filename,
-+				Status:          statusStr,
-+				Error:           errStr,
-+				RateLimit:       cfg.RateLimit,
-+				RateLimitSet:    cfg.RateLimitSet,
-+				SchedulerMember: schedulerMemberPointer(true),
+-			}
+-			if cfg.ProgressState != nil {
+-				cp := progress.CfgProgress(&cfg)
+-				if cp != nil {
+-					downloaded, totalSize, _, sessionElapsed, connections, sessionStart := cp.GetProgress()
+-					status.TotalSize = totalSize
+-					status.Downloaded = downloaded
+-					if dp := cp.GetDestPath(); dp != "" {
+-						status.DestPath = dp
+-					}
+-					if status.TotalSize > 0 {
+-						status.Progress = float64(status.Downloaded) * 100 / float64(status.TotalSize)
+-					}
+-					status.Connections = int(connections)
+-					if cp.IsPausing() {
+-						status.Status = "pausing"
+-					} else if cp.IsPaused() {
+-						status.Status = "paused"
+-					} else if cp.Done.Load() {
+-						status.Status = "completed"
+-					}
+-					// GetStatus and metric reads are separate snapshots; recheck errors
+-					// so a worker failure between those reads is not reported as downloading.
+-					if err := cp.GetError(); err != nil {
+-						status.Status = "error"
+-						status.Error = err.Error()
+-					}
+-					if status.Status == "downloading" {
+-						sessionDownloaded := downloaded - sessionStart
+-						if sessionElapsed.Seconds() > 0 && sessionDownloaded > 0 {
+-							status.Speed = float64(sessionDownloaded) / sessionElapsed.Seconds()
+-							remaining := status.TotalSize - status.Downloaded
+-							if remaining > 0 && status.Speed > 0 {
+-								status.ETA = int64(float64(remaining) / status.Speed)
++	hasScheduler := false
++	if s.lifecycle != nil {
++		if pool := s.lifecycle.GetScheduler(); pool != nil {
++			hasScheduler = true
++			activeConfigs := pool.GetAll()
++			for _, cfg := range activeConfigs {
++				statusStr := "downloading"
++				var errStr string
++				if st := pool.GetStatus(cfg.ID); st != nil {
++					statusStr = st.Status
++					errStr = st.Error
++				}
++				status := types.DownloadStatus{
++					ID:              cfg.ID,
++					URL:             cfg.URL,
++					Filename:        cfg.Filename,
++					Status:          statusStr,
++					Error:           errStr,
++					RateLimit:       cfg.RateLimit,
++					RateLimitSet:    cfg.RateLimitSet,
++					SchedulerMember: schedulerMemberPointer(true),
++				}
++				if cfg.ProgressState != nil {
++					cp := progress.CfgProgress(&cfg)
++					if cp != nil {
++						downloaded, totalSize, _, sessionElapsed, connections, sessionStart := cp.GetProgress()
++						status.TotalSize = totalSize
++						status.Downloaded = downloaded
++						if dp := cp.GetDestPath(); dp != "" {
++							status.DestPath = dp
++						}
++						if status.TotalSize > 0 {
++							status.Progress = float64(status.Downloaded) * 100 / float64(status.TotalSize)
++						}
++						status.Connections = int(connections)
++						if cp.IsPausing() {
++							status.Status = "pausing"
++						} else if cp.IsPaused() {
++							status.Status = "paused"
++						} else if cp.Done.Load() {
++							status.Status = "completed"
++						}
++						// GetStatus and metric reads are separate snapshots; recheck errors
++						// so a worker failure between those reads is not reported as downloading.
++						if err := cp.GetError(); err != nil {
++							status.Status = "error"
++							status.Error = err.Error()
++						}
++						if status.Status == "downloading" {
++							sessionDownloaded := downloaded - sessionStart
++							if sessionElapsed.Seconds() > 0 && sessionDownloaded > 0 {
++								status.Speed = float64(sessionDownloaded) / sessionElapsed.Seconds()
++								remaining := status.TotalSize - status.Downloaded
++								if remaining > 0 && status.Speed > 0 {
++									status.ETA = int64(float64(remaining) / status.Speed)
++								}
+ 							}
+ 						}
+ 					}
+ 				}
++				statuses = append(statuses, status)
  			}
- 			if cfg.ProgressState != nil {
- 				cp := progress.CfgProgress(&cfg)
-@@ -576,6 +563,8 @@
- 			}
- 			statuses = append(statuses, types.DownloadStatus{
- 				CategoryOverride: d.CategoryOverride,
-+				AdmissionManaged: admissionManagedPointer(d.AdmissionManaged),
-+				SchedulerMember:  schedulerMemberPointer(false),
- 				ID:               d.ID,
- 				URL:              d.URL,
- 				Filename:         d.Filename,
-@@ -601,6 +590,7 @@
+-			statuses = append(statuses, status)
+ 		}
+ 	}
+ 	dbDownloads, err := store.ListAllDownloads()
+-	if err == nil {
+-		existingIDs := make(map[string]bool)
+-		for _, s := range statuses {
+-			existingIDs[s.ID] = true
+-		}
+-		for _, d := range dbDownloads {
+-			if existingIDs[d.ID] {
+-				continue
+-			}
+-			if d.Status == "completed" {
+-				if info, err := os.Stat(d.DestPath); err == nil && info.Mode().IsRegular() {
+-					d.TotalSize = info.Size()
+-					d.Downloaded = info.Size()
+-				}
+-			}
+-			var progress float64
+-			if d.TotalSize > 0 {
+-				progress = float64(d.Downloaded) * 100 / float64(d.TotalSize)
+-			} else if d.Status == "completed" {
+-				progress = 100.0
+-			}
+-			statuses = append(statuses, types.DownloadStatus{
+-				CategoryOverride: d.CategoryOverride,
+-				ID:               d.ID,
+-				URL:              d.URL,
+-				Filename:         d.Filename,
+-				DestPath:         d.DestPath,
+-				Status:           d.Status,
+-				Error:            d.Error,
+-				TotalSize:        d.TotalSize,
+-				Downloaded:       d.Downloaded,
+-				Progress:         progress,
+-				Speed:            completedSpeedBps(d),
+-				Connections:      0,
+-				TimeTaken:        d.TimeTaken,
+-				AvgSpeed:         d.AvgSpeed,
+-				RateLimit:        d.RateLimit,
+-				RateLimitSet:     d.RateLimitSet,
+-			})
+-		}
++	if err != nil {
++		return nil, sanitizeDownloadListError(err)
++	}
++	existingIDs := make(map[string]bool)
++	for _, s := range statuses {
++		existingIDs[s.ID] = true
++	}
++	for _, d := range dbDownloads {
++		if existingIDs[d.ID] {
++			continue
++		}
++		if d.Status == "completed" {
++			if info, err := os.Stat(d.DestPath); err == nil && info.Mode().IsRegular() {
++				d.TotalSize = info.Size()
++				d.Downloaded = info.Size()
++			}
++		}
++		var progress float64
++		if d.TotalSize > 0 {
++			progress = float64(d.Downloaded) * 100 / float64(d.TotalSize)
++		} else if d.Status == "completed" {
++			progress = 100.0
++		}
++		var schedulerMember *bool
++		if hasScheduler {
++			schedulerMember = schedulerMemberPointer(false)
++		}
++		statuses = append(statuses, types.DownloadStatus{
++			CategoryOverride: d.CategoryOverride,
++			AdmissionManaged: admissionManagedPointer(d.AdmissionManaged),
++			SchedulerMember:  schedulerMember,
++			ID:               d.ID,
++			URL:              d.URL,
++			Filename:         d.Filename,
++			DestPath:         d.DestPath,
++			Status:           d.Status,
++			Error:            d.Error,
++			TotalSize:        d.TotalSize,
++			Downloaded:       d.Downloaded,
++			Progress:         progress,
++			Speed:            completedSpeedBps(d),
++			Connections:      0,
++			TimeTaken:        d.TimeTaken,
++			AvgSpeed:         d.AvgSpeed,
++			RateLimit:        d.RateLimit,
++			RateLimitSet:     d.RateLimitSet,
++		})
+ 	}
+ 	persisted := make(map[string]types.DownloadRecord, len(dbDownloads))
+ 	for _, entry := range dbDownloads {
+@@ -601,6 +627,7 @@
  	for i := range statuses {
  		if entry, ok := persisted[statuses[i].ID]; ok {
  			statuses[i].CategoryOverride = entry.CategoryOverride
@@ -3522,7 +3741,7 @@
  			if entry.Status == "completed" {
  				statuses[i].DestPath = entry.DestPath
  			}
-@@ -700,6 +690,7 @@
+@@ -700,6 +727,7 @@
  		HookError:        hook.Error,
  		Processed:        hook.Processed,
  		CategoryOverride: entry.CategoryOverride,
@@ -3532,7 +3751,20 @@
  		URL:              entry.URL,
 --- a/internal/service/local_service_test.go
 +++ b/internal/service/local_service_test.go
-@@ -251,16 +251,18 @@
+@@ -3,10 +3,12 @@
+ import (
+ 	"context"
+ 	"errors"
++	"io"
+ 	"net/http"
+ 	"net/http/httptest"
+ 	"os"
+ 	"path/filepath"
++	"strings"
+ 	"sync"
+ 	"testing"
+ 	"time"
+@@ -251,16 +253,18 @@
  	t.Logf("GetStatus before purge returned destPath: %s", status.DestPath)
  
  	err = svc.Purge(id)
@@ -3547,17 +3779,126 @@
 -		t.Errorf("file purge.txt was not deleted")
 +	if status, statusErr := svc.GetStatus(id); statusErr != nil || status == nil {
 +		t.Fatalf("failed Purge removed record: %+v %v", status, statusErr)
++	}
++	if _, readErr := os.Stat(filepath.Join(tmpDir, "purge.txt"+types.IncompleteSuffix)); readErr != nil {
++		t.Errorf("failed Purge removed incomplete working file: %v", readErr)
  	}
 -	if _, err := os.Stat(filepath.Join(tmpDir, "purge.txt"+types.IncompleteSuffix)); !os.IsNotExist(err) {
 -		t.Errorf("file purge.txt.surge was not deleted")
-+	if _, readErr := os.Stat(filepath.Join(tmpDir, "purge.txt"+types.IncompleteSuffix)); readErr != nil {
-+		t.Errorf("failed Purge removed incomplete working file: %v", readErr)
-+	}
 +	if _, readErr := os.Stat(filepath.Join(tmpDir, "purge.txt")); !os.IsNotExist(readErr) {
 +		t.Errorf("failed Purge unexpectedly changed final destination: %v", readErr)
  	}
  }
  
+@@ -781,3 +785,108 @@
+ 		t.Fatalf("moving status did not clear: %+v %v", status, err)
+ 	}
+ }
++
++func TestLocalDownloadService_ListMembershipWithoutScheduler(t *testing.T) {
++	testutil.SetupStateDB(t)
++	for _, record := range []types.DownloadRecord{
++		{
++			ID:               "membership-managed",
++			Filename:         "membership-managed.bin",
++			Status:           "queued",
++			AdmissionManaged: true,
++		},
++		{
++			ID:       "membership-legacy",
++			Filename: "membership-legacy.bin",
++			Status:   "queued",
++		},
++	} {
++		if err := store.AddToMasterListStrict(record); err != nil {
++			t.Fatalf("seed %s: %v", record.ID, err)
++		}
++	}
++	assertMembership := func(t *testing.T, svc *LocalDownloadService, wantKnown bool) {
++		t.Helper()
++		statuses, err := svc.List()
++		if err != nil {
++			t.Fatalf("List: %v", err)
++		}
++		if len(statuses) != 2 {
++			t.Fatalf("List returned %d statuses, want 2: %+v", len(statuses), statuses)
++		}
++		for _, status := range statuses {
++			if status.Status != "queued" {
++				t.Fatalf("status %s = %q, want queued", status.ID, status.Status)
++			}
++			if wantKnown {
++				if status.SchedulerMember == nil || *status.SchedulerMember {
++					t.Fatalf("status %s scheduler_member = %v, want known false with scheduler available", status.ID, status.SchedulerMember)
++				}
++			} else if status.SchedulerMember != nil {
++				t.Fatalf("status %s scheduler_member = %v, want nil when no scheduler is available", status.ID, *status.SchedulerMember)
++			}
++		}
++	}
++
++	assertMembership(t, NewLocalDownloadService(nil), false)
++
++	noSchedulerManager := orchestrator.NewLifecycleManager(nil, nil, config.DefaultSettings())
++	t.Cleanup(noSchedulerManager.Shutdown)
++	assertMembership(t, NewLocalDownloadService(noSchedulerManager), false)
++
++	progressCh := make(chan types.DownloadEvent, 8)
++	pool := scheduler.New(progressCh, 1)
++	manager := orchestrator.NewLifecycleManager(pool, nil, config.DefaultSettings())
++	t.Cleanup(manager.Shutdown)
++	assertMembership(t, NewLocalDownloadService(manager), true)
++}
++
++func TestLocalDownloadService_ListStoreFailurePreservesErrorIdentity(t *testing.T) {
++	root := testutil.SetupStateDB(t)
++	if err := os.WriteFile(filepath.Join(root, "master.gob"), nil, 0o600); err != nil {
++		t.Fatalf("write empty master: %v", err)
++	}
++	statuses, err := NewLocalDownloadService(nil).List()
++	if err == nil {
++		t.Fatal("List swallowed store failure and returned partial success")
++	}
++	if len(statuses) != 0 {
++		t.Fatalf("List returned statuses on store failure: %+v", statuses)
++	}
++	if !errors.Is(err, ErrDownloadListUnavailable) {
++		t.Fatalf("List error = %v, want ErrDownloadListUnavailable", err)
++	}
++	if !errors.Is(err, io.EOF) {
++		t.Fatalf("List error = %v, want intact io.EOF cause", err)
++	}
++	if err.Error() != ErrDownloadListUnavailable.Error() {
++		t.Fatalf("List error text = %q, want fixed sanitized message %q", err.Error(), ErrDownloadListUnavailable.Error())
++	}
++	if strings.Contains(err.Error(), root) || strings.Contains(err.Error(), "master.gob") {
++		t.Fatalf("List error leaked a path: %q", err.Error())
++	}
++}
++
++func TestLocalDownloadService_ListStoreFailureRedactsPath(t *testing.T) {
++	root := testutil.SetupStateDB(t)
++	if err := os.Mkdir(filepath.Join(root, "master.gob"), 0o755); err != nil {
++		t.Fatalf("create directory master path: %v", err)
++	}
++	statuses, err := NewLocalDownloadService(nil).List()
++	if err == nil {
++		t.Fatal("List swallowed store failure and returned partial success")
++	}
++	if len(statuses) != 0 {
++		t.Fatalf("List returned statuses on store failure: %+v", statuses)
++	}
++	if !errors.Is(err, ErrDownloadListUnavailable) {
++		t.Fatalf("List error = %v, want ErrDownloadListUnavailable", err)
++	}
++	var pathErr *os.PathError
++	if !errors.As(err, &pathErr) {
++		t.Fatalf("List error = %v, want intact *os.PathError cause", err)
++	}
++	if strings.Contains(err.Error(), root) || strings.Contains(err.Error(), "master.gob") {
++		t.Fatalf("List error leaked a path: %q", err.Error())
++	}
++}
 --- a/internal/service/remote_service.go
 +++ b/internal/service/remote_service.go
 @@ -317,7 +317,8 @@
@@ -6970,7 +7311,7 @@
 +}
 --- a/internal/tui/model.go
 +++ b/internal/tui/model.go
-@@ -127,14 +127,15 @@
+@@ -127,15 +127,24 @@
  	// No direct state access or polling reporter
  	state *engineprogress.DownloadProgress // Keep for now if needed for details view, but mostly passive
  
@@ -6982,6 +7323,7 @@
 -	pausing     bool // UI state: transitioning to pause
 -	resuming    bool // UI state: waiting for async resume
 -	rateLimited bool
+-}
 +	phase         string
 +	done          bool
 +	started       bool // Engine has confirmed start
@@ -6990,11 +7332,20 @@
 +	pausing       bool // UI state: transitioning to pause
 +	resuming      bool // UI state: waiting for async resume
 +	startupResume bool // Startup selection: pending automatic ResumeBatch
-+	rateLimited   bool
- }
++	// schedulerMembershipUnknown marks a queued status snapshot whose source
++	// omitted scheduler_member. Manual toggle must not guess Pause or Resume.
++	schedulerMembershipUnknown bool
++	rateLimited                bool
++}
++
++// QueuedSchedulerUnconfirmedMessage is the fixed, sanitized, actionable notice
++// shown when a manual toggle targets a queued download whose scheduler
++// membership is unknown (nil). It never includes paths or daemon internals.
++const QueuedSchedulerUnconfirmedMessage = "Cannot change queued download state: scheduler membership is unconfirmed; refresh or reconnect and try again"
  
  type RootModel struct {
-@@ -595,30 +596,8 @@
+ 	lifecycleRevision uint64
+@@ -595,30 +604,8 @@
  	}
  
  	// Async resume of downloads
@@ -7027,7 +7378,7 @@
  	}
  
  	// Emit any config warnings from startup into the activity log
-@@ -638,6 +617,39 @@
+@@ -638,6 +625,39 @@
  	return tea.Batch(cmds...)
  }
  
@@ -7067,7 +7418,7 @@
  // FindDownloadByID finds a download by its ID
  func (m *RootModel) FindDownloadByID(id string) *DownloadModel {
  	for _, d := range m.downloads {
-@@ -872,8 +884,9 @@
+@@ -872,8 +892,9 @@
  	return time.Since(m.lastResizeTime) < 200*time.Millisecond
  }
  
@@ -7079,7 +7430,7 @@
  	dm := NewDownloadModel(s.ID, s.URL, s.Filename, s.TotalSize)
  	dm.moving = s.Moving
  	dm.processing, dm.hookError = s.Processing, s.HookError
-@@ -891,7 +904,7 @@
+@@ -891,7 +912,7 @@
  	} else {
  		dm.Destination = s.Filename // Fallback
  	}
@@ -7088,7 +7439,7 @@
  	switch s.Status {
  	case "completed":
  		dm.done = true
-@@ -909,18 +922,16 @@
+@@ -909,18 +930,17 @@
  		dm.pausing = true
  		dm.started = true
  	case "paused":
@@ -7105,16 +7456,17 @@
 -		dm.resuming = true
 -		dm.paused = true // Will update when resume event received
  		dm.started = false
++		dm.schedulerMembershipUnknown = s.SchedulerMember == nil
 +		if s.SchedulerMember != nil && !*s.SchedulerMember {
 +			// Persisted-only queued records are held for manual resume rather
-+			// than active in the live scheduler. Unknown membership preserves
-+			// prior live mapping for older or mixed-version remotes.
++			// than active in the live scheduler. Unknown membership (nil) keeps
++			// live queued display here but blocks manual toggle as unconfirmed.
 +			dm.paused = true
 +		}
  	case "downloading":
  		dm.started = true
  	}
-@@ -941,3 +952,40 @@
+@@ -941,3 +961,41 @@
  
  	return dm
  }
@@ -7145,8 +7497,9 @@
 +			dm.resuming = true
 +			dm.paused = true // Will update when resume event received
 +		} else {
-+			// Held queued records stay manually resumable through the
-+			// Pause/Resume toggle but are not selected for automatic startup.
++			// Held queued records are not selected for automatic startup;
++			// known persisted-only membership remains manually resumable, while
++			// unknown membership is blocked at the manual toggle.
 +			dm.startupResume = false
 +			dm.resuming = false
 +			dm.paused = true
@@ -7157,15 +7510,17 @@
 +}
 --- /dev/null
 +++ b/internal/tui/startup_selection_test.go
-@@ -0,0 +1,944 @@
+@@ -0,0 +1,1449 @@
 +package tui
 +
 +import (
 +	"context"
++	"errors"
 +	"fmt"
 +	"io"
 +	"net/http"
 +	"net/http/httptest"
++	"os"
 +	"path/filepath"
 +	"strings"
 +	"sync"
@@ -7211,9 +7566,10 @@
 +
 +type startupToggleService struct {
 +	downloadservice.DownloadService
-+	mu      sync.Mutex
-+	paused  []string
-+	resumed []string
++	mu            sync.Mutex
++	paused        []string
++	resumed       []string
++	resumeBatches [][]string
 +}
 +
 +func (s *startupToggleService) Pause(id string) error {
@@ -7231,6 +7587,9 @@
 +}
 +
 +func (s *startupToggleService) ResumeBatch(ids []string) []error {
++	s.mu.Lock()
++	s.resumeBatches = append(s.resumeBatches, append([]string(nil), ids...))
++	s.mu.Unlock()
 +	return make([]error, len(ids))
 +}
 +
@@ -7238,6 +7597,16 @@
 +	s.mu.Lock()
 +	defer s.mu.Unlock()
 +	return append([]string(nil), s.paused...), append([]string(nil), s.resumed...)
++}
++
++func (s *startupToggleService) resumeBatchCalls() [][]string {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	out := make([][]string, len(s.resumeBatches))
++	for i := range s.resumeBatches {
++		out[i] = append([]string(nil), s.resumeBatches[i]...)
++	}
++	return out
 +}
 +
 +func useTUIStartupSelectionTestMode(t *testing.T) {
@@ -7253,21 +7622,22 @@
 +		name         string
 +		status       string
 +		managed      *bool
++		membership   *bool
 +		autoResume   bool
 +		noResume     bool
 +		wantResuming bool
 +	}{
-+		{name: "managed queued setting on", status: "queued", managed: startupBoolPtr(true), autoResume: true, wantResuming: true},
-+		{name: "managed queued setting off", status: "queued", managed: startupBoolPtr(true), autoResume: false, wantResuming: false},
-+		{name: "legacy queued unchanged setting off", status: "queued", managed: startupBoolPtr(false), autoResume: false, wantResuming: true},
-+		{name: "legacy queued unchanged setting on", status: "queued", managed: startupBoolPtr(false), autoResume: true, wantResuming: true},
-+		{name: "unknown queued never resumes setting on", status: "queued", managed: nil, autoResume: true, wantResuming: false},
-+		{name: "unknown queued never resumes setting off", status: "queued", managed: nil, autoResume: false, wantResuming: false},
-+		{name: "paused setting on", status: "paused", managed: startupBoolPtr(true), autoResume: true, wantResuming: true},
-+		{name: "paused setting off", status: "paused", managed: startupBoolPtr(true), autoResume: false, wantResuming: false},
-+		{name: "managed queued no-resume suppresses", status: "queued", managed: startupBoolPtr(true), autoResume: true, noResume: true, wantResuming: false},
-+		{name: "paused no-resume suppresses", status: "paused", managed: startupBoolPtr(true), autoResume: true, noResume: true, wantResuming: false},
-+		{name: "legacy queued no-resume unchanged", status: "queued", managed: startupBoolPtr(false), autoResume: true, noResume: true, wantResuming: true},
++		{name: "managed queued setting on", status: "queued", managed: startupBoolPtr(true), membership: startupBoolPtr(false), autoResume: true, wantResuming: true},
++		{name: "managed queued setting off", status: "queued", managed: startupBoolPtr(true), membership: startupBoolPtr(false), autoResume: false, wantResuming: false},
++		{name: "legacy queued unchanged setting off", status: "queued", managed: startupBoolPtr(false), membership: startupBoolPtr(false), autoResume: false, wantResuming: true},
++		{name: "legacy queued unchanged setting on", status: "queued", managed: startupBoolPtr(false), membership: startupBoolPtr(false), autoResume: true, wantResuming: true},
++		{name: "unknown queued never resumes setting on", status: "queued", managed: nil, membership: startupBoolPtr(false), autoResume: true, wantResuming: false},
++		{name: "unknown queued never resumes setting off", status: "queued", managed: nil, membership: startupBoolPtr(false), autoResume: false, wantResuming: false},
++		{name: "paused setting on", status: "paused", managed: startupBoolPtr(true), membership: startupBoolPtr(true), autoResume: true, wantResuming: true},
++		{name: "paused setting off", status: "paused", managed: startupBoolPtr(true), membership: startupBoolPtr(true), autoResume: false, wantResuming: false},
++		{name: "managed queued no-resume suppresses", status: "queued", managed: startupBoolPtr(true), membership: startupBoolPtr(false), autoResume: true, noResume: true, wantResuming: false},
++		{name: "paused no-resume suppresses", status: "paused", managed: startupBoolPtr(true), membership: startupBoolPtr(true), autoResume: true, noResume: true, wantResuming: false},
++		{name: "legacy queued no-resume unchanged", status: "queued", managed: startupBoolPtr(false), membership: startupBoolPtr(false), autoResume: true, noResume: true, wantResuming: true},
 +	}
 +
 +	for _, tc := range cases {
@@ -7281,6 +7651,7 @@
 +				Filename:         "startup-tui-job.bin",
 +				Status:           tc.status,
 +				AdmissionManaged: tc.managed,
++				SchedulerMember:  tc.membership,
 +			}}
 +			svc := &recordingStartupService{}
 +			model := InitialRootModelWithStatuses(1700, "test", svc, nil, settings, tc.noResume, statuses)
@@ -7350,6 +7721,7 @@
 +				Filename:         "held.bin",
 +				Status:           "queued",
 +				AdmissionManaged: tc.managed,
++				SchedulerMember:  startupBoolPtr(false),
 +			}}
 +			svc := &startupToggleService{}
 +			model := InitialRootModelWithStatuses(1700, "test", svc, nil, settings, false, statuses)
@@ -7402,9 +7774,9 @@
 +	defer model.cancelEnqueue()
 +
 +	statuses := []types.DownloadStatus{
-+		{ID: "resync-managed", Filename: "managed.bin", Status: "queued", AdmissionManaged: startupBoolPtr(true)},
-+		{ID: "resync-legacy", Filename: "legacy.bin", Status: "queued", AdmissionManaged: startupBoolPtr(false)},
-+		{ID: "resync-unknown", Filename: "unknown.bin", Status: "queued", AdmissionManaged: nil},
++		{ID: "resync-managed", Filename: "managed.bin", Status: "queued", AdmissionManaged: startupBoolPtr(true), SchedulerMember: startupBoolPtr(true)},
++		{ID: "resync-legacy", Filename: "legacy.bin", Status: "queued", AdmissionManaged: startupBoolPtr(false), SchedulerMember: startupBoolPtr(true)},
++		{ID: "resync-unknown", Filename: "unknown.bin", Status: "queued", AdmissionManaged: nil, SchedulerMember: startupBoolPtr(true)},
 +	}
 +	updated, cmd := model.updateEvents(resyncDownloadsMsg{statuses: statuses})
 +	if cmd != nil {
@@ -7464,6 +7836,13 @@
 +		if r.Method == http.MethodHead {
 +			w.Header().Set("Content-Length", "4")
 +			w.WriteHeader(http.StatusOK)
++			return
++		}
++		if r.Header.Get("Range") == "bytes=0-0" {
++			w.Header().Set("Content-Length", "1")
++			w.Header().Set("Content-Range", "bytes 0-0/4")
++			w.WriteHeader(http.StatusPartialContent)
++			_, _ = w.Write([]byte("d"))
 +			return
 +		}
 +		select {
@@ -7876,7 +8255,11 @@
 +		}
 +	}
 +
-+	svc := &recordingStartupService{DownloadService: downloadservice.NewLocalDownloadService(nil)}
++	progressCh := make(chan types.DownloadEvent, 16)
++	pool := scheduler.New(progressCh, 1)
++	manager := orchestrator.NewLifecycleManager(pool, nil, config.DefaultSettings())
++	t.Cleanup(func() { shutdownTUIStartupManagerBounded(t, manager) })
++	svc := &recordingStartupService{DownloadService: downloadservice.NewLocalDownloadService(manager)}
 +
 +	settingsOff := config.DefaultSettings()
 +	settingsOff.General.AutoResume.Value = false
@@ -7986,12 +8369,12 @@
 +			wantResyncPaused:      map[string]bool{"old": false},
 +		},
 +		{
-+			name:                  "mixed server missing membership preserves prior behavior",
++			name:                  "mixed server missing membership never auto resumes",
 +			listJSON:              `[{"id":"legacy","filename":"legacy.bin","status":"queued","admission_managed":false},{"id":"managed","filename":"managed.bin","status":"queued","admission_managed":true}]`,
 +			autoResume:            false,
 +			wantCount:             2,
-+			wantStartupIDs:        []string{"legacy"},
-+			wantResumed:           []string{"legacy"},
++			wantStartupIDs:        nil,
++			wantResumed:           nil,
 +			wantAdmission:         map[string]bool{"legacy": false, "managed": true},
 +			wantMissingMembership: []string{"legacy", "managed"},
 +			wantResyncPaused:      map[string]bool{"legacy": false, "managed": false},
@@ -8102,6 +8485,495 @@
 +		})
 +	}
 +}
++
++func TestTUIStartupSelection_UnknownMembershipNoControl(t *testing.T) {
++	useTUIStartupSelectionTestMode(t)
++
++	startupCases := []struct {
++		name       string
++		managed    *bool
++		autoResume bool
++	}{
++		{name: "managed_setting_on", managed: startupBoolPtr(true), autoResume: true},
++		{name: "managed_setting_off", managed: startupBoolPtr(true), autoResume: false},
++		{name: "legacy_setting_on", managed: startupBoolPtr(false), autoResume: true},
++		{name: "legacy_setting_off", managed: startupBoolPtr(false), autoResume: false},
++	}
++	for _, tc := range startupCases {
++		tc := tc
++		t.Run(tc.name, func(t *testing.T) {
++			settings := config.DefaultSettings()
++			settings.General.AutoResume.Value = tc.autoResume
++			settings.General.SkipUpdateCheck.Value = true
++			const id = "unknown-membership-startup"
++			statuses := []types.DownloadStatus{{
++				ID:               id,
++				Filename:         "unknown-startup.bin",
++				Status:           "queued",
++				AdmissionManaged: tc.managed,
++				SchedulerMember:  nil,
++			}}
++			svc := &startupToggleService{}
++			model := InitialRootModelWithStatuses(1700, "test", svc, nil, settings, false, statuses)
++			defer model.cancelEnqueue()
++
++			download := model.FindDownloadByID(id)
++			if download == nil {
++				t.Fatal("startup model did not load unknown-membership queued download")
++			}
++			if !download.schedulerMembershipUnknown {
++				t.Fatal("startup queued download with nil membership was not marked unconfirmed")
++			}
++			if download.resuming || download.startupResume || download.started {
++				t.Fatalf("unknown-membership startup state resuming=%v startupResume=%v started=%v; want no auto-resume", download.resuming, download.startupResume, download.started)
++			}
++			if ids := model.startupResumeIDs(); len(ids) != 0 {
++				t.Fatalf("unknown-membership startup resume IDs = %v, want none", ids)
++			}
++			if cmd := model.startupResumeCmd(); cmd != nil {
++				t.Fatal("unknown-membership queued startup must not create a resume command")
++			}
++			if batches := svc.resumeBatchCalls(); len(batches) != 0 {
++				t.Fatalf("unknown-membership startup called ResumeBatch: %v", batches)
++			}
++
++			model.SelectedDownloadID = id
++			model.UpdateListItems()
++			if selected := model.GetSelectedDownload(); selected == nil || selected.ID != id {
++				t.Fatalf("selected unknown-membership download = %#v, want %s", selected, id)
++			}
++			beforeLogs := len(model.logEntries)
++			updated, cmd := model.Update(tea.KeyPressMsg{Code: 'p', Text: "p"})
++			model = updated.(RootModel)
++			if cmd != nil {
++				t.Fatal("manual toggle on unknown membership must not start a spinner command")
++			}
++			paused, resumed := svc.toggleCalls()
++			if len(paused) != 0 || len(resumed) != 0 {
++				t.Fatalf("manual toggle on unknown membership called pause=%v resume=%v, want none", paused, resumed)
++			}
++			if batches := svc.resumeBatchCalls(); len(batches) != 0 {
++				t.Fatalf("manual toggle on unknown membership called ResumeBatch: %v", batches)
++			}
++			joined := strings.Join(model.logEntries[beforeLogs:], "\n")
++			if !strings.Contains(joined, QueuedSchedulerUnconfirmedMessage) {
++				t.Fatalf("manual toggle on unknown membership did not show unconfirmed-state message: %q", joined)
++			}
++			download = model.FindDownloadByID(id)
++			if download == nil {
++				t.Fatal("blocked toggle removed queued download")
++			}
++			if !download.paused || download.resuming || download.pausing || download.done || download.err != nil || !download.schedulerMembershipUnknown {
++				t.Fatalf("blocked toggle mutated unknown-membership state paused=%v resuming=%v pausing=%v done=%v err=%v unknown=%v", download.paused, download.resuming, download.pausing, download.done, download.err, download.schedulerMembershipUnknown)
++			}
++		})
++	}
++
++	resyncCases := []struct {
++		name       string
++		autoResume bool
++	}{
++		{name: "resync_setting_on", autoResume: true},
++		{name: "resync_setting_off", autoResume: false},
++	}
++	for _, tc := range resyncCases {
++		tc := tc
++		t.Run(tc.name, func(t *testing.T) {
++			settings := config.DefaultSettings()
++			settings.General.AutoResume.Value = tc.autoResume
++			settings.General.SkipUpdateCheck.Value = true
++			const id = "unknown-membership-resync"
++			svc := &startupToggleService{}
++			model := InitialRootModelWithStatuses(1700, "test", svc, nil, settings, false, nil)
++			defer model.cancelEnqueue()
++
++			statuses := []types.DownloadStatus{{
++				ID:               id,
++				Filename:         "unknown-resync.bin",
++				Status:           "queued",
++				AdmissionManaged: startupBoolPtr(true),
++				SchedulerMember:  nil,
++			}}
++			updated, cmd := model.Update(resyncDownloadsMsg{statuses: statuses})
++			if cmd != nil {
++				t.Fatal("resync with unknown membership must not issue a startup resume command")
++			}
++			model = updated.(RootModel)
++			if ids := model.startupResumeIDs(); len(ids) != 0 {
++				t.Fatalf("resync unknown-membership startup IDs = %v, want none", ids)
++			}
++			if resumeCmd := model.startupResumeCmd(); resumeCmd != nil {
++				t.Fatal("resync must not run the startup selector")
++			}
++			download := model.FindDownloadByID(id)
++			if download == nil {
++				t.Fatal("resync did not load unknown-membership queued download")
++			}
++			if !download.schedulerMembershipUnknown || download.paused || download.resuming || download.startupResume || download.started {
++				t.Fatalf("resync unknown-membership state unknown=%v paused=%v resuming=%v startupResume=%v started=%v", download.schedulerMembershipUnknown, download.paused, download.resuming, download.startupResume, download.started)
++			}
++
++			model.SelectedDownloadID = id
++			model.UpdateListItems()
++			if selected := model.GetSelectedDownload(); selected == nil || selected.ID != id {
++				t.Fatalf("selected resynced unknown-membership download = %#v, want %s", selected, id)
++			}
++			beforeLogs := len(model.logEntries)
++			updated, cmd = model.Update(tea.KeyPressMsg{Code: 'p', Text: "p"})
++			model = updated.(RootModel)
++			if cmd != nil {
++				t.Fatal("manual toggle after unknown-membership resync must not start a spinner command")
++			}
++			if paused, resumed := svc.toggleCalls(); len(paused) != 0 || len(resumed) != 0 {
++				t.Fatalf("manual toggle after unknown-membership resync called pause=%v resume=%v, want none", paused, resumed)
++			}
++			if batches := svc.resumeBatchCalls(); len(batches) != 0 {
++				t.Fatalf("manual toggle after unknown-membership resync called ResumeBatch: %v", batches)
++			}
++			joined := strings.Join(model.logEntries[beforeLogs:], "\n")
++			if !strings.Contains(joined, QueuedSchedulerUnconfirmedMessage) {
++				t.Fatalf("manual toggle after unknown-membership resync did not show unconfirmed-state message: %q", joined)
++			}
++			download = model.FindDownloadByID(id)
++			if download == nil {
++				t.Fatal("blocked resync toggle removed queued download")
++			}
++			if download.paused || download.resuming || download.pausing || download.done || download.err != nil || !download.schedulerMembershipUnknown {
++				t.Fatalf("blocked resync toggle mutated state paused=%v resuming=%v pausing=%v done=%v err=%v unknown=%v", download.paused, download.resuming, download.pausing, download.done, download.err, download.schedulerMembershipUnknown)
++			}
++		})
++	}
++}
++
++func TestTUIStartupSelection_RealLocalServiceUnknownMembership(t *testing.T) {
++	useTUIStartupSelectionTestMode(t)
++	tmpDir := t.TempDir()
++	setupTestEnv(t, tmpDir)
++
++	const (
++		managedID = "tui-unknown-local-managed"
++		legacyID  = "tui-unknown-local-legacy"
++	)
++	for _, record := range []types.DownloadRecord{
++		{
++			ID:               managedID,
++			Filename:         managedID + ".bin",
++			Status:           "queued",
++			AdmissionManaged: true,
++		},
++		{
++			ID:       legacyID,
++			Filename: legacyID + ".bin",
++			Status:   "queued",
++		},
++	} {
++		if err := store.AddToMasterListStrict(record); err != nil {
++			t.Fatalf("seed master record %s: %v", record.ID, err)
++		}
++	}
++
++	realService := downloadservice.NewLocalDownloadService(nil)
++	svc := &startupToggleService{DownloadService: realService}
++	statuses, err := realService.List()
++	if err != nil {
++		t.Fatalf("real LocalDownloadService.List: %v", err)
++	}
++	if len(statuses) != 2 {
++		t.Fatalf("real LocalDownloadService.List returned %d statuses, want 2: %+v", len(statuses), statuses)
++	}
++	for _, status := range statuses {
++		if status.SchedulerMember != nil {
++			t.Fatalf("status %s scheduler_member = %v, want nil when no scheduler is available", status.ID, *status.SchedulerMember)
++		}
++	}
++
++	for _, autoResume := range []bool{false, true} {
++		settings := config.DefaultSettings()
++		settings.General.AutoResume.Value = autoResume
++		settings.General.SkipUpdateCheck.Value = true
++		model := InitialRootModelWithStatuses(1700, "test", svc, nil, settings, false, statuses)
++		if ids := model.startupResumeIDs(); len(ids) != 0 {
++			model.cancelEnqueue()
++			t.Fatalf("autoResume=%v real local service unknown-membership startup IDs = %v, want none", autoResume, ids)
++		}
++		if cmd := model.startupResumeCmd(); cmd != nil {
++			model.cancelEnqueue()
++			t.Fatalf("autoResume=%v real local service unknown-membership created a resume command", autoResume)
++		}
++		for _, id := range []string{managedID, legacyID} {
++			download := model.FindDownloadByID(id)
++			if download == nil {
++				model.cancelEnqueue()
++				t.Fatalf("autoResume=%v missing seeded download %s", autoResume, id)
++			}
++			if !download.schedulerMembershipUnknown || !download.paused || download.resuming || download.startupResume || download.started {
++				model.cancelEnqueue()
++				t.Fatalf("autoResume=%v download %s unknown=%v paused=%v resuming=%v startupResume=%v started=%v", autoResume, id, download.schedulerMembershipUnknown, download.paused, download.resuming, download.startupResume, download.started)
++			}
++			model.SelectedDownloadID = id
++			model.UpdateListItems()
++			if selected := model.GetSelectedDownload(); selected == nil || selected.ID != id {
++				model.cancelEnqueue()
++				t.Fatalf("autoResume=%v selected download = %#v, want %s", autoResume, selected, id)
++			}
++			beforeLogs := len(model.logEntries)
++			updated, cmd := model.Update(tea.KeyPressMsg{Code: 'p', Text: "p"})
++			model = updated.(RootModel)
++			if cmd != nil {
++				model.cancelEnqueue()
++				t.Fatalf("autoResume=%v toggle on %s issued a command", autoResume, id)
++			}
++			if paused, resumed := svc.toggleCalls(); len(paused) != 0 || len(resumed) != 0 {
++				model.cancelEnqueue()
++				t.Fatalf("autoResume=%v toggle on %s called pause=%v resume=%v, want none", autoResume, id, paused, resumed)
++			}
++			if batches := svc.resumeBatchCalls(); len(batches) != 0 {
++				model.cancelEnqueue()
++				t.Fatalf("autoResume=%v toggle on %s called ResumeBatch: %v", autoResume, id, batches)
++			}
++			joined := strings.Join(model.logEntries[beforeLogs:], "\n")
++			if !strings.Contains(joined, QueuedSchedulerUnconfirmedMessage) {
++				model.cancelEnqueue()
++				t.Fatalf("autoResume=%v toggle on %s did not show unconfirmed-state message: %q", autoResume, id, joined)
++			}
++		}
++		model.cancelEnqueue()
++	}
++}
++
++func TestTUIStartupSelection_RealLocalServiceStoreFailureResync(t *testing.T) {
++	useTUIStartupSelectionTestMode(t)
++	tmpDir := t.TempDir()
++	setupTestEnv(t, tmpDir)
++	root := store.StateDirectory()
++	if root == "" {
++		t.Fatal("state directory is not configured")
++	}
++	if err := os.Mkdir(filepath.Join(root, "master.gob"), 0o755); err != nil {
++		t.Fatalf("create failing master path: %v", err)
++	}
++
++	svc := &startupToggleService{DownloadService: downloadservice.NewLocalDownloadService(nil)}
++	statuses, err := svc.List()
++	if err == nil {
++		t.Fatal("real LocalDownloadService.List swallowed store failure")
++	}
++	if len(statuses) != 0 {
++		t.Fatalf("real LocalDownloadService.List returned partial statuses on store failure: %+v", statuses)
++	}
++	if !errors.Is(err, downloadservice.ErrDownloadListUnavailable) {
++		t.Fatalf("real LocalDownloadService.List error = %v, want ErrDownloadListUnavailable", err)
++	}
++	if strings.Contains(err.Error(), root) || strings.Contains(err.Error(), "master.gob") {
++		t.Fatalf("real LocalDownloadService.List leaked a path: %q", err.Error())
++	}
++
++	const existingID = "store-failure-persisted-only"
++	existing := types.DownloadStatus{
++		ID:               existingID,
++		Filename:         "persisted.bin",
++		Status:           "queued",
++		AdmissionManaged: startupBoolPtr(true),
++		SchedulerMember:  startupBoolPtr(false),
++	}
++	settings := config.DefaultSettings()
++	settings.General.AutoResume.Value = true
++	settings.General.SkipUpdateCheck.Value = true
++	model := InitialRootModelWithStatuses(1700, "test", svc, nil, settings, false, []types.DownloadStatus{existing})
++	defer model.cancelEnqueue()
++	if model.FindDownloadByID(existingID) == nil {
++		t.Fatal("startup model did not load existing persisted-only status")
++	}
++
++	updatedEvent, resyncCmd := model.updateEvents(types.DownloadEvent{Type: types.EventSystem, ResyncRequired: true})
++	if resyncCmd == nil {
++		t.Fatal("resync request did not produce a list command")
++	}
++	model = updatedEvent.(RootModel)
++	msg, ok := resyncCmd().(resyncDownloadsMsg)
++	if !ok {
++		t.Fatalf("resync command returned %T, want resyncDownloadsMsg", resyncCmd())
++	}
++	if msg.err == nil || len(msg.statuses) != 0 {
++		t.Fatalf("resync result err=%v statuses=%+v, want sanitized store failure without partial list", msg.err, msg.statuses)
++	}
++
++	beforeLogs := len(model.logEntries)
++	updated, next := model.Update(msg)
++	if next != nil {
++		t.Fatal("store failure resync should not schedule another operation")
++	}
++	model = updated.(RootModel)
++	joined := strings.Join(model.logEntries[beforeLogs:], "\n")
++	if !strings.Contains(joined, "Could not refresh download state") || !strings.Contains(joined, downloadservice.ErrDownloadListUnavailable.Error()) {
++		t.Fatalf("store failure resync did not show explicit visible indication: %q", joined)
++	}
++	if strings.Contains(joined, root) || strings.Contains(joined, "master.gob") {
++		t.Fatalf("store failure resync leaked a path in visible log: %q", joined)
++	}
++	if model.FindDownloadByID(existingID) == nil {
++		t.Fatal("store failure resync hid the existing persisted-only download")
++	}
++	if paused, resumed := svc.toggleCalls(); len(paused) != 0 || len(resumed) != 0 {
++		t.Fatalf("store failure resync issued pause=%v resume=%v controls", paused, resumed)
++	}
++	if batches := svc.resumeBatchCalls(); len(batches) != 0 {
++		t.Fatalf("store failure resync issued ResumeBatch controls: %v", batches)
++	}
++}
++
++func TestTUIStartupSelection_OldRemoteUnknownMembershipNoControl(t *testing.T) {
++	useTUIStartupSelectionTestMode(t)
++
++	var mu sync.Mutex
++	var paused, resumed []string
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		switch r.URL.Path {
++		case "/list":
++			w.Header().Set("Content-Type", "application/json")
++			_, _ = io.WriteString(w, `[{"id":"old-queued","filename":"old.bin","status":"queued"},{"id":"mixed-managed","filename":"mixed.bin","status":"queued","admission_managed":true}]`)
++		case "/pause":
++			mu.Lock()
++			paused = append(paused, r.URL.Query().Get("id"))
++			mu.Unlock()
++			w.WriteHeader(http.StatusOK)
++		case "/resume":
++			mu.Lock()
++			resumed = append(resumed, r.URL.Query().Get("id"))
++			mu.Unlock()
++			w.WriteHeader(http.StatusOK)
++		default:
++			http.NotFound(w, r)
++		}
++	}))
++	t.Cleanup(func() { closeTUIStartupServer(t, server) })
++
++	remote, err := downloadservice.NewRemoteDownloadService(server.URL, "old-remote-token", downloadservice.HTTPClientOptions{
++		Timeout:               5 * time.Second,
++		ResponseHeaderTimeout: 5 * time.Second,
++	})
++	if err != nil {
++		t.Fatalf("NewRemoteDownloadService: %v", err)
++	}
++	defer func() { _ = remote.Shutdown() }()
++
++	statuses, err := remote.List()
++	if err != nil {
++		t.Fatalf("remote List: %v", err)
++	}
++	if len(statuses) != 2 {
++		t.Fatalf("remote statuses = %+v, want 2 entries", statuses)
++	}
++	for _, status := range statuses {
++		if status.SchedulerMember != nil {
++			t.Fatalf("old remote status %s scheduler_member = %v, want absent", status.ID, *status.SchedulerMember)
++		}
++	}
++
++	for _, autoResume := range []bool{false, true} {
++		settings := config.DefaultSettings()
++		settings.General.AutoResume.Value = autoResume
++		settings.General.SkipUpdateCheck.Value = true
++		model := InitialRootModelWithStatuses(1700, "test", remote, nil, settings, false, statuses)
++		if ids := model.startupResumeIDs(); len(ids) != 0 {
++			model.cancelEnqueue()
++			t.Fatalf("autoResume=%v old remote startup IDs = %v, want none", autoResume, ids)
++		}
++		if cmd := model.startupResumeCmd(); cmd != nil {
++			model.cancelEnqueue()
++			t.Fatalf("autoResume=%v old remote startup created a resume command", autoResume)
++		}
++		for _, id := range []string{"old-queued", "mixed-managed"} {
++			download := model.FindDownloadByID(id)
++			if download == nil {
++				model.cancelEnqueue()
++				t.Fatalf("autoResume=%v old remote model missing %s", autoResume, id)
++			}
++			if !download.schedulerMembershipUnknown || !download.paused || download.resuming || download.startupResume || download.started {
++				model.cancelEnqueue()
++				t.Fatalf("autoResume=%v old remote %s unknown=%v paused=%v resuming=%v startupResume=%v started=%v", autoResume, id, download.schedulerMembershipUnknown, download.paused, download.resuming, download.startupResume, download.started)
++			}
++			model.SelectedDownloadID = id
++			model.UpdateListItems()
++			if selected := model.GetSelectedDownload(); selected == nil || selected.ID != id {
++				model.cancelEnqueue()
++				t.Fatalf("autoResume=%v selected old remote download = %#v, want %s", autoResume, selected, id)
++			}
++			beforeLogs := len(model.logEntries)
++			updated, cmd := model.Update(tea.KeyPressMsg{Code: 'p', Text: "p"})
++			model = updated.(RootModel)
++			if cmd != nil {
++				model.cancelEnqueue()
++				t.Fatalf("autoResume=%v old remote toggle on %s issued a command", autoResume, id)
++			}
++			joined := strings.Join(model.logEntries[beforeLogs:], "\n")
++			if !strings.Contains(joined, QueuedSchedulerUnconfirmedMessage) {
++				model.cancelEnqueue()
++				t.Fatalf("autoResume=%v old remote toggle on %s did not show unconfirmed-state message: %q", autoResume, id, joined)
++			}
++			download = model.FindDownloadByID(id)
++			if download == nil || !download.paused || download.resuming || download.pausing || !download.schedulerMembershipUnknown {
++				model.cancelEnqueue()
++				t.Fatalf("autoResume=%v old remote blocked toggle mutated %s: %+v", autoResume, id, download)
++			}
++		}
++
++		updated, resyncCmd := model.updateEvents(resyncDownloadsMsg{statuses: statuses})
++		if resyncCmd != nil {
++			model.cancelEnqueue()
++			t.Fatalf("autoResume=%v old remote resync issued a command", autoResume)
++		}
++		model = updated.(RootModel)
++		if ids := model.startupResumeIDs(); len(ids) != 0 {
++			model.cancelEnqueue()
++			t.Fatalf("autoResume=%v old remote resync startup IDs = %v, want none", autoResume, ids)
++		}
++		for _, id := range []string{"old-queued", "mixed-managed"} {
++			model.SelectedDownloadID = id
++			model.UpdateListItems()
++			beforeLogs := len(model.logEntries)
++			updated, cmd := model.Update(tea.KeyPressMsg{Code: 'p', Text: "p"})
++			model = updated.(RootModel)
++			if cmd != nil {
++				model.cancelEnqueue()
++				t.Fatalf("autoResume=%v old remote resync toggle on %s issued a command", autoResume, id)
++			}
++			joined := strings.Join(model.logEntries[beforeLogs:], "\n")
++			if !strings.Contains(joined, QueuedSchedulerUnconfirmedMessage) {
++				model.cancelEnqueue()
++				t.Fatalf("autoResume=%v old remote resync toggle on %s did not show unconfirmed-state message: %q", autoResume, id, joined)
++			}
++			download := model.FindDownloadByID(id)
++			if download == nil || download.paused || download.resuming || download.pausing || !download.schedulerMembershipUnknown {
++				model.cancelEnqueue()
++				t.Fatalf("autoResume=%v old remote resync blocked toggle mutated %s: %+v", autoResume, id, download)
++			}
++		}
++		model.cancelEnqueue()
++	}
++
++	mu.Lock()
++	gotPaused := append([]string(nil), paused...)
++	gotResumed := append([]string(nil), resumed...)
++	mu.Unlock()
++	if len(gotPaused) != 0 || len(gotResumed) != 0 {
++		t.Fatalf("old remote unknown membership issued pause=%v resume=%v, want none", gotPaused, gotResumed)
++	}
++}
+--- a/internal/tui/update_dashboard.go
++++ b/internal/tui/update_dashboard.go
+@@ -195,6 +195,11 @@
+ 	// Pause/Resume toggle
+ 	if key.Matches(msg, m.keys.Dashboard.Pause) {
+ 		if d := m.GetSelectedDownload(); d != nil {
++			if d.schedulerMembershipUnknown {
++				// Unknown scheduler membership must not guess Pause or Resume.
++				m.addStyledLogEntry(logError, "\u2717 "+QueuedSchedulerUnconfirmedMessage)
++				return m, nil
++			}
+ 			if m.Service == nil {
+ 				m.addStyledLogEntry(logError, "\u2717 Service unavailable")
+ 				return m, nil
 --- a/internal/tui/update_events.go
 +++ b/internal/tui/update_events.go
 @@ -66,7 +66,7 @@
@@ -8113,6 +8985,46 @@
  		}
  		m.downloads = downloads
  		m.cachedTotalSpeed = m.calcTotalSpeedBps()
+@@ -252,6 +252,7 @@
+ 			d.StartTime = time.Now()
+ 			d.paused = false
+ 			d.pausing = false
++			d.schedulerMembershipUnknown = false
+ 			d.hasEtaSpeed = false
+ 			d.etaSpeed = 0
+ 			d.lastETA = 0
+@@ -325,6 +326,7 @@
+ 			d.phase = ""
+ 			d.started = true
+ 			d.paused, d.pausing, d.resuming = false, false, false
++			d.schedulerMembershipUnknown = false
+ 			if msg.DestPath != "" {
+ 				d.Destination = msg.DestPath
+ 			}
+@@ -355,6 +357,7 @@
+ 			d.phase = ""
+ 			d.started = true
+ 			d.paused, d.pausing, d.resuming = false, false, false
++			d.schedulerMembershipUnknown = false
+ 			d.err = msg.Err
+ 			d.done = true
+ 			m.addStyledLogEntry(logError, "\u2717 Error: "+d.Filename)
+@@ -377,6 +380,7 @@
+ 			d.paused = true
+ 			d.pausing = false
+ 			d.resuming = false
++			d.schedulerMembershipUnknown = false
+ 			d.Downloaded = msg.Downloaded
+ 			d.RateLimit = msg.RateLimit
+ 			d.RateLimitSet = msg.RateLimitSet
+@@ -397,6 +401,7 @@
+ 			d.paused = false
+ 			d.pausing = false
+ 			d.resuming = true
++			d.schedulerMembershipUnknown = false
+ 			d.hasEtaSpeed = false
+ 			d.etaSpeed = 0
+ 			d.lastETA = 0
 --- a/internal/types/errors.go
 +++ b/internal/types/errors.go
 @@ -9,21 +9,24 @@
@@ -8175,7 +9087,7 @@
  	// Identity & Core Info
  	ID         string `json:"id"`
  	URLHash    string `json:"url_hash"`
-@@ -109,33 +110,75 @@
+@@ -109,33 +110,80 @@
  	Moving           bool           `json:"moving,omitempty"`
  	FileMissing      bool           `json:"file_missing,omitempty"`
  	CategoryOverride *string        `json:"category_override,omitempty"`
@@ -8247,11 +9159,16 @@
 +
 +// ShouldAutoResumeAtStartup applies the startup policy to a status snapshot.
 +// A queued record already resident in the live scheduler snapshot is never
-+// selected for automatic resume; unknown membership preserves the provenance
-+// policy without guessing scheduler state.
++// selected for automatic resume. A queued record with unknown scheduler
++// membership (nil, for example from an older or mixed-version daemon or when no
++// scheduler snapshot is available) is also never selected, regardless of its
++// provenance marker; known persisted-only membership keeps the provenance
++// policy. Paused records are unaffected.
 +func (s DownloadStatus) ShouldAutoResumeAtStartup(autoResume bool) bool {
-+	if s.Status == "queued" && s.SchedulerMember != nil && *s.SchedulerMember {
-+		return false
++	if s.Status == "queued" {
++		if s.SchedulerMember == nil || *s.SchedulerMember {
++			return false
++		}
 +	}
 +	return ShouldAutoResumeAtStartup(s.Status, s.AdmissionManaged, autoResume)
  }

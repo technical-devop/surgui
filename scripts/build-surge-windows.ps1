@@ -337,7 +337,24 @@ $StartupTuiTestNames = @(
   'TestTUIStartupSelection_LocalServiceProvenance',
   'TestTUIStartupSelection_RemoteServiceProvenance',
   'TestTUIStartupSelection_ResyncLiveMappingAndToggle',
-  'TestTUIStartupSelection_RealServiceSchedulerMembership'
+  'TestTUIStartupSelection_RealServiceSchedulerMembership',
+  'TestTUIStartupSelection_UnknownMembershipNoControl',
+  'TestTUIStartupSelection_RealLocalServiceUnknownMembership',
+  'TestTUIStartupSelection_RealLocalServiceStoreFailureResync',
+  'TestTUIStartupSelection_OldRemoteUnknownMembershipNoControl'
+)
+$StartupTuiMandatorySubtests = @(
+  'TestTUIStartupSelection_UnknownMembershipNoControl/managed_setting_on',
+  'TestTUIStartupSelection_UnknownMembershipNoControl/managed_setting_off',
+  'TestTUIStartupSelection_UnknownMembershipNoControl/legacy_setting_on',
+  'TestTUIStartupSelection_UnknownMembershipNoControl/legacy_setting_off',
+  'TestTUIStartupSelection_UnknownMembershipNoControl/resync_setting_on',
+  'TestTUIStartupSelection_UnknownMembershipNoControl/resync_setting_off'
+)
+$StartupServiceTestNames = @(
+  'TestLocalDownloadService_ListMembershipWithoutScheduler',
+  'TestLocalDownloadService_ListStoreFailurePreservesErrorIdentity',
+  'TestLocalDownloadService_ListStoreFailureRedactsPath'
 )
 $Out = Join-Path $RepoRoot 'src-tauri\resources\surge-x86_64-pc-windows-msvc.exe'
 $CommittedLicense = Join-Path $RepoRoot 'src-tauri\resources\Surge-LICENSE'
@@ -960,7 +977,7 @@ foreach ($required in @('admission_managed,omitempty', 'scheduler_member,omitemp
     throw "Admission provenance or scheduler membership status field lacks required marker: $required. Refusing to build."
   }
 }
-foreach ($required in @('admissionManagedPointer', 'AdmissionManaged = admissionManagedPointer', 'schedulerMemberPointer', 'schedulerMemberPointer(true)', 'schedulerMemberPointer(false)')) {
+foreach ($required in @('admissionManagedPointer', 'AdmissionManaged = admissionManagedPointer', 'schedulerMemberPointer', 'schedulerMemberPointer(true)', 'schedulerMemberPointer(false)', 'ErrDownloadListUnavailable', 'sanitizeDownloadListError')) {
   if (-not (Select-String -LiteralPath (Join-Path $SrcDir 'internal\service\local_service.go') -Pattern ([regex]::Escape($required)) -Quiet)) {
     throw "Local service provenance or scheduler membership mapping lacks required marker: $required. Refusing to build."
   }
@@ -968,7 +985,7 @@ foreach ($required in @('admissionManagedPointer', 'AdmissionManaged = admission
 if (-not (Select-String -LiteralPath (Join-Path $SrcDir 'cmd\root_startup.go') -Pattern ([regex]::Escape('types.ShouldAutoResumeAtStartup')) -Quiet)) {
   throw 'Server startup selection lacks admission-managed policy marker. Refusing to build.'
 }
-foreach ($required in @('ShouldAutoResumeAtStartup', 'startupResumeIDs', 'startupResumeCmd', 'downloadModelFromLiveStatus', 'SchedulerMember != nil', 's.SchedulerMember != nil && !*s.SchedulerMember', 's.SchedulerMember != nil && *s.SchedulerMember')) {
+foreach ($required in @('ShouldAutoResumeAtStartup', 'startupResumeIDs', 'startupResumeCmd', 'downloadModelFromLiveStatus', 'SchedulerMember != nil', 's.SchedulerMember != nil && !*s.SchedulerMember', 's.SchedulerMember != nil && *s.SchedulerMember', 'schedulerMembershipUnknown', 'QueuedSchedulerUnconfirmedMessage')) {
   if (-not (Select-String -LiteralPath (Join-Path $SrcDir 'internal\tui\model.go') -Pattern ([regex]::Escape($required)) -Quiet)) {
     throw "TUI startup selection lacks required marker: $required. Refusing to build."
   }
@@ -976,6 +993,10 @@ foreach ($required in @('ShouldAutoResumeAtStartup', 'startupResumeIDs', 'startu
 $TuiUpdateEventsGo = Join-Path $SrcDir 'internal\tui\update_events.go'
 if (-not (Select-String -LiteralPath $TuiUpdateEventsGo -SimpleMatch 'downloadModelFromLiveStatus' -Quiet)) {
   throw 'TUI resync lacks live status mapping marker. Refusing to build.'
+}
+$TuiUpdateDashboardGo = Join-Path $SrcDir 'internal\tui\update_dashboard.go'
+if (-not (Select-String -LiteralPath $TuiUpdateDashboardGo -SimpleMatch 'd.schedulerMembershipUnknown' -Quiet)) {
+  throw 'TUI manual toggle lacks unknown-membership guard marker. Refusing to build.'
 }
 if (Select-String -LiteralPath $TuiUpdateEventsGo -SimpleMatch 'downloadModelFromStatus' -Quiet) {
   throw 'TUI resync still uses startup selector mapping. Refusing to build.'
@@ -1506,6 +1527,7 @@ $GofmtFiles = @(
   (Join-Path $SrcDir 'internal\service\local_service_test.go'),
   (Join-Path $SrcDir 'internal\service\remote_service.go'),
   (Join-Path $SrcDir 'internal\tui\model.go'),
+  (Join-Path $SrcDir 'internal\tui\update_dashboard.go'),
   (Join-Path $SrcDir 'internal\tui\update_events.go'),
   (Join-Path $SrcDir 'internal\tui\startup_selection_test.go'),
   (Join-Path $SrcDir 'internal\orchestrator\removal_publication_test.go'),
@@ -1608,6 +1630,38 @@ foreach ($name in $AdmissionCommitTestNames) {
   Write-Host "SURGUI_ADMISSION_COMMIT_TEST package=internal/store name=$name run=RUN pass=PASS skip=NONE"
 }
 
+Write-Host 'Running local download service membership and store-failure tests (bounded, fail closed)...'
+$StartupServiceTestGo = Join-Path $SrcDir 'internal\service\local_service_test.go'
+if (-not (Test-Path -LiteralPath $StartupServiceTestGo -PathType Leaf)) {
+  throw "Startup service test file missing: $StartupServiceTestGo. Refusing to build."
+}
+foreach ($name in $StartupServiceTestNames) {
+  if (-not (Select-String -LiteralPath $StartupServiceTestGo -Pattern ('func ' + $name + '\(t \*testing\.T\)') -Quiet)) {
+    throw "Startup service test source lacks expected test: $name. Refusing to build."
+  }
+}
+$StartupServiceRunPattern = ($StartupServiceTestNames -join '|')
+$StartupServiceResult = Invoke-SurguiCleanGoTest -Label 'startup-service' -Package './internal/service' -Pattern "^($StartupServiceRunPattern)$"
+$StartupServiceOutput = @($StartupServiceResult.Output -split '\r?\n')
+if (@($StartupServiceOutput | Where-Object { $_.TrimEnd() -match '^\s*--- SKIP: ' }).Count -ne 0) {
+  throw 'startup service test reported an explicit skip; no-skip gate fails closed. Refusing to build.'
+}
+foreach ($name in $StartupServiceTestNames) {
+  if (-not ($StartupServiceOutput | Select-String -SimpleMatch ('=== RUN   ' + $name) -Quiet)) {
+    throw "startup service go test did not run expected test: $name (zero-match guard). Refusing to build."
+  }
+}
+if ($StartupServiceResult.ExitCode -ne 0) { throw "startup service go test failed with exit code $($StartupServiceResult.ExitCode)" }
+foreach ($name in $StartupServiceTestNames) {
+  $runCount = @($StartupServiceOutput | Where-Object { $_.TrimEnd() -eq ('=== RUN   ' + $name) }).Count
+  $passCount = @($StartupServiceOutput | Where-Object { $_.TrimEnd() -match ('^--- PASS: ' + [regex]::Escape($name) + ' \([0-9]+\.[0-9]+s\)$') }).Count
+  $skipCount = @($StartupServiceOutput | Where-Object { $_.TrimEnd() -match ('^\s*--- SKIP: ' + [regex]::Escape($name) + '( |$)') }).Count
+  if ($runCount -ne 1 -or $passCount -ne 1 -or $skipCount -ne 0) {
+    throw "startup service test selection mismatch for $name (run=$runCount pass=$passCount skip=$skipCount). Refusing to build."
+  }
+  Write-Host "SURGUI_STARTUP_SELECTION_TEST package=internal/service name=$name run=RUN pass=PASS skip=NONE"
+}
+
 Write-Host 'Running admission-managed startup selection tests (cmd, bounded, fail closed)...'
 $StartupCmdSystemRootValue = $env:SystemRoot
 if ([string]::IsNullOrEmpty($StartupCmdSystemRootValue)) { throw 'startup cmd test requires parent SystemRoot. Refusing to build.' }
@@ -1657,6 +1711,19 @@ foreach ($name in $StartupTuiTestNames) {
     throw "startup TUI test selection mismatch for $name (run=$runCount pass=$passCount skip=$skipCount). Refusing to build."
   }
   Write-Host "SURGUI_STARTUP_SELECTION_TEST package=internal/tui name=$name run=RUN pass=PASS skip=NONE"
+}
+foreach ($name in $StartupTuiMandatorySubtests) {
+  $shortName = $name.Substring($name.LastIndexOf('/') + 1)
+  if (-not (Select-String -LiteralPath $StartupTuiTestGo -SimpleMatch ('"' + $shortName + '"') -Quiet)) {
+    throw "Startup TUI test source lacks expected mandatory subtest: $name. Refusing to build."
+  }
+  $runCount = @($StartupTuiOutput | Where-Object { $_.TrimEnd() -eq ('=== RUN   ' + $name) }).Count
+  $passCount = @($StartupTuiOutput | Where-Object { $_.TrimEnd() -match ('^\s*--- PASS: ' + [regex]::Escape($name) + ' \([0-9]+\.[0-9]+s\)$') }).Count
+  $skipCount = @($StartupTuiOutput | Where-Object { $_.TrimEnd() -match ('^\s*--- SKIP: ' + [regex]::Escape($name) + '( |$)') }).Count
+  if ($runCount -ne 1 -or $passCount -ne 1 -or $skipCount -ne 0) {
+    throw "startup TUI mandatory subtest selection mismatch for $name (run=$runCount pass=$passCount skip=$skipCount). Refusing to build."
+  }
+  Write-Host "SURGUI_STARTUP_SELECTION_TEST package=internal/tui subtest=$name run=RUN pass=PASS skip=NONE"
 }
 
 Write-Host 'SURGUI_ADMISSION_CHECKPOINT begin_wired=YES commit_wired=DRAFT resume_guard_wired=YES startup_cleanup_deferral_wired=YES restart_resume_wired=NO api_status_mapping_wired=NO e2e_tests=NO whole_protocol_safe=NO startup_selection_wired=YES'

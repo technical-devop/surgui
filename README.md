@@ -139,28 +139,38 @@ unchanged. `DownloadStatus`/`/list` expose only the non-sensitive
 absent `admission_managed` means provenance unknown and absent
 `scheduler_member` means scheduler-membership unknown) and no paths or
 admission-registry details. `LocalDownloadService.List` populates
-`scheduler_member` from its actual scheduler `GetAll` membership snapshot:
-known `true` for scheduler entries and known `false` for persisted-only
-entries. TUI startup and live event-loss resync use that evidence: known live
-queued records toggle Pause and are never auto-resumed, known persisted-only
-held queued records toggle Resume and follow the admission/`auto_resume`
-startup policy, and managed or unknown provenance preserves autoResume safety.
-If a remote TUI receives a queued record with absent provenance or membership
-from an older/mixed-version server, the connection remains available for
-manual inspection and control without claiming exact scheduler control;
-automatic startup selection suppresses unknown-provenance queued records
-instead of guessing or disconnecting, missing membership preserves prior
-status/provenance behavior, and no destructive or fallback action is issued
-automatically. Held queued records remain manually resumable, and event-loss
-resync uses the same live status/membership mapping rather than the startup
-selector. The scheduler-membership snapshot race remains, and failed stale
-Pause/Resume commands remain explicit errors. Focused startup selection tests
-cover the shared server startup function and TUI model `Init`/`ResumeBatch`,
-manual Pause/Resume key handling, and live resync mapping, including real
+`scheduler_member` from its actual scheduler `GetAll` membership snapshot when
+a scheduler is available: known `true` for scheduler entries and known `false`
+for persisted-only entries; when no scheduler is available it leaves membership
+absent (`nil`) instead of claiming persisted-only. A store listing failure is
+propagated as a fixed sanitized error that preserves `errors.Is` causes without
+leaking paths, rather than returning a partial successful list. TUI startup and
+live event-loss resync use that evidence: known live queued records toggle Pause
+and are never auto-resumed, known persisted-only held queued records toggle
+Resume and follow the admission/`auto_resume` startup policy, and queued records
+with unknown membership (`nil`) are never auto-resumed on startup and manual
+toggle neither guesses nor sends Pause/Resume, instead showing a fixed
+sanitized actionable unconfirmed-state notice. Known statuses retain Pause or
+Resume without automatic fallback or mutation. If a remote TUI receives a
+queued record with absent provenance or membership from an older/mixed-version
+server, the connection remains available for manual inspection without claiming
+exact scheduler control; automatic startup selection suppresses unknown-
+provenance and unknown-membership queued records instead of guessing or
+disconnecting, and no destructive or fallback action is issued automatically.
+Held queued records remain manually resumable only with known persisted-only
+membership, and event-loss resync uses the same live status/membership mapping
+rather than the startup selector. The scheduler-membership snapshot race
+remains, and failed stale Pause/Resume commands remain explicit errors. Focused
+startup selection tests cover the shared server startup function and TUI model
+`Init`/`ResumeBatch`, manual Pause/Resume key handling, and live resync mapping,
+including real
 `LocalDownloadService` plus real scheduler fixtures created through the
 intended lifecycle route for persisted-only held versus scheduler-resident
 queued records on initial view and resync, actual key handling, settings and
-mixed-version JSON controls, and an ambiguous enqueue with a
+mixed-version JSON controls, unknown-membership on/off auto-resume suppression
+with blocked manual toggles and visible unconfirmed-state messages, nil-versus-
+false membership without a scheduler, sanitized store-failure list/resync
+propagation, and an ambiguous enqueue with a
 post-rename directory-sync failure followed by store close/reconfigure,
 confirmed committed state, and the in-process reopened-store startup selection
 path (not a true process restart), using synthetic local HTTP and bounded
