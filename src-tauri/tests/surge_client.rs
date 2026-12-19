@@ -3308,22 +3308,82 @@ async fn admission_lookup_strict_responses_and_redaction() {
     use surge_desktop_lib::surge_client::{AdmissionLookupError, AdmissionLookupOutcome};
     use AdmissionLookupOutcome::{Committed, Inconclusive, Intent};
     let cases = [
-        ("200 OK", format!(r#"{{"id":"{CORRELATED_ID}","state":"intent"}}"#), Ok(Intent)),
-        ("200 OK", format!(r#"{{"id":"{CORRELATED_ID}","state":"committed"}}"#), Ok(Committed)),
-        ("200 OK", format!(r#"{{"id":"{CORRELATED_ID}","state":"unavailable"}}"#), Ok(Inconclusive)),
+        (
+            "200 OK",
+            format!(r#"{{"id":"{CORRELATED_ID}","state":"intent"}}"#),
+            Ok(Intent),
+        ),
+        (
+            "200 OK",
+            format!(r#"{{"id":"{CORRELATED_ID}","state":"committed"}}"#),
+            Ok(Committed),
+        ),
+        (
+            "200 OK",
+            format!(r#"{{"id":"{CORRELATED_ID}","state":"unavailable"}}"#),
+            Ok(Inconclusive),
+        ),
         ("404 Not Found", "daemon-secret".into(), Ok(Inconclusive)),
-        ("501 Not Implemented", "daemon-secret".into(), Ok(Inconclusive)),
-        ("302 Found", format!(r#"{{"id":"{CORRELATED_ID}","state":"committed"}}"#), Ok(Inconclusive)),
-        ("401 Unauthorized", "daemon-secret".into(), Err(AdmissionLookupError::Unauthorized)),
-        ("403 Forbidden", "daemon-secret".into(), Err(AdmissionLookupError::Unauthorized)),
-        ("200 OK", r#"{"id":"wrong","state":"committed"}"#.into(), Ok(Inconclusive)),
-        ("200 OK", format!(r#"{{"id":"{CORRELATED_ID}","state":"other"}}"#), Ok(Inconclusive)),
-        ("200 OK", format!(r#"{{"id":"{CORRELATED_ID}","state":"committed","secret":"daemon-secret"}}"#), Ok(Inconclusive)),
-        ("200 OK", format!(r#"{{"id":"{CORRELATED_ID}","state":"intent","state":"committed"}}"#), Ok(Inconclusive)),
-        ("200 OK", format!(r#"{{"id":"{CORRELATED_ID}","id":"{CORRELATED_ID}","state":"intent"}}"#), Ok(Inconclusive)),
-        ("200 OK", format!(r#"["{CORRELATED_ID}","committed"]"#), Ok(Inconclusive)),
-        ("200 OK", r#"{"id":42,"state":"committed"}"#.into(), Ok(Inconclusive)),
-        ("200 OK", format!(r#"{{"id":"{CORRELATED_ID}"}}"#), Ok(Inconclusive)),
+        (
+            "501 Not Implemented",
+            "daemon-secret".into(),
+            Ok(Inconclusive),
+        ),
+        (
+            "302 Found",
+            format!(r#"{{"id":"{CORRELATED_ID}","state":"committed"}}"#),
+            Ok(Inconclusive),
+        ),
+        (
+            "401 Unauthorized",
+            "daemon-secret".into(),
+            Err(AdmissionLookupError::Unauthorized),
+        ),
+        (
+            "403 Forbidden",
+            "daemon-secret".into(),
+            Err(AdmissionLookupError::Unauthorized),
+        ),
+        (
+            "200 OK",
+            r#"{"id":"wrong","state":"committed"}"#.into(),
+            Ok(Inconclusive),
+        ),
+        (
+            "200 OK",
+            format!(r#"{{"id":"{CORRELATED_ID}","state":"other"}}"#),
+            Ok(Inconclusive),
+        ),
+        (
+            "200 OK",
+            format!(r#"{{"id":"{CORRELATED_ID}","state":"committed","secret":"daemon-secret"}}"#),
+            Ok(Inconclusive),
+        ),
+        (
+            "200 OK",
+            format!(r#"{{"id":"{CORRELATED_ID}","state":"intent","state":"committed"}}"#),
+            Ok(Inconclusive),
+        ),
+        (
+            "200 OK",
+            format!(r#"{{"id":"{CORRELATED_ID}","id":"{CORRELATED_ID}","state":"intent"}}"#),
+            Ok(Inconclusive),
+        ),
+        (
+            "200 OK",
+            format!(r#"["{CORRELATED_ID}","committed"]"#),
+            Ok(Inconclusive),
+        ),
+        (
+            "200 OK",
+            r#"{"id":42,"state":"committed"}"#.into(),
+            Ok(Inconclusive),
+        ),
+        (
+            "200 OK",
+            format!(r#"{{"id":"{CORRELATED_ID}"}}"#),
+            Ok(Inconclusive),
+        ),
         ("200 OK", "{daemon-secret".into(), Ok(Inconclusive)),
         ("200 OK", "x".repeat(2_000_000), Ok(Inconclusive)),
     ];
@@ -3344,7 +3404,10 @@ async fn admission_lookup_strict_responses_and_redaction() {
             }
         }
         let (_, request) = server.join().unwrap();
-        assert_eq!(request.request_line, format!("GET /download/admission?id={CORRELATED_ID} HTTP/1.1"));
+        assert_eq!(
+            request.request_line,
+            format!("GET /download/admission?id={CORRELATED_ID} HTTP/1.1")
+        );
         assert_eq!(request.authorization.as_deref(), Some("Bearer test-token"));
         assert!(request.body.is_empty());
     }
@@ -3379,7 +3442,12 @@ async fn admission_lookup_invalid_id_never_requests() {
         extra
     });
     let client = SurgeClient::connect(&base, "test-token").await.unwrap();
-    for id in ["", "12345678-1234-1234-1234-123456789ABC", "12345678123412341234123456789abc", "12345678-1234-1234-1234-123456789abg"] {
+    for id in [
+        "",
+        "12345678-1234-1234-1234-123456789ABC",
+        "12345678123412341234123456789abc",
+        "12345678-1234-1234-1234-123456789abg",
+    ] {
         let error = client.lookup_admission(id).await.unwrap_err();
         assert_eq!(error, AdmissionLookupError::InvalidId);
         assert!(!format!("{error} {error:?}").contains("12345678"));
@@ -3417,9 +3485,15 @@ async fn admission_lookup_transport_loss_is_inconclusive() {
         (request, extra)
     });
     let client = SurgeClient::connect(&base, "test-token").await.unwrap();
-    assert_eq!(client.lookup_admission(CORRELATED_ID).await, Ok(AdmissionLookupOutcome::Inconclusive));
+    assert_eq!(
+        client.lookup_admission(CORRELATED_ID).await,
+        Ok(AdmissionLookupOutcome::Inconclusive)
+    );
     let (request, extra) = server.join().unwrap();
-    assert_eq!(request.request_line, format!("GET /download/admission?id={CORRELATED_ID} HTTP/1.1"));
+    assert_eq!(
+        request.request_line,
+        format!("GET /download/admission?id={CORRELATED_ID} HTTP/1.1")
+    );
     assert_eq!(extra, 0);
 }
 
