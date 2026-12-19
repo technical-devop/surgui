@@ -517,6 +517,42 @@ impl fmt::Display for CorrelatedAddError {
 
 impl std::error::Error for CorrelatedAddError {}
 
+/// An observation of a correlated admission, never permission to resubmit.
+/// `Committed` observes the registry and managed row only: it does not prove
+/// scheduling, file safety, or arbitrary integrity. `Inconclusive` does not
+/// establish absence, including when the daemon reports `unavailable`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdmissionLookupOutcome {
+    Intent,
+    Committed,
+    Inconclusive,
+}
+
+/// Lookup errors retain neither the supplied id nor network or response data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdmissionLookupError {
+    InvalidId,
+    Unauthorized,
+}
+
+impl fmt::Display for AdmissionLookupError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::InvalidId => "Invalid admission id",
+            Self::Unauthorized => "Admission lookup unauthorized",
+        })
+    }
+}
+
+impl std::error::Error for AdmissionLookupError {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdmissionLookupResponse {
+    id: String,
+    state: String,
+}
+
 fn valid_canonical_admission_id(id: &str) -> bool {
     id.len() == 36
         && id.bytes().enumerate().all(|(i, b)| {
@@ -1873,6 +1909,63 @@ impl SurgeClient {
         url: &str,
     ) -> Result<AddReceipt, ConnectError> {
         self.add_download_receipt_inner(url, true).await
+    }
+
+    /// Read one correlated admission observation without retrying or mutating it.
+    /// The caller must supply the exact canonical lowercase hyphenated UUID.
+    /// Unknown, unsupported, unavailable, malformed, mismatched, and lost
+    /// responses are inconclusive, not evidence of absence or permission to retry.
+    /// Neither the id nor response data is retained in the returned value.
+    pub async fn lookup_admission(
+        &self,
+        id: &str,
+    ) -> Result<AdmissionLookupOutcome, AdmissionLookupError> {
+        use AdmissionLookupOutcome::{Committed, Inconclusive, Intent};
+        if !valid_canonical_admission_id(id) {
+            return Err(AdmissionLookupError::InvalidId);
+        }
+        let mut endpoint = match Url::parse(&self.base_url) {
+            Ok(endpoint) => endpoint,
+            Err(_) => return Ok(Inconclusive),
+        };
+        endpoint.set_path("/download/admission");
+        endpoint.query_pairs_mut().append_pair("id", id);
+        let response = match self
+            .admission_client
+            .get(endpoint)
+            .bearer_auth(&self.token)
+            .send()
+            .await
+        {
+            Ok(response) => response,
+            Err(_) => return Ok(Inconclusive),
+        };
+        let status = response.status();
+        if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+            return Err(AdmissionLookupError::Unauthorized);
+        }
+        if status != StatusCode::OK {
+            return Ok(Inconclusive);
+        }
+        let bytes = match read_bounded_body(response).await {
+            Ok(bytes) => bytes,
+            Err(_) => return Ok(Inconclusive),
+        };
+        if bytes.iter().copied().find(|b| !b.is_ascii_whitespace()) != Some(b'{') {
+            return Ok(Inconclusive);
+        }
+        let parsed: AdmissionLookupResponse = match serde_json::from_slice(&bytes) {
+            Ok(parsed) => parsed,
+            Err(_) => return Ok(Inconclusive),
+        };
+        if parsed.id != id {
+            return Ok(Inconclusive);
+        }
+        Ok(match parsed.state.as_str() {
+            "intent" => Intent,
+            "committed" => Committed,
+            _ => Inconclusive,
+        })
     }
 
     /// Submit once with a caller-owned canonical UUID and collision protection.

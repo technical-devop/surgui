@@ -3304,6 +3304,126 @@ fn spawn_connect_then_add_then_decision(
 const CORRELATED_ID: &str = "12345678-1234-1234-1234-123456789abc";
 
 #[tokio::test]
+async fn admission_lookup_strict_responses_and_redaction() {
+    use surge_desktop_lib::surge_client::{AdmissionLookupError, AdmissionLookupOutcome};
+    use AdmissionLookupOutcome::{Committed, Inconclusive, Intent};
+    let cases = [
+        ("200 OK", format!(r#"{{"id":"{CORRELATED_ID}","state":"intent"}}"#), Ok(Intent)),
+        ("200 OK", format!(r#"{{"id":"{CORRELATED_ID}","state":"committed"}}"#), Ok(Committed)),
+        ("200 OK", format!(r#"{{"id":"{CORRELATED_ID}","state":"unavailable"}}"#), Ok(Inconclusive)),
+        ("404 Not Found", "daemon-secret".into(), Ok(Inconclusive)),
+        ("501 Not Implemented", "daemon-secret".into(), Ok(Inconclusive)),
+        ("302 Found", format!(r#"{{"id":"{CORRELATED_ID}","state":"committed"}}"#), Ok(Inconclusive)),
+        ("401 Unauthorized", "daemon-secret".into(), Err(AdmissionLookupError::Unauthorized)),
+        ("403 Forbidden", "daemon-secret".into(), Err(AdmissionLookupError::Unauthorized)),
+        ("200 OK", r#"{"id":"wrong","state":"committed"}"#.into(), Ok(Inconclusive)),
+        ("200 OK", format!(r#"{{"id":"{CORRELATED_ID}","state":"other"}}"#), Ok(Inconclusive)),
+        ("200 OK", format!(r#"{{"id":"{CORRELATED_ID}","state":"committed","secret":"daemon-secret"}}"#), Ok(Inconclusive)),
+        ("200 OK", format!(r#"{{"id":"{CORRELATED_ID}","state":"intent","state":"committed"}}"#), Ok(Inconclusive)),
+        ("200 OK", format!(r#"{{"id":"{CORRELATED_ID}","id":"{CORRELATED_ID}","state":"intent"}}"#), Ok(Inconclusive)),
+        ("200 OK", format!(r#"["{CORRELATED_ID}","committed"]"#), Ok(Inconclusive)),
+        ("200 OK", r#"{"id":42,"state":"committed"}"#.into(), Ok(Inconclusive)),
+        ("200 OK", format!(r#"{{"id":"{CORRELATED_ID}"}}"#), Ok(Inconclusive)),
+        ("200 OK", "{daemon-secret".into(), Ok(Inconclusive)),
+        ("200 OK", "x".repeat(2_000_000), Ok(Inconclusive)),
+    ];
+    for (status, body, expected) in cases {
+        let (base, server) =
+            spawn_connect_then_download_with_status(LIST_BODY.to_string(), status, body);
+        let client = SurgeClient::connect(&base, "test-token").await.unwrap();
+        let result = client.lookup_admission(CORRELATED_ID).await;
+        assert_eq!(result, expected);
+        let shown = format!("{result:?}");
+        for secret in [CORRELATED_ID, "test-token", "daemon-secret"] {
+            assert!(!shown.contains(secret));
+        }
+        if let Err(error) = result {
+            let shown = format!("{error} {error:?}");
+            for secret in [CORRELATED_ID, "test-token", "daemon-secret"] {
+                assert!(!shown.contains(secret));
+            }
+        }
+        let (_, request) = server.join().unwrap();
+        assert_eq!(request.request_line, format!("GET /download/admission?id={CORRELATED_ID} HTTP/1.1"));
+        assert_eq!(request.authorization.as_deref(), Some("Bearer test-token"));
+        assert!(request.body.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn admission_lookup_invalid_id_never_requests() {
+    use surge_desktop_lib::surge_client::AdmissionLookupError;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let mut first = accept_one(&listener);
+        first.set_read_timeout(Some(READ_TIMEOUT)).unwrap();
+        let _ = read_head(&mut first);
+        write_json_response(&mut first, "200 OK", LIST_BODY);
+        drop(first);
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let mut extra = 0;
+        while Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    extra += 1;
+                    write_json_response(&mut stream, "500 Internal Server Error", "{}");
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10))
+                }
+                Err(_) => break,
+            }
+        }
+        extra
+    });
+    let client = SurgeClient::connect(&base, "test-token").await.unwrap();
+    for id in ["", "12345678-1234-1234-1234-123456789ABC", "12345678123412341234123456789abc", "12345678-1234-1234-1234-123456789abg"] {
+        let error = client.lookup_admission(id).await.unwrap_err();
+        assert_eq!(error, AdmissionLookupError::InvalidId);
+        assert!(!format!("{error} {error:?}").contains("12345678"));
+    }
+    assert_eq!(server.join().unwrap(), 0);
+}
+
+#[tokio::test]
+async fn admission_lookup_transport_loss_is_inconclusive() {
+    use surge_desktop_lib::surge_client::AdmissionLookupOutcome;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let mut first = accept_one(&listener);
+        first.set_read_timeout(Some(READ_TIMEOUT)).unwrap();
+        let _ = read_head(&mut first);
+        write_json_response(&mut first, "200 OK", LIST_BODY);
+        drop(first);
+        let mut second = accept_one(&listener);
+        second.set_read_timeout(Some(READ_TIMEOUT)).unwrap();
+        let request = read_request_with_body(&mut second);
+        drop(second);
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let mut extra = 0;
+        while Instant::now() < deadline {
+            match listener.accept() {
+                Ok((_stream, _)) => extra += 1,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10))
+                }
+                Err(_) => break,
+            }
+        }
+        (request, extra)
+    });
+    let client = SurgeClient::connect(&base, "test-token").await.unwrap();
+    assert_eq!(client.lookup_admission(CORRELATED_ID).await, Ok(AdmissionLookupOutcome::Inconclusive));
+    let (request, extra) = server.join().unwrap();
+    assert_eq!(request.request_line, format!("GET /download/admission?id={CORRELATED_ID} HTTP/1.1"));
+    assert_eq!(extra, 0);
+}
+
+#[tokio::test]
 async fn correlated_add_http_outcomes_and_redaction() {
     use surge_desktop_lib::surge_client::{AddOutcome, CorrelatedAddOutcome};
     let cases = [
