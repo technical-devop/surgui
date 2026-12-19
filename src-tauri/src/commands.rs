@@ -20,11 +20,11 @@ use crate::open_location::{
 };
 use crate::progress_stream::ProgressStream;
 use crate::surge_client::{
-    AddOutcome, BulkControlAction, BulkControlOutcome, CollisionAction, CollisionChallenge,
-    CollisionRecoveryLookup, CollisionResolution, ConnectError, ControlAction, Download,
-    SurgeClient, MAX_CONCURRENT_DOWNLOADS_MAX, MAX_CONCURRENT_DOWNLOADS_MIN, MAX_DOWNLOAD_DIR_LEN,
-    MAX_RATE_LIMIT_BPS, AdmissionLookupOutcome, CorrelatedAddError, CorrelatedAddOutcome,
-    valid_canonical_admission_id, validate_download_url,
+    valid_canonical_admission_id, validate_download_url, AddOutcome, AdmissionLookupOutcome,
+    BulkControlAction, BulkControlOutcome, CollisionAction, CollisionChallenge,
+    CollisionRecoveryLookup, CollisionResolution, ConnectError, ControlAction, CorrelatedAddError,
+    CorrelatedAddOutcome, Download, SurgeClient, MAX_CONCURRENT_DOWNLOADS_MAX,
+    MAX_CONCURRENT_DOWNLOADS_MIN, MAX_DOWNLOAD_DIR_LEN, MAX_RATE_LIMIT_BPS,
 };
 
 /// How often an async lifecycle operation checks the app-shutdown flag.
@@ -158,7 +158,9 @@ pub struct HashIntentInput {
 
 /// A backend-generated reservation, delivered once. Debug never prints its ID.
 #[derive(Clone, Serialize)]
-pub struct AdmissionReservationDto { pub id: String }
+pub struct AdmissionReservationDto {
+    pub id: String,
+}
 
 impl fmt::Debug for AdmissionReservationDto {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -168,15 +170,23 @@ impl fmt::Debug for AdmissionReservationDto {
 
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub enum AdmissionReservationError { Unavailable }
+pub enum AdmissionReservationError {
+    Unavailable,
+}
 
 /// Fixed submission classification; the caller retains the admission ID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum CorrelatedAdmissionStatus {
-    Queued, Duplicate, Collision, AdmissionOutcomeUnknown,
-    AdmissionCommittedNotScheduled, Ambiguous, InvalidInput,
-    CollisionApprovalUnsupported, Unavailable,
+    Queued,
+    Duplicate,
+    Collision,
+    AdmissionOutcomeUnknown,
+    AdmissionCommittedNotScheduled,
+    Ambiguous,
+    InvalidInput,
+    CollisionApprovalUnsupported,
+    Unavailable,
 }
 
 #[derive(Clone, Serialize)]
@@ -191,14 +201,19 @@ impl fmt::Debug for CorrelatedAdmissionDto {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CorrelatedAdmissionDto")
             .field("status", &self.status)
-            .field("has_collision", &self.collision.is_some()).finish()
+            .field("has_collision", &self.collision.is_some())
+            .finish()
     }
 }
 
 /// Session-only historical observation, never permission to retry or mutate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub enum AdvisoryAdmissionStatus { Intent, Committed, Inconclusive }
+pub enum AdvisoryAdmissionStatus {
+    Intent,
+    Committed,
+    Inconclusive,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct AdvisoryAdmissionDto {
@@ -207,7 +222,12 @@ pub struct AdvisoryAdmissionDto {
 }
 
 impl AdvisoryAdmissionDto {
-    fn new(status: AdvisoryAdmissionStatus) -> Self { Self { advisory: true, status } }
+    fn new(status: AdvisoryAdmissionStatus) -> Self {
+        Self {
+            advisory: true,
+            status,
+        }
+    }
 }
 
 /// Result of one `POST /download` with the confirmed queued id preserved.
@@ -2082,7 +2102,11 @@ struct ConnectionState {
 const MAX_ADMISSION_BINDINGS: usize = 128;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum AdmissionPhase { Prepared, InFlight, Settled }
+enum AdmissionPhase {
+    Prepared,
+    InFlight,
+    Settled,
+}
 
 #[derive(Clone)]
 struct AdmissionBinding {
@@ -3338,30 +3362,69 @@ impl ConnectionManager {
     /// IDs is extraordinarily unlikely, not impossible; lookup remains advisory.
     /// Reservations are never evicted or released automatically, including when
     /// delivery over IPC is lost. A full registry refuses further reservations.
-    pub fn reserve_correlated_admission(&self) -> Result<AdmissionReservationDto, AdmissionReservationError> {
+    pub fn reserve_correlated_admission(
+        &self,
+    ) -> Result<AdmissionReservationDto, AdmissionReservationError> {
         let mut bytes = [0u8; 16];
         getrandom::fill(&mut bytes).map_err(|_| AdmissionReservationError::Unavailable)?;
         bytes[6] = (bytes[6] & 0x0f) | 0x40;
         bytes[8] = (bytes[8] & 0x3f) | 0x80;
         let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-        let id = format!("{}-{}-{}-{}-{}", &hex[0..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32]);
-        let mut state = self.state.lock().map_err(|_| AdmissionReservationError::Unavailable)?;
-        if state.shutting_down || state.admissions.len() >= MAX_ADMISSION_BINDINGS || state.admissions.contains_key(&id) {
+        let id = format!(
+            "{}-{}-{}-{}-{}",
+            &hex[0..8],
+            &hex[8..12],
+            &hex[12..16],
+            &hex[16..20],
+            &hex[20..32]
+        );
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| AdmissionReservationError::Unavailable)?;
+        if state.shutting_down
+            || state.admissions.len() >= MAX_ADMISSION_BINDINGS
+            || state.admissions.contains_key(&id)
+        {
             return Err(AdmissionReservationError::Unavailable);
         }
-        let (mode, client, epoch) = state.active_mode_snapshot().map_err(|_| AdmissionReservationError::Unavailable)?;
-        if mode != ActiveConnection::Managed { return Err(AdmissionReservationError::Unavailable); }
-        let generation = state.admission_generation.checked_add(1).ok_or(AdmissionReservationError::Unavailable)?;
+        let (mode, client, epoch) = state
+            .active_mode_snapshot()
+            .map_err(|_| AdmissionReservationError::Unavailable)?;
+        if mode != ActiveConnection::Managed {
+            return Err(AdmissionReservationError::Unavailable);
+        }
+        let generation = state
+            .admission_generation
+            .checked_add(1)
+            .ok_or(AdmissionReservationError::Unavailable)?;
         state.admission_generation = generation;
-        state.admissions.insert(id.clone(), AdmissionBinding { client, epoch, generation, phase: AdmissionPhase::Prepared });
+        state.admissions.insert(
+            id.clone(),
+            AdmissionBinding {
+                client,
+                epoch,
+                generation,
+                phase: AdmissionPhase::Prepared,
+            },
+        );
         Ok(AdmissionReservationDto { id })
     }
 
     /// Release only prepared or settled local state; in-flight POSTs cannot be released.
     pub fn release_correlated_admission(&self, id: &str) -> Result<(), AdmissionReservationError> {
-        if !valid_canonical_admission_id(id) { return Err(AdmissionReservationError::Unavailable); }
-        let mut state = self.state.lock().map_err(|_| AdmissionReservationError::Unavailable)?;
-        if state.admissions.get(id).is_some_and(|binding| binding.phase == AdmissionPhase::InFlight) {
+        if !valid_canonical_admission_id(id) {
+            return Err(AdmissionReservationError::Unavailable);
+        }
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| AdmissionReservationError::Unavailable)?;
+        if state
+            .admissions
+            .get(id)
+            .is_some_and(|binding| binding.phase == AdmissionPhase::InFlight)
+        {
             return Err(AdmissionReservationError::Unavailable);
         }
         state.admissions.remove(id);
@@ -3372,7 +3435,10 @@ impl ConnectionManager {
     /// after the transition is ambiguous, never permission to resubmit.
     pub async fn add_correlated_admission(&self, url: &str, id: &str) -> CorrelatedAdmissionDto {
         use CorrelatedAdmissionStatus as S;
-        let fixed = |status| CorrelatedAdmissionDto { status, collision: None };
+        let fixed = |status| CorrelatedAdmissionDto {
+            status,
+            collision: None,
+        };
         if !valid_canonical_admission_id(id) || validate_download_url(url).is_err() {
             return fixed(S::InvalidInput);
         }
@@ -3381,19 +3447,32 @@ impl ConnectionManager {
                 Ok(state) => state,
                 Err(_) => return fixed(S::Unavailable),
             };
-            if state.shutting_down { return fixed(S::Unavailable); }
+            if state.shutting_down {
+                return fixed(S::Unavailable);
+            }
             let (mode, client, epoch) = match state.active_mode_snapshot() {
                 Ok(snapshot) => snapshot,
                 Err(_) => return fixed(S::Unavailable),
             };
-            let Some(binding) = state.admissions.get_mut(id) else { return fixed(S::Unavailable); };
-            if mode != ActiveConnection::Managed || binding.phase != AdmissionPhase::Prepared
-                || binding.epoch != epoch || !Arc::ptr_eq(&binding.client, &client) {
+            let Some(binding) = state.admissions.get_mut(id) else {
+                return fixed(S::Unavailable);
+            };
+            if mode != ActiveConnection::Managed
+                || binding.phase != AdmissionPhase::Prepared
+                || binding.epoch != epoch
+                || !Arc::ptr_eq(&binding.client, &client)
+            {
                 return fixed(S::Unavailable);
             }
-            if self.admission_workers.fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                (count < MAX_ADMISSION_BINDINGS).then_some(count + 1)
-            }).is_err() { return fixed(S::Unavailable); }
+            if self
+                .admission_workers
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                    (count < MAX_ADMISSION_BINDINGS).then_some(count + 1)
+                })
+                .is_err()
+            {
+                return fixed(S::Unavailable);
+            }
             binding.phase = AdmissionPhase::InFlight;
             binding.clone()
         };
@@ -3409,7 +3488,9 @@ impl ConnectionManager {
         let worker_id = id.to_owned();
         let worker_url = url.to_owned();
         let worker = tokio::spawn(async move {
-            let result = client.add_download_correlated(&worker_url, &worker_id).await;
+            let result = client
+                .add_download_correlated(&worker_url, &worker_id)
+                .await;
             drop(guard);
             result
         });
@@ -3417,23 +3498,34 @@ impl ConnectionManager {
             Ok(result) => result,
             Err(_) => return fixed(S::Ambiguous),
         };
-        if !self.admission_binding_current(id, &binding) { return fixed(S::Ambiguous); }
+        if !self.admission_binding_current(id, &binding) {
+            return fixed(S::Ambiguous);
+        }
         match result {
             Err(CorrelatedAddError::InvalidInput) => fixed(S::InvalidInput),
-            Err(CorrelatedAddError::CollisionApprovalUnsupported) => fixed(S::CollisionApprovalUnsupported),
+            Err(CorrelatedAddError::CollisionApprovalUnsupported) => {
+                fixed(S::CollisionApprovalUnsupported)
+            }
             Err(CorrelatedAddError::Ambiguous) => fixed(S::Ambiguous),
             Ok(CorrelatedAddOutcome::AdmissionOutcomeUnknown) => fixed(S::AdmissionOutcomeUnknown),
-            Ok(CorrelatedAddOutcome::AdmissionCommittedNotScheduled) => fixed(S::AdmissionCommittedNotScheduled),
+            Ok(CorrelatedAddOutcome::AdmissionCommittedNotScheduled) => {
+                fixed(S::AdmissionCommittedNotScheduled)
+            }
             Ok(CorrelatedAddOutcome::Receipt(receipt)) => match receipt.outcome {
                 AddOutcome::Queued => fixed(S::Queued),
                 AddOutcome::Duplicate => fixed(S::Duplicate),
                 AddOutcome::PendingApproval => fixed(S::Ambiguous),
                 AddOutcome::Collision => {
-                    let Some(challenge) = receipt.collision else { return fixed(S::Ambiguous); };
+                    let Some(challenge) = receipt.collision else {
+                        return fixed(S::Ambiguous);
+                    };
                     match self.store_collision(&binding.client, binding.epoch, &challenge, false) {
                         Ok(handle) => CorrelatedAdmissionDto {
                             status: S::Collision,
-                            collision: Some(CollisionChallengeDto { handle, filename: challenge.filename }),
+                            collision: Some(CollisionChallengeDto {
+                                handle,
+                                filename: challenge.filename,
+                            }),
                         },
                         Err(_) => fixed(S::Ambiguous),
                     }
@@ -3443,18 +3535,30 @@ impl ConnectionManager {
     }
 
     fn admission_binding_current(&self, id: &str, binding: &AdmissionBinding) -> bool {
-        let Ok(state) = self.state.lock() else { return false; };
-        if state.shutting_down { return false; }
-        let Some(stored) = state.admissions.get(id) else { return false; };
-        if stored.epoch != binding.epoch || stored.generation != binding.generation
-            || stored.phase == AdmissionPhase::Prepared
-            || !Arc::ptr_eq(&stored.client, &binding.client) {
+        let Ok(state) = self.state.lock() else {
+            return false;
+        };
+        if state.shutting_down {
             return false;
         }
-        state.active_mode_snapshot().ok().is_some_and(|(mode, client, epoch)| {
-            mode == ActiveConnection::Managed && epoch == binding.epoch
-                && Arc::ptr_eq(&client, &binding.client)
-        })
+        let Some(stored) = state.admissions.get(id) else {
+            return false;
+        };
+        if stored.epoch != binding.epoch
+            || stored.generation != binding.generation
+            || stored.phase == AdmissionPhase::Prepared
+            || !Arc::ptr_eq(&stored.client, &binding.client)
+        {
+            return false;
+        }
+        state
+            .active_mode_snapshot()
+            .ok()
+            .is_some_and(|(mode, client, epoch)| {
+                mode == ActiveConnection::Managed
+                    && epoch == binding.epoch
+                    && Arc::ptr_eq(&client, &binding.client)
+            })
     }
 
     /// An advisory historical read only. A random UUID can collide with prior
@@ -3463,17 +3567,25 @@ impl ConnectionManager {
     pub async fn check_correlated_admission(&self, id: &str) -> AdvisoryAdmissionDto {
         use AdvisoryAdmissionStatus as S;
         let inconclusive = || AdvisoryAdmissionDto::new(S::Inconclusive);
-        if !valid_canonical_admission_id(id) { return inconclusive(); }
+        if !valid_canonical_admission_id(id) {
+            return inconclusive();
+        }
         let binding = {
-            let Ok(state) = self.state.lock() else { return inconclusive(); };
+            let Ok(state) = self.state.lock() else {
+                return inconclusive();
+            };
             match state.admissions.get(id) {
                 Some(binding) => binding.clone(),
                 None => return inconclusive(),
             }
         };
-        if !self.admission_binding_current(id, &binding) { return inconclusive(); }
+        if !self.admission_binding_current(id, &binding) {
+            return inconclusive();
+        }
         let result = binding.client.lookup_admission(id).await;
-        if !self.admission_binding_current(id, &binding) { return inconclusive(); }
+        if !self.admission_binding_current(id, &binding) {
+            return inconclusive();
+        }
         AdvisoryAdmissionDto::new(match result {
             Ok(AdmissionLookupOutcome::Intent) => S::Intent,
             Ok(AdmissionLookupOutcome::Committed) => S::Committed,
@@ -7207,8 +7319,16 @@ mod tests {
 
     // Real client HTTP path with synthetic data. The server deliberately closes
     // the POST without a response, then optionally answers the read-only GET.
-    fn admission_fixture(lookup_status: &'static str, lookup_body: &'static str, gate: bool)
-        -> (String, thread::JoinHandle<Vec<String>>, mpsc::Receiver<()>, mpsc::Sender<()>) {
+    fn admission_fixture(
+        lookup_status: &'static str,
+        lookup_body: &'static str,
+        gate: bool,
+    ) -> (
+        String,
+        thread::JoinHandle<Vec<String>>,
+        mpsc::Receiver<()>,
+        mpsc::Sender<()>,
+    ) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let (entered_tx, entered_rx) = mpsc::channel();
@@ -7223,7 +7343,12 @@ mod tests {
             drop(post);
             let mut get = rate_test_accept(&listener);
             let captured = rate_test_capture(&mut get).request_line;
-            let id = captured.split("id=").nth(1).and_then(|value| value.split([' ', '&']).next()).unwrap_or("").to_owned();
+            let id = captured
+                .split("id=")
+                .nth(1)
+                .and_then(|value| value.split([' ', '&']).next())
+                .unwrap_or("")
+                .to_owned();
             requests.push(captured);
             if gate {
                 entered_tx.send(()).unwrap();
@@ -7239,13 +7364,27 @@ mod tests {
     #[tokio::test]
     async fn admission_rejects_invalid_input_without_binding_and_redacts_debug() {
         let manager = ConnectionManager::default();
-        let add = manager.add_correlated_admission("not a url", ADMISSION_FIXTURE_ID).await;
+        let add = manager
+            .add_correlated_admission("not a url", ADMISSION_FIXTURE_ID)
+            .await;
         assert_eq!(add.status, CorrelatedAdmissionStatus::InvalidInput);
-        assert_eq!(manager.check_correlated_admission(ADMISSION_FIXTURE_ID).await.status, AdvisoryAdmissionStatus::Inconclusive);
-        let debug = format!("{:?}", CorrelatedAdmissionDto {
-            status: CorrelatedAdmissionStatus::Collision,
-            collision: Some(CollisionChallengeDto { handle: "secret-handle".into(), filename: "secret-name".into() }),
-        });
+        assert_eq!(
+            manager
+                .check_correlated_admission(ADMISSION_FIXTURE_ID)
+                .await
+                .status,
+            AdvisoryAdmissionStatus::Inconclusive
+        );
+        let debug = format!(
+            "{:?}",
+            CorrelatedAdmissionDto {
+                status: CorrelatedAdmissionStatus::Collision,
+                collision: Some(CollisionChallengeDto {
+                    handle: "secret-handle".into(),
+                    filename: "secret-name".into()
+                }),
+            }
+        );
         assert!(!debug.contains("secret"));
         assert!(!debug.contains(ADMISSION_FIXTURE_ID));
     }
@@ -7261,12 +7400,35 @@ mod tests {
         assert_eq!(&id[14..15], "4");
         assert!(matches!(&id[19..20], "8" | "9" | "a" | "b"));
         assert!(!format!("{:?}", reservation).contains(id));
-        assert_eq!(manager.check_correlated_admission(id).await.status, AdvisoryAdmissionStatus::Inconclusive);
-        assert_eq!(manager.add_correlated_admission("https://example.test/a", ADMISSION_FIXTURE_ID).await.status, CorrelatedAdmissionStatus::Unavailable);
-        let add = manager.add_correlated_admission("https://example.test/a", id).await;
+        assert_eq!(
+            manager.check_correlated_admission(id).await.status,
+            AdvisoryAdmissionStatus::Inconclusive
+        );
+        assert_eq!(
+            manager
+                .add_correlated_admission("https://example.test/a", ADMISSION_FIXTURE_ID)
+                .await
+                .status,
+            CorrelatedAdmissionStatus::Unavailable
+        );
+        let add = manager
+            .add_correlated_admission("https://example.test/a", id)
+            .await;
         assert_eq!(add.status, CorrelatedAdmissionStatus::Ambiguous);
-        assert_eq!(manager.check_correlated_admission(ADMISSION_OTHER_ID).await.status, AdvisoryAdmissionStatus::Inconclusive);
-        assert_eq!(manager.add_correlated_admission("https://example.test/a", id).await.status, CorrelatedAdmissionStatus::Unavailable);
+        assert_eq!(
+            manager
+                .check_correlated_admission(ADMISSION_OTHER_ID)
+                .await
+                .status,
+            AdvisoryAdmissionStatus::Inconclusive
+        );
+        assert_eq!(
+            manager
+                .add_correlated_admission("https://example.test/a", id)
+                .await
+                .status,
+            CorrelatedAdmissionStatus::Unavailable
+        );
         let result = manager.check_correlated_admission(id).await;
         assert!(result.advisory);
         assert_eq!(result.status, AdvisoryAdmissionStatus::Inconclusive);
@@ -7278,20 +7440,43 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn admission_lookup_fences_replacement_during_reply() {
-        let (base, server, entered, release) = admission_fixture("200 OK", r#"{"id":"01234567-89ab-cdef-0123-456789abcdef","state":"committed"}"#, true);
+        let (base, server, entered, release) = admission_fixture(
+            "200 OK",
+            r#"{"id":"01234567-89ab-cdef-0123-456789abcdef","state":"committed"}"#,
+            true,
+        );
         let manager = Arc::new(ConnectionManager::default());
         let (client, _) = install_rate_test_managed(&manager, &base, 92).await;
         let id = manager.reserve_correlated_admission().unwrap().id;
-        assert_eq!(manager.add_correlated_admission("https://example.test/a", &id).await.status, CorrelatedAdmissionStatus::Ambiguous);
+        assert_eq!(
+            manager
+                .add_correlated_admission("https://example.test/a", &id)
+                .await
+                .status,
+            CorrelatedAdmissionStatus::Ambiguous
+        );
         let task_manager = Arc::clone(&manager);
         let task_id = id.clone();
-        let task = tokio::spawn(async move { task_manager.check_correlated_admission(&task_id).await });
+        let task =
+            tokio::spawn(async move { task_manager.check_correlated_admission(&task_id).await });
         entered.recv_timeout(Duration::from_secs(5)).unwrap();
         manager.install_test_managed(client, 93);
         release.send(()).unwrap();
-        assert_eq!(task.await.unwrap().status, AdvisoryAdmissionStatus::Inconclusive);
-        assert_eq!(manager.check_correlated_admission(&id).await.status, AdvisoryAdmissionStatus::Inconclusive);
-        assert_eq!(manager.add_correlated_admission("https://example.test/a", &id).await.status, CorrelatedAdmissionStatus::Unavailable);
+        assert_eq!(
+            task.await.unwrap().status,
+            AdvisoryAdmissionStatus::Inconclusive
+        );
+        assert_eq!(
+            manager.check_correlated_admission(&id).await.status,
+            AdvisoryAdmissionStatus::Inconclusive
+        );
+        assert_eq!(
+            manager
+                .add_correlated_admission("https://example.test/a", &id)
+                .await
+                .status,
+            CorrelatedAdmissionStatus::Unavailable
+        );
         server.join().unwrap();
     }
 
@@ -7317,14 +7502,33 @@ mod tests {
         let id = manager.reserve_correlated_admission().unwrap().id;
         let first_manager = Arc::clone(&manager);
         let first_id = id.clone();
-        let first = tokio::spawn(async move { first_manager.add_correlated_admission("https://example.test/a", &first_id).await });
+        let first = tokio::spawn(async move {
+            first_manager
+                .add_correlated_admission("https://example.test/a", &first_id)
+                .await
+        });
         entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert_eq!(manager.add_correlated_admission("https://example.test/a", &id).await.status, CorrelatedAdmissionStatus::Unavailable);
+        assert_eq!(
+            manager
+                .add_correlated_admission("https://example.test/a", &id)
+                .await
+                .status,
+            CorrelatedAdmissionStatus::Unavailable
+        );
         release_tx.send(()).unwrap();
-        assert_eq!(first.await.unwrap().status, CorrelatedAdmissionStatus::Ambiguous);
+        assert_eq!(
+            first.await.unwrap().status,
+            CorrelatedAdmissionStatus::Ambiguous
+        );
         assert!(server.join().unwrap().starts_with("POST /download?"));
         manager.release_correlated_admission(&id).unwrap();
-        assert_eq!(manager.add_correlated_admission("https://example.test/a", &id).await.status, CorrelatedAdmissionStatus::Unavailable);
+        assert_eq!(
+            manager
+                .add_correlated_admission("https://example.test/a", &id)
+                .await
+                .status,
+            CorrelatedAdmissionStatus::Unavailable
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7345,7 +7549,13 @@ mod tests {
             drop(post);
             let mut get = rate_test_accept(&listener);
             let request = rate_test_capture(&mut get).request_line;
-            let id = request.split("id=").nth(1).unwrap().split(' ').next().unwrap();
+            let id = request
+                .split("id=")
+                .nth(1)
+                .unwrap()
+                .split(' ')
+                .next()
+                .unwrap();
             let body = format!(r#"{{"id":"{}","state":"intent"}}"#, id);
             rate_test_write_response(&mut get, "200 OK", &body);
         });
@@ -7353,18 +7563,29 @@ mod tests {
         install_rate_test_managed(&manager, &base, 96).await;
         let prepared = manager.reserve_correlated_admission().unwrap().id;
         manager.release_correlated_admission(&prepared).unwrap();
-        assert_eq!(manager.add_correlated_admission("https://example.test/a", &prepared).await.status, CorrelatedAdmissionStatus::Unavailable);
+        assert_eq!(
+            manager
+                .add_correlated_admission("https://example.test/a", &prepared)
+                .await
+                .status,
+            CorrelatedAdmissionStatus::Unavailable
+        );
         let id = manager.reserve_correlated_admission().unwrap().id;
         let waiter_manager = Arc::clone(&manager);
         let waiter_id = id.clone();
         let waiter = tokio::spawn(async move {
-            waiter_manager.add_correlated_admission("https://example.test/a", &waiter_id).await
+            waiter_manager
+                .add_correlated_admission("https://example.test/a", &waiter_id)
+                .await
         });
         entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(manager.release_correlated_admission(&id).is_err());
         {
             let state = manager.state.lock().unwrap();
-            assert!(state.admissions.get(&id).is_some_and(|binding| binding.phase == AdmissionPhase::InFlight));
+            assert!(state
+                .admissions
+                .get(&id)
+                .is_some_and(|binding| binding.phase == AdmissionPhase::InFlight));
         }
         waiter.abort();
         assert!(waiter.await.unwrap_err().is_cancelled());
@@ -7372,27 +7593,55 @@ mod tests {
         release_tx.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                let settled = manager.state.lock().unwrap().admissions.get(&id)
+                let settled = manager
+                    .state
+                    .lock()
+                    .unwrap()
+                    .admissions
+                    .get(&id)
                     .is_some_and(|binding| binding.phase == AdmissionPhase::Settled);
-                if settled { break; }
+                if settled {
+                    break;
+                }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-        }).await.expect("worker must settle");
-        assert_eq!(manager.check_correlated_admission(&id).await.status, AdvisoryAdmissionStatus::Intent);
+        })
+        .await
+        .expect("worker must settle");
+        assert_eq!(
+            manager.check_correlated_admission(&id).await.status,
+            AdvisoryAdmissionStatus::Intent
+        );
         manager.release_correlated_admission(&id).unwrap();
-        assert_eq!(manager.check_correlated_admission(&id).await.status, AdvisoryAdmissionStatus::Inconclusive);
+        assert_eq!(
+            manager.check_correlated_admission(&id).await.status,
+            AdvisoryAdmissionStatus::Inconclusive
+        );
         server.join().unwrap();
     }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn admission_store_is_bounded_and_observed_exit_fails_closed() {
-        let (base, server, _, _) = admission_fixture("200 OK", r#"{"id":"01234567-89ab-cdef-0123-456789abcdef","state":"intent"}"#, false);
+        let (base, server, _, _) = admission_fixture(
+            "200 OK",
+            r#"{"id":"01234567-89ab-cdef-0123-456789abcdef","state":"intent"}"#,
+            false,
+        );
         let manager = ConnectionManager::default();
         install_rate_test_managed(&manager, &base, 94).await;
         let id = manager.reserve_correlated_admission().unwrap().id;
-        assert_eq!(manager.add_correlated_admission("https://example.test/a", &id).await.status, CorrelatedAdmissionStatus::Ambiguous);
-        assert_eq!(manager.check_correlated_admission(&id).await.status, AdvisoryAdmissionStatus::Intent);
+        assert_eq!(
+            manager
+                .add_correlated_admission("https://example.test/a", &id)
+                .await
+                .status,
+            CorrelatedAdmissionStatus::Ambiguous
+        );
+        assert_eq!(
+            manager.check_correlated_admission(&id).await.status,
+            AdvisoryAdmissionStatus::Intent
+        );
         server.join().unwrap();
         let mut reserved = Vec::new();
         for _ in 0..(MAX_ADMISSION_BINDINGS - 1) {
@@ -7400,11 +7649,26 @@ mod tests {
         }
         assert!(manager.reserve_correlated_admission().is_err());
         manager.release_correlated_admission(&reserved[0]).unwrap();
-        assert_eq!(manager.add_correlated_admission("https://example.test/a", &reserved[0]).await.status, CorrelatedAdmissionStatus::Unavailable);
+        assert_eq!(
+            manager
+                .add_correlated_admission("https://example.test/a", &reserved[0])
+                .await
+                .status,
+            CorrelatedAdmissionStatus::Unavailable
+        );
         assert!(manager.reserve_correlated_admission().is_ok());
         manager.mark_test_managed_exited();
-        assert_eq!(manager.check_correlated_admission(&id).await.status, AdvisoryAdmissionStatus::Inconclusive);
-        assert_eq!(ConnectionManager::default().check_correlated_admission(&id).await.status, AdvisoryAdmissionStatus::Inconclusive);
+        assert_eq!(
+            manager.check_correlated_admission(&id).await.status,
+            AdvisoryAdmissionStatus::Inconclusive
+        );
+        assert_eq!(
+            ConnectionManager::default()
+                .check_correlated_admission(&id)
+                .await
+                .status,
+            AdvisoryAdmissionStatus::Inconclusive
+        );
     }
 
     use std::io::{Read, Write};
