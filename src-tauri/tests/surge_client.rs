@@ -3324,24 +3324,50 @@ async fn correlated_add_http_outcomes_and_redaction() {
         ("503 Service Unavailable", r#"{"code":"admission_outcome_unknown","id":42}"#.into(), "ambiguous"),
     ];
     for (status, body, expected) in cases {
-        let (base, server) = spawn_connect_then_download_with_status(LIST_BODY.to_string(), status, body);
-        let client = SurgeClient::connect(&base, "test-token").await.expect("connect");
-        let result = client.add_download_correlated("https://example.test/file?secret=hidden", CORRELATED_ID).await;
+        let (base, server) =
+            spawn_connect_then_download_with_status(LIST_BODY.to_string(), status, body);
+        let client = SurgeClient::connect(&base, "test-token")
+            .await
+            .expect("connect");
+        let result = client
+            .add_download_correlated("https://example.test/file?secret=hidden", CORRELATED_ID)
+            .await;
         let debug = format!("{result:?}");
-        for secret in [CORRELATED_ID, "test-token", "secret=hidden", "daemon-secret", COLLISION_ID] {
+        for secret in [
+            CORRELATED_ID,
+            "test-token",
+            "secret=hidden",
+            "daemon-secret",
+            COLLISION_ID,
+        ] {
             assert!(!debug.contains(secret));
         }
         match (expected, result) {
-            ("queued", Ok(CorrelatedAddOutcome::Receipt(r))) => { assert_eq!(r.outcome, AddOutcome::Queued); assert_eq!(r.id.as_deref(), Some(CORRELATED_ID)); }
-            ("collision", Ok(CorrelatedAddOutcome::Receipt(r))) => { assert_eq!(r.outcome, AddOutcome::Collision); assert!(r.id.is_none()); assert!(r.collision.is_some()); }
-            ("duplicate", Ok(CorrelatedAddOutcome::Receipt(r))) => { assert_eq!(r.outcome, AddOutcome::Duplicate); assert!(r.id.is_none()); }
+            ("queued", Ok(CorrelatedAddOutcome::Receipt(r))) => {
+                assert_eq!(r.outcome, AddOutcome::Queued);
+                assert_eq!(r.id.as_deref(), Some(CORRELATED_ID));
+            }
+            ("collision", Ok(CorrelatedAddOutcome::Receipt(r))) => {
+                assert_eq!(r.outcome, AddOutcome::Collision);
+                assert!(r.id.is_none());
+                assert!(r.collision.is_some());
+            }
+            ("duplicate", Ok(CorrelatedAddOutcome::Receipt(r))) => {
+                assert_eq!(r.outcome, AddOutcome::Duplicate);
+                assert!(r.id.is_none());
+            }
             ("unknown", Ok(CorrelatedAddOutcome::AdmissionOutcomeUnknown)) => (),
             ("committed", Ok(CorrelatedAddOutcome::AdmissionCommittedNotScheduled)) => (),
-            ("ambiguous", Err(surge_desktop_lib::surge_client::CorrelatedAddError::Ambiguous)) => (),
+            ("ambiguous", Err(surge_desktop_lib::surge_client::CorrelatedAddError::Ambiguous)) => {
+                ()
+            }
             _ => panic!("unexpected correlated outcome"),
         }
         let (_, post) = server.join().expect("server");
-        assert_eq!(post.request_line, format!("POST /download?id={CORRELATED_ID} HTTP/1.1"));
+        assert_eq!(
+            post.request_line,
+            format!("POST /download?id={CORRELATED_ID} HTTP/1.1")
+        );
         let request: serde_json::Value = serde_json::from_str(&post.body).unwrap();
         assert_eq!(request["collision_policy"], "ask");
         assert_eq!(request["skip_approval"], false);
@@ -3374,7 +3400,9 @@ async fn correlated_pending_is_ambiguous_and_not_retried() {
                     extra += 1;
                     write_json_response(&mut stream, "500 Internal Server Error", "{}");
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(10)),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10))
+                }
                 Err(_) => break,
             }
         }
@@ -3382,11 +3410,17 @@ async fn correlated_pending_is_ambiguous_and_not_retried() {
     });
     let client = SurgeClient::connect(&base, "test-token").await.unwrap();
     assert_eq!(
-        client.add_download_correlated("https://example.test/file", CORRELATED_ID).await.unwrap_err(),
+        client
+            .add_download_correlated("https://example.test/file", CORRELATED_ID)
+            .await
+            .unwrap_err(),
         CorrelatedAddError::Ambiguous
     );
     let (request, extra) = server.join().unwrap();
-    assert_eq!(request.request_line, format!("POST /download?id={CORRELATED_ID} HTTP/1.1"));
+    assert_eq!(
+        request.request_line,
+        format!("POST /download?id={CORRELATED_ID} HTTP/1.1")
+    );
     let body: serde_json::Value = serde_json::from_str(&request.body).unwrap();
     assert_eq!(body["collision_policy"], "ask");
     assert_eq!(extra, 0);
@@ -3396,10 +3430,23 @@ async fn correlated_pending_is_ambiguous_and_not_retried() {
 async fn correlated_invalid_id_is_rejected_before_post() {
     use surge_desktop_lib::surge_client::CorrelatedAddError;
     let (base, server) = spawn_server("200 OK", LIST_BODY);
-    let client = SurgeClient::connect(&base, "test-token").await.expect("connect");
+    let client = SurgeClient::connect(&base, "test-token")
+        .await
+        .expect("connect");
     server.join().unwrap();
-    for id in ["", "12345678-1234-1234-1234-123456789ABC", "12345678123412341234123456789abc", "12345678-1234-1234-1234-123456789abg"] {
-        assert_eq!(client.add_download_correlated("https://example.test/file", id).await.unwrap_err(), CorrelatedAddError::InvalidInput);
+    for id in [
+        "",
+        "12345678-1234-1234-1234-123456789ABC",
+        "12345678123412341234123456789abc",
+        "12345678-1234-1234-1234-123456789abg",
+    ] {
+        assert_eq!(
+            client
+                .add_download_correlated("https://example.test/file", id)
+                .await
+                .unwrap_err(),
+            CorrelatedAddError::InvalidInput
+        );
     }
 }
 
@@ -3424,19 +3471,29 @@ async fn correlated_transport_loss_is_ambiguous_and_never_retried() {
         while Instant::now() < deadline {
             match listener.accept() {
                 Ok((_stream, _)) => extra += 1,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(10)),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10))
+                }
                 Err(_) => break,
             }
         }
         (request, extra)
     });
     let client = SurgeClient::connect(&base, "test-token").await.unwrap();
-    let error = client.add_download_correlated("https://example.test/file?secret=hidden", CORRELATED_ID).await.unwrap_err();
+    let error = client
+        .add_download_correlated("https://example.test/file?secret=hidden", CORRELATED_ID)
+        .await
+        .unwrap_err();
     assert_eq!(error, CorrelatedAddError::Ambiguous);
     let shown = format!("{error} {error:?}");
-    for secret in [CORRELATED_ID, "test-token", "secret=hidden"] { assert!(!shown.contains(secret)); }
+    for secret in [CORRELATED_ID, "test-token", "secret=hidden"] {
+        assert!(!shown.contains(secret));
+    }
     let (request, extra) = server.join().unwrap();
-    assert_eq!(request.request_line, format!("POST /download?id={CORRELATED_ID} HTTP/1.1"));
+    assert_eq!(
+        request.request_line,
+        format!("POST /download?id={CORRELATED_ID} HTTP/1.1")
+    );
     assert_eq!(extra, 0);
 }
 
