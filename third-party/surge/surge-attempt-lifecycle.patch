@@ -1,6 +1,6 @@
 --- a/cmd/admission_http_test.go
 +++ b/cmd/admission_http_test.go
-@@ -0,0 +1,92 @@
+@@ -0,0 +1,102 @@
 +package cmd
 +
 +import (
@@ -56,8 +56,18 @@
 +	}
 +	checkState(request("GET", target, auth), "intent")
 +	row := &types.DownloadRecord{ID: id, AdmissionManaged: true, URL: "https://secret.example/token", DestPath: filepath.Join(root, "private-file"), Filename: "private-file"}
++	if err := store.AddToMasterListStrict(*row); err != nil {
++		t.Fatal(err)
++	}
 +	if err := store.SaveStateWithOptions(row.URL, row.DestPath, row, store.SaveStateOptions{SkipFileHash: true}); err != nil {
 +		t.Fatal(err)
++	}
++	stored, err := store.GetDownloadStrict(id)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if stored == nil || stored.ID != id || !stored.AdmissionManaged {
++		t.Fatal("strict master row missing, mismatched, or not admission-managed")
 +	}
 +	if err := store.CommitAdmission(id); err != nil {
 +		t.Fatal(err)
