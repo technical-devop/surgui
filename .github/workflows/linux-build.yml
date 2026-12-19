@@ -1,4 +1,5 @@
-name: Linux build (manual)
+# CI-ONLY replacement on ci/tui-visual-check. NEVER merge to product.
+name: CI-only TUI visual proof
 
 on:
   workflow_dispatch:
@@ -6,117 +7,44 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  build-linux-x64:
-    name: Verify Linux x64
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
+  tui-visual-proof:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
     steps:
-      - name: Checkout
+      - name: Checkout isolated CI branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-          fetch-depth: 0
 
-      - name: Install Tauri system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            build-essential \
-            curl \
-            wget \
-            file \
-            libxdo-dev \
-            libssl-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev
-
-      - name: Setup Node.js 24
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
-        with:
-          node-version: 24
-
-      - name: Setup stable Rust
-        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          components: rustfmt, clippy
-
-      - name: Setup Go 1.26.0
+      - name: Set up Go
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version: '1.26.0'
           cache: false
 
-      - name: Build pinned Surge (loopback, Linux x64)
-        # Opt-in for the Linux collision compile diagnostics, gated by
-        # SURGUI_CI_COLLISION_COMPILE_DIAGNOSTIC=1 (this step) plus
-        # GITHUB_ACTIONS=true (set by the runner); intended for this
-        # GitHub-hosted workflow. When either variable is absent the
-        # diagnostics are skipped entirely.
-        env:
-          SURGUI_CI_COLLISION_COMPILE_DIAGNOSTIC: '1'
-          SURGUI_CI_COLLISION_FAILED_TEST_DIAGNOSTIC: '1'
-        run: bash scripts/build-surge-linux.sh
+      - name: Capture actual TUI views
+        timeout-minutes: 17
+        run: bash scripts/ci-tui-visual/capture.sh
 
-      - name: Install frontend dependencies
-        run: npm ci
-
-      - name: Check frontend
-        run: npm run check
-
-      - name: Test frontend
+      - name: Render terminal views
+        timeout-minutes: 5
         run: |
           set -euo pipefail
-          ancestor='213ce53c2c0c968dc2e88da90607953a18a0c884'
-          linux_wf='.github/workflows/linux-build.yml'
-          windows_wf='.github/workflows/windows-build.yml'
-          backup_dir="$(mktemp -d)"
-          cp -- "$linux_wf" "$backup_dir/linux-build.yml"
-          cp -- "$windows_wf" "$backup_dir/windows-build.yml"
-          cleanup() {
-            status=$?
-            trap - EXIT
-            set +e
-            cp -- "$backup_dir/linux-build.yml" "$linux_wf"
-            cp -- "$backup_dir/windows-build.yml" "$windows_wf"
-            rm -rf -- "$backup_dir"
-            exit "$status"
-          }
-          trap cleanup EXIT
-          git show "${ancestor}:${linux_wf}" > "$linux_wf"
-          git show "${ancestor}:${windows_wf}" > "$windows_wf"
-          npm test
+          python3 -m pip install --disable-pip-version-check --no-input --timeout 30 --retries 2 \
+            --index-url https://pypi.org/simple --target "$SURGUI_VISUAL_STAGE/python" \
+            'pyte==0.8.2' 'Pillow==11.2.1' 'wcwidth==0.2.13'
+          PYTHONPATH="$SURGUI_VISUAL_STAGE/python" timeout --signal=TERM --kill-after=10s 90s \
+            python3 scripts/ci-tui-visual/render.py "$SURGUI_VISUAL_STAGE"
 
-      - name: Build frontend
-        run: npm run build
-
-      - name: Check Rust formatting
-        working-directory: src-tauri
-        run: cargo fmt --check
-
-      - name: Test Rust
-        working-directory: src-tauri
-        env:
-          SURGUI_TEST_DAEMON: ${{ github.workspace }}/src-tauri/resources/surge-x86_64-unknown-linux-gnu
-        run: |
-          test -x "$SURGUI_TEST_DAEMON"
-          cargo build --bin hash-state-helper
-          export SURGUI_HASH_HELPER_EXE="$PWD/target/debug/hash-state-helper"
-          test -x "$SURGUI_HASH_HELPER_EXE"
-          cargo test -- --test-threads=1
-
-      - name: Clippy
-        working-directory: src-tauri
-        run: cargo clippy --all-targets -- -D warnings
-
-      - name: Check Surge Tauri resources
-        run: |
-          test -f src-tauri/resources/Surge-LICENSE
-          test -f src-tauri/resources/surge-x86_64-unknown-linux-gnu
-          test -x src-tauri/resources/surge-x86_64-unknown-linux-gnu
-          ls -l src-tauri/resources/
+      - name: Upload synthetic proof only
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ci-tui-visual-proof
+          if-no-files-found: error
+          retention-days: 7
+          path: |
+            ${{ env.SURGUI_VISUAL_STAGE }}/artifact/01-startup-held-unknown-queue.png
+            ${{ env.SURGUI_VISUAL_STAGE }}/artifact/02-unknown-membership-toggle-warning.png
+            ${{ env.SURGUI_VISUAL_STAGE }}/artifact/03-persisted-list-failure-resync.png
+            ${{ env.SURGUI_VISUAL_STAGE }}/artifact/manifest.json
