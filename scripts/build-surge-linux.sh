@@ -299,6 +299,23 @@ STARTUP_TUI_TEST_NAMES=(
   "TestTUIStartupSelection_RemoteServiceProvenance"
   "TestTUIStartupSelection_ResyncLiveMappingAndToggle"
   "TestTUIStartupSelection_RealServiceSchedulerMembership"
+  "TestTUIStartupSelection_UnknownMembershipNoControl"
+  "TestTUIStartupSelection_RealLocalServiceUnknownMembership"
+  "TestTUIStartupSelection_RealLocalServiceStoreFailureResync"
+  "TestTUIStartupSelection_OldRemoteUnknownMembershipNoControl"
+)
+STARTUP_TUI_MANDATORY_SUBTESTS=(
+  "TestTUIStartupSelection_UnknownMembershipNoControl/managed_setting_on"
+  "TestTUIStartupSelection_UnknownMembershipNoControl/managed_setting_off"
+  "TestTUIStartupSelection_UnknownMembershipNoControl/legacy_setting_on"
+  "TestTUIStartupSelection_UnknownMembershipNoControl/legacy_setting_off"
+  "TestTUIStartupSelection_UnknownMembershipNoControl/resync_setting_on"
+  "TestTUIStartupSelection_UnknownMembershipNoControl/resync_setting_off"
+)
+STARTUP_SERVICE_TEST_NAMES=(
+  "TestLocalDownloadService_ListMembershipWithoutScheduler"
+  "TestLocalDownloadService_ListStoreFailurePreservesErrorIdentity"
+  "TestLocalDownloadService_ListStoreFailureRedactsPath"
 )
 
 echo "Surge pinned build: version=${VERSION}"
@@ -359,10 +376,11 @@ SCHEDULER_TEST_LOG="$RUN_DIR/scheduler-filename-test.log"
 ADMISSION_COMMIT_TEST_LOG="$RUN_DIR/admission-commit-test.log"
 STARTUP_CMD_TEST_LOG="$RUN_DIR/startup-cmd-test.log"
 STARTUP_TUI_TEST_LOG="$RUN_DIR/startup-tui-test.log"
+STARTUP_SERVICE_TEST_LOG="$RUN_DIR/startup-service-test.log"
 
 # Never overwrite preexisting data: every per-run path must be absent
 # (mktemp guarantees a fresh $RUN_DIR, so presence means a bug or collision).
-for p in "$ARCHIVE" "$SRC_PARENT" "$SRC_DIR" "$COLLISION_TEST_DEST" "$COLLISION_API_TEST_DEST" "$STATE_LOCK_TEST_DEST" "$RUN_TMP" "$RUN_GOTMP" "$RUN_GOCACHE" "$RUN_GOMODCACHE" "$RUN_GOPATH" "$RUN_USER_HOME" "$RUN_XDG_CONFIG" "$RUN_XDG_STATE" "$RUN_XDG_DATA" "$RUN_XDG_CACHE" "$RUN_XDG_RUNTIME" "$RUN_XDG_CONFIG_DIRS" "$RUN_XDG_DATA_DIRS" "$RUN_APPDATA" "$RUN_LOCALAPPDATA" "$MANAGED_TEST_LOG" "$STATE_LOCK_COMPILE_LOG" "$BUILD_LOG" "$COLLISION_TEST_LOG" "$COLLISION_API_TEST_LOG" "$STATE_LOCK_TEST_LOG" "$STATE_LOCK_TEST_BIN" "$SCHEDULER_TEST_LOG" "$ADMISSION_COMMIT_TEST_LOG" "$STARTUP_CMD_TEST_LOG" "$STARTUP_TUI_TEST_LOG"; do
+for p in "$ARCHIVE" "$SRC_PARENT" "$SRC_DIR" "$COLLISION_TEST_DEST" "$COLLISION_API_TEST_DEST" "$STATE_LOCK_TEST_DEST" "$RUN_TMP" "$RUN_GOTMP" "$RUN_GOCACHE" "$RUN_GOMODCACHE" "$RUN_GOPATH" "$RUN_USER_HOME" "$RUN_XDG_CONFIG" "$RUN_XDG_STATE" "$RUN_XDG_DATA" "$RUN_XDG_CACHE" "$RUN_XDG_RUNTIME" "$RUN_XDG_CONFIG_DIRS" "$RUN_XDG_DATA_DIRS" "$RUN_APPDATA" "$RUN_LOCALAPPDATA" "$MANAGED_TEST_LOG" "$STATE_LOCK_COMPILE_LOG" "$BUILD_LOG" "$COLLISION_TEST_LOG" "$COLLISION_API_TEST_LOG" "$STATE_LOCK_TEST_LOG" "$STATE_LOCK_TEST_BIN" "$SCHEDULER_TEST_LOG" "$ADMISSION_COMMIT_TEST_LOG" "$STARTUP_CMD_TEST_LOG" "$STARTUP_TUI_TEST_LOG" "$STARTUP_SERVICE_TEST_LOG"; do
   case "$p" in
     "$RUN_DIR"/*) ;;
     *) echo "ERROR: per-run path escaped confinement: $p" >&2; exit 1 ;;
@@ -1024,6 +1042,7 @@ GOFMT_FILES=(
   "$SRC_DIR/internal/service/local_service_test.go"
   "$SRC_DIR/internal/service/remote_service.go"
   "$SRC_DIR/internal/tui/model.go"
+  "$SRC_DIR/internal/tui/update_dashboard.go"
   "$SRC_DIR/internal/tui/update_events.go"
   "$SRC_DIR/internal/tui/startup_selection_test.go"
 )
@@ -1216,7 +1235,7 @@ for required in 'admission_managed,omitempty' 'scheduler_member,omitempty' 'Shou
     exit 1
   fi
 done
-for required in 'admissionManagedPointer' 'AdmissionManaged = admissionManagedPointer' 'schedulerMemberPointer' 'schedulerMemberPointer(true)' 'schedulerMemberPointer(false)'; do
+for required in 'admissionManagedPointer' 'AdmissionManaged = admissionManagedPointer' 'schedulerMemberPointer' 'schedulerMemberPointer(true)' 'schedulerMemberPointer(false)' 'ErrDownloadListUnavailable' 'sanitizeDownloadListError'; do
   if ! grep -Fq "$required" "$SRC_DIR/internal/service/local_service.go"; then
     echo "ERROR: local service provenance or scheduler membership mapping lacks required marker: $required" >&2
     exit 1
@@ -1226,7 +1245,7 @@ if ! grep -Fq 'types.ShouldAutoResumeAtStartup' "$SRC_DIR/cmd/root_startup.go"; 
   echo "ERROR: server startup selection lacks admission-managed policy marker" >&2
   exit 1
 fi
-for required in 'ShouldAutoResumeAtStartup' 'startupResumeIDs' 'startupResumeCmd' 'downloadModelFromLiveStatus' 'SchedulerMember != nil' 's.SchedulerMember != nil && !*s.SchedulerMember' 's.SchedulerMember != nil && *s.SchedulerMember'; do
+for required in 'ShouldAutoResumeAtStartup' 'startupResumeIDs' 'startupResumeCmd' 'downloadModelFromLiveStatus' 'SchedulerMember != nil' 's.SchedulerMember != nil && !*s.SchedulerMember' 's.SchedulerMember != nil && *s.SchedulerMember' 'schedulerMembershipUnknown' 'QueuedSchedulerUnconfirmedMessage'; do
   if ! grep -Fq "$required" "$SRC_DIR/internal/tui/model.go"; then
     echo "ERROR: TUI startup selection lacks required marker: $required" >&2
     exit 1
@@ -1234,6 +1253,10 @@ for required in 'ShouldAutoResumeAtStartup' 'startupResumeIDs' 'startupResumeCmd
 done
 if ! grep -Fq 'downloadModelFromLiveStatus' "$SRC_DIR/internal/tui/update_events.go"; then
   echo "ERROR: TUI resync lacks live status mapping marker" >&2
+  exit 1
+fi
+if ! grep -Fq 'd.schedulerMembershipUnknown' "$SRC_DIR/internal/tui/update_dashboard.go"; then
+  echo "ERROR: TUI manual toggle lacks unknown-membership guard marker" >&2
   exit 1
 fi
 if grep -Fq 'downloadModelFromStatus' "$SRC_DIR/internal/tui/update_events.go"; then
@@ -1248,6 +1271,45 @@ for required in 'loadRemoteStartupStatuses' 'newRemoteRootModel'; do
 done
 if grep -Fq 'remoteStartupProvenanceError' "$SRC_DIR/cmd/connect.go"; then
   echo "ERROR: remote startup connection still rejects missing provenance" >&2
+  exit 1
+fi
+
+echo "Running local download service membership and store-failure tests (bounded, fail closed)..."
+STARTUP_SERVICE_TEST_GO="$SRC_DIR/internal/service/local_service_test.go"
+if [ ! -f "$STARTUP_SERVICE_TEST_GO" ]; then
+  echo "ERROR: startup service test file missing: $STARTUP_SERVICE_TEST_GO" >&2
+  exit 1
+fi
+STARTUP_SERVICE_RUN_PATTERN=""
+for name in "${STARTUP_SERVICE_TEST_NAMES[@]}"; do
+  if ! grep -Fq "func ${name}(t *testing.T)" "$STARTUP_SERVICE_TEST_GO"; then
+    echo "ERROR: startup service test source lacks expected test: $name" >&2
+    exit 1
+  fi
+  if [ -z "$STARTUP_SERVICE_RUN_PATTERN" ]; then
+    STARTUP_SERVICE_RUN_PATTERN="$name"
+  else
+    STARTUP_SERVICE_RUN_PATTERN="${STARTUP_SERVICE_RUN_PATTERN}|${name}"
+  fi
+done
+STARTUP_SERVICE_TEST_STATUS=0
+run_clean_bounded_test "$STARTUP_SERVICE_TEST_LOG" go test -p 1 ./internal/service -run "^(${STARTUP_SERVICE_RUN_PATTERN})$" -count=1 -v || STARTUP_SERVICE_TEST_STATUS=$?
+if grep -Eq -- '^[[:space:]]*--- SKIP:' "$STARTUP_SERVICE_TEST_LOG" 2>/dev/null; then
+  echo "ERROR: startup service test reported an explicit skip; no-skip gate fails closed." >&2
+  exit 1
+fi
+for name in "${STARTUP_SERVICE_TEST_NAMES[@]}"; do
+  RUN_COUNT="$(grep -Fxc -- "=== RUN   ${name}" "$STARTUP_SERVICE_TEST_LOG" 2>/dev/null || true)"
+  PASS_COUNT="$(grep -Ec -- "^--- PASS: ${name} \([0-9]+\.[0-9]+s\)$" "$STARTUP_SERVICE_TEST_LOG" 2>/dev/null || true)"
+  SKIP_COUNT="$(grep -Ec -- "^[[:space:]]*--- SKIP: ${name}( |$)" "$STARTUP_SERVICE_TEST_LOG" 2>/dev/null || true)"
+  if [ "${RUN_COUNT:-0}" -ne 1 ] || [ "${PASS_COUNT:-0}" -ne 1 ] || [ "${SKIP_COUNT:-0}" -ne 0 ]; then
+    echo "ERROR: startup service test selection mismatch for $name (run=${RUN_COUNT:-0} pass=${PASS_COUNT:-0} skip=${SKIP_COUNT:-0})." >&2
+    exit 1
+  fi
+  printf 'SURGUI_STARTUP_SELECTION_TEST package=internal/service name=%s run=RUN pass=PASS skip=NONE\n' "$name"
+done
+if [ "$STARTUP_SERVICE_TEST_STATUS" -ne 0 ]; then
+  echo "ERROR: startup service go test failed with exit code ${STARTUP_SERVICE_TEST_STATUS}." >&2
   exit 1
 fi
 
@@ -1313,6 +1375,21 @@ for name in "${STARTUP_TUI_TEST_NAMES[@]}"; do
     exit 1
   fi
   printf 'SURGUI_STARTUP_SELECTION_TEST package=internal/tui name=%s run=RUN pass=PASS skip=NONE\n' "$name"
+done
+for name in "${STARTUP_TUI_MANDATORY_SUBTESTS[@]}"; do
+  short_name="${name##*/}"
+  if ! grep -Fq "\"${short_name}\"" "$STARTUP_TUI_TEST_GO"; then
+    echo "ERROR: startup TUI test source lacks expected mandatory subtest: $name" >&2
+    exit 1
+  fi
+  RUN_COUNT="$(grep -Fxc -- "=== RUN   ${name}" "$STARTUP_TUI_TEST_LOG" 2>/dev/null || true)"
+  PASS_COUNT="$(grep -Ec -- "^[[:space:]]*--- PASS: ${name} \([0-9]+\.[0-9]+s\)$" "$STARTUP_TUI_TEST_LOG" 2>/dev/null || true)"
+  SKIP_COUNT="$(grep -Ec -- "^[[:space:]]*--- SKIP: ${name}( |$)" "$STARTUP_TUI_TEST_LOG" 2>/dev/null || true)"
+  if [ "${RUN_COUNT:-0}" -ne 1 ] || [ "${PASS_COUNT:-0}" -ne 1 ] || [ "${SKIP_COUNT:-0}" -ne 0 ]; then
+    echo "ERROR: startup TUI mandatory subtest selection mismatch for $name (run=${RUN_COUNT:-0} pass=${PASS_COUNT:-0} skip=${SKIP_COUNT:-0})." >&2
+    exit 1
+  fi
+  printf 'SURGUI_STARTUP_SELECTION_TEST package=internal/tui subtest=%s run=RUN pass=PASS skip=NONE\n' "$name"
 done
 if [ "$STARTUP_TUI_TEST_STATUS" -ne 0 ]; then
   echo "ERROR: startup TUI go test failed with exit code ${STARTUP_TUI_TEST_STATUS}." >&2
