@@ -1738,6 +1738,51 @@ if [ "$STARTUP_SERVICE_TEST_STATUS" -ne 0 ]; then
   exit 1
 fi
 
+# Emit only source-allowlisted assertion locations; never reproduce captured text.
+# Use the existing CI location-diagnostic flag, and additionally check the runner.
+# A compile failure, panic, missing input, or no matching location has one fixed
+# no-location record. The source allowlist is built independently of the log.
+emit_admission_http_line_diagnostic() {
+  [ "${GITHUB_ACTIONS:-}" = "true" ] && [ "$STARTUP_TUI_LINE_DIAGNOSTIC_ENABLED" = "true" ] || return 0
+  local source_path="$1" log_path="$2" result
+  if [ -f "$source_path" ] && [ -f "$log_path" ] && result="$(LC_ALL=C awk '
+    FILENAME == ARGV[1] {
+      source_lines = FNR
+      if ($0 ~ /(^|[^[:alnum:]_])t[.](Fatal|Fatalf|Error|Errorf)[[:space:]]*\(/ ||
+          $0 ~ /(^|[^[:alnum:]_])(request|checkState)[[:space:]]*\(/)
+        allowed[FNR] = 1
+      next
+    }
+    /^=== RUN   / { ran = 1 }
+    /^[[:space:]]*panic:/ { panicked = 1 }
+    {
+      text = $0
+      while (match(text, /(^|[[:space:]\/\\])admission_http_test[.]go:[0-9]+:/)) {
+        location = substr(text, RSTART, RLENGTH)
+        sub(/^.*[.]go:/, "", location)
+        sub(/:$/, "", location)
+        if (length(location) <= 6 && (location + 0) in allowed)
+          found[location + 0] = 1
+        text = substr(text, RSTART + RLENGTH)
+      }
+    }
+    END {
+      count = 0
+      if (ran && !panicked)
+        for (i = 1; i <= source_lines && count < 100; i++)
+          if (i in found) {
+            printf "SURGUI_ADMISSION_HTTP_LINE line=%d\n", i
+            count++
+          }
+      if (!count) print "SURGUI_ADMISSION_HTTP_NO_LOCATION"
+    }
+  ' "$source_path" "$log_path" 2>/dev/null)" && [ -n "$result" ]; then
+    printf '%s\n' "$result"
+  else
+    printf 'SURGUI_ADMISSION_HTTP_NO_LOCATION\n'
+  fi
+}
+
 echo "Running admission-managed startup selection tests (cmd, bounded, fail closed)..."
 STARTUP_CMD_RUN_PATTERN=""
 for name in "${STARTUP_CMD_TEST_NAMES[@]}"; do
@@ -1757,6 +1802,9 @@ for name in "${STARTUP_CMD_TEST_NAMES[@]}"; do
 done
 STARTUP_CMD_TEST_STATUS=0
 run_clean_bounded_test "$STARTUP_CMD_TEST_LOG" go test -p 1 ./cmd -run "^(${STARTUP_CMD_RUN_PATTERN})$" -count=1 -v || STARTUP_CMD_TEST_STATUS=$?
+if [ "$STARTUP_CMD_TEST_STATUS" -ne 0 ]; then
+  emit_admission_http_line_diagnostic "$SRC_DIR/cmd/admission_http_test.go" "$STARTUP_CMD_TEST_LOG"
+fi
 if grep -Eq -- '^[[:space:]]*--- SKIP:' "$STARTUP_CMD_TEST_LOG" 2>/dev/null; then
   echo "ERROR: startup cmd test reported an explicit skip; no-skip gate fails closed." >&2
   exit 1
