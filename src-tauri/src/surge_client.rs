@@ -553,7 +553,7 @@ struct AdmissionLookupResponse {
     state: String,
 }
 
-fn valid_canonical_admission_id(id: &str) -> bool {
+pub(crate) fn valid_canonical_admission_id(id: &str) -> bool {
     id.len() == 36
         && id.bytes().enumerate().all(|(i, b)| {
             if matches!(i, 8 | 13 | 18 | 23) {
@@ -908,7 +908,7 @@ fn validate_endpoint(endpoint: &str) -> Result<String, ConnectError> {
 /// Empty, whitespace/control-bearing, oversized, userinfo-bearing and
 /// non-HTTP(S) inputs are all rejected locally as a sanitized
 /// [`ConnectError::InvalidResponse`] with no network request.
-fn validate_download_url(url: &str) -> Result<(), ConnectError> {
+pub(crate) fn validate_download_url(url: &str) -> Result<(), ConnectError> {
     if url.is_empty() || url.len() > MAX_URL_BYTES {
         return Err(ConnectError::InvalidResponse);
     }
