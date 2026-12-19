@@ -1678,7 +1678,17 @@
  }
  
  type inflightEnqueue struct {
-@@ -228,7 +235,7 @@
+@@ -72,6 +79,9 @@
+ 	defaultMaxConcurrentProbes = 3
+ )
+ 
++// ErrAdmissionCommittedNotScheduled indicates that admission committed but scheduling failed.
++var ErrAdmissionCommittedNotScheduled = errors.New("download admission was committed but not scheduled; working reservation was retained")
++
+ var reserveWorkingFile = precreateWorkingFile
+ 
+ // freeDiskBytes is injectable so precheck tests can simulate tight disks.
+@@ -228,7 +238,7 @@
  	MinChunkSize       int64
  	EnqueueTimeout     time.Duration
  
@@ -1687,7 +1697,7 @@
  	collisionGuarded bool
  }
  
-@@ -337,6 +344,32 @@
+@@ -337,6 +347,32 @@
  	return nil
  }
  
@@ -1720,7 +1730,7 @@
  // replacementEnqueueFailure sanitizes a replacement enqueue failure and turns a
  // retained working file into an explicit cleanup-required result. It never
  // includes the path or the underlying filesystem error.
-@@ -656,9 +689,23 @@
+@@ -656,9 +692,23 @@
  			}
  		}
  
@@ -1744,7 +1754,7 @@
  			if errors.Is(err, os.ErrExist) {
  				if collisionPolicy == "ask" {
  					return "", "", &DestinationCollisionError{Directory: finalPath, Filename: finalFilename}
-@@ -671,11 +718,12 @@
+@@ -671,11 +721,12 @@
  			return "", "", err
  		}
  
@@ -1759,7 +1769,7 @@
  			return "", "", err
  		}
  
-@@ -684,7 +732,7 @@
+@@ -684,7 +735,7 @@
  			DownloadID:   cfg.ID,
  			Filename:     finalFilename,
  			URL:          req.URL,
@@ -1768,7 +1778,7 @@
  			Mirrors:      append([]string(nil), req.Mirrors...),
  			RateLimit:    cfg.RateLimit,
  			RateLimitSet: cfg.RateLimitSet,
-@@ -697,37 +745,92 @@
+@@ -697,37 +748,91 @@
  		if replacement {
  			if err := req.replacementAuth.bind(cfg.ID); err != nil {
  				_ = os.Remove(surgePath)
@@ -1831,7 +1841,6 @@
 +		var publishErr error
 +		commitConfirmed := false
 +		commitOutcomeUnknown := false
-+		errAdmissionCommittedNotScheduled := errors.New("download admission was committed but not scheduled; working reservation was retained")
 +		publishBeforeStart := func() error {
 +			finishPublication = mgr.beginAttemptPublication(cfg.ID)
 +			releaseAttempt()
@@ -1845,8 +1854,8 @@
 +			publishErr = mgr.publishAttemptEvent(queuedEvent, mgr.beforeQueuedPublish)
 +			if publishErr != nil {
 +				return &sanitizedAdmissionError{
-+					message: errAdmissionCommittedNotScheduled.Error(),
-+					cause:   fmt.Errorf("%w: %w", errAdmissionCommittedNotScheduled, publishErr),
++					message: ErrAdmissionCommittedNotScheduled.Error(),
++					cause:   fmt.Errorf("%w: %w", ErrAdmissionCommittedNotScheduled, publishErr),
 +				}
 +			}
 +			if probeResult.Warning != "" {
@@ -1883,7 +1892,7 @@
  			}
  			if len(cfg.Headers) > 0 {
  				snapshot := &types.DownloadRecord{Artifact: cfg.Artifact,
-@@ -745,44 +848,55 @@
+@@ -745,44 +850,55 @@
  					Headers:      maps.Clone(cfg.Headers),
  				}
  				if err := store.SaveStateWithOptions(cfg.URL, queuedEvent.DestPath, snapshot, store.SaveStateOptions{SkipFileHash: true}); err != nil {
@@ -1936,8 +1945,8 @@
 +			var finalErr error
 +			if commitConfirmed {
 +				finalErr = &sanitizedAdmissionError{
-+					message: errAdmissionCommittedNotScheduled.Error(),
-+					cause:   errAdmissionCommittedNotScheduled,
++					message: ErrAdmissionCommittedNotScheduled.Error(),
++					cause:   ErrAdmissionCommittedNotScheduled,
 +				}
 +			} else if commitOutcomeUnknown {
 +				finalErr = sanitizeAdmissionFailure(store.ErrAdmissionOutcomeUnknown)
@@ -1965,7 +1974,7 @@
  		}
  
  		return cfg.ID, finalFilename, nil
-@@ -797,21 +911,12 @@
+@@ -797,21 +913,12 @@
  	return mgr.buildIsNameActive()(dir, name)
  }
  

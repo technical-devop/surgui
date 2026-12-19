@@ -9792,7 +9792,7 @@ func TestSurguiAttemptEventOrderingTerminalAware(t *testing.T) {
 			Filename: filename,
 			Headers:  map[string]string{"Authorization": "Bearer queued-shutdown-test"},
 		}, id)
-		if err == nil || !errors.Is(err, types.ErrLifecycleEventUnconfirmed) || !errors.Is(err, context.Canceled) {
+		if err == nil || !errors.Is(err, ErrAdmissionCommittedNotScheduled) || !errors.Is(err, types.ErrLifecycleEventUnconfirmed) || !errors.Is(err, context.Canceled) {
 			t.Fatalf("enqueue with stopped bus = %q %q %v, want committed-but-not-scheduled unconfirmed publication error", returnedID, returnedName, err)
 		}
 		if got, want := err.Error(), "download admission was committed but not scheduled; working reservation was retained"; got != want {
