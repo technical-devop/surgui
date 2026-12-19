@@ -7350,7 +7350,7 @@
 +// QueuedSchedulerUnconfirmedMessage is the fixed, sanitized, actionable notice
 +// shown when a manual toggle targets a queued download whose scheduler
 +// membership is unknown (nil). It never includes paths or daemon internals.
-+const QueuedSchedulerUnconfirmedMessage = "Cannot change queued download state: scheduler membership is unconfirmed; refresh or reconnect and try again"
++const QueuedSchedulerUnconfirmedMessage = "Queue unknown; reconnect."
  
  type RootModel struct {
  	lifecycleRevision uint64
@@ -7387,10 +7387,12 @@
  	}
  
  	// Emit any config warnings from startup into the activity log
-@@ -638,6 +625,39 @@
- 	return tea.Batch(cmds...)
- }
+@@ -636,6 +623,39 @@
+ 	}
  
+ 	return tea.Batch(cmds...)
++}
++
 +func (m RootModel) startupResumeIDs() []string {
 +	var resumeIDs []string
 +	for _, d := range m.downloads {
@@ -7422,11 +7424,9 @@
 +		}
 +		return tea.Batch(batch...)()
 +	}
-+}
-+
+ }
+ 
  // FindDownloadByID finds a download by its ID
- func (m *RootModel) FindDownloadByID(id string) *DownloadModel {
- 	for _, d := range m.downloads {
 @@ -872,8 +892,9 @@
  	return time.Since(m.lastResizeTime) < 200*time.Millisecond
  }
@@ -7448,23 +7448,14 @@
  	switch s.Status {
  	case "completed":
  		dm.done = true
-@@ -909,18 +930,17 @@
+@@ -909,35 +930,72 @@
  		dm.pausing = true
  		dm.started = true
  	case "paused":
--		if autoResume {
--			dm.resuming = true
--			dm.paused = true // Will update when resume event received
--		} else {
--			dm.paused = true
--		}
 +		dm.paused = true
- 		dm.started = true
- 	case "queued":
--		// Always resume queued items
--		dm.resuming = true
--		dm.paused = true // Will update when resume event received
- 		dm.started = false
++		dm.started = true
++	case "queued":
++		dm.started = false
 +		dm.schedulerMembershipUnknown = s.SchedulerMember == nil
 +		if s.SchedulerMember != nil && !*s.SchedulerMember {
 +			// Persisted-only queued records are held for manual resume rather
@@ -7472,13 +7463,26 @@
 +			// live queued display here but blocks manual toggle as unconfirmed.
 +			dm.paused = true
 +		}
- 	case "downloading":
- 		dm.started = true
- 	}
-@@ -941,3 +961,41 @@
- 
- 	return dm
- }
++	case "downloading":
++		dm.started = true
++	}
++
++	if s.TotalSize > 0 {
++		dm.progress.SetPercent(s.Progress / 100.0)
++	}
++	if s.Status == "completed" && s.AvgSpeed > 0 {
++		dm.Speed = s.AvgSpeed
++	} else if s.Status == "downloading" && transferui.FiniteRate(s.Speed) {
++		dm.Speed = s.Speed
++	}
++	if s.Status == "completed" && s.TimeTaken > 0 {
++		dm.Elapsed = time.Duration(s.TimeTaken) * time.Millisecond
++	}
++	dm.RateLimit = s.RateLimit
++	dm.RateLimitSet = s.RateLimitSet
++
++	return dm
++}
 +
 +// downloadModelFromStatus maps persisted startup status and separates automatic
 +// startup selection from interactive paused/resuming state.
@@ -7486,14 +7490,18 @@
 +	dm := downloadModelFromLiveStatus(s)
 +	switch s.Status {
 +	case "paused":
-+		if autoResume {
+ 		if autoResume {
 +			dm.startupResume = true
-+			dm.resuming = true
-+			dm.paused = true // Will update when resume event received
-+		} else {
-+			dm.paused = true
-+		}
-+	case "queued":
+ 			dm.resuming = true
+ 			dm.paused = true // Will update when resume event received
+ 		} else {
+ 			dm.paused = true
+ 		}
+-		dm.started = true
+ 	case "queued":
+-		// Always resume queued items
+-		dm.resuming = true
+-		dm.paused = true // Will update when resume event received
 +		if s.SchedulerMember != nil && *s.SchedulerMember {
 +			// Already resident in the running scheduler: never auto-resume,
 +			// and keep live queued state so manual toggle pauses it.
@@ -7513,13 +7521,31 @@
 +			dm.resuming = false
 +			dm.paused = true
 +		}
-+		dm.started = false
+ 		dm.started = false
+-	case "downloading":
+-		dm.started = true
+-	}
+-
+-	if s.TotalSize > 0 {
+-		dm.progress.SetPercent(s.Progress / 100.0)
+-	}
+-	if s.Status == "completed" && s.AvgSpeed > 0 {
+-		dm.Speed = s.AvgSpeed
+-	} else if s.Status == "downloading" && transferui.FiniteRate(s.Speed) {
+-		dm.Speed = s.Speed
+-	}
+-	if s.Status == "completed" && s.TimeTaken > 0 {
+-		dm.Elapsed = time.Duration(s.TimeTaken) * time.Millisecond
+-	}
+-	dm.RateLimit = s.RateLimit
+-	dm.RateLimitSet = s.RateLimitSet
+-
 +	}
-+	return dm
-+}
+ 	return dm
+ }
 --- /dev/null
 +++ b/internal/tui/startup_selection_test.go
-@@ -0,0 +1,1449 @@
+@@ -0,0 +1,1464 @@
 +package tui
 +
 +import (
@@ -7571,6 +7597,19 @@
 +
 +func startupBoolPtr(value bool) *bool {
 +	return &value
++}
++
++func assertStartupWarningVisible(t *testing.T, model RootModel, warning string) {
++	t.Helper()
++	entry := ansiEscapeRE.ReplaceAllString(model.logEntries[len(model.logEntries)-1], "")
++	if !strings.Contains(entry, warning) {
++		t.Fatalf("last activity entry %q does not contain %q", entry, warning)
++	}
++	updated, _ := model.Update(tea.WindowSizeMsg{Width: 140, Height: 36})
++	view := ansiEscapeRE.ReplaceAllString(updated.(RootModel).View().Content, "")
++	if !strings.Contains(view, entry) {
++		t.Fatalf("activity entry including timestamp is not fully visible at 140x36: %q\n%s", entry, view)
++	}
 +}
 +
 +type startupToggleService struct {
@@ -8568,6 +8607,7 @@
 +			if !strings.Contains(joined, QueuedSchedulerUnconfirmedMessage) {
 +				t.Fatalf("manual toggle on unknown membership did not show unconfirmed-state message: %q", joined)
 +			}
++			assertStartupWarningVisible(t, model, "Queue unknown; reconnect.")
 +			download = model.FindDownloadByID(id)
 +			if download == nil {
 +				t.Fatal("blocked toggle removed queued download")
@@ -8803,7 +8843,7 @@
 +	if !ok {
 +		t.Fatalf("resync command returned %T, want resyncDownloadsMsg", resyncCmd())
 +	}
-+	if msg.err == nil || len(msg.statuses) != 0 {
++	if !errors.Is(msg.err, downloadservice.ErrDownloadListUnavailable) || len(msg.statuses) != 0 {
 +		t.Fatalf("resync result err=%v statuses=%+v, want sanitized store failure without partial list", msg.err, msg.statuses)
 +	}
 +
@@ -8814,9 +8854,10 @@
 +	}
 +	model = updated.(RootModel)
 +	joined := strings.Join(model.logEntries[beforeLogs:], "\n")
-+	if !strings.Contains(joined, "Could not refresh download state") || !strings.Contains(joined, downloadservice.ErrDownloadListUnavailable.Error()) {
++	if !strings.Contains(joined, "List refresh failed; retry.") {
 +		t.Fatalf("store failure resync did not show explicit visible indication: %q", joined)
 +	}
++	assertStartupWarningVisible(t, model, "List refresh failed; retry.")
 +	if strings.Contains(joined, root) || strings.Contains(joined, "master.gob") {
 +		t.Fatalf("store failure resync leaked a path in visible log: %q", joined)
 +	}
@@ -8985,7 +9026,27 @@
  				return m, nil
 --- a/internal/tui/update_events.go
 +++ b/internal/tui/update_events.go
-@@ -66,7 +66,7 @@
+@@ -1,6 +1,8 @@
+ package tui
+ 
+ import (
++	"errors"
++
+ 	engineprogress "github.com/SurgeDM/Surge/internal/progress"
+ 	downloadservice "github.com/SurgeDM/Surge/internal/service"
+ 
+@@ -59,6 +61,10 @@
+ 			}
+ 			m.resyncing = false
+ 			m.resyncRetryDelay = 0
++			if errors.Is(msg.err, downloadservice.ErrDownloadListUnavailable) {
++				m.addLogEntry(LogStyleError.Render("List refresh failed; retry."))
++				return m, nil
++			}
+ 			m.addLogEntry(LogStyleError.Render("Could not refresh download state: " + msg.err.Error()))
+ 			return m, nil
+ 		}
+@@ -66,7 +72,7 @@
  		m.resyncRetryDelay = 0
  		downloads := make([]*DownloadModel, 0, len(msg.statuses))
  		for _, status := range msg.statuses {
@@ -8994,7 +9055,7 @@
  		}
  		m.downloads = downloads
  		m.cachedTotalSpeed = m.calcTotalSpeedBps()
-@@ -252,6 +252,7 @@
+@@ -252,6 +258,7 @@
  			d.StartTime = time.Now()
  			d.paused = false
  			d.pausing = false
@@ -9002,7 +9063,7 @@
  			d.hasEtaSpeed = false
  			d.etaSpeed = 0
  			d.lastETA = 0
-@@ -325,6 +326,7 @@
+@@ -325,6 +332,7 @@
  			d.phase = ""
  			d.started = true
  			d.paused, d.pausing, d.resuming = false, false, false
@@ -9010,7 +9071,7 @@
  			if msg.DestPath != "" {
  				d.Destination = msg.DestPath
  			}
-@@ -355,6 +357,7 @@
+@@ -355,6 +363,7 @@
  			d.phase = ""
  			d.started = true
  			d.paused, d.pausing, d.resuming = false, false, false
@@ -9018,7 +9079,7 @@
  			d.err = msg.Err
  			d.done = true
  			m.addStyledLogEntry(logError, "\u2717 Error: "+d.Filename)
-@@ -377,6 +380,7 @@
+@@ -377,6 +386,7 @@
  			d.paused = true
  			d.pausing = false
  			d.resuming = false
@@ -9026,7 +9087,7 @@
  			d.Downloaded = msg.Downloaded
  			d.RateLimit = msg.RateLimit
  			d.RateLimitSet = msg.RateLimitSet
-@@ -397,6 +401,7 @@
+@@ -397,6 +407,7 @@
  			d.paused = false
  			d.pausing = false
  			d.resuming = true
