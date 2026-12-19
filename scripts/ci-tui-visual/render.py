@@ -126,9 +126,9 @@ def render(stage):
             require(title in displayed, "title clipped from terminal screen")
         # Warnings must survive actual terminal rendering as well as Go's View assertion.
         if state_id == "unknown_membership_toggle_warning":
-            require("Cannot change queued" in displayed, "warning prefix clipped from terminal screen")
+            require("Queue unknown; reconnect." in displayed, "full warning clipped from terminal screen")
         if state_id == "persisted_list_failure_resync":
-            require("Could not refresh" in displayed, "warning prefix clipped from terminal screen")
+            require("List refresh failed; retry." in displayed, "full warning clipped from terminal screen")
         image = Image.new("RGB", (140 * cell_w, 36 * cell_h), "#" + bg)
         draw = ImageDraw.Draw(image)
         for y in range(36):

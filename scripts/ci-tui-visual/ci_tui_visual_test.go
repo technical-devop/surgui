@@ -290,6 +290,8 @@ func ciRunUnknownToggleState(t *testing.T, outDir string) ciVisualState {
 
 	ciRequire(t, beforeLogs <= len(model.logEntries), "activity log must not shrink")
 	joined := strings.Join(model.logEntries[beforeLogs:], "\n")
+	const warningText = "Queue unknown; reconnect."
+	ciRequire(t, QueuedSchedulerUnconfirmedMessage == warningText, "unknown-membership warning must match expected text")
 	ciRequire(t, strings.Contains(joined, QueuedSchedulerUnconfirmedMessage), "unknown-membership toggle must log the required warning")
 	download = model.FindDownloadByID(id)
 	ciRequire(t, download != nil, "blocked toggle must retain the row")
@@ -297,11 +299,8 @@ func ciRunUnknownToggleState(t *testing.T, outDir string) ciVisualState {
 	ciRequire(t, download.paused, "blocked toggle must keep the row held")
 	ciRequire(t, !download.resuming && !download.pausing && !download.done && download.err == nil, "blocked toggle must not mutate row state")
 
-	// The activity pane wraps/truncates long entries; verify the visible prefix,
-	// while the full warning is independently asserted in logEntries above.
-	const warningPrefix = "Cannot change queued"
-	evidence, stripped := ciCaptureView(t, outDir, "02-unknown-membership-toggle-warning", model, []string{title}, []string{warningPrefix})
-	ciRequire(t, strings.Contains(stripped, warningPrefix), "warning prefix must be visible in the actual View")
+	evidence, stripped := ciCaptureView(t, outDir, "02-unknown-membership-toggle-warning", model, []string{title}, []string{warningText})
+	ciRequire(t, strings.Contains(stripped, warningText), "full warning must be visible in the actual View")
 	return ciVisualState{
 		ID:              "unknown_membership_toggle_warning",
 		PNG:             "02-unknown-membership-toggle-warning.png",
@@ -310,7 +309,7 @@ func ciRunUnknownToggleState(t *testing.T, outDir string) ciVisualState {
 		ActualGoAssertions: map[string]any{
 			"toggle_cmd_nil":                 true,
 			"warning_logged":                 true,
-			"warning_prefix_visible_in_view": strings.Contains(stripped, warningPrefix),
+			"warning_visible_in_view":        strings.Contains(stripped, warningText),
 			"state_unchanged":                download.schedulerMembershipUnknown && download.paused && !download.resuming && !download.pausing && !download.done && download.err == nil,
 			"service_pause_calls":            pauseCalls,
 			"service_resume_calls":           resumeCalls,
@@ -394,7 +393,7 @@ func ciRunStoreFailureResyncState(t *testing.T, outDir string) ciVisualState {
 	ciRequire(t, nextCmd == nil, "resync failure must not schedule another operation")
 	ciRequire(t, beforeLogs <= len(model.logEntries), "activity log must not shrink")
 	joined := strings.Join(model.logEntries[beforeLogs:], "\n")
-	warningText := "Could not refresh download state"
+	warningText := "List refresh failed; retry."
 	ciRequire(t, strings.Contains(joined, warningText), "resync failure must log the warning")
 	ciRequire(t, strings.Contains(joined, downloadservice.ErrDownloadListUnavailable.Error()), "resync failure must log the sanitized error")
 	ciRequire(t, !strings.Contains(joined, root) && !strings.Contains(joined, "master.gob"), "resync warning must not leak a path")
@@ -414,7 +413,7 @@ func ciRunStoreFailureResyncState(t *testing.T, outDir string) ciVisualState {
 		"03-persisted-list-failure-resync",
 		model,
 		[]string{queueTitle, pausedTitle},
-		[]string{"Could not refresh"},
+		[]string{warningText},
 	)
 	return ciVisualState{
 		ID:              "persisted_list_failure_resync",
@@ -426,7 +425,7 @@ func ciRunStoreFailureResyncState(t *testing.T, outDir string) ciVisualState {
 			"resync_failure_has_no_partial":  len(msg.statuses) == 0,
 			"resync_cmd_nil":                 nextCmd == nil,
 			"warning_logged":                 true,
-			"warning_prefix_visible_in_view": strings.Contains(stripped, "Could not refresh"),
+			"warning_visible_in_view":        strings.Contains(stripped, warningText),
 			"sanitized_no_path_leak":         !strings.Contains(joined, root) && !strings.Contains(joined, "master.gob"),
 			"retained_row_count":             len(model.downloads),
 			"service_pause_calls":            pauseCalls,
