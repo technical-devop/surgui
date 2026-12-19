@@ -188,6 +188,7 @@ impl fmt::Debug for Download {
 /// future Tauri commands can re-query the instance.
 pub struct SurgeClient {
     client: Client,
+    admission_client: Client,
     /// Same security posture as `client`, but with no whole-request timeout so
     /// the indefinite `/events` SSE response is never cut at 10 seconds. Only
     /// connect/handshake is bounded.
@@ -483,6 +484,48 @@ impl fmt::Debug for AddReceipt {
             .field("has_collision", &self.collision.is_some())
             .finish()
     }
+}
+
+/// Result of an opt-in correlated admission. Only a queued receipt contains a
+/// confirmed download id; admission markers are not download receipts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CorrelatedAddOutcome {
+    Receipt(AddReceipt),
+    AdmissionOutcomeUnknown,
+    AdmissionCommittedNotScheduled,
+}
+
+/// No wire data or caller input is retained in these errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CorrelatedAddError {
+    InvalidInput,
+    CollisionApprovalUnsupported,
+    Ambiguous,
+}
+
+impl fmt::Display for CorrelatedAddError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::InvalidInput => "Invalid admission input",
+            Self::CollisionApprovalUnsupported => "Collision protection is incompatible with interactive approval",
+            Self::Ambiguous => "Admission outcome is unconfirmed",
+        })
+    }
+}
+
+impl std::error::Error for CorrelatedAddError {}
+
+fn valid_canonical_admission_id(id: &str) -> bool {
+    id.len() == 36 && id.bytes().enumerate().all(|(i, b)| {
+        if matches!(i, 8 | 13 | 18 | 23) { b == b'-' }
+        else { b.is_ascii_digit() || (b'a'..=b'f').contains(&b) }
+    })
+}
+
+#[derive(Deserialize)]
+struct AdmissionFailureResponse {
+    code: String,
+    id: String,
 }
 
 /// Released `POST /download` request body.
@@ -1354,10 +1397,15 @@ fn map_send_error(err: reqwest::Error) -> ConnectError {
 /// replaces the whole-request timeout with a bounded connect/handshake timeout,
 /// because an idle SSE response must be allowed to stay open indefinitely.
 fn build_manual_client(streaming: bool) -> Result<Client, ConnectError> {
+    build_manual_client_with_retry(streaming, false)
+}
+
+fn build_manual_client_with_retry(streaming: bool, never_retry: bool) -> Result<Client, ConnectError> {
     let mut builder = Client::builder()
         .redirect(Policy::none())
         .no_proxy()
         .connect_timeout(CONNECT_TIMEOUT);
+    if never_retry { builder = builder.retry(reqwest::retry::never()); }
     if !streaming {
         builder = builder.timeout(CONNECT_TIMEOUT);
     }
@@ -1594,10 +1642,12 @@ impl SurgeClient {
         }
         let base = validate_endpoint(endpoint)?;
         let client = build_manual_client(false)?;
+        let admission_client = build_manual_client_with_retry(false, true)?;
         let stream_client = build_manual_client(true)?;
         let downloads = get_list(&client, &base, token).await?;
         Ok(Self {
             client,
+            admission_client,
             stream_client,
             base_url: base,
             token: token.to_string(),
@@ -1812,6 +1862,67 @@ impl SurgeClient {
         url: &str,
     ) -> Result<AddReceipt, ConnectError> {
         self.add_download_receipt_inner(url, true).await
+    }
+
+    /// Submit once with a caller-owned canonical UUID and collision protection.
+    /// Unrecognized replies and transport or body failures are ambiguous, not
+    /// rejections. No request or response data is included in errors.
+    pub async fn add_download_correlated(
+        &self,
+        url: &str,
+        id: &str,
+    ) -> Result<CorrelatedAddOutcome, CorrelatedAddError> {
+        use CorrelatedAddError::{Ambiguous, InvalidInput};
+        if !valid_canonical_admission_id(id) || validate_download_url(url).is_err() {
+            return Err(InvalidInput);
+        }
+        let body = serde_json::to_vec(&AddRequest {
+            url,
+            skip_approval: false,
+            collision_policy: Some("ask"),
+        }).map_err(|_| InvalidInput)?;
+        let mut endpoint = Url::parse(&self.base_url).map_err(|_| InvalidInput)?;
+        endpoint.set_path("/download");
+        endpoint.query_pairs_mut().append_pair("id", id);
+        let response = self.admission_client.post(endpoint).bearer_auth(&self.token)
+            .header(CONTENT_TYPE, "application/json").body(body)
+            .send().await.map_err(|_| Ambiguous)?;
+        let status = response.status();
+        let bytes = read_bounded_body(response).await.map_err(|_| Ambiguous)?;
+        // Approval may already exist, but a 202 does not establish that the
+        // requested collision protection was applied. Never retry it.
+        if status == StatusCode::ACCEPTED {
+            return Err(Ambiguous);
+        }
+        if status == StatusCode::NOT_IMPLEMENTED && collision_policy_needs_approval(&bytes) {
+            return Err(CorrelatedAddError::CollisionApprovalUnsupported);
+        }
+        if status == StatusCode::SERVICE_UNAVAILABLE {
+            let failure: AdmissionFailureResponse = serde_json::from_slice(&bytes).map_err(|_| Ambiguous)?;
+            if failure.id != id { return Err(Ambiguous); }
+            return match failure.code.as_str() {
+                "admission_outcome_unknown" => Ok(CorrelatedAddOutcome::AdmissionOutcomeUnknown),
+                "admission_committed_not_scheduled" => Ok(CorrelatedAddOutcome::AdmissionCommittedNotScheduled),
+                _ => Err(Ambiguous),
+            };
+        }
+        if !matches!(status, StatusCode::OK | StatusCode::CONFLICT) {
+            return Err(Ambiguous);
+        }
+        let parsed: AddResponse = serde_json::from_slice(&bytes).map_err(|_| Ambiguous)?;
+        let receipt = match status {
+            StatusCode::OK if parsed.status.as_deref() == Some("queued") && parsed.id.as_deref() == Some(id) =>
+                AddReceipt { outcome: AddOutcome::Queued, id: parsed.id, collision: None },
+            StatusCode::CONFLICT if parsed.status.as_deref() == Some("collision") => {
+                let decision_id = parsed.decision_id.filter(|v| valid_collision_decision_id(v)).ok_or(Ambiguous)?;
+                let filename = parsed.filename.filter(|v| valid_collision_filename(v)).ok_or(Ambiguous)?;
+                AddReceipt { outcome: AddOutcome::Collision, id: None, collision: Some(CollisionChallenge { decision_id, filename }) }
+            },
+            StatusCode::CONFLICT if parsed.status.as_deref() == Some("error") && parsed.message.as_deref().is_some_and(is_duplicate_message) =>
+                AddReceipt { outcome: AddOutcome::Duplicate, id: None, collision: None },
+            _ => return Err(Ambiguous),
+        };
+        Ok(CorrelatedAddOutcome::Receipt(receipt))
     }
 
     async fn add_download_receipt_inner(
@@ -2413,16 +2524,17 @@ fn parse_managed_ca(ca_pem: &[u8]) -> Result<Vec<Certificate>, ConnectError> {
 /// - TLS early data is never enabled: this crate does not enable reqwest's
 ///   `http3`/`reqwest_unstable` early-data API, so no early data is sent.
 fn build_managed_client(certs: Vec<Certificate>) -> Result<Client, ConnectError> {
-    build_managed_client_with_timeout(certs, true)
+    build_managed_client_with_timeout(certs, true, false)
 }
 
 fn build_managed_stream_client(certs: Vec<Certificate>) -> Result<Client, ConnectError> {
-    build_managed_client_with_timeout(certs, false)
+    build_managed_client_with_timeout(certs, false, false)
 }
 
 fn build_managed_client_with_timeout(
     certs: Vec<Certificate>,
     whole_request_timeout: bool,
+    never_retry: bool,
 ) -> Result<Client, ConnectError> {
     let mut builder = Client::builder()
         .use_rustls_tls()
@@ -2432,6 +2544,7 @@ fn build_managed_client_with_timeout(
         .no_proxy()
         .pool_max_idle_per_host(0)
         .connect_timeout(CONNECT_TIMEOUT);
+    if never_retry { builder = builder.retry(reqwest::retry::never()); }
     if whole_request_timeout {
         builder = builder.timeout(CONNECT_TIMEOUT);
     }
@@ -2460,12 +2573,14 @@ impl SurgeClient {
         validate_managed_token(token)?;
         let certs = parse_managed_ca(ca_pem)?;
         let client = build_managed_client(certs)?;
+        let admission_client = build_managed_client_with_timeout(parse_managed_ca(ca_pem)?, true, true)?;
         let stream_certs = parse_managed_ca(ca_pem)?;
         let stream_client = build_managed_stream_client(stream_certs)?;
         let base = MANAGED_BASE_URL.to_string();
         let downloads = get_list(&client, &base, token).await?;
         Ok(Self {
             client,
+            admission_client,
             stream_client,
             base_url: base,
             token: token.to_string(),
@@ -2517,6 +2632,7 @@ mod tests {
         let stream_client =
             build_managed_stream_client(stream_certs).expect("managed stream client");
         SurgeClient {
+            admission_client: build_managed_client_with_timeout(parse_managed_ca(id.ca_cert_pem().as_bytes()).expect("managed CA"), true, true).expect("admission client"),
             client,
             stream_client,
             base_url: MANAGED_BASE_URL.to_string(),
@@ -2661,6 +2777,7 @@ mod tests {
             thread::sleep(Duration::from_millis(200));
         });
         let surge = SurgeClient {
+            admission_client: build_manual_client_with_retry(false, true).expect("admission client"),
             client: build_manual_client(false).expect("manual client"),
             stream_client: build_manual_client(true).expect("manual stream client"),
             base_url: format!("http://{}", addr),
@@ -2702,6 +2819,7 @@ mod tests {
             stream.flush().expect("flush");
         });
         let surge = SurgeClient {
+            admission_client: build_manual_client_with_retry(false, true).expect("admission client"),
             client: build_manual_client(false).expect("manual client"),
             stream_client: build_manual_client(true).expect("manual stream client"),
             base_url: format!("http://{}", addr),
