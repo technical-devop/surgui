@@ -3464,14 +3464,20 @@ impl ConnectionManager {
             {
                 return fixed(S::Unavailable);
             }
-            if self
-                .admission_workers
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                    (count < MAX_ADMISSION_BINDINGS).then_some(count + 1)
-                })
-                .is_err()
-            {
-                return fixed(S::Unavailable);
+            let mut count = self.admission_workers.load(Ordering::Acquire);
+            loop {
+                if count >= MAX_ADMISSION_BINDINGS {
+                    return fixed(S::Unavailable);
+                }
+                match self.admission_workers.compare_exchange_weak(
+                    count,
+                    count + 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => count = actual,
+                }
             }
             binding.phase = AdmissionPhase::InFlight;
             binding.clone()
@@ -5662,8 +5668,8 @@ pub async fn add_correlated_admission(
     url: String,
     id: String,
     state: tauri::State<'_, ConnectionManager>,
-) -> CorrelatedAdmissionDto {
-    state.add_correlated_admission(&url, &id).await
+) -> Result<CorrelatedAdmissionDto, AdmissionReservationError> {
+    Ok(state.add_correlated_admission(&url, &id).await)
 }
 
 /// Read-only, advisory, session-bound observation; inconclusive after restart.
@@ -5671,8 +5677,8 @@ pub async fn add_correlated_admission(
 pub async fn check_correlated_admission(
     id: String,
     state: tauri::State<'_, ConnectionManager>,
-) -> AdvisoryAdmissionDto {
-    state.check_correlated_admission(&id).await
+) -> Result<AdvisoryAdmissionDto, AdmissionReservationError> {
+    Ok(state.check_correlated_admission(&id).await)
 }
 
 /// Enqueue a download with the batch checkbox value.
