@@ -110,6 +110,12 @@ $SchedulerTestNames = @(
   'TestUniqueFilePath_Preservation'
 )
 $CollisionAPITestNames = @(
+  'TestSurguiAdmissionErrorCorrelation',
+  'TestSurguiAdmissionRealLifecycleCorrelation',
+  'TestSurguiAdmissionBatchNoFabricatedHistory',
+  'TestSurguiAdmissionBatchStopsAfterAmbiguousItem',
+  'TestSurguiAdmissionMixedBatchRealLifecycle',
+  'TestSurguiAdmissionBatchPriorResultsPrivacy',
   'TestSurguiCollisionAskRealDestination',
   'TestSurguiCollisionAskDoesNotOverwriteLateDestination',
   'TestSurguiCollisionAskResolvesCategoryDestination',

@@ -81,6 +81,12 @@ SCHEDULER_TEST_NAMES=(
   "TestUniqueFilePath_Preservation"
 )
 COLLISION_API_TEST_NAMES=(
+  "TestSurguiAdmissionErrorCorrelation"
+  "TestSurguiAdmissionRealLifecycleCorrelation"
+  "TestSurguiAdmissionBatchNoFabricatedHistory"
+  "TestSurguiAdmissionBatchStopsAfterAmbiguousItem"
+  "TestSurguiAdmissionMixedBatchRealLifecycle"
+  "TestSurguiAdmissionBatchPriorResultsPrivacy"
   "TestSurguiCollisionAskRealDestination"
   "TestSurguiCollisionAskDoesNotOverwriteLateDestination"
   "TestSurguiCollisionAskResolvesCategoryDestination"

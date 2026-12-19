@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -57,6 +58,69 @@ type surguiCollisionAPISetup struct {
 	mux     *http.ServeMux
 	pool    *scheduler.Scheduler
 	service *service.LocalDownloadService
+}
+
+// The route fixture captures the ID passed to the service and returns wrapped errors.
+type surguiAdmissionErrorService struct {
+	service.DownloadService
+	err   error
+	id    string
+	calls int
+}
+
+func (s *surguiAdmissionErrorService) AddWithID(url, path, filename string, mirrors []string, headers map[string]string, id string, explicit bool, workers int, chunk int64) (string, error) {
+	s.calls++
+	s.id = id
+	return "", s.err
+}
+
+func (s *surguiAdmissionErrorService) Add(url, path, filename string, mirrors []string, headers map[string]string, explicit bool, workers int, chunk int64) (string, error) {
+	s.calls++
+	return "", s.err
+}
+
+func TestSurguiAdmissionErrorCorrelation(t *testing.T) {
+	setupIsolatedCmdState(t)
+	restoreCollisionTestSystemRoot(t)
+	oldLifecycle, oldService, oldPool := GlobalLifecycle, GlobalService, GlobalPool
+	GlobalLifecycle, GlobalService, GlobalPool = nil, nil, nil
+	t.Cleanup(func() { GlobalLifecycle, GlobalService, GlobalPool = oldLifecycle, oldService, oldPool })
+	globalSettings = config.DefaultSettings()
+	const canonical = "123e4567-e89b-12d3-a456-426614174000"
+	const secret = "/private/synthetic-admission-path"
+	cases := []struct {
+		name, id string
+		cause    error
+	}{
+		{"unknown", canonical, store.ErrAdmissionOutcomeUnknown},
+		{"committed", canonical, orchestrator.ErrAdmissionCommittedNotScheduled},
+		{"missing-id", "", store.ErrAdmissionOutcomeUnknown},
+		{"uppercase-id", strings.ToUpper(canonical), store.ErrAdmissionOutcomeUnknown},
+		{"compact-id", strings.ReplaceAll(canonical, "-", ""), orchestrator.ErrAdmissionCommittedNotScheduled},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := &surguiAdmissionErrorService{err: fmt.Errorf("%s: %w", secret, errors.Join(tc.cause, types.ErrLifecycleEventUnconfirmed))}
+			mux := http.NewServeMux()
+			registerHTTPRoutes(mux, 0, t.TempDir(), fixture)
+			target := "/download"
+			if tc.id != "" {
+				target += "?id=" + tc.id
+			}
+			recorder := httptest.NewRecorder()
+			mux.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, target, strings.NewReader(`{"url":"https://example.invalid/file.bin","skip_approval":true,"skip_duplicate_warning":true}`)))
+			if fixture.calls != 1 || fixture.id != tc.id {
+				t.Fatalf("enqueue calls=%d id=%q, want 1 and %q", fixture.calls, fixture.id, tc.id)
+			}
+			if recorder.Code != http.StatusServiceUnavailable || recorder.Body.String() != "download admission could not be confirmed\n" {
+				t.Fatalf("fallback response=%d %q", recorder.Code, recorder.Body.String())
+			}
+			master, err := store.LoadMasterList()
+			if err != nil || len(master.Downloads) != 0 {
+				t.Fatalf("fallback fabricated history: %#v, %v", master, err)
+			}
+		})
+	}
 }
 
 type surguiCollisionLifecycleStreamCounter struct {
@@ -4845,6 +4909,420 @@ func setupSurguiAttemptAdmissionAPIFixture(t *testing.T, authToken string) *surg
 	return fixture
 }
 
+func TestSurguiAdmissionRealLifecycleCorrelation(t *testing.T) {
+	const token = "surgui-test-token-admission-correlation-0123456789abcdef"
+	const canonical = "123e4567-e89b-12d3-a456-426614174000"
+	for _, tc := range []struct {
+		name, id   string
+		correlated bool
+	}{
+		{"canonical", canonical, true},
+		{"missing", "", false},
+		{"uppercase", strings.ToUpper(canonical), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := setupSurguiAttemptAdmissionAPIFixture(t, token)
+			var calls atomic.Int32
+			fixture.restoreStoreHook = store.SetParentDirSyncHookForTest(func(path string, real func(string) error) error {
+				if path == fixture.admissionPath {
+					calls.Add(1)
+					return fmt.Errorf("sensitive admission path %s: %w", path, store.ErrParentSyncUncertain)
+				}
+				return real(path)
+			})
+			code, raw := postSurguiAttemptDownload(t, fixture.daemon, token, tc.id, map[string]interface{}{
+				"url": fixture.origin.URL + "/unknown", "path": fixture.downloadDir,
+				"filename": "unknown.bin", "skip_approval": true, "skip_duplicate_warning": true,
+			})
+			if calls.Load() != 1 || code != http.StatusServiceUnavailable {
+				t.Fatalf("sync calls=%d status=%d body=%s", calls.Load(), code, raw)
+			}
+			if tc.correlated {
+				var got map[string]string
+				if err := json.Unmarshal(raw, &got); err != nil || !reflect.DeepEqual(got, map[string]string{"code": "admission_outcome_unknown", "id": tc.id}) {
+					t.Fatalf("correlated response=%s, err=%v", raw, err)
+				}
+			} else if string(raw) != "download admission could not be confirmed\n" {
+				t.Fatalf("uncorrelated response=%q", raw)
+			}
+			fixture.restoreStoreHook()
+			fixture.restoreStoreHook = nil
+			if tc.correlated {
+				state, err := store.AdmissionState(tc.id)
+				if err != nil || state != store.AdmissionIntent {
+					t.Fatalf("caller admission intent state=%q, err=%v", state, err)
+				}
+			}
+			master, err := store.LoadMasterList()
+			if err != nil || len(master.Downloads) != 0 {
+				t.Fatalf("unknown outcome fabricated history: %#v, %v", master, err)
+			}
+		})
+	}
+	t.Run("committed-not-scheduled", func(t *testing.T) {
+		fixture := setupSurguiAttemptAdmissionAPIFixture(t, token)
+		pool := GlobalPool
+		var syncCalls, workerDone atomic.Int32
+		pool.SetWorkerDoneHookForTest(func() { workerDone.Add(1) })
+		commitReached := make(chan struct{})
+		releaseCommit := make(chan struct{})
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(releaseCommit) }) }
+		t.Cleanup(release)
+		fixture.restoreStoreHook = store.SetParentDirSyncHookForTest(func(path string, real func(string) error) error {
+			if err := real(path); err != nil {
+				return err
+			}
+			if path == fixture.admissionPath && syncCalls.Add(1) == 2 {
+				close(commitReached)
+				select {
+				case <-releaseCommit:
+				case <-time.After(10 * time.Second):
+					return errors.New("commit barrier timed out")
+				}
+			}
+			return nil
+		})
+		// The closed bus makes queued publication fail after commit. The sync
+		// barrier observes the scheduler's reserved, not-yet-runnable entry.
+		GlobalLifecycle.GetEventBus().Shutdown()
+		body, err := json.Marshal(map[string]interface{}{
+			"url": fixture.origin.URL + "/committed", "path": fixture.downloadDir,
+			"filename": "committed.bin", "skip_approval": true, "skip_duplicate_warning": true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		request, err := http.NewRequest(http.MethodPost, fixture.daemon.URL+"/download?id="+canonical, bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Authorization", "Bearer "+token)
+		type result struct {
+			code int
+			raw  []byte
+			err  error
+		}
+		results := make(chan result, 1)
+		go func() {
+			response, err := (&http.Client{Timeout: 15 * time.Second}).Do(request)
+			if err != nil {
+				results <- result{err: err}
+				return
+			}
+			defer response.Body.Close()
+			raw, err := io.ReadAll(response.Body)
+			results <- result{code: response.StatusCode, raw: raw, err: err}
+		}()
+		select {
+		case <-commitReached:
+		case <-time.After(10 * time.Second):
+			t.Fatal("commit barrier not reached")
+		}
+		status := pool.GetStatus(canonical)
+		if status == nil || status.ID != canonical || status.Status != "queued" || pool.RemovalSettled(canonical) {
+			t.Fatalf("commit-barrier scheduler status=%#v", status)
+		}
+		release()
+		var response result
+		select {
+		case response = <-results:
+		case <-time.After(15 * time.Second):
+			t.Fatal("admission response not returned")
+		}
+		if response.err != nil {
+			t.Fatal(response.err)
+		}
+		code, raw := response.code, response.raw
+		var got map[string]string
+		if err := json.Unmarshal(raw, &got); code != http.StatusServiceUnavailable || err != nil || !reflect.DeepEqual(got, map[string]string{"code": "admission_committed_not_scheduled", "id": canonical}) {
+			t.Fatalf("committed response=%d %s, err=%v", code, raw, err)
+		}
+		state, err := store.AdmissionState(canonical)
+		if err != nil || state != store.AdmissionCommitted {
+			t.Fatalf("admission state=%q, err=%v", state, err)
+		}
+		record, err := store.GetDownload(canonical)
+		if err != nil || record == nil || record.ID != canonical {
+			t.Fatalf("committed record=%#v, err=%v", record, err)
+		}
+		master, err := store.LoadMasterList()
+		if err != nil || len(master.Downloads) != 1 || master.Downloads[0].ID != canonical {
+			t.Fatalf("committed history=%#v, err=%v", master, err)
+		}
+		if !pool.RemovalSettled(canonical) || pool.GetStatus(canonical) != nil || pool.ActiveCount() != 0 || len(pool.GetAll()) != 0 || workerDone.Load() != 0 {
+			t.Fatalf("committed attempt remained scheduled or ran: settled=%v status=%#v active=%d workerDone=%d", pool.RemovalSettled(canonical), pool.GetStatus(canonical), pool.ActiveCount(), workerDone.Load())
+		}
+	})
+}
+
+type surguiBatchInterruptedService struct {
+	service.DownloadService
+	cause error
+	urls  []string
+}
+
+func (s *surguiBatchInterruptedService) Add(url, path, filename string, mirrors []string, headers map[string]string, explicit bool, workers int, chunk int64) (string, error) {
+	s.urls = append(s.urls, url)
+	if len(s.urls) == 1 {
+		const id = "confirmed-batch-fixture"
+		if err := store.AddToMasterList(types.DownloadRecord{ID: id, URL: url, Filename: filename, Status: "queued"}); err != nil {
+			return "", err
+		}
+		return id, nil
+	}
+	return "", fmt.Errorf("sensitive fallback path /private/batch: %w", s.cause)
+}
+
+func TestSurguiAdmissionBatchStopsAfterAmbiguousItem(t *testing.T) {
+	setupIsolatedCmdState(t)
+	restoreCollisionTestSystemRoot(t)
+	oldLifecycle, oldService, oldPool := GlobalLifecycle, GlobalService, GlobalPool
+	GlobalLifecycle, GlobalService, GlobalPool = nil, nil, nil
+	t.Cleanup(func() { GlobalLifecycle, GlobalService, GlobalPool = oldLifecycle, oldService, oldPool })
+	globalSettings = config.DefaultSettings()
+	for _, tc := range []struct {
+		name, code string
+		cause      error
+	}{
+		{"unknown", "admission_outcome_unknown", store.ErrAdmissionOutcomeUnknown},
+		{"committed", "admission_committed_not_scheduled", orchestrator.ErrAdmissionCommittedNotScheduled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := &surguiBatchInterruptedService{cause: tc.cause}
+			mux := http.NewServeMux()
+			registerHTTPRoutes(mux, 0, t.TempDir(), fixture)
+			body := `{"skip_approval":true,"downloads":[{"url":"https://example.invalid/first","filename":"first.bin"},{"url":"https://example.invalid/second","filename":"second.bin"},{"url":"https://example.invalid/later","filename":"later.bin"}]}`
+			recorder := httptest.NewRecorder()
+			mux.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/download/batch", strings.NewReader(body)))
+			var got map[string]interface{}
+			want := map[string]interface{}{"code": tc.code, "index": float64(1), "count": float64(1), "message": "Batch admission interrupted; do not automatically retry.", "prior_results": []interface{}{map[string]interface{}{"index": float64(0), "outcome": "queued"}}}
+			if err := json.Unmarshal(recorder.Body.Bytes(), &got); recorder.Code != http.StatusServiceUnavailable || err != nil || !reflect.DeepEqual(got, want) {
+				t.Fatalf("batch response=%d %s, err=%v", recorder.Code, recorder.Body.String(), err)
+			}
+			wantURLs := []string{"https://example.invalid/first", "https://example.invalid/second"}
+			if !reflect.DeepEqual(fixture.urls, wantURLs) {
+				t.Fatalf("enqueue calls=%v, want exactly %v", fixture.urls, wantURLs)
+			}
+			master, err := store.LoadMasterList()
+			if err != nil || len(master.Downloads) != 1 || master.Downloads[0].ID != "confirmed-batch-fixture" {
+				t.Fatalf("batch history=%#v, err=%v", master, err)
+			}
+		})
+	}
+}
+
+func TestSurguiAdmissionMixedBatchRealLifecycle(t *testing.T) {
+	const token = "surgui-test-token-mixed-batch-0123456789abcdef"
+	fixture := setupSurguiAttemptAdmissionAPIFixture(t, token)
+	var firstRequests, secondRequests, laterRequests, injected atomic.Int32
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/first":
+			firstRequests.Add(1)
+		case "/second":
+			secondRequests.Add(1)
+		case "/later":
+			laterRequests.Add(1)
+		}
+		w.Header().Set("Content-Length", "1")
+		if r.Method != http.MethodHead {
+			_, _ = w.Write([]byte("x"))
+		}
+	}))
+	t.Cleanup(origin.Close)
+	fixture.restoreStoreHook = store.SetParentDirSyncHookForTest(func(path string, real func(string) error) error {
+		if path == fixture.admissionPath {
+			frame, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			// The registry header is magic(8), version(4), length(8), digest(32).
+			// A second entry can only be the second batch item's new intent.
+			if len(frame) >= 56 && string(frame[:8]) == "SURGADM1" && binary.BigEndian.Uint32(frame[52:56]) == 2 && injected.CompareAndSwap(0, 1) {
+				return fmt.Errorf("private batch state %s: %w", path, store.ErrParentSyncUncertain)
+			}
+		}
+		return real(path)
+	})
+	body, err := json.Marshal(map[string]interface{}{
+		"path": fixture.downloadDir, "skip_approval": true,
+		"downloads": []map[string]string{
+			{"url": origin.URL + "/first", "filename": "first.bin"},
+			{"url": origin.URL + "/second", "filename": "second.bin"},
+			{"url": origin.URL + "/later", "filename": "later.bin"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request, err := http.NewRequest(http.MethodPost, fixture.daemon.URL+"/download/batch", bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Authorization", "Bearer "+token)
+	response, err := (&http.Client{Timeout: 20 * time.Second}).Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	raw, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]interface{}
+	want := map[string]interface{}{"code": "admission_outcome_unknown", "index": float64(1), "count": float64(1), "message": "Batch admission interrupted; do not automatically retry.", "prior_results": []interface{}{map[string]interface{}{"index": float64(0), "outcome": "queued"}}}
+	if err := json.Unmarshal(raw, &got); response.StatusCode != http.StatusServiceUnavailable || err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("mixed batch response=%d %s err=%v", response.StatusCode, raw, err)
+	}
+	if injected.Load() != 1 || firstRequests.Load() == 0 || secondRequests.Load() == 0 || laterRequests.Load() != 0 {
+		t.Fatalf("probes first=%d second=%d later=%d injected=%d", firstRequests.Load(), secondRequests.Load(), laterRequests.Load(), injected.Load())
+	}
+	fixture.restoreStoreHook()
+	fixture.restoreStoreHook = nil
+	master, err := store.LoadMasterList()
+	if err != nil || len(master.Downloads) != 1 || master.Downloads[0].URL != origin.URL+"/first" {
+		t.Fatalf("mixed batch fabricated or lost history: %#v, %v", master, err)
+	}
+	entries, err := os.ReadDir(fixture.downloadDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), "later.bin") {
+			t.Fatalf("later item created artifact %q", entry.Name())
+		}
+	}
+}
+
+type surguiBatchPriorOutcomeService struct {
+	service.DownloadService
+	urls []string
+}
+
+func (s *surguiBatchPriorOutcomeService) Add(url, path, filename string, mirrors []string, headers map[string]string, explicit bool, workers int, chunk int64) (string, error) {
+	s.urls = append(s.urls, url)
+	switch len(s.urls) {
+	case 1:
+		return "", errors.New("private ordinary failure /secret/path")
+	case 2:
+		return "private-success-id", nil
+	default:
+		return "", fmt.Errorf("private uncertain error: %w", store.ErrAdmissionOutcomeUnknown)
+	}
+}
+
+func TestSurguiAdmissionBatchPriorResultsPrivacy(t *testing.T) {
+	setupIsolatedCmdState(t)
+	restoreCollisionTestSystemRoot(t)
+	oldLifecycle, oldService, oldPool := GlobalLifecycle, GlobalService, GlobalPool
+	GlobalLifecycle, GlobalService, GlobalPool = nil, nil, nil
+	t.Cleanup(func() { GlobalLifecycle, GlobalService, GlobalPool = oldLifecycle, oldService, oldPool })
+	globalSettings = config.DefaultSettings()
+	fixture := &surguiBatchPriorOutcomeService{}
+	mux := http.NewServeMux()
+	registerHTTPRoutes(mux, 0, t.TempDir(), fixture)
+	body := `{"skip_approval":true,"downloads":[{"url":"https://example.invalid/ordinary","filename":"one.bin"},{"url":"https://example.invalid/success","filename":"two.bin"},{"url":"https://example.invalid/uncertain","filename":"three.bin"},{"url":"https://example.invalid/later","filename":"four.bin"}]}`
+	recorder := httptest.NewRecorder()
+	mux.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/download/batch", strings.NewReader(body)))
+	var got map[string]interface{}
+	want := map[string]interface{}{
+		"code": "admission_outcome_unknown", "index": float64(2), "count": float64(1),
+		"message": "Batch admission interrupted; do not automatically retry.",
+		"prior_results": []interface{}{
+			map[string]interface{}{"index": float64(0), "outcome": "error_returned"},
+			map[string]interface{}{"index": float64(1), "outcome": "queued"},
+		},
+	}
+	if err := json.Unmarshal(recorder.Body.Bytes(), &got); recorder.Code != http.StatusServiceUnavailable || err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("prior results response=%d %s err=%v", recorder.Code, recorder.Body.String(), err)
+	}
+	wantURLs := []string{"https://example.invalid/ordinary", "https://example.invalid/success", "https://example.invalid/uncertain"}
+	if !reflect.DeepEqual(fixture.urls, wantURLs) {
+		t.Fatalf("enqueue calls=%v, want %v", fixture.urls, wantURLs)
+	}
+}
+
+func TestSurguiAdmissionBatchNoFabricatedHistory(t *testing.T) {
+	const token = "surgui-test-token-batch-admission-0123456789abcdef"
+	for _, tc := range []struct {
+		name      string
+		committed bool
+	}{{"unknown", false}, {"committed", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := setupSurguiAttemptAdmissionAPIFixture(t, token)
+			var calls atomic.Int32
+			if tc.committed {
+				GlobalLifecycle.GetEventBus().Shutdown()
+			} else {
+				fixture.restoreStoreHook = store.SetParentDirSyncHookForTest(func(path string, real func(string) error) error {
+					if path == fixture.admissionPath {
+						calls.Add(1)
+						return fmt.Errorf("private batch path %s: %w", path, store.ErrParentSyncUncertain)
+					}
+					return real(path)
+				})
+			}
+			body, err := json.Marshal(map[string]interface{}{
+				"path": fixture.downloadDir, "skip_approval": true,
+				"downloads": []map[string]string{{"url": fixture.origin.URL + "/batch-private", "filename": "batch.bin"}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			request, err := http.NewRequest(http.MethodPost, fixture.daemon.URL+"/download/batch", bytes.NewReader(body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			request.Header.Set("Content-Type", "application/json")
+			request.Header.Set("Authorization", "Bearer "+token)
+			response, err := (&http.Client{Timeout: 15 * time.Second}).Do(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer response.Body.Close()
+			raw, err := io.ReadAll(response.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got map[string]interface{}
+			code := "admission_outcome_unknown"
+			if tc.committed {
+				code = "admission_committed_not_scheduled"
+			}
+			want := map[string]interface{}{"code": code, "index": float64(0), "count": float64(0), "message": "Batch admission interrupted; do not automatically retry.", "prior_results": []interface{}{}}
+			if err := json.Unmarshal(raw, &got); response.StatusCode != http.StatusServiceUnavailable || err != nil || !reflect.DeepEqual(got, want) {
+				t.Fatalf("batch response=%d %s, err=%v", response.StatusCode, raw, err)
+			}
+			if !tc.committed {
+				if calls.Load() != 1 {
+					t.Fatalf("sync calls=%d, want one admission attempt", calls.Load())
+				}
+				fixture.restoreStoreHook()
+				fixture.restoreStoreHook = nil
+			}
+			master, err := store.LoadMasterList()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !tc.committed && len(master.Downloads) != 0 {
+				t.Fatalf("unknown batch fabricated history: %#v", master.Downloads)
+			}
+			if tc.committed {
+				if len(master.Downloads) != 1 {
+					t.Fatalf("committed batch history=%#v", master.Downloads)
+				}
+				state, err := store.AdmissionState(master.Downloads[0].ID)
+				if err != nil || state != store.AdmissionCommitted {
+					t.Fatalf("batch committed state=%q err=%v", state, err)
+				}
+			}
+		})
+	}
+}
+
 func TestSurguiAttemptEnqueueIntentFailureAPIRedaction(t *testing.T) {
 	const authToken = "surgui-test-token-attempt-intent-api-redaction-0123456789abcdef"
 	const (
@@ -4876,10 +5354,10 @@ func TestSurguiAttemptEnqueueIntentFailureAPIRedaction(t *testing.T) {
 	if calls := syncHookCalls.Load(); calls != 1 {
 		t.Fatalf("admission sync hook calls = %d, want exactly 1", calls)
 	}
-	if code != http.StatusInternalServerError {
-		t.Fatalf("download API admission failure returned %d, want 500 (body %q)", code, raw)
+	if code != http.StatusServiceUnavailable {
+		t.Fatalf("download API admission failure returned %d, want 503 (body %q)", code, raw)
 	}
-	const expectedMessage = "download admission outcome is unknown; working reservation was retained"
+	const expectedMessage = "download admission could not be confirmed"
 	if got := string(raw); got != expectedMessage+"\n" {
 		t.Fatalf("download API admission failure response = %q, want exact sanitized admission result %q", got, expectedMessage+"\n")
 	}
