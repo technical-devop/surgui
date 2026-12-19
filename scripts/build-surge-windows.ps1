@@ -306,6 +306,8 @@ $AttemptOrchTestNames = @(
   'TestSurguiAttemptResumeBatchAdmissionGuard'
 )
 $AdmissionCommitTestNames = @(
+  'TestAdmissionRecoverySnapshotCases',
+  'TestAdmissionRecoverySnapshotSyncFailureAndLock',
   'TestAdmissionCommitDurableBeginCommit',
   'TestAdmissionCommitInjectedPreRenameErrorPreservesOldState',
   'TestAdmissionCommitInjectedPostRenameSyncUncertainty',

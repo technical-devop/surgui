@@ -277,6 +277,8 @@ ATTEMPT_ORCH_TEST_NAMES=(
   "TestSurguiAttemptResumeBatchAdmissionGuard"
 )
 ADMISSION_COMMIT_TEST_NAMES=(
+  "TestAdmissionRecoverySnapshotCases"
+  "TestAdmissionRecoverySnapshotSyncFailureAndLock"
   "TestAdmissionCommitDurableBeginCommit"
   "TestAdmissionCommitInjectedPreRenameErrorPreservesOldState"
   "TestAdmissionCommitInjectedPostRenameSyncUncertainty"
