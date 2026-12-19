@@ -507,7 +507,9 @@ impl fmt::Display for CorrelatedAddError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::InvalidInput => "Invalid admission input",
-            Self::CollisionApprovalUnsupported => "Collision protection is incompatible with interactive approval",
+            Self::CollisionApprovalUnsupported => {
+                "Collision protection is incompatible with interactive approval"
+            }
             Self::Ambiguous => "Admission outcome is unconfirmed",
         })
     }
@@ -516,10 +518,14 @@ impl fmt::Display for CorrelatedAddError {
 impl std::error::Error for CorrelatedAddError {}
 
 fn valid_canonical_admission_id(id: &str) -> bool {
-    id.len() == 36 && id.bytes().enumerate().all(|(i, b)| {
-        if matches!(i, 8 | 13 | 18 | 23) { b == b'-' }
-        else { b.is_ascii_digit() || (b'a'..=b'f').contains(&b) }
-    })
+    id.len() == 36
+        && id.bytes().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_digit() || (b'a'..=b'f').contains(&b)
+            }
+        })
 }
 
 #[derive(Deserialize)]
@@ -1400,12 +1406,17 @@ fn build_manual_client(streaming: bool) -> Result<Client, ConnectError> {
     build_manual_client_with_retry(streaming, false)
 }
 
-fn build_manual_client_with_retry(streaming: bool, never_retry: bool) -> Result<Client, ConnectError> {
+fn build_manual_client_with_retry(
+    streaming: bool,
+    never_retry: bool,
+) -> Result<Client, ConnectError> {
     let mut builder = Client::builder()
         .redirect(Policy::none())
         .no_proxy()
         .connect_timeout(CONNECT_TIMEOUT);
-    if never_retry { builder = builder.retry(reqwest::retry::never()); }
+    if never_retry {
+        builder = builder.retry(reqwest::retry::never());
+    }
     if !streaming {
         builder = builder.timeout(CONNECT_TIMEOUT);
     }
@@ -1880,13 +1891,20 @@ impl SurgeClient {
             url,
             skip_approval: false,
             collision_policy: Some("ask"),
-        }).map_err(|_| InvalidInput)?;
+        })
+        .map_err(|_| InvalidInput)?;
         let mut endpoint = Url::parse(&self.base_url).map_err(|_| InvalidInput)?;
         endpoint.set_path("/download");
         endpoint.query_pairs_mut().append_pair("id", id);
-        let response = self.admission_client.post(endpoint).bearer_auth(&self.token)
-            .header(CONTENT_TYPE, "application/json").body(body)
-            .send().await.map_err(|_| Ambiguous)?;
+        let response = self
+            .admission_client
+            .post(endpoint)
+            .bearer_auth(&self.token)
+            .header(CONTENT_TYPE, "application/json")
+            .body(body)
+            .send()
+            .await
+            .map_err(|_| Ambiguous)?;
         let status = response.status();
         let bytes = read_bounded_body(response).await.map_err(|_| Ambiguous)?;
         // Approval may already exist, but a 202 does not establish that the
@@ -1898,11 +1916,16 @@ impl SurgeClient {
             return Err(CorrelatedAddError::CollisionApprovalUnsupported);
         }
         if status == StatusCode::SERVICE_UNAVAILABLE {
-            let failure: AdmissionFailureResponse = serde_json::from_slice(&bytes).map_err(|_| Ambiguous)?;
-            if failure.id != id { return Err(Ambiguous); }
+            let failure: AdmissionFailureResponse =
+                serde_json::from_slice(&bytes).map_err(|_| Ambiguous)?;
+            if failure.id != id {
+                return Err(Ambiguous);
+            }
             return match failure.code.as_str() {
                 "admission_outcome_unknown" => Ok(CorrelatedAddOutcome::AdmissionOutcomeUnknown),
-                "admission_committed_not_scheduled" => Ok(CorrelatedAddOutcome::AdmissionCommittedNotScheduled),
+                "admission_committed_not_scheduled" => {
+                    Ok(CorrelatedAddOutcome::AdmissionCommittedNotScheduled)
+                }
                 _ => Err(Ambiguous),
             };
         }
@@ -1911,15 +1934,44 @@ impl SurgeClient {
         }
         let parsed: AddResponse = serde_json::from_slice(&bytes).map_err(|_| Ambiguous)?;
         let receipt = match status {
-            StatusCode::OK if parsed.status.as_deref() == Some("queued") && parsed.id.as_deref() == Some(id) =>
-                AddReceipt { outcome: AddOutcome::Queued, id: parsed.id, collision: None },
+            StatusCode::OK
+                if parsed.status.as_deref() == Some("queued")
+                    && parsed.id.as_deref() == Some(id) =>
+            {
+                AddReceipt {
+                    outcome: AddOutcome::Queued,
+                    id: parsed.id,
+                    collision: None,
+                }
+            }
             StatusCode::CONFLICT if parsed.status.as_deref() == Some("collision") => {
-                let decision_id = parsed.decision_id.filter(|v| valid_collision_decision_id(v)).ok_or(Ambiguous)?;
-                let filename = parsed.filename.filter(|v| valid_collision_filename(v)).ok_or(Ambiguous)?;
-                AddReceipt { outcome: AddOutcome::Collision, id: None, collision: Some(CollisionChallenge { decision_id, filename }) }
-            },
-            StatusCode::CONFLICT if parsed.status.as_deref() == Some("error") && parsed.message.as_deref().is_some_and(is_duplicate_message) =>
-                AddReceipt { outcome: AddOutcome::Duplicate, id: None, collision: None },
+                let decision_id = parsed
+                    .decision_id
+                    .filter(|v| valid_collision_decision_id(v))
+                    .ok_or(Ambiguous)?;
+                let filename = parsed
+                    .filename
+                    .filter(|v| valid_collision_filename(v))
+                    .ok_or(Ambiguous)?;
+                AddReceipt {
+                    outcome: AddOutcome::Collision,
+                    id: None,
+                    collision: Some(CollisionChallenge {
+                        decision_id,
+                        filename,
+                    }),
+                }
+            }
+            StatusCode::CONFLICT
+                if parsed.status.as_deref() == Some("error")
+                    && parsed.message.as_deref().is_some_and(is_duplicate_message) =>
+            {
+                AddReceipt {
+                    outcome: AddOutcome::Duplicate,
+                    id: None,
+                    collision: None,
+                }
+            }
             _ => return Err(Ambiguous),
         };
         Ok(CorrelatedAddOutcome::Receipt(receipt))
@@ -2544,7 +2596,9 @@ fn build_managed_client_with_timeout(
         .no_proxy()
         .pool_max_idle_per_host(0)
         .connect_timeout(CONNECT_TIMEOUT);
-    if never_retry { builder = builder.retry(reqwest::retry::never()); }
+    if never_retry {
+        builder = builder.retry(reqwest::retry::never());
+    }
     if whole_request_timeout {
         builder = builder.timeout(CONNECT_TIMEOUT);
     }
@@ -2573,7 +2627,8 @@ impl SurgeClient {
         validate_managed_token(token)?;
         let certs = parse_managed_ca(ca_pem)?;
         let client = build_managed_client(certs)?;
-        let admission_client = build_managed_client_with_timeout(parse_managed_ca(ca_pem)?, true, true)?;
+        let admission_client =
+            build_managed_client_with_timeout(parse_managed_ca(ca_pem)?, true, true)?;
         let stream_certs = parse_managed_ca(ca_pem)?;
         let stream_client = build_managed_stream_client(stream_certs)?;
         let base = MANAGED_BASE_URL.to_string();
@@ -2632,7 +2687,12 @@ mod tests {
         let stream_client =
             build_managed_stream_client(stream_certs).expect("managed stream client");
         SurgeClient {
-            admission_client: build_managed_client_with_timeout(parse_managed_ca(id.ca_cert_pem().as_bytes()).expect("managed CA"), true, true).expect("admission client"),
+            admission_client: build_managed_client_with_timeout(
+                parse_managed_ca(id.ca_cert_pem().as_bytes()).expect("managed CA"),
+                true,
+                true,
+            )
+            .expect("admission client"),
             client,
             stream_client,
             base_url: MANAGED_BASE_URL.to_string(),
@@ -2777,7 +2837,8 @@ mod tests {
             thread::sleep(Duration::from_millis(200));
         });
         let surge = SurgeClient {
-            admission_client: build_manual_client_with_retry(false, true).expect("admission client"),
+            admission_client: build_manual_client_with_retry(false, true)
+                .expect("admission client"),
             client: build_manual_client(false).expect("manual client"),
             stream_client: build_manual_client(true).expect("manual stream client"),
             base_url: format!("http://{}", addr),
@@ -2819,7 +2880,8 @@ mod tests {
             stream.flush().expect("flush");
         });
         let surge = SurgeClient {
-            admission_client: build_manual_client_with_retry(false, true).expect("admission client"),
+            admission_client: build_manual_client_with_retry(false, true)
+                .expect("admission client"),
             client: build_manual_client(false).expect("manual client"),
             stream_client: build_manual_client(true).expect("manual stream client"),
             base_url: format!("http://{}", addr),
