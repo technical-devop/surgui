@@ -855,6 +855,17 @@ interface ActiveBatchContext {
   sealed: boolean;
 }
 
+const MAX_ADMISSION_BINDINGS = 32;
+const MAX_CLEANUP_RETRIES_PER_ADD = 3;
+const CLEANUP_WAIT_MS = 100;
+interface AdmissionBinding {
+  handle: string;
+  id: string | null;
+  epoch: number;
+  phase: "reserving" | "submitting" | "ambiguous" | "cleanup";
+  cleanupInFlight: boolean;
+}
+
 /**
  * Native daemon queue bridge.
  *
@@ -961,6 +972,10 @@ export class NativeQueueController {
   private bulkAwaitingReply = false;
   private bulkReconcilePending = false;
   private addEpoch: number | null = null;
+  // Reservations, uncertain attempts and failed cleanup all count toward the cap.
+  private admissionBindings = new Map<string, AdmissionBinding>();
+  private admissionHandleSeq = 0;
+  private admissionCleanupCursor = 0;
   /**
    * Monotonic id for the prompt currently owned by this controller. A late
    * continuation from an old prompt must never clear or overwrite a newer one.
@@ -1095,6 +1110,79 @@ export class NativeQueueController {
   /** Monotonic connection epoch; changes on every connect/managed start/disconnect. */
   connectionEpoch(): number {
     return this.epoch;
+  }
+
+  /** Opaque local handles for uncertain attempts on the current connection. */
+  admissionStatusHandles(): string[] {
+    if (this.disposed) return [];
+    return [...this.admissionBindings.values()]
+      .filter((binding) => binding.phase === "ambiguous" && binding.epoch === this.epoch)
+      .map((binding) => binding.handle);
+  }
+
+  /** Historical observation only; never a completion fence or retry authority. */
+  async checkAdmissionStatus(handle: string): Promise<{ advisory: true; status: "intent" | "committed" | "inconclusive" }> {
+    const inconclusive = { advisory: true, status: "inconclusive" } as const;
+    const binding = this.admissionBindings.get(handle);
+    if (!binding || binding.phase !== "ambiguous" || binding.id === null || this.disposed || binding.epoch !== this.epoch || this.state.phase !== "connected" || !this.state.managed) return inconclusive;
+    try {
+      const raw = await this.invoke("check_correlated_admission", { id: binding.id });
+      if (this.disposed || this.epoch !== binding.epoch || this.admissionBindings.get(handle) !== binding || binding.phase !== "ambiguous") return inconclusive;
+      if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return inconclusive;
+      const result = raw as Record<string, unknown>;
+      if (result.advisory !== true || (result.status !== "intent" && result.status !== "committed" && result.status !== "inconclusive")) return inconclusive;
+      return { advisory: true, status: result.status };
+    } catch {
+      return inconclusive;
+    }
+  }
+
+  private releaseAdmission(binding: AdmissionBinding): void {
+    binding.phase = "cleanup";
+    void this.tryReleaseAdmission(binding);
+  }
+
+  private async tryReleaseAdmission(binding: AdmissionBinding): Promise<void> {
+    if (binding.phase !== "cleanup" || binding.cleanupInFlight) return;
+    const id = binding.id;
+    if (id === null) return;
+    binding.cleanupInFlight = true;
+    // Never forget until release is confirmed; cleanup is not checkable.
+    try {
+      const reply = await this.invoke("release_correlated_admission", { id });
+      if ((reply === null || reply === undefined) && !this.disposed && this.epoch === binding.epoch &&
+          binding.phase === "cleanup" && this.admissionBindings.get(binding.handle) === binding) {
+        this.admissionBindings.delete(binding.handle);
+      }
+    } catch {
+      // Cleanup cannot change an already captured result.
+    } finally {
+      binding.cleanupInFlight = false;
+    }
+  }
+
+  /** Retry only local cleanup, fairly and with a bounded wait when full. */
+  private async retryAdmissionCleanup(epoch: number): Promise<void> {
+    const eligible = [...this.admissionBindings.values()].filter((binding) =>
+      binding.phase === "cleanup" && !binding.cleanupInFlight && binding.id !== null && binding.epoch === epoch,
+    );
+    if (eligible.length === 0) return;
+    const start = this.admissionCleanupCursor % eligible.length;
+    const count = Math.min(MAX_CLEANUP_RETRIES_PER_ADD, eligible.length);
+    this.admissionCleanupCursor = (start + count) % eligible.length;
+    const retries = Array.from({ length: count }, (_, index) =>
+      this.tryReleaseAdmission(eligible[(start + index) % eligible.length]),
+    );
+    if (this.admissionBindings.size < MAX_ADMISSION_BINDINGS) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        Promise.all(retries),
+        new Promise<void>((resolve) => { timer = setTimeout(resolve, CLEANUP_WAIT_MS); }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
   }
 
   /**
@@ -3657,13 +3745,79 @@ export class NativeQueueController {
     this.emit();
     try {
       let raw: unknown;
+      let binding: AdmissionBinding | null = null;
       try {
-        // Managed daemons must always use the collision-capable options route
-        // so a destination prompt can be presented; the bare route now fails
-        // closed there. A manual connection keeps the legacy shape unless the
-        // caller supplied an explicit per-batch hash choice.
+        // Managed non-hash adds use correlation; other calls keep their legacy
+        // bare or collision-capable options route.
         const collisionRoute = typeof hashEnabled === "boolean" || this.state.managed;
-        if (collisionRoute) {
+        if (this.state.managed === true && hashEnabled !== true) {
+          await this.retryAdmissionCleanup(epoch);
+          if (this.disposed || epoch !== this.epoch || this.addEpoch !== epoch) {
+            return { kind: "stopped", code: "superseded" };
+          }
+          // Reserve a slot before awaiting IPC, including across epoch changes.
+          if (this.admissionBindings.size >= MAX_ADMISSION_BINDINGS) {
+            if (reportError) this.state.error = ADD_FALLBACK;
+            return { kind: "failed", code: "admissionUnavailable" };
+          }
+          const handle = `admission-${++this.admissionHandleSeq}`;
+          binding = { handle, id: null, epoch, phase: "reserving", cleanupInFlight: false };
+          this.admissionBindings.set(handle, binding);
+          let reservation: unknown;
+          try {
+            reservation = await this.invoke("reserve_correlated_admission");
+          } catch {
+            // No POST was attempted. An undelivered backend Prepared reservation
+            // may nevertheless remain there until its connection is reset.
+            this.admissionBindings.delete(handle);
+            if (reportError && epoch === this.epoch && !this.disposed) this.state.error = ADD_FALLBACK;
+            return { kind: "failed", code: "admissionUnavailable" };
+          }
+          const id = reservation !== null && typeof reservation === "object" && !Array.isArray(reservation)
+            ? (reservation as Record<string, unknown>).id : undefined;
+          if (typeof id !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id)) {
+            // No usable ID was received; no frontend cleanup is possible.
+            this.admissionBindings.delete(handle);
+            if (reportError && epoch === this.epoch && !this.disposed) this.state.error = ADD_FALLBACK;
+            return { kind: "failed", code: "admissionUnavailable" };
+          }
+          binding.id = id;
+          if (this.disposed || epoch !== this.epoch || this.addEpoch !== epoch) {
+            // No submission occurred, so this prepared reservation is safe to release.
+            this.releaseAdmission(binding);
+            return { kind: "stopped", code: "superseded" };
+          }
+          binding.phase = "submitting";
+          try {
+            raw = await this.invoke("add_correlated_admission", { url, id });
+          } catch {
+            binding.phase = "ambiguous";
+            if (reportError && epoch === this.epoch && !this.disposed) this.state.error = ADD_AMBIGUOUS_MESSAGE;
+            return { kind: "ambiguous", code: "admissionUnconfirmed" };
+          }
+          if (this.disposed || epoch !== this.epoch || this.addEpoch !== epoch) {
+            binding.phase = "ambiguous";
+            return { kind: "ambiguous", code: "superseded" };
+          }
+          const receipt = raw !== null && typeof raw === "object" && !Array.isArray(raw)
+            ? raw as Record<string, unknown> : null;
+          if (receipt?.collision == null && (receipt?.status === "invalidInput" || receipt?.status === "collisionApprovalUnsupported" || receipt?.status === "unavailable")) {
+            this.releaseAdmission(binding);
+            if (reportError && epoch === this.epoch && !this.disposed) this.state.error = receipt.status === "collisionApprovalUnsupported"
+              ? mapToSafeMessage("collisionApprovalUnsupported", ADD_FALLBACK) : ADD_FALLBACK;
+            return { kind: "failed", code: "admissionRejected", message: receipt.status === "collisionApprovalUnsupported"
+              ? mapToSafeMessage("collisionApprovalUnsupported", ADD_FALLBACK) ?? ADD_FALLBACK : undefined };
+          }
+          const challenge = receipt?.status === "collision" ? parseCollisionChallenge(receipt.collision) : null;
+          if (!receipt || (receipt.status !== "queued" && receipt.status !== "duplicate" && receipt.status !== "collision") ||
+              (receipt.status === "collision" && !challenge) ||
+              (receipt.status !== "collision" && receipt.collision != null)) {
+            binding.phase = "ambiguous";
+            if (reportError && epoch === this.epoch && !this.disposed) this.state.error = ADD_AMBIGUOUS_MESSAGE;
+            return { kind: "ambiguous", code: "admissionUnconfirmed" };
+          }
+          raw = { status: receipt.status, collision: challenge };
+        } else if (collisionRoute) {
           raw = await this.invoke("add_download_with_options", {
             url,
             hash: hashEnabled === true,
@@ -3672,6 +3826,11 @@ export class NativeQueueController {
           raw = await this.invoke("add_download", { url });
         }
       } catch (err) {
+        if (binding?.phase === "submitting") {
+          binding.phase = "ambiguous";
+          if (reportError && epoch === this.epoch && !this.disposed) this.state.error = ADD_AMBIGUOUS_MESSAGE;
+          return { kind: "ambiguous", code: "admissionUnconfirmed" };
+        }
         if (this.disposed) return { kind: "stopped", code: "disposed" };
         if (epoch !== this.epoch || this.addEpoch !== epoch) {
           return { kind: "ambiguous", code: "superseded" };
@@ -3736,6 +3895,8 @@ export class NativeQueueController {
           }
           return { kind: "ambiguous", code: "invalidresponse" };
         }
+        // The challenge is captured; a later decision is a distinct operation.
+        if (binding) this.releaseAdmission(binding);
         return await this.applyCollisionDecision(
           epoch,
           challenge,
@@ -3754,6 +3915,7 @@ export class NativeQueueController {
       onAck?.(accepted, hashUnsaved ? HASH_INTENT_UNSAVED_MESSAGE : undefined);
       this.state.addOutcome = accepted;
       this.state.error = null;
+      if (binding) this.releaseAdmission(binding);
       if (accepted !== "queued") return { kind: "ok", outcome: accepted };
 
       await this.adoptQueued(epoch);
@@ -3770,11 +3932,8 @@ export class NativeQueueController {
   }
 
   /**
-   * Preserve the existing single-add boolean contract while letting a managed
-   * connection use the collision-capable route. The legacy bare `add_download`
-   * IPC cannot present the managed destination prompt, so `addAttempt` selects
-   * the options route whenever the connection is managed. A manual connection
-   * keeps the legacy route for external compatibility.
+   * Preserve the existing single-add boolean contract. A managed connection
+   * uses correlated admission and a manual connection keeps the legacy route.
    */
   async add(url: string): Promise<boolean> {
     const result = await this.addAttempt(url, true);
