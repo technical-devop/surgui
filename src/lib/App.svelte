@@ -96,6 +96,7 @@
   let unconfirmedCount = $state(0);
   let confirmUnconfirmedRestore = $state(false);
   let addUrlInput = $state<HTMLTextAreaElement | null>(null);
+  let addPanelFallback = $state<HTMLElement | null>(null);
   let restoreTriggerButton = $state<HTMLButtonElement | null>(null);
   let cancelRestoreButton = $state<HTMLButtonElement | null>(null);
   const maxConcurrentOptions = Array.from(
@@ -1074,6 +1075,7 @@
       handles,
       controls,
       addInput: addUrlInput,
+      addPanelFallback,
     });
   }
 
@@ -1321,7 +1323,7 @@
     {/if}
     <div id="panel-downloads" role="tabpanel" aria-labelledby="tab-downloads" tabindex="0" hidden={activeTab !== "downloads"}>
     {#if showAddPanel}
-      <section class="add-panel" aria-label="Add downloads">
+      <section class="add-panel" aria-label="Add downloads" tabindex="-1" bind:this={addPanelFallback}>
         {#if unconfirmedCount > 0}
           <div class="batch-summary" aria-label="Unconfirmed links">
             <p class="add-feedback" role="status">{unconfirmedCount} unconfirmed link{unconfirmedCount === 1 ? "" : "s"} kept separately from the editor.</p>
