@@ -79,9 +79,9 @@ describe("NativeQueueController batch add", () => {
       assert.equal(result.results[3].line, "https://example.com/d.bin");
       assert.equal(result.results[4].line, "https://example.com/e.bin");
       assert.deepEqual(result.recoverable, [
-        "https://example.com/d.bin",
         "https://example.com/e.bin",
       ]);
+      assert.deepEqual(result.unconfirmed, ["https://example.com/d.bin"]);
       assert.equal(c.state.batch.running, false);
       assert.equal(c.state.batch.stopped, true);
       assert.match(c.state.batch.stopReason, /unconfirmed/i);
@@ -217,7 +217,6 @@ describe("NativeQueueController batch add", () => {
         ["ambiguous", "unattempted", "unattempted"],
       );
       assert.deepEqual(result.recoverable, [
-        "https://example.com/one.bin",
         "https://example.com/two.bin",
         "https://example.com/three.bin",
       ]);
@@ -293,7 +292,6 @@ describe("NativeQueueController batch add", () => {
         ["ambiguous", "unattempted", "unattempted"],
       );
       assert.deepEqual(resultA.recoverable, [
-        "https://example.com/a.bin",
         "https://example.com/a2.bin",
         "https://example.com/a3.bin",
       ]);
@@ -431,7 +429,7 @@ describe("NativeQueueController detached batch recovery", () => {
         resultA.results.map((entry) => entry.status),
         ["queued", "ambiguous", "unattempted", "unattempted"],
       );
-      assert.deepEqual(resultA.recoverable, [inFlight, tailOne, tailTwo]);
+      assert.deepEqual(resultA.recoverable, [tailOne, tailTwo]);
       assert.equal(
         c.drainBatchRecoveries().length,
         0,
@@ -439,13 +437,10 @@ describe("NativeQueueController detached batch recovery", () => {
       );
 
       // App-level merge: recovered lines append after the newer draft.
-      newDraft = mergeRecoverableLines(newDraft, [
-        ...recovery.uncertain,
-        ...recovery.unsent,
-        ...recovery.rejected,
-      ]);
+      newDraft = mergeRecoverableLines(newDraft, projectBatchRecovery(recovery).lines);
       assert.ok(newDraft.startsWith(newerDraft), "the newer draft must remain intact first");
-      assert.ok(newDraft.includes(inFlight), "the uncertain signed URL is restorable");
+      assert.ok(!newDraft.includes(inFlight), "the uncertain signed URL is not restored automatically");
+      assert.deepEqual(projectBatchRecovery(recovery).unconfirmed, [inFlight]);
       assert.ok(newDraft.includes(tailOne), "the first unsent signed URL is restorable");
       assert.ok(newDraft.includes(tailTwo), "the second unsent signed URL is restorable");
 
@@ -678,14 +673,18 @@ describe("recovered batch display projection", () => {
           status: "queued",
           message: "Daemon queued it.",
         },
+        { index: 1, line: "redacted", status: "ambiguous", message: "" },
+        { index: 2, line: "redacted", status: "unattempted", message: "" },
+        { index: 3, line: "redacted", status: "invalid", message: "" },
       ],
       uncertain: [secret],
       unsent: [tail],
       rejected: [rejected],
     };
 
-    const { view, lines } = projectBatchRecovery(recovery);
-    assert.deepEqual(lines, [secret, tail, rejected], "raw lines are handed off for the draft");
+    const { view, lines, unconfirmed } = projectBatchRecovery(recovery);
+    assert.deepEqual(lines, [tail, rejected], "only safe lines are handed off for the draft");
+    assert.deepEqual(unconfirmed, [secret]);
     assert.deepEqual(Object.keys(view).sort(), [
       "acceptedCount",
       "id",

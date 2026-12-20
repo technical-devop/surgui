@@ -72,8 +72,10 @@ export interface BatchState {
 
 export interface BatchResult {
   results: BatchLinkResult[];
-  /** Invalid, failed, unconfirmed and unattempted lines to keep in the input. */
+  /** Invalid, failed and unattempted lines to keep in the input. */
   recoverable: string[];
+  /** Full unconfirmed lines; restore to the editor only after explicit consent. */
+  unconfirmed: string[];
 }
 
 /**
@@ -113,7 +115,10 @@ export interface BatchRecoveryView {
 export function projectBatchRecovery(recovery: BatchRecovery): {
   view: BatchRecoveryView;
   lines: string[];
+  unconfirmed: string[];
 } {
+  let unsent = 0;
+  let rejected = 0;
   return {
     view: {
       id: recovery.id,
@@ -123,7 +128,12 @@ export function projectBatchRecovery(recovery: BatchRecovery): {
       unsentCount: recovery.unsent.length,
       rejectedCount: recovery.rejected.length,
     },
-    lines: [...recovery.uncertain, ...recovery.unsent, ...recovery.rejected],
+    lines: recovery.results.flatMap((result) => {
+      if (result.status === "unattempted") return [recovery.unsent[unsent++]];
+      if (result.status === "invalid" || result.status === "failed") return [recovery.rejected[rejected++]];
+      return [];
+    }),
+    unconfirmed: [...recovery.uncertain],
   };
 }
 
@@ -1249,9 +1259,9 @@ export class NativeQueueController {
       id: ++this.batchRecoverySeq,
       acceptedCount,
       results: results.map((result) => ({ ...result })),
-      uncertain,
-      unsent,
-      rejected,
+      uncertain: [...uncertain],
+      unsent: [...unsent],
+      rejected: [...rejected],
     });
   }
 
@@ -1278,7 +1288,12 @@ export class NativeQueueController {
       else if (result.status === "invalid" || result.status === "failed") rejected.push(line);
     }
 
-    let next = context.nextIndex;
+    // A result may already have been pushed before a synchronous reconnect
+    // from an onChange subscriber; never replay that settled index as tail.
+    let next = context.results.reduce(
+      (max, result) => Math.max(max, result.index + 1),
+      context.nextIndex,
+    );
     if (context.inFlight && next < context.plan.length) {
       const entry = context.plan[next];
       uncertain.push(entry.line);
@@ -3993,15 +4008,16 @@ export class NativeQueueController {
    */
   async addBatch(input: string, hashEnabled?: boolean): Promise<BatchResult> {
     const plan = planUrlLines(input);
-    if (plan.length === 0) return { results: [], recoverable: [] };
+    if (plan.length === 0) return { results: [], recoverable: [], unconfirmed: [] };
     if (this.disposed) {
       return {
         results: plan.map((entry) => this.batchResult(entry, "unattempted")),
         recoverable: plan.map((entry) => entry.line),
+        unconfirmed: [],
       };
     }
     const epoch = this.epoch;
-    if (this.batchEpoch === epoch) return { results: [], recoverable: [] };
+    if (this.batchEpoch === epoch) return { results: [], recoverable: [], unconfirmed: [] };
     this.batchEpoch = epoch;
     const identity = ++this.batchSeq;
     this.batchIdentity = identity;
@@ -4193,7 +4209,6 @@ export class NativeQueueController {
         (result) =>
           result.status === "invalid" ||
           result.status === "failed" ||
-          result.status === "ambiguous" ||
           result.status === "unattempted",
       )
       .map((result) => plan[result.index]?.line ?? result.line);
@@ -4203,7 +4218,7 @@ export class NativeQueueController {
     // still owns its result and must never be reported as interrupted. The
     // visible batch state is never touched here, so a newer batch keeps
     // ownership of the summary.
-    if (!this.disposed && !settledOwned && !context.recoveryRecorded && recoverable.length > 0) {
+    if (!this.disposed && !settledOwned && !context.recoveryRecorded && (recoverable.length > 0 || results.some((result) => result.status === "ambiguous"))) {
       const uncertain: string[] = [];
       const unsent: string[] = [];
       const rejected: string[] = [];
@@ -4217,7 +4232,11 @@ export class NativeQueueController {
       context.recoveryRecorded = true;
     }
 
-    return { results, recoverable };
+    const unconfirmed = settledOwned
+      ? results.filter((result) => result.status === "ambiguous")
+          .map((result) => plan[result.index]?.line ?? result.line)
+      : [];
+    return { results, recoverable, unconfirmed };
   }
 
   private batchResult(
