@@ -111,39 +111,82 @@ function appendRestoredLine(draft: string, line: string): string {
   return `${draft}${separator}${line}`;
 }
 
-function insertRestoredLine(draft: string, line: string, target: DraftLine): string {
-  const newline = target.lineBreak || detectNewline(draft);
-  return `${draft.slice(0, target.start)}${line}${newline}${draft.slice(target.start)}`;
-}
-
 function restoreLines(draft: string, input: UnconfirmedRestoreInput): string {
-  const seen = new Set(
-    draft
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .filter((line) => line.length > 0),
-  );
-  let next = draft;
+  const draftLines = scanDraftLines(draft);
+  const seen = new Set<string>();
+  const firstDraftIndex = new Map<string, number>();
+  for (let index = 0; index < draftLines.length; index++) {
+    const trimmed = draftLines[index].text.trim();
+    if (trimmed.length === 0) continue;
+    seen.add(trimmed);
+    if (!firstDraftIndex.has(trimmed)) firstDraftIndex.set(trimmed, index);
+  }
+
+  const inserts: boolean[] = new Array(input.unconfirmed.length).fill(false);
   for (let index = 0; index < input.unconfirmed.length; index++) {
-    const line = input.unconfirmed[index];
-    const trimmed = line.trim();
+    const trimmed = input.unconfirmed[index].trim();
     if (trimmed.length === 0 || seen.has(trimmed)) continue;
     seen.add(trimmed);
+    inserts[index] = true;
+  }
+
+  const slots: Array<number | null> = new Array(input.unconfirmed.length).fill(null);
+  let nextSlot = draftLines.length;
+  for (let index = input.unconfirmed.length - 1; index >= 0; index--) {
+    const line = input.unconfirmed[index];
+    const trimmed = line.trim();
+    if (trimmed.length === 0) continue;
+    const existingIndex = firstDraftIndex.get(trimmed);
+    if (existingIndex !== undefined) {
+      slots[index] = existingIndex;
+      nextSlot = existingIndex;
+      continue;
+    }
+    if (!inserts[index]) continue;
     const metadata = input.entries?.[index];
     const laterLines =
       metadata !== undefined && metadata.line === line ? metadata.laterLines : [];
     const laterSet = new Set(
       laterLines.map((later) => later.trim()).filter((later) => later.length > 0),
     );
+    let anchorSlot: number | null = null;
     if (laterSet.size > 0) {
-      const lines = scanDraftLines(next);
-      const target = lines.find((candidate) => laterSet.has(candidate.text.trim()));
-      if (target) {
-        next = insertRestoredLine(next, line, target);
-        continue;
+      for (let draftIndex = 0; draftIndex < draftLines.length; draftIndex++) {
+        if (laterSet.has(draftLines[draftIndex].text.trim())) {
+          anchorSlot = draftIndex;
+          break;
+        }
       }
     }
-    next = appendRestoredLine(next, line);
+    const slot = anchorSlot !== null ? anchorSlot : nextSlot;
+    slots[index] = slot;
+    nextSlot = slot;
+  }
+
+  const insertionsBySlot = new Map<number, string[]>();
+  for (let index = 0; index < input.unconfirmed.length; index++) {
+    if (!inserts[index]) continue;
+    const slot = slots[index];
+    if (slot === null) continue;
+    const pending = insertionsBySlot.get(slot);
+    if (pending) pending.push(input.unconfirmed[index]);
+    else insertionsBySlot.set(slot, [input.unconfirmed[index]]);
+  }
+  if (insertionsBySlot.size === 0) return draft;
+
+  const newline = detectNewline(draft);
+  let next = "";
+  for (let index = 0; index < draftLines.length; index++) {
+    const pending = insertionsBySlot.get(index);
+    if (pending) {
+      const lineBreak = draftLines[index].lineBreak || newline;
+      for (const line of pending) next += `${line}${lineBreak}`;
+    }
+    next += draftLines[index].text + draftLines[index].lineBreak;
+  }
+  const trailing = insertionsBySlot.get(draftLines.length);
+  if (trailing) {
+    for (const line of trailing) next = appendRestoredLine(next, line);
   }
   return next;
 }

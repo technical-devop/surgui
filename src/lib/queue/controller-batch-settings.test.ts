@@ -711,7 +711,12 @@ describe("recovered batch display projection", () => {
       [secret],
       "the handed-off exact unconfirmed signed URL survives raw disposal",
     );
-    assert.equal(view.results.length, 1);
+    assert.equal(view.results.length, 4);
+    assert.deepEqual(
+      view.results.map((entry) => entry.status),
+      ["queued", "ambiguous", "unattempted", "invalid"],
+      "the redacted display results survive raw disposal with their statuses intact",
+    );
   });
 });
 

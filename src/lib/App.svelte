@@ -1423,7 +1423,7 @@
               </ol>
             {/if}
             {#if !batch.running && batchHasAmbiguous}
-              <p class="add-feedback">Unconfirmed links are kept separately and are not retried. Check the daemon queue before resending.</p>
+              <p class="add-feedback">Unconfirmed requests may already be in the daemon queue. Check the queue before resending.</p>
             {/if}
           </div>
         {:else if isAdding}

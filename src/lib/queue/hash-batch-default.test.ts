@@ -15,6 +15,10 @@ import {
   resetSharedHashDefaultStoreForTests,
 } from "./native-controller.ts";
 import { resolveBatchDraft } from "./queue.ts";
+import {
+  buildUnconfirmedRestoreEntries,
+  orderedRecoveryLines,
+} from "./unconfirmed-restore.ts";
 
 beforeEach(resetSharedHashDefaultStoreForTests);
 
@@ -210,6 +214,8 @@ function createHarness() {
     snapshot,
     untrack: IDENTITY,
     resolveBatchDraft,
+    orderedRecoveryLines,
+    buildUnconfirmedRestoreEntries,
     pullRecoveries() {},
     restoreRecoveredDraft() {},
     isManaged: false,
@@ -218,6 +224,11 @@ function createHarness() {
     batchRunning: false,
     addUrl: "",
     addOperationSeq: 0,
+    // Mirrors App.svelte's session-only unconfirmed restore state, which
+    // starts empty; the real handleAdd pushes onto these and recounts.
+    unconfirmedLines: [],
+    unconfirmedRestoreEntries: [],
+    unconfirmedCount: 0,
     hashForBatch: false,
     hashBatchDirty: false,
     hashChoiceRevision: 0,

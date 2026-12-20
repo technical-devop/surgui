@@ -861,6 +861,8 @@ interface ActiveBatchContext {
   results: BatchLinkResult[];
   nextIndex: number;
   inFlight: boolean;
+  /** Exact URLs whose add attempt was started in this batch. */
+  attemptedUrls: Set<string>;
   recoveryRecorded: boolean;
   sealed: boolean;
 }
@@ -1280,12 +1282,15 @@ export class NativeQueueController {
     const uncertain: string[] = [];
     const unsent: string[] = [];
     const rejected: string[] = [];
+    const seenUrls = new Set(context.attemptedUrls);
 
     for (const result of context.results) {
       const line = context.plan[result.index]?.line ?? result.line;
       if (result.status === "ambiguous") uncertain.push(line);
       else if (result.status === "unattempted") unsent.push(line);
       else if (result.status === "invalid" || result.status === "failed") rejected.push(line);
+      const entry = context.plan[result.index];
+      if (entry?.kind === "url") seenUrls.add(entry.url);
     }
 
     // A result may already have been pushed before a synchronous reconnect
@@ -1305,6 +1310,7 @@ export class NativeQueueController {
           "In-flight outcome unknown after the connection changed.",
         ),
       );
+      if (entry.kind === "url") seenUrls.add(entry.url);
       next += 1;
     }
     for (let index = next; index < context.plan.length; index++) {
@@ -1312,7 +1318,10 @@ export class NativeQueueController {
       if (entry.kind === "invalid") {
         rejected.push(entry.line);
         displayResults.push(this.batchResult(entry, "invalid", entry.reason));
+      } else if (entry.kind === "url" && seenUrls.has(entry.url)) {
+        displayResults.push(this.batchResult(entry, "duplicateInBatch"));
       } else {
+        if (entry.kind === "url") seenUrls.add(entry.url);
         unsent.push(entry.line);
         displayResults.push(
           this.batchResult(
@@ -4039,6 +4048,7 @@ export class NativeQueueController {
       results,
       nextIndex: 0,
       inFlight: false,
+      attemptedUrls: new Set<string>(),
       recoveryRecorded: false,
       sealed: false,
     };
@@ -4063,8 +4073,19 @@ export class NativeQueueController {
       stopReason = reason;
     };
     const markRemainingUnattempted = (from: number): void => {
+      const seenUrls = new Set(context.attemptedUrls);
+      for (let index = 0; index < from && index < plan.length; index++) {
+        const entry = plan[index];
+        if (entry.kind === "url") seenUrls.add(entry.url);
+      }
       for (let index = from; index < plan.length; index++) {
-        push(this.batchResult(plan[index], "unattempted", undefined, "Batch stopped before this link was sent."));
+        const entry = plan[index];
+        if (entry.kind === "url" && seenUrls.has(entry.url)) {
+          push(this.batchResult(entry, "duplicateInBatch"));
+          continue;
+        }
+        if (entry.kind === "url") seenUrls.add(entry.url);
+        push(this.batchResult(entry, "unattempted", undefined, "Batch stopped before this link was sent."));
       }
     };
 
@@ -4115,6 +4136,7 @@ export class NativeQueueController {
           continue;
         }
         seenUrls.add(entry.url);
+        context.attemptedUrls.add(entry.url);
 
         context.inFlight = true;
         let acknowledged = false;
