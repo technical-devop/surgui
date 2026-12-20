@@ -705,7 +705,12 @@ describe("recovered batch display projection", () => {
     recovery.unsent.length = 0;
     recovery.rejected.length = 0;
     recovery.results.length = 0;
-    assert.deepEqual(lines, [secret, tail, rejected], "handed-off lines survive raw disposal");
+    assert.deepEqual(lines, [tail, rejected], "handed-off safe lines survive raw disposal");
+    assert.deepEqual(
+      unconfirmed,
+      [secret],
+      "the handed-off exact unconfirmed signed URL survives raw disposal",
+    );
     assert.equal(view.results.length, 1);
   });
 });

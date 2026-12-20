@@ -1,28 +1,56 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { NativeQueueController, projectBatchRecovery } from "./native-controller.ts";
+import {
+  NativeQueueController,
+  projectBatchRecovery,
+  type BatchRecovery,
+  type BatchResult,
+  type InvokeFn,
+} from "./native-controller.ts";
 import {
   appendRecoveryLines,
   mergeRecoverableLines,
 } from "./queue.ts";
-import { restoreUnconfirmedToDraft } from "./unconfirmed-restore.ts";
+import {
+  buildUnconfirmedRestoreEntries,
+  orderedRecoveryLines,
+  restoreUnconfirmedToDraft,
+  type UnconfirmedRestoreEntry,
+} from "./unconfirmed-restore.ts";
 
 const TEST_ENDPOINT = "http://127.0.0.1:9";
 const TEST_TOKEN = "test-only-token-recovery";
 
-function deferred() {
-  let resolve;
-  let reject;
-  const promise = new Promise((res, rej) => {
+type InvokeCall = { command: string; args?: Record<string, unknown> };
+type InvokeHandler = (command: string, args?: Record<string, unknown>) => unknown;
+
+interface Deferred<T> {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+  reject: (reason?: unknown) => void;
+}
+
+function deferred<T>(): Deferred<T> {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
     resolve = res;
     reject = rej;
   });
   return { promise, resolve, reject };
 }
 
-function makeInvoke(handler) {
-  const calls = [];
-  const invoke = async (command, args) => {
+function requiredStringArg(args: Record<string, unknown> | undefined, key: string): string {
+  const value = args?.[key];
+  if (typeof value !== "string") {
+    throw new Error(`expected string invoke arg: ${key}`);
+  }
+  return value;
+}
+
+function makeInvoke(handler: InvokeHandler): { invoke: InvokeFn; calls: InvokeCall[] } {
+  const calls: InvokeCall[] = [];
+  const invoke: InvokeFn = async (command, args) => {
     calls.push({ command, args });
     if (command === "list_downloads_snapshot") {
       calls.push({ command: "list_downloads", args });
@@ -34,7 +62,7 @@ function makeInvoke(handler) {
   return { invoke, calls };
 }
 
-async function waitFor(predicate, label) {
+async function waitFor(predicate: () => boolean, label: string): Promise<void> {
   for (let i = 0; i < 400; i++) {
     if (predicate()) return;
     await new Promise((resolve) => setTimeout(resolve, 1));
@@ -42,16 +70,35 @@ async function waitFor(predicate, label) {
   throw new Error(`timed out waiting for ${label}`);
 }
 
+function normalRestoreEntries(result: BatchResult): UnconfirmedRestoreEntry[] {
+  return buildUnconfirmedRestoreEntries(
+    orderedRecoveryLines(result.results, {
+      ambiguous: result.unconfirmed,
+      recoverable: result.recoverable,
+    }),
+  );
+}
+
+function detachedRestoreEntries(recovery: BatchRecovery): UnconfirmedRestoreEntry[] {
+  return buildUnconfirmedRestoreEntries(
+    orderedRecoveryLines(recovery.results, {
+      ambiguous: recovery.uncertain,
+      unsent: recovery.unsent,
+      rejected: recovery.rejected,
+    }),
+  );
+}
+
 describe("unconfirmed batch recovery", () => {
   it("keeps ambiguous signed links out of the default draft and submission", async () => {
-    const sent = [];
+    const sent: string[] = [];
     const uncertain = "https://example.com/a?signature=private";
     const unsent = "https://example.com/b?signature=private";
-    const invoke = async (command, args) => {
+    const invoke: InvokeFn = async (command, args) => {
       if (command === "connect_surge" || command === "list_downloads") return [];
       if (command === "list_downloads_snapshot") return { epoch: 1, streamSeq: 0, items: [] };
       if (command === "add_download") {
-        sent.push(args?.url);
+        sent.push(requiredStringArg(args, "url"));
         if (sent.length === 1) throw new Error("timeout");
         return "duplicate";
       }
@@ -86,22 +133,202 @@ describe("unconfirmed batch recovery", () => {
   });
 });
 
+describe("confirmed restore ordering", () => {
+  it("restores a normal ambiguous A before its later B and only on confirmation", async () => {
+    const a = "https://example.com/a.bin?signature=a-secret";
+    const b = "https://example.com/b.bin?signature=b-secret";
+    const sent: string[] = [];
+    const invoke: InvokeFn = async (command, args) => {
+      if (command === "connect_surge" || command === "list_downloads") return [];
+      if (command === "list_downloads_snapshot") return { epoch: 1, streamSeq: 0, items: [] };
+      if (command === "add_download") {
+        sent.push(requiredStringArg(args, "url"));
+        throw new Error("timeout");
+      }
+      throw new Error("unexpected command");
+    };
+    const controller = new NativeQueueController(invoke, () => {}, 60_000);
+    try {
+      await controller.connect(TEST_ENDPOINT, TEST_TOKEN);
+      const result = await controller.addBatch(`${a}\n${b}`);
+      const draft = mergeRecoverableLines("", result.recoverable);
+      const entries = normalRestoreEntries(result);
+      const blocked = restoreUnconfirmedToDraft({
+        draft,
+        unconfirmed: result.unconfirmed,
+        entries,
+        confirmed: false,
+        busy: false,
+      });
+      assert.equal(blocked.applied, false);
+      assert.equal(blocked.draft, b);
+      const restored = restoreUnconfirmedToDraft({
+        draft,
+        unconfirmed: result.unconfirmed,
+        entries,
+        confirmed: true,
+        busy: false,
+      });
+      assert.equal(restored.draft, `${a}\n${b}`);
+      assert.deepEqual(sent, [a]);
+    } finally { controller.dispose(); }
+  });
+
+  it("restores a detached uncertain A before its unsent B after raw disposal", async () => {
+    const a = "https://example.com/a.bin?signature=a-secret";
+    const b = "https://example.com/b.bin?signature=b-secret";
+    const started = deferred<undefined>();
+    const release = deferred<string>();
+    const sent: string[] = [];
+    const invoke: InvokeFn = async (command, args) => {
+      if (command === "connect_surge" || command === "list_downloads") return [];
+      if (command === "disconnect_surge") return { ok: true };
+      if (command === "add_download") {
+        const url = requiredStringArg(args, "url");
+        sent.push(url);
+        if (url === a) {
+          started.resolve(undefined);
+          return release.promise;
+        }
+        throw new Error(`unexpected add url: ${url}`);
+      }
+      throw new Error("unexpected command");
+    };
+    const controller = new NativeQueueController(invoke, () => {}, 60_000);
+    try {
+      await controller.connect(TEST_ENDPOINT, TEST_TOKEN);
+      const batch = controller.addBatch(`${a}\n${b}`);
+      await started.promise;
+      await controller.disconnect();
+      const recovery = controller.drainBatchRecoveries()[0];
+      const entries = detachedRestoreEntries(recovery);
+      const projected = projectBatchRecovery(recovery);
+      recovery.uncertain.length = 0;
+      recovery.unsent.length = 0;
+      recovery.rejected.length = 0;
+      recovery.results.length = 0;
+      assert.deepEqual(projected.lines, [b]);
+      assert.deepEqual(projected.unconfirmed, [a]);
+      const restored = restoreUnconfirmedToDraft({
+        draft: projected.lines.join("\n"),
+        unconfirmed: projected.unconfirmed,
+        entries,
+        confirmed: true,
+        busy: true,
+      });
+      assert.equal(restored.applied, false);
+      assert.equal(restored.draft, b);
+      const applied = restoreUnconfirmedToDraft({
+        draft: projected.lines.join("\n"),
+        unconfirmed: projected.unconfirmed,
+        entries,
+        confirmed: true,
+        busy: false,
+      });
+      assert.equal(applied.draft, `${a}\n${b}`);
+      assert.deepEqual(sent, [a]);
+      release.resolve("queued");
+      await batch;
+      assert.equal(sent.length, 1);
+      assert.ok(!JSON.stringify(controller.state).includes("signature="));
+    } finally { controller.dispose(); }
+  });
+
+  it("respects edited, reordered and deleted tails without resurrecting them", () => {
+    const a = "https://example.com/a.bin?signature=a-secret";
+    const b = "https://example.com/b.bin?signature=b-secret";
+    const c = "https://example.com/c.bin?signature=c-secret";
+    const entries: UnconfirmedRestoreEntry[] = buildUnconfirmedRestoreEntries([
+      { line: a, kind: "ambiguous" },
+      { line: b, kind: "recoverable" },
+      { line: c, kind: "recoverable" },
+    ]);
+    const reordered = restoreUnconfirmedToDraft({
+      draft: `keep\n${c}\n${b}`,
+      unconfirmed: [a],
+      entries,
+      confirmed: true,
+      busy: false,
+    });
+    assert.equal(reordered.draft, `keep\n${a}\n${c}\n${b}`);
+    const edited = restoreUnconfirmedToDraft({
+      draft: `keep\n${b}-edited\n${c}`,
+      unconfirmed: [a],
+      entries,
+      confirmed: true,
+      busy: false,
+    });
+    assert.equal(edited.draft, `keep\n${b}-edited\n${a}\n${c}`);
+    const deleted = restoreUnconfirmedToDraft({
+      draft: "keep",
+      unconfirmed: [a],
+      entries,
+      confirmed: true,
+      busy: false,
+    });
+    assert.equal(deleted.draft, `keep\n${a}`);
+    assert.ok(!deleted.draft.includes(b));
+    assert.ok(!deleted.draft.includes(c));
+  });
+
+  it("preserves order across batches and keeps duplicate lines intact", () => {
+    const a1 = "https://example.com/a1.bin?signature=a1-secret";
+    const b1 = "https://example.com/b1.bin?signature=b1-secret";
+    const a2 = "https://example.com/a2.bin?signature=a2-secret";
+    const b2 = "https://example.com/b2.bin?signature=b2-secret";
+    const entries: UnconfirmedRestoreEntry[] = [
+      ...buildUnconfirmedRestoreEntries([
+        { line: a1, kind: "ambiguous" },
+        { line: b1, kind: "recoverable" },
+      ]),
+      ...buildUnconfirmedRestoreEntries([
+        { line: a2, kind: "ambiguous" },
+        { line: b2, kind: "recoverable" },
+      ]),
+    ];
+    const restored = restoreUnconfirmedToDraft({
+      draft: `newer\n${b1}\n${b2}`,
+      unconfirmed: [a1, a2],
+      entries,
+      confirmed: true,
+      busy: false,
+    });
+    assert.equal(restored.draft, `newer\n${a1}\n${b1}\n${a2}\n${b2}`);
+
+    const duplicateA = "https://example.com/dup-a.bin?signature=a-secret";
+    const duplicateB = "https://example.com/dup-b.bin?signature=b-secret";
+    const duplicateEntries: UnconfirmedRestoreEntry[] = [
+      { line: duplicateA, laterLines: [duplicateB, duplicateB] },
+      { line: duplicateA, laterLines: [duplicateB] },
+    ];
+    const duplicates = restoreUnconfirmedToDraft({
+      draft: `keep\n${duplicateB}\n${duplicateB}`,
+      unconfirmed: [duplicateA, duplicateA],
+      entries: duplicateEntries,
+      confirmed: true,
+      busy: false,
+    });
+    assert.equal(duplicates.draft, `keep\n${duplicateA}\n${duplicateB}\n${duplicateB}`);
+  });
+});
+
 describe("mixed normal, manual, hash and collision batch recovery", () => {
   it("normal completion auto-recovers only definite failures and unsent lines", async () => {
     const accepted = "https://example.com/ok.bin?signature=ok-secret";
     const invalid = "ftp://example.com/bad?signature=bad-secret";
     const uncertain = "https://example.com/maybe.bin?signature=maybe-secret";
     const tail = "https://example.com/tail.bin?signature=tail-secret";
-    const seen = [];
+    const seen: string[] = [];
     const { invoke } = makeInvoke((command, args) => {
       if (command === "connect_surge") return [];
       if (command === "list_downloads") return [];
       if (command === "disconnect_surge") return { ok: true };
       if (command === "add_download") {
-        seen.push(args.url);
-        if (args.url === accepted) return "duplicate";
-        if (args.url === uncertain) throw new Error("timeout");
-        throw new Error(`unexpected add url: ${args.url}`);
+        const url = requiredStringArg(args, "url");
+        seen.push(url);
+        if (url === accepted) return "duplicate";
+        if (url === uncertain) throw new Error("timeout");
+        throw new Error(`unexpected add url: ${url}`);
       }
       throw new Error(`unexpected command: ${command}`);
     });
@@ -131,9 +358,11 @@ describe("mixed normal, manual, hash and collision batch recovery", () => {
         "re-merging the same recovery never duplicates lines",
       );
 
+      const entries = normalRestoreEntries(result);
       const blocked = restoreUnconfirmedToDraft({
         draft: automatic,
         unconfirmed: result.unconfirmed,
+        entries,
         confirmed: false,
         busy: false,
       });
@@ -143,11 +372,12 @@ describe("mixed normal, manual, hash and collision batch recovery", () => {
       const restored = restoreUnconfirmedToDraft({
         draft: automatic,
         unconfirmed: result.unconfirmed,
+        entries,
         confirmed: true,
         busy: false,
       });
       assert.equal(restored.applied, true);
-      assert.equal(restored.draft, `${automatic}\n${uncertain}`);
+      assert.equal(restored.draft, `${newerDraft}\n${invalid}\n${uncertain}\n${tail}`);
       assert.deepEqual(restored.remaining, []);
     } finally {
       c.dispose();
@@ -159,19 +389,20 @@ describe("mixed normal, manual, hash and collision batch recovery", () => {
     const uncertain = "https://example.com/inflight.bin?signature=inflight-secret";
     const tail = "https://example.com/tail.bin?signature=tail-secret";
     const newerDraft = "https://draft.example/typed.bin?signature=draft-secret";
-    const started = deferred();
-    const release = deferred();
+    const started = deferred<undefined>();
+    const release = deferred<string>();
     const { invoke } = makeInvoke((command, args) => {
       if (command === "connect_surge") return [];
       if (command === "list_downloads") return [];
       if (command === "disconnect_surge") return { ok: true };
       if (command === "add_download") {
-        if (args.url === accepted) return "queued";
-        if (args.url === uncertain) {
-          started.resolve();
+        const url = requiredStringArg(args, "url");
+        if (url === accepted) return "queued";
+        if (url === uncertain) {
+          started.resolve(undefined);
           return release.promise;
         }
-        throw new Error(`unexpected add url: ${args.url}`);
+        throw new Error(`unexpected add url: ${url}`);
       }
       throw new Error(`unexpected command: ${command}`);
     });
@@ -185,6 +416,7 @@ describe("mixed normal, manual, hash and collision batch recovery", () => {
       assert.equal(recovery.acceptedCount, 1);
       assert.deepEqual(recovery.uncertain, [uncertain]);
       assert.deepEqual(recovery.unsent, [tail]);
+      const entries = detachedRestoreEntries(recovery);
       const projected = projectBatchRecovery(recovery);
       assert.deepEqual(projected.lines, [tail]);
       assert.deepEqual(projected.unconfirmed, [uncertain]);
@@ -200,14 +432,16 @@ describe("mixed normal, manual, hash and collision batch recovery", () => {
       const restored = restoreUnconfirmedToDraft({
         draft: merged,
         unconfirmed: projected.unconfirmed,
+        entries,
         confirmed: true,
         busy: false,
       });
-      assert.equal(restored.draft, `${merged}\n${uncertain}`);
+      assert.equal(restored.draft, `${newerDraft}\n${uncertain}\n${tail}`);
       assert.equal(
         restoreUnconfirmedToDraft({
           draft: restored.draft,
           unconfirmed: projected.unconfirmed,
+          entries,
           confirmed: true,
           busy: false,
         }).draft,
@@ -233,8 +467,8 @@ describe("mixed normal, manual, hash and collision batch recovery", () => {
       if (command === "list_downloads") return [];
       if (command === "disconnect_surge") return { ok: true };
       if (command === "add_download_with_options") {
-        assert.equal(args.url, uncertain);
-        assert.equal(args.hash, false);
+        assert.equal(args?.url, uncertain);
+        assert.equal(args?.hash, false);
         throw new Error("timeout");
       }
       throw new Error(`unexpected command: ${command}`);
@@ -261,20 +495,21 @@ describe("mixed normal, manual, hash and collision batch recovery", () => {
     const head = "https://example.com/hash-ok.bin?signature=hash-ok-secret";
     const uncertain = "https://example.com/hash-maybe.bin?signature=hash-maybe-secret";
     const tail = "https://example.com/hash-tail.bin?signature=hash-tail-secret";
-    const started = deferred();
-    const release = deferred();
+    const started = deferred<undefined>();
+    const release = deferred<{ status: string; id: string; hashRecorded: boolean }>();
     const { invoke, calls } = makeInvoke((command, args) => {
       if (command === "connect_surge") return [];
       if (command === "list_downloads") return [];
       if (command === "disconnect_surge") return { ok: true };
       if (command === "add_download_with_options") {
-        assert.equal(args.hash, true, "the whole batch keeps its snapshotted hash choice");
-        if (args.url === head) return { status: "queued", id: "dl-hash-1", hashRecorded: true };
-        if (args.url === uncertain) {
-          started.resolve();
+        assert.equal(args?.hash, true, "the whole batch keeps its snapshotted hash choice");
+        const url = requiredStringArg(args, "url");
+        if (url === head) return { status: "queued", id: "dl-hash-1", hashRecorded: true };
+        if (url === uncertain) {
+          started.resolve(undefined);
           return release.promise;
         }
-        throw new Error(`unexpected add url: ${args.url}`);
+        throw new Error(`unexpected add url: ${url}`);
       }
       throw new Error(`unexpected command: ${command}`);
     });
@@ -327,7 +562,7 @@ describe("mixed normal, manual, hash and collision batch recovery", () => {
       throw new Error(`unexpected command: ${command}`);
     });
     const c = new NativeQueueController(invoke, () => {}, 60_000);
-    let batch = null;
+    let batch: Promise<BatchResult> | null = null;
     try {
       await c.connect(TEST_ENDPOINT, TEST_TOKEN);
       batch = c.addBatch([line, tail].join("\n"), false);
@@ -341,6 +576,7 @@ describe("mixed normal, manual, hash and collision batch recovery", () => {
       assert.deepEqual(projected.lines, [line, tail]);
       assert.deepEqual(projected.unconfirmed, []);
       assert.equal(calls.filter((call) => call.command === "resolve_download_collision").length, 0);
+      assert.ok(batch);
       await batch;
       batch = null;
       assert.equal(c.drainBatchRecoveries().length, 0, "stale settlement must not duplicate recovery");
@@ -353,7 +589,7 @@ describe("mixed normal, manual, hash and collision batch recovery", () => {
   it("collision decision in flight on reconnect is uncertain and the tail is unsent", async () => {
     const line = "https://example.com/collision-inflight.bin?signature=collision-secret";
     const tail = "https://example.com/collision-tail.bin?signature=collision-tail-secret";
-    let releaseDecision = null;
+    let releaseDecision: ((value: unknown) => void) | null = null;
     const { invoke, calls } = makeInvoke((command, args) => {
       if (command === "connect_surge") return [];
       if (command === "list_downloads") return [];
@@ -362,16 +598,16 @@ describe("mixed normal, manual, hash and collision batch recovery", () => {
         return { status: "collision", collision: { handle: "inflight-handle", filename: "file.iso" } };
       }
       if (command === "resolve_download_collision") {
-        assert.equal(args.handle, "inflight-handle");
-        assert.equal(args.action, "download_anyway");
-        return new Promise((resolve) => {
+        assert.equal(args?.handle, "inflight-handle");
+        assert.equal(args?.action, "download_anyway");
+        return new Promise<unknown>((resolve) => {
           releaseDecision = resolve;
         });
       }
       throw new Error(`unexpected command: ${command}`);
     });
     const c = new NativeQueueController(invoke, () => {}, 60_000);
-    let batch = null;
+    let batch: Promise<BatchResult> | null = null;
     try {
       await c.connect(TEST_ENDPOINT, TEST_TOKEN);
       batch = c.addBatch([line, tail].join("\n"), false);
@@ -391,7 +627,9 @@ describe("mixed normal, manual, hash and collision batch recovery", () => {
       assert.ok(!JSON.stringify(recoveries[0].results).includes("signature="));
       assert.equal(calls.filter((call) => call.command === "resolve_download_collision").length, 1);
 
+      assert.ok(releaseDecision);
       releaseDecision({ status: "queued", id: "dl-collision", filename: "file.iso" });
+      assert.ok(batch);
       await batch;
       batch = null;
       assert.equal(c.drainBatchRecoveries().length, 0, "late reply must not duplicate recovery");
