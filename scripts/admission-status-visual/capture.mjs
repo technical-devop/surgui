@@ -366,9 +366,20 @@ async function runViewport(browser, viewport) {
         "Status checks are historical advisories: a matching daemon record may belong to an earlier attempt and cannot prove this attempt was admitted, is running, or that the file is safe.",
       ),
     );
+    // .admission-meta has text-transform: uppercase in App.svelte, so
+    // body.innerText renders "ATTEMPT 1 · SAVED LINK NOT IDENTIFIED";
+    // assert the exact DOM label through textContent instead (as the
+    // .conn-badge checks above already do). The other two caveats are in
+    // .add-feedback/.admission-status, and every later checking/intent/
+    // committed/inconclusive/dismissal/unavailable status or error also
+    // uses .admission-status/.conn-error/.add-feedback — none of those
+    // classes has text-transform, so their innerText checks stay exact.
+    const admissionMetaText = (
+      (await page.locator(".admission-meta").textContent().catch(() => "")) ?? ""
+    ).trim();
     recordCheck(
       `ambiguous.${viewport.id}.uncertain-association-caveat`,
-      ambiguousText.includes("Attempt 1 · saved link not identified") &&
+      admissionMetaText === "Attempt 1 · saved link not identified" &&
         ambiguousText.includes(
           "This warning cannot identify which saved link it belongs to and must not be used on its own to resend anything;",
         ) &&
