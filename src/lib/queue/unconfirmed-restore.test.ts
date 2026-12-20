@@ -6,14 +6,39 @@ import { fileURLToPath } from "node:url";
 import {
   focusRestoreStep,
   restoreUnconfirmedToDraft,
+  type FocusableTarget,
+  type RestoreFocusStep,
+  type RestoreFocusTargets,
+  type UnconfirmedRestoreEntry,
+  type UnconfirmedRestoreInput,
+  type UnconfirmedRestoreOutcome,
 } from "./unconfirmed-restore.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const appSrc = fs.readFileSync(path.join(here, "..", "App.svelte"), "utf8");
 
-function scanBalanced(src, openIndex, open, close) {
+interface RestoreHandlerContext {
+  addUrl: string;
+  unconfirmedLines: string[];
+  unconfirmedRestoreEntries: UnconfirmedRestoreEntry[];
+  confirmUnconfirmedRestore: boolean;
+  addBusy: boolean;
+  unconfirmedCount: number;
+  tick: () => Promise<void>;
+  restoreUnconfirmedToDraft: (input: UnconfirmedRestoreInput) => UnconfirmedRestoreOutcome;
+  focusRestoreStep: (step: RestoreFocusStep, targets: RestoreFocusTargets) => void;
+  restoreTriggerButton: FocusableTarget;
+  cancelRestoreButton: FocusableTarget;
+  addUrlInput: FocusableTarget;
+  controller: { addBatch: () => never };
+  handleAdd: () => void;
+}
+
+type CompiledAsyncHandler = (ctx: RestoreHandlerContext) => Promise<void>;
+
+function scanBalanced(src: string, openIndex: number, open: string, close: string): number {
   let depth = 0;
-  let quote = null;
+  let quote: string | null = null;
   for (let i = openIndex; i < src.length; i++) {
     const ch = src[i];
     if (quote !== null) {
@@ -41,7 +66,7 @@ function scanBalanced(src, openIndex, open, close) {
   throw new Error(`unbalanced ${open}${close} block in App.svelte`);
 }
 
-function extractFunctionBody(name) {
+function extractFunctionBody(name: string): string {
   const match = new RegExp(`(?:async\\s+)?function\\s+${name}\\s*\\(`).exec(appSrc);
   assert.ok(match, `missing ${name} in App.svelte`);
   const paren = appSrc.indexOf("(", match.index);
@@ -51,16 +76,19 @@ function extractFunctionBody(name) {
   return appSrc.slice(brace + 1, close);
 }
 
-function compileAsyncHandler(name) {
-  return new Function(
+function compileAsyncHandler(name: string): CompiledAsyncHandler {
+  const compiled = new Function(
     "ctx",
     `with (ctx) { return (async () => { ${extractFunctionBody(name)} })(); }`,
   );
+  return async (ctx: RestoreHandlerContext): Promise<void> => {
+    await compiled.call(undefined, ctx);
+  };
 }
 
-function focusable(name, calls) {
+function focusable(name: string, calls: string[]): FocusableTarget {
   return {
-    focus() {
+    focus(): void {
       calls.push(name);
     },
   };
@@ -123,7 +151,7 @@ describe("confirmed unconfirmed restore helper", () => {
 
 describe("restore warning focus behavior", () => {
   it("focuses Cancel on open, returns to trigger on cancel, and editor on confirm", () => {
-    const calls = [];
+    const calls: string[] = [];
     const targets = {
       trigger: focusable("trigger", calls),
       cancel: focusable("cancel", calls),
@@ -136,13 +164,23 @@ describe("restore warning focus behavior", () => {
   });
 
   it("executes begin/confirm/cancel handlers with real focus and no submission", async () => {
-    const focusCalls = [];
-    const submitCalls = [];
-    const ctx = {
+    const focusCalls: string[] = [];
+    const submitCalls: string[] = [];
+    const ctx: RestoreHandlerContext = {
       addUrl: "https://draft.example/keep.bin",
       unconfirmedLines: [
         "https://example.com/maybe.bin?signature=secret",
         "https://example.com/other.bin?signature=secret-2",
+      ],
+      unconfirmedRestoreEntries: [
+        {
+          line: "https://example.com/maybe.bin?signature=secret",
+          laterLines: [],
+        },
+        {
+          line: "https://example.com/other.bin?signature=secret-2",
+          laterLines: [],
+        },
       ],
       confirmUnconfirmedRestore: false,
       addBusy: false,
@@ -184,6 +222,16 @@ describe("restore warning focus behavior", () => {
     assert.equal(ctx.confirmUnconfirmedRestore, false);
     assert.deepEqual(focusCalls, ["cancel", "trigger"]);
     assert.equal(ctx.unconfirmedCount, 2);
+    assert.deepEqual(ctx.unconfirmedRestoreEntries, [
+      {
+        line: "https://example.com/maybe.bin?signature=secret",
+        laterLines: [],
+      },
+      {
+        line: "https://example.com/other.bin?signature=secret-2",
+        laterLines: [],
+      },
+    ]);
 
     ctx.addBusy = true;
     ctx.confirmUnconfirmedRestore = true;
@@ -200,10 +248,77 @@ describe("restore warning focus behavior", () => {
       "https://draft.example/keep.bin\nhttps://example.com/maybe.bin?signature=secret\nhttps://example.com/other.bin?signature=secret-2",
     );
     assert.deepEqual(ctx.unconfirmedLines, []);
+    assert.deepEqual(ctx.unconfirmedRestoreEntries, []);
     assert.equal(ctx.unconfirmedCount, 0);
     assert.equal(ctx.confirmUnconfirmedRestore, false);
     assert.deepEqual(focusCalls, ["cancel", "trigger", "editor"]);
     assert.deepEqual(submitCalls, [], "restore only edits the draft, never submits");
+  });
+
+  it("keeps ordered metadata through cancel and busy and restores only on explicit confirm", async () => {
+    const uncertain = "https://example.com/a.bin?signature=a-secret";
+    const tail = "https://example.com/b.bin?signature=b-secret";
+    const focusCalls: string[] = [];
+    const submitCalls: string[] = [];
+    const entries: UnconfirmedRestoreEntry[] = [{ line: uncertain, laterLines: [tail] }];
+    const ctx: RestoreHandlerContext = {
+      addUrl: tail,
+      unconfirmedLines: [uncertain],
+      unconfirmedRestoreEntries: entries,
+      confirmUnconfirmedRestore: false,
+      addBusy: false,
+      unconfirmedCount: 1,
+      tick: () => Promise.resolve(),
+      restoreUnconfirmedToDraft,
+      focusRestoreStep,
+      restoreTriggerButton: focusable("trigger", focusCalls),
+      cancelRestoreButton: focusable("cancel", focusCalls),
+      addUrlInput: focusable("editor", focusCalls),
+      controller: {
+        addBatch() {
+          submitCalls.push("addBatch");
+          throw new Error("restore must never submit");
+        },
+      },
+      handleAdd() {
+        submitCalls.push("handleAdd");
+      },
+    };
+    const begin = compileAsyncHandler("beginUnconfirmedRestore");
+    const restore = compileAsyncHandler("restoreUnconfirmed");
+    const cancel = compileAsyncHandler("cancelUnconfirmedRestore");
+
+    await restore(ctx);
+    assert.equal(ctx.addUrl, tail);
+    assert.deepEqual(ctx.unconfirmedLines, [uncertain]);
+    assert.deepEqual(ctx.unconfirmedRestoreEntries, entries);
+
+    await begin(ctx);
+    assert.equal(ctx.confirmUnconfirmedRestore, true);
+    assert.equal(ctx.addUrl, tail);
+    await cancel(ctx);
+    await Promise.resolve();
+    assert.equal(ctx.confirmUnconfirmedRestore, false);
+    assert.equal(ctx.addUrl, tail);
+    assert.deepEqual(ctx.unconfirmedLines, [uncertain]);
+    assert.deepEqual(ctx.unconfirmedRestoreEntries, entries);
+
+    ctx.addBusy = true;
+    ctx.confirmUnconfirmedRestore = true;
+    await restore(ctx);
+    assert.equal(ctx.addUrl, tail);
+    assert.deepEqual(ctx.unconfirmedLines, [uncertain]);
+    assert.deepEqual(ctx.unconfirmedRestoreEntries, entries);
+
+    ctx.addBusy = false;
+    await restore(ctx);
+    assert.equal(ctx.addUrl, `${uncertain}\n${tail}`);
+    assert.deepEqual(ctx.unconfirmedLines, []);
+    assert.deepEqual(ctx.unconfirmedRestoreEntries, []);
+    assert.equal(ctx.unconfirmedCount, 0);
+    assert.equal(ctx.confirmUnconfirmedRestore, false);
+    assert.deepEqual(focusCalls, ["cancel", "trigger", "editor"]);
+    assert.deepEqual(submitCalls, []);
   });
 });
 

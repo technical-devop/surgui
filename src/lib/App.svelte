@@ -29,6 +29,11 @@
     focusRestoreStep,
     restoreUnconfirmedToDraft,
   } from "./queue/unconfirmed-restore";
+  import {
+    buildUnconfirmedRestoreEntries,
+    orderedRecoveryLines,
+    type UnconfirmedRestoreEntry,
+  } from "./queue/unconfirmed-restore";
   import { draftAfterConnectionLoss, resolveAppTab, type AppTab } from "./queue/view-tabs";
   import { onDestroy, onMount } from "svelte";
   import { tick, untrack } from "svelte";
@@ -86,6 +91,7 @@
   let pendingRecoveryLines = $state<string[]>([]);
   // Never included in rendered state or automatic recovery. Session only.
   let unconfirmedLines: string[] = [];
+  let unconfirmedRestoreEntries: UnconfirmedRestoreEntry[] = [];
   let unconfirmedCount = $state(0);
   let confirmUnconfirmedRestore = $state(false);
   let addUrlInput = $state<HTMLTextAreaElement | null>(null);
@@ -822,10 +828,18 @@
     const notices: BatchRecoveryView[] = [];
     const lines: string[] = [];
     for (const recovery of drained) {
+      const entries = buildUnconfirmedRestoreEntries(
+        orderedRecoveryLines(recovery.results, {
+          ambiguous: recovery.uncertain,
+          unsent: recovery.unsent,
+          rejected: recovery.rejected,
+        }),
+      );
       const projected = projectBatchRecovery(recovery);
       notices.push(projected.view);
       lines.push(...projected.lines);
       unconfirmedLines.push(...projected.unconfirmed);
+      unconfirmedRestoreEntries.push(...entries);
       // Drop the raw signed arrays now that only redacted results and the
       // editable-draft lines remain.
       recovery.results.length = 0;
@@ -1059,7 +1073,14 @@
     const hashChoiceRevisionAtSubmit = hashChoiceRevision;
     addUrl = "";
     const result = await activeController.addBatch(input, hashSnapshot);
+    const restoreEntries = buildUnconfirmedRestoreEntries(
+      orderedRecoveryLines(result.results, {
+        ambiguous: result.unconfirmed,
+        recoverable: result.recoverable,
+      }),
+    );
     unconfirmedLines.push(...result.unconfirmed);
+    unconfirmedRestoreEntries.push(...restoreEntries);
     unconfirmedCount = unconfirmedLines.length;
     // A reconnect, a newer submission or a disposed controller makes this
     // result stale; the resolver returns null and leaves the input untouched.
@@ -1126,6 +1147,7 @@
     const outcome = restoreUnconfirmedToDraft({
       draft: addUrl,
       unconfirmed: unconfirmedLines,
+      entries: unconfirmedRestoreEntries,
       confirmed: confirmUnconfirmedRestore,
       busy: addBusy,
     });
@@ -1133,6 +1155,7 @@
     // This only edits the draft. It never submits or invokes the controller.
     addUrl = outcome.draft;
     unconfirmedLines = outcome.remaining;
+    unconfirmedRestoreEntries = [];
     unconfirmedCount = 0;
     confirmUnconfirmedRestore = false;
     await tick();
