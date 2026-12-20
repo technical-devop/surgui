@@ -17289,11 +17289,15 @@ mod tests {
             .pause_from_queue_snapshot(snapshot.epoch, "selected-a")
             .await
             .expect("current epoch exact pause ack must succeed");
-        assert_eq!(serde_json::to_value(ack).expect("serialize ack"), serde_json::json!({
-            "acknowledged": true,
-            "action": "pause",
-            "id": "selected-a"
-        }), "acknowledgment contains no paused lifecycle claim");
+        assert_eq!(
+            serde_json::to_value(ack).expect("serialize ack"),
+            serde_json::json!({
+                "acknowledged": true,
+                "action": "pause",
+                "id": "selected-a"
+            }),
+            "acknowledgment contains no paused lifecycle claim"
+        );
 
         let captured = server.finish();
         assert_eq!(
