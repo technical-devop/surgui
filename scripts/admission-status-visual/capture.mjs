@@ -854,7 +854,18 @@ async function runQueueViewport(browser, viewport) {
     currentStep = "queue-busy";
     await page.evaluate(() => window.__VISUAL_PROOF__.control.holdNextQueuePause());
     await selectedPauseButton.click();
-    await waitForText(page, "Requesting…", "queue-pause-requesting");
+    // .btn has text-transform: uppercase (QueueScreen.svelte), so
+    // body.innerText renders this label as "REQUESTING…" while the pause
+    // is held; wait on the button's exact DOM text instead, as the settled
+    // wait below already does. The other queue waits target .select-count,
+    // .select-note, and the App admission classes (.add-feedback /
+    // .admission-status), none of which carry text-transform, so their
+    // innerText waits stay exact. The held-IPC wait and the
+    // disabled/aria-busy checks below are unchanged.
+    await waitFor(async () => {
+      const text = (await selectedPauseButton.textContent().catch(() => "")) ?? "";
+      return text.trim() === "Requesting…" ? text : null;
+    }, "queue-pause-requesting");
     await waitFor(async () => {
       const held = await proofQueuePause(page);
       return held && held.heldPauses === 1 ? held : null;
