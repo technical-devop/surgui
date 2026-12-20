@@ -95,6 +95,8 @@
   let unconfirmedRestoreEntries: UnconfirmedRestoreEntry[] = [];
   let unconfirmedCount = $state(0);
   let confirmUnconfirmedRestore = $state(false);
+  let revealedAdmissionLinks = $state<Record<string, string | null>>({});
+  let knownAdmissionHandles: string[] = [];
   let addUrlInput = $state<HTMLTextAreaElement | null>(null);
   let addPanelFallback = $state<HTMLElement | null>(null);
   let restoreTriggerButton = $state<HTMLButtonElement | null>(null);
@@ -394,6 +396,27 @@
       if (busy || queued === 0) return;
       addUrl = mergeRecoverableLines(addUrl, pendingRecoveryLines);
       pendingRecoveryLines = [];
+    });
+  });
+
+  $effect(() => {
+    const handles = admissionNotices.map((notice) => notice.handle);
+    untrack(() => {
+      const hasNewNotice = handles.some((handle) => !knownAdmissionHandles.includes(handle));
+      if (hasNewNotice) {
+        if (Object.keys(revealedAdmissionLinks).length > 0) revealedAdmissionLinks = {};
+      } else {
+        const next = { ...revealedAdmissionLinks };
+        let changed = false;
+        for (const handle of Object.keys(next)) {
+          if (!handles.includes(handle)) {
+            delete next[handle];
+            changed = true;
+          }
+        }
+        if (changed) revealedAdmissionLinks = next;
+      }
+      knownAdmissionHandles = handles;
     });
   });
 
@@ -1045,6 +1068,39 @@
     controller?.dismissHashIntentWarningOverflow();
   }
 
+  function isAdmissionLinkShown(handle: string): boolean {
+    return (
+      Object.prototype.hasOwnProperty.call(revealedAdmissionLinks, handle) &&
+      revealedAdmissionLinks[handle] !== null
+    );
+  }
+
+  function isAdmissionLinkUnavailable(handle: string): boolean {
+    return (
+      Object.prototype.hasOwnProperty.call(revealedAdmissionLinks, handle) &&
+      revealedAdmissionLinks[handle] === null
+    );
+  }
+
+  function clearRevealedAdmissionLink(handle: string): void {
+    if (!Object.prototype.hasOwnProperty.call(revealedAdmissionLinks, handle)) return;
+    const next = { ...revealedAdmissionLinks };
+    delete next[handle];
+    revealedAdmissionLinks = next;
+  }
+
+  function handleToggleAdmissionLink(handle: string): void {
+    if (!controller) return;
+    if (isAdmissionLinkShown(handle)) {
+      clearRevealedAdmissionLink(handle);
+      return;
+    }
+    const link = controller.revealAdmissionLink(handle);
+    const next = { ...revealedAdmissionLinks };
+    next[handle] = typeof link === "string" && link.length > 0 ? link : null;
+    revealedAdmissionLinks = next;
+  }
+
   function handleCheckAdmission(handle: string) {
     if (!isTauri || !controller) return;
     void controller.checkAdmissionStatus(handle);
@@ -1052,6 +1108,7 @@
 
   async function handleDismissAdmission(handle: string): Promise<void> {
     if (!isTauri || !controller) return;
+    clearRevealedAdmissionLink(handle);
     const handles = admissionNotices.map((notice) => notice.handle);
     const dismissed = await controller.dismissAdmission(handle);
     if (!dismissed) return;
@@ -1340,7 +1397,7 @@
         {/if}
         {#if admissionNotices.length > 0}
           <div class="admission-notices" role="group" aria-label="Unconfirmed admission status">
-            <p class="add-feedback">Initial add attempts could not be confirmed. Status checks are historical advisories: a matching daemon record may belong to an earlier attempt and cannot prove this attempt was admitted, is running, or that the file is safe. Check status never retries, adds, or deletes. This warning cannot identify which saved link it belongs to and must not be used on its own to resend anything; unconfirmed links stay separate and are restored only through the explicit Restore confirmation.</p>
+            <p class="add-feedback">Initial add attempts could not be confirmed. Status checks are historical advisories: a matching daemon record may belong to an earlier attempt and cannot prove this attempt was admitted, is running, or that the file is safe. Check status never retries, adds, or deletes. This warning cannot identify which saved link it belongs to and must not be used on its own to resend anything; unconfirmed links stay separate and are restored only through the explicit Restore confirmation. Reveal link shows this attempt's exact original submitted link as plain text only after an explicit click; it does not prove admission or identify a saved daemon record.</p>
             <ul class="admission-list">
               {#each admissionNotices as notice (notice.handle)}
                 <li
@@ -1349,6 +1406,10 @@
                   aria-busy={notice.checking || notice.dismissing ? "true" : undefined}
                 >
                   <p class="admission-meta">Attempt {notice.attempt} · saved link not identified</p>
+                  <p
+                    class="admission-link-warning"
+                    id={`admission-link-warning-${notice.handle}`}
+                  >Warning: revealing shows the full original link for this attempt as plain text. Links can contain secrets and can be visible to anyone viewing this screen.</p>
                   {#if !notice.available}
                     <p class="admission-status" role="status">Status unavailable after the connection changed. Check status is disabled; Dismiss clears only this local warning.</p>
                   {:else if notice.checking}
@@ -1364,6 +1425,13 @@
                   {/if}
                   {#if notice.error}
                     <p class="conn-error" role="alert">{notice.error}</p>
+                  {/if}
+                  {#if isAdmissionLinkShown(notice.handle)}
+                    <div class="admission-link-reveal" id={`admission-link-${notice.handle}`}>
+                      <p class="admission-link-value">{revealedAdmissionLinks[notice.handle]}</p>
+                    </div>
+                  {:else if isAdmissionLinkUnavailable(notice.handle)}
+                    <p class="admission-status" id={`admission-link-${notice.handle}`} role="status">Original link unavailable. It cannot be recovered or guessed from the saved list, batch position, or status checks.</p>
                   {/if}
                   <div class="add-actions">
                     <button
@@ -1389,6 +1457,20 @@
                       aria-label={`Dismiss admission warning ${notice.attempt}, saved link not identified`}
                     >
                       {notice.dismissing ? "Dismissing…" : "Dismiss"}
+                    </button>
+                    <button
+                      type="button"
+                      class="btn"
+                      data-admission-action="reveal"
+                      data-admission-handle={notice.handle}
+                      onclick={() => handleToggleAdmissionLink(notice.handle)}
+                      disabled={notice.dismissing}
+                      aria-expanded={isAdmissionLinkShown(notice.handle) ? "true" : "false"}
+                      aria-controls={isAdmissionLinkShown(notice.handle) || isAdmissionLinkUnavailable(notice.handle) ? `admission-link-${notice.handle}` : undefined}
+                      aria-describedby={`admission-link-warning-${notice.handle}`}
+                      aria-label={isAdmissionLinkShown(notice.handle) ? `Hide link for admission warning ${notice.attempt}` : `Reveal link for admission warning ${notice.attempt}`}
+                    >
+                      {isAdmissionLinkShown(notice.handle) ? "Hide link" : "Reveal link"}
                     </button>
                   </div>
                 </li>
@@ -2277,6 +2359,37 @@
     line-height: 1.5;
     color: var(--color-muted);
     overflow-wrap: anywhere;
+    min-width: 0;
+  }
+
+  .admission-link-warning {
+    margin: 0;
+    font-size: var(--text-sm);
+    line-height: 1.5;
+    color: var(--color-ink-2);
+    overflow-wrap: anywhere;
+    min-width: 0;
+  }
+
+  .admission-link-reveal {
+    box-sizing: border-box;
+    margin: 0;
+    padding: var(--space-xs) var(--space-sm);
+    border: 1px solid var(--color-rule-2);
+    background: var(--color-paper-2);
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .admission-link-value {
+    margin: 0;
+    font-family: var(--font-mono);
+    font-size: var(--text-sm);
+    line-height: 1.5;
+    color: var(--color-ink);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: break-word;
     min-width: 0;
   }
 
