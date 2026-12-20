@@ -1397,7 +1397,7 @@
         {/if}
         {#if admissionNotices.length > 0}
           <div class="admission-notices" role="group" aria-label="Unconfirmed admission status">
-            <p class="add-feedback">Initial add attempts could not be confirmed. Status checks are historical advisories: a matching daemon record may belong to an earlier attempt and cannot prove this attempt was admitted, is running, or that the file is safe. Check status never retries, adds, or deletes. This warning cannot identify which saved link it belongs to and must not be used on its own to resend anything; unconfirmed links stay separate and are restored only through the explicit Restore confirmation. Reveal link shows this attempt's exact original submitted link as plain text only after an explicit click; it does not prove admission or identify a saved daemon record.</p>
+            <p class="add-feedback">Initial add attempts could not be confirmed. A matching status record may belong to an earlier attempt; it does not prove this request was admitted, is running, or that its file is safe. Checking status never retries, adds, or deletes. Reveal link can show the original request, if available. Do not resend based on status alone. Unconfirmed links remain separate until you explicitly restore them.</p>
             <ul class="admission-list">
               {#each admissionNotices as notice (notice.handle)}
                 <li
@@ -1405,7 +1405,7 @@
                   data-admission-handle={notice.handle}
                   aria-busy={notice.checking || notice.dismissing ? "true" : undefined}
                 >
-                  <p class="admission-meta">Attempt {notice.attempt} · saved link not identified</p>
+                  <p class="admission-meta">Attempt {notice.attempt}</p>
                   <p
                     class="admission-link-warning"
                     id={`admission-link-warning-${notice.handle}`}
@@ -1421,7 +1421,7 @@
                   {:else if notice.check === "inconclusive"}
                     <p class="admission-status" role="status">Inconclusive: status cannot be determined. Checking status did not retry, add, or delete anything.</p>
                   {:else}
-                    <p class="admission-status" role="note">Outcome unclear. This warning cannot identify which saved link it belongs to and must not be used alone to resend. Check status does not retry, add, or delete anything.</p>
+                    <p class="admission-status" role="note">Outcome unclear. Reveal link can show the original request, if available. Status alone does not confirm it was admitted. Check status does not retry, add, or delete anything.</p>
                   {/if}
                   {#if notice.error}
                     <p class="conn-error" role="alert">{notice.error}</p>
@@ -1442,7 +1442,7 @@
                       onclick={() => handleCheckAdmission(notice.handle)}
                       disabled={!notice.available || notice.checking || notice.dismissing}
                       aria-busy={notice.checking ? "true" : undefined}
-                      aria-label={`Check status for admission warning ${notice.attempt}, saved link not identified`}
+                      aria-label={`Check status for admission warning ${notice.attempt}`}
                     >
                       {notice.checking ? "Checking…" : "Check status"}
                     </button>
@@ -1454,7 +1454,7 @@
                       onclick={() => handleDismissAdmission(notice.handle)}
                       disabled={notice.dismissing || notice.checking}
                       aria-busy={notice.dismissing ? "true" : undefined}
-                      aria-label={`Dismiss admission warning ${notice.attempt}, saved link not identified`}
+                      aria-label={`Dismiss admission warning ${notice.attempt}`}
                     >
                       {notice.dismissing ? "Dismissing…" : "Dismiss"}
                     </button>
