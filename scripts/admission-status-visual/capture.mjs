@@ -14,7 +14,7 @@
 //                      ("Outcome unclear...") and the unconfirmed link is
 //                      kept separately, never in the draft
 //   checking           Check status clicked with held check IPC
-//                      ("Checking status...", button disabled)
+//                      ("Checking historical status…", button disabled)
 //   intent             held check released as intent
 //   committed          next check returns committed
 //   inconclusive       next check returns inconclusive
@@ -25,12 +25,19 @@
 //                      notice remains but Check is disabled
 //   dismissed          Dismiss on the unavailable notice clears it locally
 //                      with zero release IPC, while the unconfirmed link
-//                      still stays separate (never restored or resent)
+//                      still stays separate (never restored or resent);
+//                      focus falls back to the Add input (#add-url)
 //
 // At every step the proof asserts, from IPC counts only: checks never add
 // or delete, dismiss releases only on the live connection, check/release
 // ids match the issued reservation, and the ambiguous sample value never
-// appears on the page or in the draft.
+// appears on the page or in the draft. The visible caveats are asserted
+// verbatim too: status checks are historical advisories that cannot prove
+// this attempt, the warning cannot identify which saved link it belongs
+// to and must not be used to resend, and checking never retries, adds, or
+// deletes. After the local dismissal the only notice is gone, so the
+// product's focus fallback lands on the Add input; that landing is
+// observed (activeElement), never performed by this script.
 //
 // Outputs (CI artifact only): PNG screenshots, manifest.json (names,
 // viewports, and bounded counts only — never URLs, args, tokens, page
@@ -327,15 +334,17 @@ async function runViewport(browser, viewport) {
     // keeps the line out of the draft, separate as "unconfirmed".
     currentStep = "ambiguous";
     const addForm = page.locator('section[aria-label="Add downloads"]').locator("form").first();
-    const checkButton = page.getByRole("button", { name: /^Check status for attempt 1,/ });
+    const checkButton = page.getByRole("button", {
+      name: /^Check status for admission warning 1, saved link not identified$/,
+    });
     const dismissButton = page.getByRole("button", {
-      name: /^Dismiss admission notice for attempt 1,/,
+      name: /^Dismiss admission warning 1, saved link not identified$/,
     });
     await page.locator("#add-url").fill(SAMPLE.ambiguous);
     await addForm.locator('button[type="submit"]').click();
     await waitForText(
       page,
-      "Outcome unclear. Check status does not retry, add, or delete anything.",
+      "Outcome unclear. This warning cannot identify which saved link it belongs to and must not be used alone to resend. Check status does not retry, add, or delete anything.",
       "ambiguous-notice",
     );
     await waitForText(page, "1 unconfirmed link kept separately from the editor.", "unconfirmed-note");
@@ -347,6 +356,34 @@ async function runViewport(browser, viewport) {
       `ambiguous.${viewport.id}.restore-still-separate`,
       (await page.getByRole("button", { name: "Restore unconfirmed links", exact: true }).count()) ===
         1,
+    );
+    // Verbatim caveats from the current App.svelte notice group: historical
+    // advisories only, no identified saved link, never a resend authority.
+    const ambiguousText = await pageText(page);
+    recordCheck(
+      `ambiguous.${viewport.id}.historical-advisory-caveat`,
+      ambiguousText.includes(
+        "Status checks are historical advisories: a matching daemon record may belong to an earlier attempt and cannot prove this attempt was admitted, is running, or that the file is safe.",
+      ),
+    );
+    recordCheck(
+      `ambiguous.${viewport.id}.uncertain-association-caveat`,
+      ambiguousText.includes("Attempt 1 · saved link not identified") &&
+        ambiguousText.includes(
+          "This warning cannot identify which saved link it belongs to and must not be used on its own to resend anything;",
+        ) &&
+        ambiguousText.includes("must not be used alone to resend"),
+    );
+    recordCheck(
+      `ambiguous.${viewport.id}.no-retry-add-delete-caveat`,
+      ambiguousText.includes("Check status never retries, adds, or deletes.") &&
+        ambiguousText.includes("Check status does not retry, add, or delete anything."),
+    );
+    recordCheck(
+      `ambiguous.${viewport.id}.separate-restore-only-caveat`,
+      ambiguousText.includes(
+        "unconfirmed links stay separate and are restored only through the explicit Restore confirmation.",
+      ),
     );
     await assertAmbiguousAbsent(page, `ambiguous.${viewport.id}.no-ambiguous-shown`);
     let snap = await snapshotProof(page);
@@ -368,7 +405,7 @@ async function runViewport(browser, viewport) {
     await page.evaluate(() => window.__VISUAL_PROOF__.control.holdNextCheck());
     let before = await snapshotProof(page);
     await checkButton.click();
-    await waitForText(page, "Checking status…", "checking-status");
+    await waitForText(page, "Checking historical status…", "checking-status");
     await waitFor(async () => {
       const held = await proofAdmission(page);
       return held && held.heldChecks === 1 && held.checkMatched === before.admission.checkMatched + 1
@@ -392,7 +429,7 @@ async function runViewport(browser, viewport) {
     await page.evaluate(() => window.__VISUAL_PROOF__.control.releaseHeldCheck("intent"));
     await waitForText(
       page,
-      "Intent: initial admission was recorded, but the add result is unclear.",
+      "Historical advisory: a matching intent record may belong to an earlier attempt. It cannot prove this attempt was admitted; the add result is unclear. Check status does not retry, add, or delete anything.",
       "intent-status",
     );
     await assertAmbiguousAbsent(page, `intent.${viewport.id}.no-ambiguous-shown`);
@@ -407,7 +444,7 @@ async function runViewport(browser, viewport) {
     await checkButton.click();
     await waitForText(
       page,
-      "Committed: initial admission was recorded, but this does not prove the download is running or the file is safe.",
+      "Historical advisory: a matching committed record may belong to an earlier attempt. It cannot prove this attempt was admitted, is running, or that the file is safe. Check status does not retry, add, or delete anything.",
       "committed-status",
     );
     await assertAmbiguousAbsent(page, `committed.${viewport.id}.no-ambiguous-shown`);
@@ -438,7 +475,7 @@ async function runViewport(browser, viewport) {
     await dismissButton.click();
     await waitForText(
       page,
-      "Dismiss could not be confirmed. The notice was kept",
+      "Dismiss could not be confirmed. The notice was kept and nothing was retried, added, or removed; try Dismiss again.",
       "dismiss-failure-error",
     );
     recordCheck(
@@ -465,7 +502,7 @@ async function runViewport(browser, viewport) {
     }, "dismiss-release-held");
     await waitForText(
       page,
-      "Dismiss was not confirmed in time. The notice was kept",
+      "Dismiss was not confirmed in time. The notice was kept; nothing was retried, added, or removed. Restart the app if Dismiss stays unavailable.",
       "dismiss-timeout-error",
     );
     await assertAmbiguousAbsent(page, `dismissal-timeout.${viewport.id}.no-ambiguous-shown`);
@@ -487,7 +524,7 @@ async function runViewport(browser, viewport) {
     await page.getByRole("button", { name: "Disconnect", exact: true }).click();
     await waitForText(
       page,
-      "Status unavailable after the connection changed. Check status is disabled; Dismiss clears only this local notice.",
+      "Status unavailable after the connection changed. Check status is disabled; Dismiss clears only this local warning.",
       "unavailable-offline",
     );
     recordCheck(
@@ -505,7 +542,7 @@ async function runViewport(browser, viewport) {
     }, "hash-default-reloaded");
     await waitForText(
       page,
-      "Status unavailable after the connection changed. Check status is disabled; Dismiss clears only this local notice.",
+      "Status unavailable after the connection changed. Check status is disabled; Dismiss clears only this local warning.",
       "unavailable-after-reconnect",
     );
     recordCheck(
@@ -520,16 +557,27 @@ async function runViewport(browser, viewport) {
 
     // Dismissed: dismissing the unavailable notice is local-only. No
     // release IPC may be sent to the replacement connection, and the
-    // unconfirmed link must remain kept separately (not restored).
+    // unconfirmed link must remain kept separately (not restored). With
+    // the only notice gone, the product's focus fallback is the Add
+    // input; observe the real active element, never move focus here.
     before = await snapshotProof(page);
     await dismissButton.click();
     await waitFor(async () => {
       const body = await pageText(page);
       return !body.includes("Initial add attempts could not be confirmed") &&
+        !body.includes("Status checks are historical advisories") &&
         body.includes("1 unconfirmed link kept separately from the editor.")
         ? body
         : null;
     }, "dismissed-locally");
+    const dismissedFocusId = await waitFor(async () => {
+      const activeId = await page.evaluate(() => document.activeElement?.id ?? "");
+      return activeId === "add-url" ? activeId : null;
+    }, "dismissed-focus-add-input");
+    recordCheck(
+      `dismissed.${viewport.id}.focus-add-input`,
+      dismissedFocusId === "add-url",
+    );
     await assertAmbiguousAbsent(page, `dismissed.${viewport.id}.no-ambiguous-shown`);
     recordCheck(`dismissed.${viewport.id}.draft-empty`, (await textareaValue(page)) === "");
     snap = await snapshotProof(page);
