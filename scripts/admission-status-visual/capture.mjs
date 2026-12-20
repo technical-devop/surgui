@@ -70,9 +70,11 @@
 // only after the real Reveal link click and is absent again after Hide;
 // its screenshot (PNG only) may contain it, but JSON outputs never do.
 // The visible caveats are asserted
-// verbatim too: status checks are historical advisories that cannot prove
-// this attempt, the warning cannot identify which saved link it belongs
-// to and must not be used to resend, and checking never retries, adds, or
+// verbatim too: a matching status record may belong to an earlier attempt
+// and does not prove this request was admitted, is running, or that its
+// file is safe; status alone must not be used to resend; Reveal link can
+// show the original request only if available; unconfirmed links remain
+// separate until explicitly restored; and checking never retries, adds, or
 // deletes. After the local dismissal the only notice is gone, so the
 // product's focus fallback lands on the Add input; that landing is
 // observed (activeElement), never performed by this script.
@@ -101,6 +103,15 @@ const SAMPLE = JSON.parse(
   fs.readFileSync(path.join(HERE, "fixtures", "sample.json"), "utf8"),
 );
 const AMBIGUOUS_SIGNATURE = SAMPLE.ambiguous.split("?signature=")[1] ?? "";
+// Path of the synthetic ambiguous link, used only for the generic batch
+// display assertion below (boolean only; never written to any output).
+const AMBIGUOUS_PATH = (() => {
+  try {
+    return new URL(SAMPLE.ambiguous).pathname;
+  } catch {
+    return "";
+  }
+})();
 // Verbatim privacy warning rendered above every admission notice's
 // Reveal/Hide toggle (App.svelte .admission-link-warning).
 const REVEAL_PRIVACY_WARNING =
@@ -352,6 +363,42 @@ async function assertAmbiguousAbsent(page, checkId) {
   );
 }
 
+// Generic batch projection: the controller's batchResult labels every
+// result line with batchLinkDisplayLabel (queue.ts), i.e. "Link N", so the
+// batch display never echoes the submitted host/path/query. .batch-status
+// has text-transform: uppercase in App.svelte, so read exact DOM
+// textContent (not innerText) for both the status and the generic label.
+// Boolean only — the path value itself never enters any output file.
+async function batchRowTexts(page) {
+  return page.evaluate(() =>
+    Array.from(document.querySelectorAll(".batch-row")).map((row) => ({
+      status: row.querySelector(".batch-status")?.textContent ?? "",
+      url: row.querySelector(".batch-url")?.textContent ?? "",
+    })),
+  );
+}
+
+async function assertGenericBatchLink(page, checkId) {
+  await waitFor(async () => {
+    const rows = await batchRowTexts(page);
+    return rows.length === 1 &&
+      rows[0].url === "Link 1" &&
+      rows[0].status === "Unconfirmed"
+      ? rows
+      : null;
+  }, `${checkId}:batch-generic-link-visible`);
+  const rows = await batchRowTexts(page);
+  const text = await pageText(page);
+  recordCheck(
+    checkId,
+    rows.length === 1 &&
+      rows[0].url === "Link 1" &&
+      rows[0].status === "Unconfirmed" &&
+      (AMBIGUOUS_PATH === "" || !rows[0].url.includes(AMBIGUOUS_PATH)) &&
+      (AMBIGUOUS_PATH === "" || !text.includes(AMBIGUOUS_PATH)),
+  );
+}
+
 // Stricter than assertAmbiguousAbsent for the reveal scenario: the exact
 // synthetic original and its signature must be absent from the whole
 // rendered DOM (outerHTML + every text node), not just visible innerText,
@@ -508,16 +555,16 @@ async function runViewport(browser, viewport) {
     currentStep = "ambiguous";
     const addForm = page.locator('section[aria-label="Add downloads"]').locator("form").first();
     const checkButton = page.getByRole("button", {
-      name: /^Check status for admission warning 1, saved link not identified$/,
+      name: /^Check status for admission warning 1$/,
     });
     const dismissButton = page.getByRole("button", {
-      name: /^Dismiss admission warning 1, saved link not identified$/,
+      name: /^Dismiss admission warning 1$/,
     });
     await page.locator("#add-url").fill(SAMPLE.ambiguous);
     await addForm.locator('button[type="submit"]').click();
     await waitForText(
       page,
-      "Outcome unclear. This warning cannot identify which saved link it belongs to and must not be used alone to resend. Check status does not retry, add, or delete anything.",
+      "Outcome unclear. Reveal link can show the original request, if available. Status alone does not confirm it was admitted. Check status does not retry, add, or delete anything.",
       "ambiguous-notice",
     );
     await waitForText(page, "1 unconfirmed link kept separately from the editor.", "unconfirmed-note");
@@ -531,52 +578,52 @@ async function runViewport(browser, viewport) {
         1,
     );
     // Verbatim caveats from the current App.svelte notice group: historical
-    // advisories only, no identified saved link, never a resend authority.
+    // advisories only, never a resend authority on status alone.
     const ambiguousText = await pageText(page);
     recordCheck(
       `ambiguous.${viewport.id}.historical-advisory-caveat`,
       ambiguousText.includes(
-        "Status checks are historical advisories: a matching daemon record may belong to an earlier attempt and cannot prove this attempt was admitted, is running, or that the file is safe.",
+        "A matching status record may belong to an earlier attempt; it does not prove this request was admitted, is running, or that its file is safe.",
       ),
     );
     // .admission-meta has text-transform: uppercase in App.svelte, so
-    // body.innerText renders "ATTEMPT 1 · SAVED LINK NOT IDENTIFIED";
-    // assert the exact DOM label through textContent instead (as the
-    // .conn-badge checks above already do). The other two caveats are in
-    // .add-feedback/.admission-status, and every later checking/intent/
-    // committed/inconclusive/dismissal/unavailable status or error also
-    // uses .admission-status/.conn-error/.add-feedback — none of those
-    // classes has text-transform, so their innerText checks stay exact.
+    // body.innerText renders "ATTEMPT 1"; assert the exact DOM label
+    // through textContent instead (as the .conn-badge checks above and
+    // the .batch-status check in assertGenericBatchLink already do). The
+    // other caveats are in .add-feedback/.admission-status, and every
+    // later checking/intent/committed/inconclusive/dismissal/unavailable
+    // status or error also uses .admission-status/.conn-error/
+    // .add-feedback — none of those classes has text-transform, so their
+    // innerText checks stay exact.
     const admissionMetaText = (
       (await page.locator(".admission-meta").textContent().catch(() => "")) ?? ""
     ).trim();
     recordCheck(
       `ambiguous.${viewport.id}.uncertain-association-caveat`,
-      admissionMetaText === "Attempt 1 · saved link not identified" &&
-        ambiguousText.includes(
-          "This warning cannot identify which saved link it belongs to and must not be used on its own to resend anything;",
-        ) &&
-        ambiguousText.includes("must not be used alone to resend"),
+      admissionMetaText === "Attempt 1" &&
+        ambiguousText.includes("Do not resend based on status alone.") &&
+        ambiguousText.includes("Status alone does not confirm it was admitted."),
     );
     recordCheck(
       `ambiguous.${viewport.id}.no-retry-add-delete-caveat`,
-      ambiguousText.includes("Check status never retries, adds, or deletes.") &&
+      ambiguousText.includes("Checking status never retries, adds, or deletes.") &&
         ambiguousText.includes("Check status does not retry, add, or delete anything."),
     );
     recordCheck(
       `ambiguous.${viewport.id}.separate-restore-only-caveat`,
       ambiguousText.includes(
-        "unconfirmed links stay separate and are restored only through the explicit Restore confirmation.",
+        "Unconfirmed links remain separate until you explicitly restore them.",
       ),
     );
-    // Current truthful copy (P10 reveal): the top warning now also states
-    // what Reveal does and does not prove, and every notice carries the
-    // privacy warning above its Reveal link toggle. Both are asserted
-    // verbatim; no earlier caveat above was dropped or loosened.
+    // Current truthful copy: the top warning and the idle status both
+    // state Reveal link can show the original request only if available
+    // (i.e. only if it was stored), and every notice carries the privacy
+    // warning above its Reveal link toggle. Both are asserted verbatim;
+    // no earlier caveat above was dropped or loosened.
     recordCheck(
       `ambiguous.${viewport.id}.reveal-copy-caveat`,
       ambiguousText.includes(
-        "Reveal link shows this attempt's exact original submitted link as plain text only after an explicit click; it does not prove admission or identify a saved daemon record.",
+        "Reveal link can show the original request, if available.",
       ),
     );
     recordCheck(
@@ -584,6 +631,7 @@ async function runViewport(browser, viewport) {
       ambiguousText.includes(REVEAL_PRIVACY_WARNING),
     );
     await assertAmbiguousAbsent(page, `ambiguous.${viewport.id}.no-ambiguous-shown`);
+    await assertGenericBatchLink(page, `ambiguous.${viewport.id}.batch-generic-link`);
     let snap = await snapshotProof(page);
     recordCheck(`ambiguous.${viewport.id}.calls-present`, Array.isArray(snap.calls) && snap.admission !== null);
     recordCheck(
@@ -763,7 +811,7 @@ async function runViewport(browser, viewport) {
     await waitFor(async () => {
       const body = await pageText(page);
       return !body.includes("Initial add attempts could not be confirmed") &&
-        !body.includes("Status checks are historical advisories") &&
+        !body.includes("A matching status record may belong to an earlier attempt") &&
         body.includes("1 unconfirmed link kept separately from the editor.")
         ? body
         : null;
@@ -1031,12 +1079,13 @@ async function runQueueViewport(browser, viewport) {
     await addForm.locator('button[type="submit"]').click();
     await waitForText(
       page,
-      "Outcome unclear. This warning cannot identify which saved link it belongs to and must not be used alone to resend. Check status does not retry, add, or delete anything.",
+      "Outcome unclear. Reveal link can show the original request, if available. Status alone does not confirm it was admitted. Check status does not retry, add, or delete anything.",
       "queue-admission-notice",
     );
     await waitForText(page, "1 unconfirmed link kept separately from the editor.", "queue-admission-unconfirmed-note");
     await assertAmbiguousAbsent(page, `queue-admission.${viewport.id}.no-ambiguous-shown`);
     await assertQueueIdsAbsent(page, `queue-admission.${viewport.id}.no-queue-ids-shown`);
+    await assertGenericBatchLink(page, `queue-admission.${viewport.id}.batch-generic-link`);
     recordCheck(
       `queue-admission.${viewport.id}.queue-still-visible-selected`,
       (await page.locator("li.row").count()) === 2 &&
@@ -1148,7 +1197,7 @@ async function runRevealViewport(browser, viewport) {
     await addForm.locator('button[type="submit"]').click();
     await waitForText(
       page,
-      "Outcome unclear. This warning cannot identify which saved link it belongs to and must not be used alone to resend. Check status does not retry, add, or delete anything.",
+      "Outcome unclear. Reveal link can show the original request, if available. Status alone does not confirm it was admitted. Check status does not retry, add, or delete anything.",
       "reveal-ambiguous-notice",
     );
     await waitForText(page, "1 unconfirmed link kept separately from the editor.", "reveal-unconfirmed-note");
@@ -1202,6 +1251,9 @@ async function runRevealViewport(browser, viewport) {
         otherAddCount(hiddenSnap.calls) === 0 &&
         deleteCount(hiddenSnap.calls) === 0,
     );
+    // Hidden state only: the batch display is generic (Link 1) and its
+    // path is absent too — never asserted here after Reveal is shown.
+    await assertGenericBatchLink(page, `reveal-hidden.${viewport.id}.batch-generic-link`);
     await captureState(page, viewport, "reveal-hidden");
 
     // Shown: focus the real Reveal link button (keyboard focus lands on
