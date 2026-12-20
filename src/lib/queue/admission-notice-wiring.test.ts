@@ -66,7 +66,7 @@ describe("admission status and dismiss wiring", () => {
     assert.ok(!template.includes("single add"));
     assert.ok(template.includes("aria-label={`Check status for admission warning ${notice.attempt}, saved link not identified`}"));
     assert.ok(template.includes("aria-label={`Dismiss admission warning ${notice.attempt}, saved link not identified`}"));
-    assert.ok(template.includes("Unconfirmed links stay separate and are restored only through the explicit Restore confirmation."));
+    assert.ok(template.includes("unconfirmed links stay separate and are restored only through the explicit Restore confirmation."));
   });
 
   it("moves focus after an explicit admission dismissal and tags notice controls", () => {
