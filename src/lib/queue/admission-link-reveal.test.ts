@@ -256,11 +256,13 @@ describe("admission original-link reveal", () => {
         batch.results.map((entry) => entry.status),
         ["invalid", "invalid", "invalid"],
       );
-      assert.deepEqual(c.state.admissionNotices, []);
+      assert.equal(c.state.admissionNotices?.length, 0);
       assert.equal(count(calls, "add_correlated_admission"), 0);
 
       assert.equal(await c.add(malformed), false);
-      const handle = c.state.admissionNotices![0].handle;
+      const notice = c.admissionNotices()[0];
+      assert.ok(notice);
+      const handle = notice.handle;
       assert.equal(c.revealAdmissionLink(handle), null);
       assert.equal(c.revealAdmissionLink("admission-999"), null);
       assert.equal(count(calls, "add_correlated_admission"), 1);
