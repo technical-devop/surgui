@@ -8,7 +8,7 @@ const inconclusive = { advisory: true, status: "inconclusive" };
 type Call = { command: string; args?: Record<string, unknown> };
 type Handler = (command: string, args?: Record<string, unknown>) => unknown;
 
-function setup(handler: Handler) {
+function setup(handler: Handler, options?: { admissionCleanupNow?: () => number; admissionCleanupTimeoutMs?: number }) {
   const calls: Call[] = [];
   const snapshots: NativeState[] = [];
   const invoke = async (command: string, args?: Record<string, unknown>): Promise<unknown> => {
@@ -17,7 +17,7 @@ function setup(handler: Handler) {
     if (command === "disconnect_surge") return undefined;
     return handler(command, args);
   };
-  const controller = new NativeQueueController(invoke, (state) => snapshots.push(state), 60_000);
+  const controller = new NativeQueueController(invoke, (state) => snapshots.push(state), 60_000, undefined, options);
   controller.state.phase = "connected";
   controller.state.managed = true;
   return { controller, calls, snapshots };
@@ -131,8 +131,9 @@ describe("managed correlated admission", () => {
     } finally { c.dispose(); }
   });
 
-  it("does not overlap lost release calls and fails closed at capacity", async () => {
+  it("caps outstanding release IPC globally and fails closed", async () => {
     let sequence = 0;
+    let now = 0;
     const never = deferred<unknown>();
     const { controller: c, calls } = setup((command) => {
       if (command === "reserve_correlated_admission") return { id: fixtureId(++sequence) };
@@ -141,17 +142,89 @@ describe("managed correlated admission", () => {
         return never.promise;
       }
       throw new Error("unexpected command");
-    });
+    }, { admissionCleanupNow: () => now, admissionCleanupTimeoutMs: 10 });
     try {
-      for (let i = 0; i < 32; i++) assert.equal(await c.add(URL), true);
+      assert.equal(await c.add(URL), true);
+      let blocked = false;
+      for (let i = 0; i < 8; i++) {
+        now += 11;
+        if (!(await c.add(URL))) { blocked = true; break; }
+      }
+      assert.equal(blocked, true);
       assert.deepEqual(c.admissionStatusHandles(), []);
       assert.deepEqual(await c.checkAdmissionStatus("admission-1"), inconclusive);
-      assert.equal(await c.add(URL), false);
-      assert.equal(count(calls, "reserve_correlated_admission"), 32);
-      assert.equal(count(calls, "add_correlated_admission"), 32);
-      assert.equal(count(calls, "release_correlated_admission"), 32);
+      assert.match(c.state.error ?? "", /restart the app to clear stuck local cleanup/i);
+      const before = count(calls, "release_correlated_admission");
+      for (let i = 0; i < 10; i++) { now += 11; assert.equal(await c.add(URL), false); }
+      assert.equal(count(calls, "release_correlated_admission"), before);
+      assert.equal(before, 8);
       assert.equal(count(calls, "check_correlated_admission"), 0);
-    } finally { c.dispose(); }
+      await c.disconnect();
+      c.state.phase = "connected";
+      c.state.managed = true;
+      assert.equal(await c.add(URL), false);
+      assert.match(c.state.error ?? "", /restart the app to clear stuck local cleanup/i);
+      assert.equal(count(calls, "release_correlated_admission"), 8);
+      const other = setup(() => { throw new Error("must not send"); });
+      try {
+        assert.equal(await other.controller.add("https://example.test/other"), false);
+        assert.equal(count(other.calls, "reserve_correlated_admission"), 0);
+        assert.match(other.controller.state.error ?? "", /restart the app to clear stuck local cleanup/i);
+      } finally { other.controller.dispose(); }
+    } finally { never.resolve(undefined); await Promise.resolve(); await Promise.resolve(); c.dispose(); }
+  });
+
+  it("retries a timed-out lost reply on a later add without retrying the download", async () => {
+    let sequence = 0;
+    let now = 0;
+    let releases = 0;
+    const lost = deferred<unknown>();
+    const { controller: c, calls } = setup((command, args) => {
+      if (command === "reserve_correlated_admission") return { id: fixtureId(++sequence) };
+      if (command === "add_correlated_admission") return { status: "duplicate" };
+      if (command === "release_correlated_admission") {
+        if (args?.id === fixtureId(1) && ++releases === 1) return lost.promise;
+        return undefined;
+      }
+      throw new Error("unexpected command");
+    }, { admissionCleanupNow: () => now, admissionCleanupTimeoutMs: 10 });
+    try {
+      assert.equal(await c.add(URL), true);
+      now = 11;
+      assert.equal(await c.add("https://example.test/second"), true);
+      assert.equal(releases, 2);
+      assert.deepEqual(calls.filter((call) => call.command === "add_correlated_admission").map((call) => call.args?.id), [fixtureId(1), fixtureId(2)]);
+      assert.deepEqual(c.admissionStatusHandles(), []);
+    } finally { lost.resolve(undefined); await Promise.resolve(); await Promise.resolve(); c.dispose(); }
+  });
+
+  it("does not let a late old-epoch release affect a new ambiguous admission", async () => {
+    let sequence = 0;
+    const oldReply = deferred<unknown>();
+    const { controller: c, calls } = setup((command, args) => {
+      if (command === "reserve_correlated_admission") return { id: fixtureId(++sequence) };
+      if (command === "add_correlated_admission") {
+        if (args?.id === fixtureId(2)) throw new Error("lost add");
+        return { status: "duplicate" };
+      }
+      if (command === "release_correlated_admission") return oldReply.promise;
+      if (command === "check_correlated_admission") return { advisory: true, status: "intent" };
+      throw new Error("unexpected command");
+    });
+    try {
+      assert.equal(await c.add(URL), true);
+      await c.disconnect();
+      c.state.phase = "connected";
+      c.state.managed = true;
+      assert.equal(await c.add("https://example.test/second"), false);
+      const handle = c.admissionStatusHandles()[0];
+      oldReply.resolve(undefined);
+      await Promise.resolve();
+      await Promise.resolve();
+      assert.deepEqual(c.admissionStatusHandles(), [handle]);
+      assert.deepEqual(await c.checkAdmissionStatus(handle), { advisory: true, status: "intent" });
+      assert.equal(count(calls, "release_correlated_admission"), 1);
+    } finally { oldReply.resolve(undefined); await Promise.resolve(); c.dispose(); }
   });
 
   it("retries failed cleanup on a later add without resubmitting the earlier download", async () => {
@@ -206,26 +279,23 @@ describe("managed correlated admission", () => {
     } finally { c.dispose(); }
   });
 
-  it("retains cleanup entries when an old epoch's release completes late", async () => {
+  it("drops old cleanup after a confirmed backend disconnect without releasing it again", async () => {
     let sequence = 0;
-    const release = deferred<unknown>();
     const { controller: c, calls } = setup((command) => {
       if (command === "reserve_correlated_admission") return { id: fixtureId(++sequence) };
       if (command === "add_correlated_admission") return { status: "duplicate" };
-      if (command === "release_correlated_admission") return release.promise;
+      if (command === "release_correlated_admission") throw new Error("unavailable");
       throw new Error("unexpected command");
     });
     try {
       for (let i = 0; i < 32; i++) assert.equal(await c.add(URL), true);
       await c.disconnect();
-      release.resolve(undefined);
-      await Promise.resolve();
-      await Promise.resolve();
+      const before = count(calls, "release_correlated_admission");
       c.state.phase = "connected";
       c.state.managed = true;
-      assert.equal(await c.add("https://example.test/new"), false);
-      assert.equal(count(calls, "reserve_correlated_admission"), 32);
-      assert.equal(count(calls, "release_correlated_admission"), 32);
+      assert.equal(await c.add("https://example.test/new"), true);
+      assert.equal(count(calls, "reserve_correlated_admission"), 33);
+      assert.equal(count(calls, "release_correlated_admission"), before + 1);
     } finally { c.dispose(); }
   });
 
@@ -349,10 +419,42 @@ describe("managed correlated admission", () => {
         const recovery = c.drainBatchRecoveries();
         assert.equal(recovery[0].results[0].status, "ambiguous");
         assert.equal(count(calls, "add_correlated_admission"), delayed === "reserve" ? 0 : 1);
-        assert.equal(count(calls, "release_correlated_admission"), delayed === "reserve" ? 1 : 0);
+        assert.equal(count(calls, "release_correlated_admission"), 0);
         assert.deepEqual(c.admissionStatusHandles(), []);
       } finally { c.dispose(); }
     }
+  });
+
+  it("does not retain late abandoned reservations after repeated resets", async () => {
+    let pending = deferred<unknown>();
+    let current = false;
+    const { controller: c, calls } = setup((command) => {
+      if (command === "reserve_correlated_admission") return current ? { id: ID } : pending.promise;
+      if (command === "add_correlated_admission") return { status: "duplicate" };
+      if (command === "release_correlated_admission") return undefined;
+      throw new Error("unexpected command");
+    });
+    try {
+      for (let i = 0; i < 40; i++) {
+        pending = deferred<unknown>();
+        const oldAdd = c.add(URL);
+        await waitFor(() => count(calls, "reserve_correlated_admission") === i + 1);
+        await c.disconnect();
+        c.state.phase = "connected";
+        c.state.managed = true;
+        pending.resolve({ id: fixtureId(i + 1) });
+        assert.equal(await oldAdd, false);
+      }
+      assert.equal(count(calls, "reserve_correlated_admission"), 40);
+      assert.equal(count(calls, "add_correlated_admission"), 0);
+      assert.equal(count(calls, "release_correlated_admission"), 0);
+      assert.deepEqual(c.admissionStatusHandles(), []);
+      current = true;
+      assert.equal(await c.add("https://example.test/current"), true);
+      assert.equal(count(calls, "reserve_correlated_admission"), 41);
+      assert.equal(count(calls, "add_correlated_admission"), 1);
+      assert.equal(count(calls, "release_correlated_admission"), 1);
+    } finally { c.dispose(); }
   });
 
   it("leaves manual and managed hash-on routes unchanged", async () => {

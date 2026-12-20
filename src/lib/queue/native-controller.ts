@@ -858,12 +858,20 @@ interface ActiveBatchContext {
 const MAX_ADMISSION_BINDINGS = 32;
 const MAX_CLEANUP_RETRIES_PER_ADD = 3;
 const CLEANUP_WAIT_MS = 100;
+const CLEANUP_RETRY_AFTER_MS = 1000;
+const MAX_CLEANUP_IPC_OUTSTANDING = 8;
+// Module-wide: disposed controllers and prior epochs can still have IPC pending.
+let cleanupIpcOutstanding = 0;
+const ADMISSION_CLEANUP_BLOCKED_MESSAGE =
+  "Admission cleanup is unavailable. Restart the app to clear stuck local cleanup. No new download was sent.";
 interface AdmissionBinding {
   handle: string;
   id: string | null;
   epoch: number;
-  phase: "reserving" | "submitting" | "ambiguous" | "cleanup";
+  phase: "reserving" | "submitting" | "ambiguous" | "cleanup" | "unavailable";
   cleanupInFlight: boolean;
+  cleanupStartedAt: number;
+  cleanupGeneration: number;
 }
 
 /**
@@ -976,6 +984,8 @@ export class NativeQueueController {
   private admissionBindings = new Map<string, AdmissionBinding>();
   private admissionHandleSeq = 0;
   private admissionCleanupCursor = 0;
+  private admissionCleanupNow: () => number;
+  private admissionCleanupTimeoutMs: number;
   /**
    * Monotonic id for the prompt currently owned by this controller. A late
    * continuation from an old prompt must never clear or overwrite a newer one.
@@ -1078,11 +1088,15 @@ export class NativeQueueController {
       hashRefreshMs?: number;
       hashAutoMaxAttempts?: number;
       hashDefaultStore?: HashDefaultStoreCoordinator;
+      admissionCleanupNow?: () => number;
+      admissionCleanupTimeoutMs?: number;
     },
   ) {
     this.invoke = invoke;
     this.onChange = onChange;
     this.pollMs = pollMs;
+    this.admissionCleanupNow = options?.admissionCleanupNow ?? Date.now;
+    this.admissionCleanupTimeoutMs = options?.admissionCleanupTimeoutMs ?? CLEANUP_RETRY_AFTER_MS;
     this.streamListen = typeof listen === "function" ? listen : null;
     this.reconcileRetryMs = options?.reconcileRetryMs ?? RECONCILE_RETRY_MS;
     const listenerTimeout = options?.listenerTimeoutMs;
@@ -1139,14 +1153,21 @@ export class NativeQueueController {
 
   private releaseAdmission(binding: AdmissionBinding): void {
     binding.phase = "cleanup";
+    if (binding.epoch !== this.epoch || this.disposed) return;
     void this.tryReleaseAdmission(binding);
   }
 
   private async tryReleaseAdmission(binding: AdmissionBinding): Promise<void> {
-    if (binding.phase !== "cleanup" || binding.cleanupInFlight) return;
+    if (binding.phase !== "cleanup" || binding.epoch !== this.epoch || this.disposed ||
+        this.admissionBindings.get(binding.handle) !== binding || cleanupIpcOutstanding >= MAX_CLEANUP_IPC_OUTSTANDING) return;
+    const now = this.admissionCleanupNow();
+    if (binding.cleanupInFlight && now - binding.cleanupStartedAt < this.admissionCleanupTimeoutMs) return;
     const id = binding.id;
     if (id === null) return;
     binding.cleanupInFlight = true;
+    binding.cleanupStartedAt = now;
+    const generation = ++binding.cleanupGeneration;
+    cleanupIpcOutstanding += 1;
     // Never forget until release is confirmed; cleanup is not checkable.
     try {
       const reply = await this.invoke("release_correlated_admission", { id });
@@ -1157,14 +1178,23 @@ export class NativeQueueController {
     } catch {
       // Cleanup cannot change an already captured result.
     } finally {
-      binding.cleanupInFlight = false;
+      cleanupIpcOutstanding -= 1;
+      if (binding.cleanupGeneration === generation) binding.cleanupInFlight = false;
+    }
+  }
+
+  /** Drop only cleanup present when a successful backend connection reset completed. */
+  private discardResetAdmissionCleanup(epoch: number): void {
+    for (const [handle, binding] of this.admissionBindings) {
+      if (binding.phase === "cleanup" && binding.epoch < epoch) this.admissionBindings.delete(handle);
     }
   }
 
   /** Retry only local cleanup, fairly and with a bounded wait when full. */
   private async retryAdmissionCleanup(epoch: number): Promise<void> {
     const eligible = [...this.admissionBindings.values()].filter((binding) =>
-      binding.phase === "cleanup" && !binding.cleanupInFlight && binding.id !== null && binding.epoch === epoch,
+      binding.phase === "cleanup" && binding.id !== null && binding.epoch === epoch &&
+      (!binding.cleanupInFlight || this.admissionCleanupNow() - binding.cleanupStartedAt >= this.admissionCleanupTimeoutMs),
     );
     if (eligible.length === 0) return;
     const start = this.admissionCleanupCursor % eligible.length;
@@ -2911,6 +2941,7 @@ export class NativeQueueController {
       this.emit();
       return;
     }
+    this.discardResetAdmissionCleanup(epoch);
     this.state.phase = "connected";
     this.state.items = items;
     this.state.error = null;
@@ -3075,6 +3106,7 @@ export class NativeQueueController {
       }
       if (epoch !== this.epoch || this.disposed) return false;
       if (this.managedEpoch !== epoch) return false;
+      this.discardResetAdmissionCleanup(epoch);
       this.state.phase = "connected";
       this.state.items = items;
       this.state.error = null;
@@ -3755,13 +3787,19 @@ export class NativeQueueController {
           if (this.disposed || epoch !== this.epoch || this.addEpoch !== epoch) {
             return { kind: "stopped", code: "superseded" };
           }
+          if (cleanupIpcOutstanding >= MAX_CLEANUP_IPC_OUTSTANDING) {
+            if (reportError) this.state.error = ADMISSION_CLEANUP_BLOCKED_MESSAGE;
+            return { kind: "failed", code: "admissionCleanupUnavailable", message: ADMISSION_CLEANUP_BLOCKED_MESSAGE };
+          }
           // Reserve a slot before awaiting IPC, including across epoch changes.
           if (this.admissionBindings.size >= MAX_ADMISSION_BINDINGS) {
-            if (reportError) this.state.error = ADD_FALLBACK;
-            return { kind: "failed", code: "admissionUnavailable" };
+            const cleanupBlocked = [...this.admissionBindings.values()].some((item) => item.phase === "cleanup");
+            const message = cleanupBlocked ? ADMISSION_CLEANUP_BLOCKED_MESSAGE : ADD_FALLBACK;
+            if (reportError) this.state.error = message;
+            return { kind: "failed", code: "admissionUnavailable", message };
           }
           const handle = `admission-${++this.admissionHandleSeq}`;
-          binding = { handle, id: null, epoch, phase: "reserving", cleanupInFlight: false };
+          binding = { handle, id: null, epoch, phase: "reserving", cleanupInFlight: false, cleanupStartedAt: 0, cleanupGeneration: 0 };
           this.admissionBindings.set(handle, binding);
           let reservation: unknown;
           try {
@@ -3781,12 +3819,16 @@ export class NativeQueueController {
             if (reportError && epoch === this.epoch && !this.disposed) this.state.error = ADD_FALLBACK;
             return { kind: "failed", code: "admissionUnavailable" };
           }
-          binding.id = id;
           if (this.disposed || epoch !== this.epoch || this.addEpoch !== epoch) {
-            // No submission occurred, so this prepared reservation is safe to release.
-            this.releaseAdmission(binding);
+            // No POST was attempted and the abandoned ID must never be sent on
+            // the replacement connection. A reservation that actually executed
+            // after the reset can remain orphaned in the backend until its next
+            // session reset; it is unavailable to this controller.
+            binding.phase = "unavailable";
+            if (this.admissionBindings.get(handle) === binding) this.admissionBindings.delete(handle);
             return { kind: "stopped", code: "superseded" };
           }
+          binding.id = id;
           binding.phase = "submitting";
           try {
             raw = await this.invoke("add_correlated_admission", { url, id });
@@ -4871,6 +4913,7 @@ export class NativeQueueController {
 
   async disconnect(): Promise<void> {
     this.epoch += 1;
+    const epoch = this.epoch;
     this.state.connectionSeq = this.epoch;
     this.captureAbandonedBatch();
     this.cancelPendingCollision();
@@ -4919,6 +4962,7 @@ export class NativeQueueController {
     if (!this.disposed) this.emit();
     try {
       await this.invoke("disconnect_surge");
+      if (!this.disposed && this.epoch === epoch) this.discardResetAdmissionCleanup(epoch);
     } catch {
       // Stay offline; disconnect never surfaces transport detail.
     }
