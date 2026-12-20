@@ -28,6 +28,29 @@
 //                      still stays separate (never restored or resent);
 //                      focus falls back to the Add input (#add-url)
 //
+// Independent queue scenario (fresh page per viewport, same real App):
+//   queue-normal     mock snapshot armed, real Refresh clicked; the two
+//                    synthetic queue rows are visible, none selected
+//   queue-selected   real row checkbox for the first row checked
+//                    ("1 selected", selected Pause enabled)
+//   queue-busy       real selected Pause clicked with the pause IPC held
+//                    ("Requesting…", button disabled + aria-busy)
+//   queue-result     held pause released as an ACK; the report reads
+//                    "Pause requested" under the caveat "Acknowledged means
+//                    requested, not necessarily paused." — the chosen row
+//                    itself is still shown active (ACK is not terminal)
+//   queue-admission  the ambiguous add is submitted while the queue and
+//                    its selection stay visible; the admission notice is
+//                    kept separate and the queue is untouched by it
+//
+// Pause is asserted from bounded IPC labels only (never ids): exactly one
+// chosen-row pause_from_queue_snapshot call, no other/unknown pause, and
+// no add/stop/remove/delete/control/bulk command caused by the pause step.
+// Queue ids are asserted absent from visible page text at every step. The
+// only mock is still the Tauri IPC seam; every state is reached by clicking
+// real buttons/checkboxes, with window.__VISUAL_PROOF__.control only
+// arming the mock's NEXT snapshot/pause reply before the click.
+//
 // At every step the proof asserts, from IPC counts only: checks never add
 // or delete, dismiss releases only on the live connection, check/release
 // ids match the issued reservation, and the ambiguous sample value never
@@ -41,7 +64,7 @@
 //
 // Outputs (CI artifact only): PNG screenshots, manifest.json (names,
 // viewports, and bounded counts only — never URLs, args, tokens, page
-// text, or admission ids), and on failure a fixed-schema
+// text, or admission/queue ids), and on failure a fixed-schema
 // diagnostics.json plus a failure screenshot.
 import { spawn } from "node:child_process";
 import fs from "node:fs";
@@ -64,6 +87,19 @@ const SAMPLE = JSON.parse(
 );
 const AMBIGUOUS_SIGNATURE = SAMPLE.ambiguous.split("?signature=")[1] ?? "";
 
+// Queue scenario rows live in the same fixture sample the IPC mock serves
+// (single source; capture only ever reads names + ids for locators and
+// absence assertions — ids never enter the manifest, see writeManifest).
+const QUEUE_ROWS = SAMPLE.queueRows ?? [];
+const CHOSEN_QUEUE_ROW = QUEUE_ROWS[0] ?? null;
+const OTHER_QUEUE_ROW = QUEUE_ROWS[1] ?? null;
+const QUEUE_IDS = QUEUE_ROWS.map((row) => row.id).filter(Boolean);
+// The product's safeSelectedName (queue/selected-pause.ts) renders result
+// names with "." replaced by "·"; assert the report line in that form.
+const CHOSEN_QUEUE_RESULT_NAME = CHOSEN_QUEUE_ROW
+  ? CHOSEN_QUEUE_ROW.name.replace(/\./g, "·")
+  : "";
+
 const VIEWPORTS = [
   { id: "desktop", width: 1280, height: 800, isMobile: false, hasTouch: false },
   { id: "phone390", width: 390, height: 844, isMobile: true, hasTouch: true },
@@ -75,6 +111,7 @@ const checks = [];
 const screenshots = [];
 const overflowByState = {};
 const ipcByViewport = {};
+const queuePauseByViewport = {};
 let externalBlocked = 0;
 let consoleErrorCount = 0;
 let pageErrorCount = 0;
@@ -212,6 +249,68 @@ function addLabelCounts(calls) {
     if (call.command.startsWith("add_")) counts[call.label] = (counts[call.label] ?? 0) + 1;
   }
   return counts;
+}
+
+// Bounded pause labels only: the fixture resolves the row id internally
+// and records "chosen" / "other" / "unknown"; ids never leave the page.
+function pauseLabelCounts(calls) {
+  const counts = { chosen: 0, other: 0, unknown: 0 };
+  for (const call of calls) {
+    if (call.command === "pause_from_queue_snapshot" && call.label in counts) {
+      counts[call.label] += 1;
+    }
+  }
+  return counts;
+}
+
+function commandDeltaCount(beforeCalls, afterCalls, predicate) {
+  const count = (calls) => calls.filter((c) => predicate(c.command)).length;
+  return count(afterCalls) - count(beforeCalls);
+}
+
+async function proofQueuePause(page) {
+  return page.evaluate(() => {
+    const proof = window.__VISUAL_PROOF__;
+    return proof ? { heldPauses: proof.control.heldCounts().pauses ?? 0 } : null;
+  });
+}
+
+async function assertQueueIdsAbsent(page, checkId) {
+  const text = await pageText(page);
+  const value = await textareaValue(page);
+  recordCheck(
+    checkId,
+    QUEUE_IDS.every((id) => id && !text.includes(id) && !value.includes(id)),
+  );
+}
+
+// Counts-only invariants for the pause step: exactly the chosen row is
+// paused (delta +1 chosen, no other/unknown), and the pause step causes
+// no add, stop, remove, delete, single-row control, or bulk command.
+function recordQueuePauseInvariants(state, viewportId, before, after) {
+  const beforeLabels = pauseLabelCounts(before.calls);
+  const afterLabels = pauseLabelCounts(after.calls);
+  recordCheck(
+    `${state}.${viewportId}.only-chosen-pause`,
+    afterLabels.chosen === beforeLabels.chosen + 1 &&
+      afterLabels.other === beforeLabels.other &&
+      afterLabels.unknown === beforeLabels.unknown,
+  );
+  recordCheck(
+    `${state}.${viewportId}.pause-no-add`,
+    addCount(after.calls) === addCount(before.calls),
+  );
+  recordCheck(
+    `${state}.${viewportId}.pause-no-stop-remove-delete-control`,
+    commandDeltaCount(
+      before.calls,
+      after.calls,
+      (command) =>
+        /stop|delete|remove/.test(command) ||
+        command === "control_download" ||
+        command === "bulk_control",
+    ) === 0,
+  );
 }
 
 async function textareaValue(page) {
@@ -629,6 +728,270 @@ async function runViewport(browser, viewport) {
   }
 }
 
+// Independent queue scenario: a fresh page (its own mock state, empty
+// snapshot until armed) per viewport. The mock is armed through
+// window.__VISUAL_PROOF__.control only; every visible state below is
+// reached by clicking the real Refresh button, the real row checkbox,
+// the real selected-Pause button, and the real add form. Nothing here
+// touches the DOM directly — locators only observe and click.
+async function runQueueViewport(browser, viewport) {
+  currentViewport = viewport.id;
+  const context = await browser.newContext({
+    viewport: { width: viewport.width, height: viewport.height },
+    isMobile: viewport.isMobile,
+    hasTouch: viewport.hasTouch,
+  });
+  await context.route("**/*", (route) => {
+    const url = new URL(route.request().url());
+    if (url.hostname === HOST || url.hostname === "localhost") {
+      void route.continue();
+    } else {
+      externalBlocked += 1;
+      void route.abort();
+    }
+  });
+  const page = await context.newPage();
+  page.on("console", (msg) => {
+    if (msg.type() === "error") consoleErrorCount += 1;
+  });
+  page.on("pageerror", () => {
+    pageErrorCount += 1;
+  });
+
+  const chosenCheckbox = page.getByRole("checkbox", {
+    name: `Select ${CHOSEN_QUEUE_ROW?.name ?? ""} for bulk action`,
+  });
+  const otherCheckbox = page.getByRole("checkbox", {
+    name: `Select ${OTHER_QUEUE_ROW?.name ?? ""} for bulk action`,
+  });
+  const selectedPauseButton = page.getByRole("button", {
+    name: /^Pause \d+ visible selected downloads$/,
+  });
+  const chosenRow = page.locator("li.row", { hasText: CHOSEN_QUEUE_ROW?.name ?? "" });
+  const otherRow = page.locator("li.row", { hasText: OTHER_QUEUE_ROW?.name ?? "" });
+
+  try {
+    currentStep = "queue-normal";
+    await page.goto(PROOF_URL, { waitUntil: "domcontentloaded" });
+    await waitFor(async () => {
+      const badge = await page.locator(".conn-badge").textContent().catch(() => "");
+      return badge?.includes("Connected") ? badge : null;
+    }, "queue-connected-badge");
+    await waitFor(async () => {
+      const help = await page.locator("#hash-batch-help").textContent().catch(() => "");
+      return help?.includes("Default for future batches: off.") ? help : null;
+    }, "queue-hash-default-loaded");
+    recordCheck(
+      `queue-normal.${viewport.id}.two-fixture-rows`,
+      QUEUE_ROWS.length === 2 && CHOSEN_QUEUE_ROW !== null && OTHER_QUEUE_ROW !== null,
+    );
+    // Arm the mock snapshot, then drive it in with the real Refresh button.
+    await page.evaluate(() => window.__VISUAL_PROOF__.control.enableQueueScenario());
+    await page.getByRole("button", { name: "Refresh", exact: true }).click();
+    // Row names render single-line with ellipsis on narrow viewports, so
+    // wait on the checkboxes' full accessible names instead of innerText.
+    await waitFor(
+      async () => ((await chosenCheckbox.count()) === 1 ? true : null),
+      "queue-chosen-row-visible",
+    );
+    await waitFor(
+      async () => ((await otherCheckbox.count()) === 1 ? true : null),
+      "queue-other-row-visible",
+    );
+    recordCheck(
+      `queue-normal.${viewport.id}.two-rows-visible`,
+      (await page.locator("li.row").count()) === 2 &&
+        (await chosenCheckbox.count()) === 1 &&
+        (await otherCheckbox.count()) === 1,
+    );
+    recordCheck(
+      `queue-normal.${viewport.id}.none-selected`,
+      (await pageText(page)).includes("0 selected") &&
+        !(await chosenCheckbox.isChecked()) &&
+        !(await otherCheckbox.isChecked()),
+    );
+    recordCheck(
+      `queue-normal.${viewport.id}.pause-disabled-unselected`,
+      await selectedPauseButton.isDisabled(),
+    );
+    recordCheck(
+      `queue-normal.${viewport.id}.no-admission-notice`,
+      !(await pageText(page)).includes("Initial add attempts could not be confirmed"),
+    );
+    recordCheck(
+      `queue-normal.${viewport.id}.no-pause-result-yet`,
+      !(await pageText(page)).includes("Pause requested"),
+    );
+    await assertQueueIdsAbsent(page, `queue-normal.${viewport.id}.no-queue-ids-shown`);
+    await captureState(page, viewport, "queue-normal");
+
+    // Selected: check only the chosen row through its real checkbox.
+    currentStep = "queue-selected";
+    await chosenCheckbox.check();
+    await waitForText(page, "1 selected", "queue-one-selected");
+    recordCheck(
+      `queue-selected.${viewport.id}.chosen-checked-only`,
+      (await chosenCheckbox.isChecked()) && !(await otherCheckbox.isChecked()),
+    );
+    recordCheck(
+      `queue-selected.${viewport.id}.pause-enabled`,
+      !(await selectedPauseButton.isDisabled()),
+    );
+    await assertQueueIdsAbsent(page, `queue-selected.${viewport.id}.no-queue-ids-shown`);
+    const beforePause = await snapshotProof(page);
+    const beforePauseLabels = pauseLabelCounts(beforePause.calls);
+    recordCheck(
+      `queue-selected.${viewport.id}.no-pause-yet`,
+      beforePauseLabels.chosen === 0 &&
+        beforePauseLabels.other === 0 &&
+        beforePauseLabels.unknown === 0,
+    );
+    await captureState(page, viewport, "queue-selected");
+
+    // Busy: hold the next pause IPC in the mock, then click the real
+    // selected-Pause button. Screenshot while the IPC is still held (the
+    // real controller has no timeout here; it waits for the ACK).
+    currentStep = "queue-busy";
+    await page.evaluate(() => window.__VISUAL_PROOF__.control.holdNextQueuePause());
+    await selectedPauseButton.click();
+    await waitForText(page, "Requesting…", "queue-pause-requesting");
+    await waitFor(async () => {
+      const held = await proofQueuePause(page);
+      return held && held.heldPauses === 1 ? held : null;
+    }, "queue-pause-held");
+    await captureState(page, viewport, "queue-busy");
+    recordCheck(
+      `queue-busy.${viewport.id}.button-disabled`,
+      await selectedPauseButton.isDisabled(),
+    );
+    recordCheck(
+      `queue-busy.${viewport.id}.button-busy-aria`,
+      (await selectedPauseButton.getAttribute("aria-busy")) === "true",
+    );
+    recordCheck(
+      `queue-busy.${viewport.id}.sending-text`,
+      (await pageText(page)).includes(
+        "Sending requests for rows visible and selected when Pause was pressed.",
+      ),
+    );
+    await assertQueueIdsAbsent(page, `queue-busy.${viewport.id}.no-queue-ids-shown`);
+    let snap = await snapshotProof(page);
+    recordQueuePauseInvariants("queue-busy", viewport.id, beforePause, snap);
+
+    // Result: release the held pause as an ACK for the chosen row only.
+    // The report must read as a request, never a terminal paused state:
+    // the caveat stays verbatim and the row still reads active.
+    currentStep = "queue-result";
+    await page.evaluate(() => window.__VISUAL_PROOF__.control.releaseHeldQueuePause());
+    await waitForText(
+      page,
+      `Request 1 — ${CHOSEN_QUEUE_RESULT_NAME} — Pause requested`,
+      "queue-pause-result",
+    );
+    await waitFor(async () => {
+      const disabled = await selectedPauseButton.isDisabled().catch(() => true);
+      const text = await selectedPauseButton.textContent().catch(() => "");
+      return !disabled && text?.includes("Pause") && !text.includes("Requesting")
+        ? true
+        : null;
+    }, "queue-pause-settled");
+    await captureState(page, viewport, "queue-result");
+    const resultText = await pageText(page);
+    recordCheck(
+      `queue-result.${viewport.id}.pause-requested-report`,
+      resultText.includes(
+        "Pause request results for rows visible and selected when Pause was pressed:",
+      ) && resultText.includes(`Request 1 — ${CHOSEN_QUEUE_RESULT_NAME} — Pause requested`),
+    );
+    recordCheck(
+      `queue-result.${viewport.id}.acknowledged-not-terminal`,
+      resultText.includes("Acknowledged means requested, not necessarily paused.") &&
+        !resultText.includes(`${CHOSEN_QUEUE_RESULT_NAME} — Paused`),
+    );
+    recordCheck(
+      `queue-result.${viewport.id}.rows-still-active-queued`,
+      (await chosenRow.getAttribute("data-status")) === "active" &&
+        (await otherRow.getAttribute("data-status")) === "queued",
+    );
+    recordCheck(
+      `queue-result.${viewport.id}.selection-kept`,
+      (await pageText(page)).includes("1 selected") && (await chosenCheckbox.isChecked()),
+    );
+    await assertQueueIdsAbsent(page, `queue-result.${viewport.id}.no-queue-ids-shown`);
+    snap = await snapshotProof(page);
+    recordQueuePauseInvariants("queue-result", viewport.id, beforePause, snap);
+
+    // Admission with selected queue: submit the ambiguous line through
+    // the real add form while both rows and the checked selection stay
+    // visible. The notice must appear without touching the queue or
+    // causing any further pause call.
+    currentStep = "queue-admission";
+    const beforeAdmission = await snapshotProof(page);
+    const addForm = page.locator('section[aria-label="Add downloads"]').locator("form").first();
+    await page.locator("#add-url").fill(SAMPLE.ambiguous);
+    await addForm.locator('button[type="submit"]').click();
+    await waitForText(
+      page,
+      "Outcome unclear. This warning cannot identify which saved link it belongs to and must not be used alone to resend. Check status does not retry, add, or delete anything.",
+      "queue-admission-notice",
+    );
+    await waitForText(page, "1 unconfirmed link kept separately from the editor.", "queue-admission-unconfirmed-note");
+    await assertAmbiguousAbsent(page, `queue-admission.${viewport.id}.no-ambiguous-shown`);
+    await assertQueueIdsAbsent(page, `queue-admission.${viewport.id}.no-queue-ids-shown`);
+    recordCheck(
+      `queue-admission.${viewport.id}.queue-still-visible-selected`,
+      (await page.locator("li.row").count()) === 2 &&
+        (await pageText(page)).includes("1 selected") &&
+        (await chosenCheckbox.isChecked()),
+    );
+    recordCheck(
+      `queue-admission.${viewport.id}.draft-empty`,
+      (await textareaValue(page)) === "",
+    );
+    snap = await snapshotProof(page);
+    const admissionPauseBefore = pauseLabelCounts(beforeAdmission.calls);
+    const admissionPauseAfter = pauseLabelCounts(snap.calls);
+    recordCheck(
+      `queue-admission.${viewport.id}.no-extra-pause`,
+      admissionPauseAfter.chosen === admissionPauseBefore.chosen &&
+        admissionPauseAfter.other === admissionPauseBefore.other &&
+        admissionPauseAfter.unknown === admissionPauseBefore.unknown,
+    );
+    recordCheck(`queue-admission.${viewport.id}.no-delete`, deleteCount(snap.calls) === 0);
+    recordCheck(
+      `queue-admission.${viewport.id}.correlated-once`,
+      snap.admission.reserve === beforeAdmission.admission.reserve + 1 &&
+        snap.admission.addMatched === beforeAdmission.admission.addMatched + 1 &&
+        snap.admission.addUnmatched === 0,
+    );
+    await captureState(page, viewport, "queue-admission");
+
+    queuePauseByViewport[viewport.id] = {
+      commands: commandCounts(snap.calls),
+      pauseLabels: pauseLabelCounts(snap.calls),
+      rows: QUEUE_ROWS.length,
+    };
+  } catch (failure) {
+    try {
+      const file = `failure-${viewport.id}-${currentStep}.png`;
+      await page.screenshot({ path: path.join(OUT_DIR, file), fullPage: true });
+      const bytes = fs.statSync(path.join(OUT_DIR, file)).size;
+      screenshots.push({ file, state: currentStep, viewport: viewport.id, width: viewport.width, height: viewport.height, bytes });
+    } catch {
+      // Page may already be gone; diagnostics.json is the fixed record.
+    }
+    throw failure;
+  } finally {
+    // Best-effort: settle any held mock IPC so no promise outlives the page.
+    await page
+      .evaluate(() => {
+        window.__VISUAL_PROOF__?.control.settleAllHeld();
+      })
+      .catch(() => {});
+    await context.close();
+  }
+}
+
 function writeManifest(ok) {
   const manifest = {
     schema: 1,
@@ -639,6 +1002,7 @@ function writeManifest(ok) {
     checks,
     overflowPxByState: overflowByState,
     ipcByViewport,
+    queuePauseByViewport,
     noSecretAssertions: checks.filter(
       (c) => c.pass && c.id.includes("no-ambiguous-shown"),
     ).length,
@@ -651,7 +1015,8 @@ function writeManifest(ok) {
     (AMBIGUOUS_SIGNATURE && json.includes(AMBIGUOUS_SIGNATURE)) ||
     json.includes("signature=") ||
     json.includes("Bearer") ||
-    json.includes("01234567-89ab")
+    json.includes("01234567-89ab") ||
+    QUEUE_IDS.some((id) => id && json.includes(id))
   ) {
     throw new ProofFailure("manifest:no-secrets", "manifest leaked a synthetic secret value");
   }
@@ -670,6 +1035,7 @@ function writeDiagnostics(failure) {
     checksFailed: checks.filter((c) => !c.pass).map((c) => c.id),
     overflowPxByState: overflowByState,
     ipcByViewport,
+    queuePauseByViewport,
     screenshotCount: screenshots.length,
     externalRequestsBlocked: externalBlocked,
     consoleErrors: consoleErrorCount,
@@ -688,9 +1054,14 @@ async function main() {
       currentViewport = viewport.id;
       currentStep = "initial";
       await runViewport(browser, viewport);
+      currentStep = "queue-normal";
+      await runQueueViewport(browser, viewport);
     }
     recordCheck("global.external-requests-zero", externalBlocked === 0);
-    const allCommands = Object.values(ipcByViewport).flatMap((v) => Object.keys(v.commands));
+    const allCommands = [
+      ...Object.values(ipcByViewport).flatMap((v) => Object.keys(v.commands)),
+      ...Object.values(queuePauseByViewport).flatMap((v) => Object.keys(v.commands)),
+    ];
     recordCheck(
       "global.no-unexpected-commands",
       allCommands.filter((c) => c.startsWith("unexpected:")).length === 0,
@@ -707,6 +1078,17 @@ async function main() {
           v.admission.checkUnmatched === 0 &&
           v.admission.releaseUnmatched === 0,
       ),
+    );
+    recordCheck(
+      "global.queue-pause-only-chosen",
+      Object.keys(queuePauseByViewport).length === VIEWPORTS.length &&
+        Object.values(queuePauseByViewport).every(
+          (v) =>
+            v.rows === 2 &&
+            v.pauseLabels?.chosen === 1 &&
+            v.pauseLabels?.other === 0 &&
+            v.pauseLabels?.unknown === 0,
+        ),
     );
     writeManifest(true);
   } catch (failure) {

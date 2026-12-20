@@ -13,11 +13,29 @@
 // touches the DOM and never fabricates a screenshot. No daemon, files, or
 // network. Args (URLs, admission ids) are never exposed: only command
 // names, labels, and bounded matched/unmatched counts leave the page.
+//
+// The independent queue scenario is gated the same way: snapshots stay
+// empty (the existing admission proof, unchanged) until the capture arms
+// enableQueueScenario(), after which list_downloads_snapshot returns the
+// two synthetic rows in sample.json (a snapshotEpoch the real controller
+// can fence selected Pause against) and pause_from_queue_snapshot can be
+// held, then released as a pause ACK echoing the held row id internally.
+// Queue row ids never leave this module: pause calls are recorded only as
+// the bounded labels "chosen" / "other" / "unknown".
 import sample from "./sample.json";
 
 type Label = "ambiguous" | "unknown";
 
 const LABEL_BY_URL = new Map<string, Label>([[sample.ambiguous, "ambiguous"]]);
+
+// Independent queue scenario rows (sample.json, single source shared with
+// the capture script). Row 0 is the chosen row; the other row must never
+// receive a pause call. QUEUE_EPOCH is the snapshot epoch the real
+// controller fences pause_from_queue_snapshot against.
+const QUEUE_EPOCH = 7;
+const QUEUE_ROWS = sample.queueRows;
+const CHOSEN_QUEUE_ID = QUEUE_ROWS[0]?.id ?? "";
+let queueScenarioEnabled = false;
 
 interface VisualProofCall {
   command: string;
@@ -51,12 +69,15 @@ let admissionSeq = 0;
 
 type HeldCheck = { resolve: (value: unknown) => void };
 type HeldRelease = { id: string; resolve: (value: unknown) => void };
+type HeldQueuePause = { id: string; resolve: (value: unknown) => void };
 const heldChecks: HeldCheck[] = [];
 const heldReleases: HeldRelease[] = [];
+const heldQueuePauses: HeldQueuePause[] = [];
 let holdCheckArmed = false;
 let nextCheckStatus: string | null = null;
 let failReleaseArmed = false;
 let holdReleaseArmed = false;
+let holdQueuePauseArmed = false;
 
 function record(command: string, label: string): void {
   calls.push({ command, label });
@@ -130,9 +151,31 @@ const control = {
       ambiguousIds.delete(held.id);
       held.resolve(undefined);
     }
+    while (heldQueuePauses.length > 0) {
+      const held = heldQueuePauses.shift() as HeldQueuePause;
+      held.resolve({ acknowledged: true, action: "pause", id: held.id });
+    }
   },
-  heldCounts(): { checks: number; releases: number } {
-    return { checks: heldChecks.length, releases: heldReleases.length };
+  heldCounts(): { checks: number; releases: number; pauses: number } {
+    return {
+      checks: heldChecks.length,
+      releases: heldReleases.length,
+      pauses: heldQueuePauses.length,
+    };
+  },
+  // Queue scenario arming only: the next list_downloads_snapshot (driven by
+  // the real Refresh button) returns the synthetic rows, and the next
+  // pause_from_queue_snapshot can be held / released as an ACK. This never
+  // renders or mutates App state directly.
+  enableQueueScenario(): void {
+    queueScenarioEnabled = true;
+  },
+  holdNextQueuePause(): void {
+    holdQueuePauseArmed = true;
+  },
+  releaseHeldQueuePause(): void {
+    const held = heldQueuePauses.shift();
+    if (held) held.resolve({ acknowledged: true, action: "pause", id: held.id });
   },
 };
 
@@ -150,6 +193,13 @@ export async function invoke(command: string, args?: Record<string, unknown>): P
       return { ok: true };
     case "list_downloads_snapshot":
       recordUnknown(command);
+      if (queueScenarioEnabled) {
+        return {
+          epoch: QUEUE_EPOCH,
+          streamSeq: 0,
+          items: QUEUE_ROWS.map((row) => ({ ...row })),
+        };
+      }
       return { epoch: 1, streamSeq: 0, items: [] };
     case "list_downloads":
       recordUnknown(command);
@@ -243,6 +293,26 @@ export async function invoke(command: string, args?: Record<string, unknown>): P
       const label = labelForUrl(args?.url);
       record(command, label);
       return addOutcome(label);
+    }
+    case "pause_from_queue_snapshot": {
+      const id = stringArg(args, "id");
+      const epochMatches = args?.snapshotEpoch === QUEUE_EPOCH;
+      const label =
+        epochMatches && id === CHOSEN_QUEUE_ID
+          ? "chosen"
+          : epochMatches && QUEUE_ROWS.some((row) => row.id === id)
+            ? "other"
+            : "unknown";
+      record(command, label);
+      if (label === "unknown") throw "synthetic queue pause unmatched";
+      if (holdQueuePauseArmed) {
+        holdQueuePauseArmed = false;
+        const pauseId = id ?? "";
+        return new Promise<unknown>((resolve) => {
+          heldQueuePauses.push({ id: pauseId, resolve });
+        });
+      }
+      return { acknowledged: true, action: "pause", id };
     }
     default:
       record(`unexpected:${command}`, "unknown");

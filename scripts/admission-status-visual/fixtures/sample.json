@@ -1,3 +1,25 @@
 {
-  "ambiguous": "https://example.com/admission/ambiguous.iso?signature=visual-proof-admission-token"
+  "ambiguous": "https://example.com/admission/ambiguous.iso?signature=visual-proof-admission-token",
+  "queueRows": [
+    {
+      "id": "visual-proof-chosen-queue-token",
+      "name": "ubuntu-24.04-desktop-amd64.iso",
+      "status": "active",
+      "bytesDone": 1284000000,
+      "bytesTotal": 5800000000,
+      "speedBps": 8400000,
+      "addedAt": 1735689600,
+      "phase": "downloading"
+    },
+    {
+      "id": "visual-proof-other-queue-token",
+      "name": "debian-12.10-amd64-netinst.iso",
+      "status": "queued",
+      "bytesDone": 0,
+      "bytesTotal": 659000000,
+      "speedBps": 0,
+      "addedAt": 1735689900,
+      "phase": "queued"
+    }
+  ]
 }
