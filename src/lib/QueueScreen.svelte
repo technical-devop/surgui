@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { filterQueue, formatEta, formatSizePair, formatSpeed, groupByStatus, isAllVisibleChecked, isSomeVisibleChecked, lifecycleLabel, lifecycleSuffix, progressRatio, pruneCheckedIds, visibleCheckedIds, withCheckedToggled, withSelectAllToggled } from "./queue/queue";
+  import { filterQueue, formatEta, formatSizePair, formatSpeed, groupByStatus, isAllVisibleChecked, isSomeVisibleChecked, lifecycleLabel, lifecycleSuffix, progressRatio, visibleCheckedIds } from "./queue/queue";
+  import { captureVisibleSelection, pruneSelectedGenerations, queueRowInspectLabel, toggleSelectedGeneration, visibleRequestOrdinals, type SelectedPauseTarget } from "./queue/selected-pause";
   import type { BulkAction, BulkSummary, BulkUncertainty, HashIntentWarning, QueueItem, StatusFilter } from "./queue/types";
   import { STATUS_ORDER } from "./queue/types";
   import { findDownloadHash, hashCopyValue, hashDisplayForRow, isHashComplete } from "./queue/hashes";
@@ -11,6 +12,9 @@
     items,
     mode,
     controllingId = null,
+    selectedPauseAvailable = false,
+    selectedPause = null,
+    onPauseSelected = undefined,
     onControl = undefined,
     isManaged = false,
     openingId = null,
@@ -38,6 +42,9 @@
     items: QueueItem[];
     mode: "offline" | "sample" | "native";
     controllingId?: string | null;
+    selectedPauseAvailable?: boolean;
+    selectedPause?: { running: boolean; previousConnection?: boolean; results: Array<{ id: string; addedAt: number; name: string; status: "acknowledged" | "unconfirmed" | "not-attempted" }> } | null;
+    onPauseSelected?: (targets: SelectedPauseTarget[]) => void;
     onControl?: (action: "pause" | "resume" | "removeRecord", id: string) => void;
     isManaged?: boolean;
     openingId?: string | null;
@@ -108,10 +115,11 @@
   let pendingRemoveId = $state<string | null>(null);
 
   // Bulk-checked set is independent from detail selection `selectedId`:
-  // checkbox = bulk intent (never applied — no backend), row button/detail
+  // checkbox = selected-action intent, row button/detail
   // pane = inspection. Visible scope only; hidden ids survive filtering but
   // are counted separately and never touched by select-all.
-  let checked = $state<Set<string>>(new Set());
+  let checkedGenerations = $state<Map<string, number>>(new Map());
+  const checked = $derived(new Set(checkedGenerations.keys()));
   let selectAllEl = $state<HTMLInputElement | null>(null);
 
   // Sync from items only: track `items`, write rows/selection untracked so
@@ -127,7 +135,7 @@
       if (next.length === 0) selectedId = null;
       // Prune checked ids for records that no longer exist. Hidden-by-filter
       // ids survive (explicit scope); removed ids never do.
-      checked = pruneCheckedIds(checked, next.map((r) => r.id));
+      checkedGenerations = pruneSelectedGenerations(checkedGenerations, next);
     });
   });
 
@@ -139,7 +147,7 @@
   $effect(() => {
     const _key = connectionKey ?? mode;
     untrack(() => {
-      checked = new Set();
+      checkedGenerations = new Map();
     });
   });
 
@@ -189,17 +197,20 @@
 
   const groups = $derived(groupByStatus(rows));
   const filtered = $derived(filterQueue(rows, query, statusFilter));
+  const requestOrdinals = $derived(visibleRequestOrdinals(selectedPause?.results ?? [], rows, filtered, selectedPause?.previousConnection ?? false));
   const selected = $derived(rows.find((r) => r.id === selectedId) ?? null);
   const activeSpeed = $derived(rows.filter((r) => r.status === "active").reduce((n, r) => n + r.speedBps, 0));
   const bulkBusy = $derived(bulkAction !== null);
   // One shared exclusion for row and bulk actions: exactly one action from
   // either surface may be in flight at a time.
-  const controlsBusy = $derived((controllingId !== null && controllingId !== undefined) || bulkBusy);
+  const controlsBusy = $derived((controllingId !== null && controllingId !== undefined) || bulkBusy || (selectedPause?.running ?? false));
 
   // Multi-select derivations: visible-row scope only, honest count, no guess.
   const visibleIds = $derived(filtered.map((r) => r.id));
   const checkedVisibleIdList = $derived(visibleCheckedIds(checked, visibleIds));
   const checkedCount = $derived(checkedVisibleIdList.length);
+  const checkedVisibleTargets = $derived(captureVisibleSelection(checkedGenerations, filtered));
+  const selectionHasUnknownGeneration = $derived(checkedVisibleTargets.length !== checkedCount);
   const allVisibleChecked = $derived(isAllVisibleChecked(checked, visibleIds));
   const someVisibleChecked = $derived(isSomeVisibleChecked(checked, visibleIds));
   const hiddenCheckedCount = $derived(checked.size - checkedCount);
@@ -212,11 +223,14 @@
   });
 
   function toggleCheck(id: string, next: boolean) {
-    checked = withCheckedToggled(checked, id, next);
+    const row = rows.find(row => row.id === id);
+    if (row) checkedGenerations = toggleSelectedGeneration(checkedGenerations, row, next);
   }
 
   function toggleSelectAll(next: boolean) {
-    checked = withSelectAllToggled(checked, visibleIds, next);
+    let updated = checkedGenerations;
+    for (const row of filtered) updated = toggleSelectedGeneration(updated, row, next);
+    checkedGenerations = updated;
   }
 
   function setStatus(id: string, status: QueueItem["status"]) {
@@ -231,7 +245,7 @@
     // through the items-prop sync above, so prune here too. Hidden-by-filter
     // ids that still exist survive; only truly removed ids drop, keeping
     // hiddenCheckedCount honest with no stale counts.
-    checked = pruneCheckedIds(checked, rows.map((r) => r.id));
+    checkedGenerations = pruneSelectedGenerations(checkedGenerations, rows);
     if (selectedId === id) selectedId = rows.length > 0 ? rows[0].id : null;
   }
 
@@ -341,7 +355,7 @@
         type="checkbox"
         bind:this={selectAllEl}
         checked={allVisibleChecked}
-        disabled={filtered.length === 0}
+        disabled={filtered.length === 0 || controlsBusy}
         aria-label={allVisibleChecked ? "Deselect all filtered downloads" : "Select all filtered downloads"}
         onchange={(event) => toggleSelectAll(event.currentTarget.checked)}
       />
@@ -354,12 +368,13 @@
       <button
         type="button"
         class="btn btn-select"
-        disabled={true}
-        title="Bulk actions unavailable — backend not implemented"
-        aria-label={`Pause ${checkedCount} selected downloads (unavailable — backend not implemented)`}
-        aria-describedby="select-actions-unavailable"
+        disabled={mode !== "native" || controlsBusy || !selectedPauseAvailable || onPauseSelected === undefined || checkedCount === 0 || checkedCount > 100 || selectionHasUnknownGeneration}
+        aria-label={`Pause ${checkedCount} visible selected downloads`}
+        aria-busy={selectedPause?.running ? "true" : undefined}
+        aria-describedby="selected-pause-help"
+        onclick={() => onPauseSelected?.(checkedVisibleTargets.map(target => ({ ...target })))}
       >
-        Pause
+        {selectedPause?.running ? "Requesting…" : "Pause"}
       </button>
       <button
         type="button"
@@ -382,9 +397,20 @@
         Remove
       </button>
     </div>
-    <p class="select-note" id="select-actions-unavailable" role="note">Bulk actions unavailable — backend not implemented. Selection only highlights rows; nothing is applied. Use the per-row and detail-pane actions instead.</p>
+    <p class="select-note" id="selected-pause-help" role="note">Pause requests apply to rows visible and selected when Pause was pressed, up to 100 at a time. Rows hidden at that moment are untouched; later filter changes do not alter the batch. Acknowledged means requested, not necessarily paused. A matching creation time cannot guarantee identity: the daemon uses the ID and a record can change after the check. {mode === "native" && !selectedPauseAvailable ? "Selected Pause requires a current queue snapshot with a connection epoch." : ""} {selectionHasUnknownGeneration ? "Selected Pause requires a reliable creation time for every visible selection." : ""}</p>
+    <p class="select-note" id="select-actions-unavailable" role="note">Selected Stop and Remove are unavailable.</p>
+    {#if selectedPause}
+      <div class="select-note" role="status" aria-live="polite">
+        {selectedPause.running ? "Sending requests for rows visible and selected when Pause was pressed." : selectedPause.previousConnection ? "Previous connection pause request results for rows visible and selected when Pause was pressed:" : "Pause request results for rows visible and selected when Pause was pressed:"}
+        <ol class="selected-results">
+          {#each selectedPause.results as result, index}
+            <li>Request {index + 1} — {result.name} — {result.status === "acknowledged" ? "Pause requested" : result.status === "unconfirmed" ? "Request unconfirmed; do not retry automatically" : "Not attempted"}{#if requestOrdinals.get(result.id) !== index + 1} — Captured row is not currently visible{/if}</li>
+          {/each}
+        </ol>
+      </div>
+    {/if}
     {#if hiddenCheckedCount > 0}
-      <p class="select-note" role="note">{hiddenCheckedCount} selected {hiddenCheckedCount === 1 ? "row is" : "rows are"} hidden by the current filter. Select-all applies to visible rows only.</p>
+      <p class="select-note" role="note">{hiddenCheckedCount} selected {hiddenCheckedCount === 1 ? "row is" : "rows are"} hidden by the current filter. Select-all applies to visible rows only. Pause uses visibility when pressed.</p>
     {/if}
   </section>
 
@@ -556,19 +582,21 @@
           {#each filtered as item (item.id)}
             {@const ratio = progressRatio(item)}
             {@const pct = Math.round(ratio * 100)}
+            {@const requestOrdinal = requestOrdinals.get(item.id)}
             <li class="row" data-status={item.status} data-selected={selectedId === item.id} data-checked={checked.has(item.id)}>
               <input
                 id={`queue-check-${item.id}`}
                 type="checkbox"
                 class="row-check"
                 checked={checked.has(item.id)}
+                disabled={controlsBusy}
                 aria-label={`Select ${item.name} for bulk action`}
                 onchange={(event) => toggleCheck(item.id, event.currentTarget.checked)}
               />
               <button
                 type="button"
                 class="row-main"
-                aria-label={`Inspect ${item.name}, status ${item.status}${lifecycleSuffix(item)}, ${pct} percent`}
+                aria-label={queueRowInspectLabel(item.name, item.status, lifecycleSuffix(item), pct, requestOrdinal)}
                 aria-current={selectedId === item.id ? "true" : undefined}
                 onclick={() => { selectedId = item.id; }}
               >
@@ -576,6 +604,7 @@
                   <span class="status" data-status={item.status}>
                     <span class="status-dot" aria-hidden="true"></span>{item.status}
                   </span>
+                  {#if requestOrdinal !== undefined}<span class="request-ordinal" aria-hidden="true">Request {requestOrdinal}</span>{/if}
                   <span class="row-name" title={item.name}>{item.name}</span>
                 </span>
                 {#if lifecycleLabel(item) !== null}
@@ -1116,7 +1145,7 @@
     border-color: var(--color-ink);
   }
 
-  /* ---- Multi-select bar (production: selection scope, always-disabled bulk) ---- */
+  /* ---- Multi-select bar ---- */
   .select-bar {
     display: flex;
     flex-wrap: wrap;
@@ -1183,6 +1212,12 @@
     color: var(--color-neutral);
     overflow-wrap: anywhere;
     min-width: 0;
+  }
+
+  .selected-results {
+    list-style: none;
+    padding: 0;
+    margin: var(--space-xs) 0 0;
   }
 
   /* ---- Bulk actions (daemon-wide, not filtered) ---- */
@@ -1522,6 +1557,16 @@
     min-width: 0;
     max-width: 100%;
     overflow: hidden;
+  }
+
+  .request-ordinal {
+    flex: none;
+    font-family: var(--font-mono);
+    font-size: var(--text-xs);
+    color: var(--color-muted);
+    border: 1px solid var(--color-rule-2);
+    padding: 0 var(--space-2xs);
+    white-space: nowrap;
   }
 
   .row-name {

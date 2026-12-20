@@ -16,6 +16,7 @@ import {
   withSelectAllToggled,
 } from "./queue.ts";
 import { NativeQueueController } from "./native-controller.ts";
+import { queueRowInspectLabel, visibleRequestOrdinals } from "./selected-pause.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const queueSrc = fs.readFileSync(path.join(here, "..", "QueueScreen.svelte"), "utf8");
@@ -84,7 +85,7 @@ describe("selection helpers: pure set behavior", () => {
 
 describe("QueueScreen source guards: separate checked vs detail selection", () => {
   it("keeps bulk-checked set independent from detail selectedId", () => {
-    assert.ok(queueSrc.includes("let checked = $state<Set<string>>"), "missing checked set");
+    assert.ok(queueSrc.includes("let checkedGenerations = $state<Map<string, number>>"), "missing generation-bound selection");
     assert.ok(queueSrc.includes("let selectedId = $state"), "missing detail selection");
     assert.ok(!queueSrc.includes("checked = selectedId"), "checked must never alias detail selection");
   });
@@ -99,7 +100,7 @@ describe("QueueScreen source guards: separate checked vs detail selection", () =
   });
 
   it("prunes removed records when items change", () => {
-    assert.ok(queueSrc.includes("pruneCheckedIds(checked"), "items sync must prune checked ids");
+    assert.ok(queueSrc.includes("pruneSelectedGenerations(checkedGenerations"), "items sync must prune changed generations");
   });
 
   it("prunes checked on local sample removal (Cancel/Clear), not only on items change", () => {
@@ -107,7 +108,7 @@ describe("QueueScreen source guards: separate checked vs detail selection", () =
     assert.ok(start !== -1, "missing sample removeRow");
     const end = queueSrc.indexOf("}", queueSrc.indexOf("selectedId = rows.length", start));
     const body = queueSrc.slice(start, end + 1);
-    assert.ok(body.includes("pruneCheckedIds(checked"), "removeRow must prune checked ids for truly removed rows");
+    assert.ok(body.includes("pruneSelectedGenerations(checkedGenerations"), "removeRow must prune checked generations for removed rows");
   });
 
   it("resets selection on connection change via connectionKey with mode fallback", () => {
@@ -257,29 +258,37 @@ describe("connection generation behavior: same phase with overlapping ids still 
   });
 });
 
-describe("QueueScreen source guards: selection bar is presentation-only and disabled", () => {
+describe("QueueScreen source guards: selected pause", () => {
   it("renders select-all, count, and three bulk buttons", () => {
     assert.ok(queueSrc.includes('id="queue-select-all"'), "missing select-all checkbox");
     assert.ok(queueSrc.includes('for="queue-select-all"'), "select-all needs an explicit label association");
     assert.ok(queueSrc.includes("{checkedCount} selected"), "missing honest selected count");
-    const pause = (queueSrc.match(/Pause \$\{checkedCount\} selected downloads \(unavailable/g) ?? []).length;
-    assert.ok(pause >= 1, "Pause button must name the count with unavailable wording");
+    assert.ok(queueSrc.includes("Pause ${checkedCount} visible selected downloads"));
     assert.ok(queueSrc.includes("Stop ${checkedCount} selected downloads (unavailable"), "Stop button missing");
     assert.ok(queueSrc.includes("Remove ${checkedCount} selected downloads (unavailable"), "Remove button missing");
   });
 
-  it("keeps ALL selected Pause/Stop/Remove controls truly disabled with unavailable wording", () => {
+  it("gates Pause while Stop and Remove remain disabled", () => {
     const selectBar = selectBarSection(queueSrc);
     assert.ok(!selectBar.includes("bulk-bar"), "extraction must not leak into the daemon-wide bulk bar");
     const disabledButtons = selectBar.match(/disabled=\{true\}/g) ?? [];
-    assert.ok(disabledButtons.length >= 3, `all three bulk buttons must be disabled={true} (found ${disabledButtons.length})`);
+    assert.ok(disabledButtons.length >= 2, "Stop and Remove remain disabled");
     // Each labeled control must be independently disabled: co-locate
     // disabled={true} with its own unavailable aria-label inside one
     // <button> opening tag, scoped to the select-bar extraction only.
-    const pauseButton = selectBar.match(
-      /<button[^>]*disabled=\{true\}[^>]*Pause \$\{checkedCount\} selected downloads \(unavailable/,
-    );
-    assert.ok(pauseButton, "Pause selected button must be individually disabled={true} with unavailable label");
+    assert.ok(selectBar.includes("!selectedPauseAvailable"));
+    assert.ok(selectBar.includes("checkedCount === 0 || checkedCount > 100"));
+    assert.ok(selectBar.includes("controlsBusy"));
+    assert.ok(selectBar.includes("onPauseSelected?.(checkedVisibleTargets.map(target => ({ ...target })))"));
+    assert.ok(selectBar.includes("selectionHasUnknownGeneration"));
+    assert.ok(selectBar.includes("rows visible and selected when Pause was pressed"));
+    assert.ok(selectBar.includes("later filter changes do not alter the batch"));
+    assert.ok(selectBar.includes("Request {index + 1} — {result.name} —"));
+    assert.ok(selectBar.includes("requestOrdinals.get(result.id) !== index + 1"));
+    assert.ok(selectBar.includes("Captured row is not currently visible"));
+    assert.ok(selectBar.includes('role="status" aria-live="polite"'));
+    assert.ok(!selectBar.includes("{@html"), "result names must use Svelte text escaping");
+    assert.ok(!selectBar.includes("{result.id}"), "result IDs must not be rendered");
     const stopButton = selectBar.match(
       /<button[^>]*disabled=\{true\}[^>]*Stop \$\{checkedCount\} selected downloads \(unavailable/,
     );
@@ -288,9 +297,29 @@ describe("QueueScreen source guards: selection bar is presentation-only and disa
       /<button[^>]*disabled=\{true\}[^>]*Remove \$\{checkedCount\} selected downloads \(unavailable/,
     );
     assert.ok(removeButton, "Remove selected button must be individually disabled={true} with unavailable label");
-    assert.ok(selectBar.includes("Bulk actions unavailable"), "missing unavailable wording");
+    assert.ok(selectBar.includes("Selected Stop and Remove are unavailable"), "missing unavailable wording");
     assert.ok(selectBar.includes('aria-describedby="select-actions-unavailable"'), "buttons must reference the reason");
     assert.ok(selectBar.includes('id="select-actions-unavailable"'), "reason note must have a stable id");
+  });
+
+  it("places the same ordinal on the keyboard-focusable row and in its accessible name", () => {
+    assert.ok(queueSrc.includes("{@const requestOrdinal = requestOrdinals.get(item.id)}"));
+    assert.ok(queueSrc.includes('class="request-ordinal" aria-hidden="true">Request {requestOrdinal}'));
+    assert.ok(queueSrc.includes("queueRowInspectLabel(item.name, item.status, lifecycleSuffix(item), pct, requestOrdinal)"));
+    assert.ok(queueSrc.includes('class="row-main"'));
+    assert.ok(queueSrc.includes(":focus-visible"), "keyboard focus remains visible");
+    assert.ok(queueSrc.includes("visibleRequestOrdinals(selectedPause?.results ?? [], rows, filtered, selectedPause?.previousConnection ?? false)"));
+  });
+
+  it("uses the visible filename rather than a redacted result name in the inspect label", () => {
+    const result = { id: "opaque-id", addedAt: 1, name: "Download" };
+    const row = { id: "opaque-id", addedAt: 1, name: "manual.iso", selectedPauseGenerationReliable: true };
+    const results = [{ id: "other", addedAt: 1, name: "Download" }, result];
+    const ordinal = visibleRequestOrdinals(results, [row], [row], false).get(row.id);
+    const label = queueRowInspectLabel(row.name, "active", "", 50, ordinal);
+    assert.equal(label, "Inspect manual.iso, status active, 50 percent, Request 2");
+    assert.ok(!label.includes(result.name));
+    assert.ok(!label.includes(row.id));
   });
 
   it("never wires bulk selection to daemon-wide bulk, samples, callbacks, or dialogs", () => {
