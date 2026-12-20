@@ -19,10 +19,13 @@ describe("admission status and dismiss wiring", () => {
     assert.match(src, /snapshot\.admissionNotices \?\? \[\]/);
     assert.match(src, /admissionNotices\.length > 0/);
     assert.match(template, /\{#each admissionNotices as notice \(notice\.handle\)\}/);
-    assert.ok(template.includes("Attempt {notice.attempt} · {admissionEntryLabel(notice)}"));
-    assert.ok(template.includes("Intent: initial admission was recorded, but the add result is unclear."));
-    assert.ok(template.includes("Committed: initial admission was recorded, but this does not prove the download is running or the file is safe."));
+    assert.ok(template.includes("Attempt {notice.attempt} · saved link not identified"));
+    assert.ok(template.includes("Status checks are historical advisories: a matching daemon record may belong to an earlier attempt"));
+    assert.ok(template.includes("Historical advisory: a matching intent record may belong to an earlier attempt. It cannot prove this attempt was admitted; the add result is unclear. Check status does not retry, add, or delete anything."));
+    assert.ok(template.includes("Historical advisory: a matching committed record may belong to an earlier attempt. It cannot prove this attempt was admitted, is running, or that the file is safe. Check status does not retry, add, or delete anything."));
     assert.ok(template.includes("Inconclusive: status cannot be determined. Checking status did not retry, add, or delete anything."));
+    assert.ok(!template.includes("Intent: initial admission was recorded"));
+    assert.ok(!template.includes("Committed: initial admission was recorded"));
     assert.ok(!template.includes("Nothing was retried, added, or deleted"));
     assert.ok(template.includes("Status unavailable after the connection changed."));
     assert.ok(template.includes("Check status"));
@@ -33,33 +36,49 @@ describe("admission status and dismiss wiring", () => {
     assert.match(template, /disabled=\{notice\.dismissing \|\| notice\.checking\}/);
     assert.match(template, /aria-busy=\{notice\.checking \? "true" : undefined\}/);
     assert.match(template, /aria-busy=\{notice\.dismissing \? "true" : undefined\}/);
-    assert.match(template, /aria-label=\{`Check status for attempt \$\{notice\.attempt\}, \$\{admissionEntryLabel\(notice\)\}`\}/);
-    assert.match(template, /aria-label=\{`Dismiss admission notice for attempt \$\{notice\.attempt\}, \$\{admissionEntryLabel\(notice\)\}`\}/);
+    assert.ok(template.includes("aria-label={`Check status for admission warning ${notice.attempt}, saved link not identified`}"));
+    assert.ok(template.includes("aria-label={`Dismiss admission warning ${notice.attempt}, saved link not identified`}"));
     assert.ok(!template.includes("{notice.line}"));
     assert.ok(!template.includes("{notice.url}"));
     assert.ok(!template.includes("{notice.id}"));
     assert.match(src, /function handleCheckAdmission\(handle: string\)/);
     assert.match(src, /controller\.checkAdmissionStatus\(handle\)/);
-    assert.match(src, /function handleDismissAdmission\(handle: string\)/);
-    assert.match(src, /controller\.dismissAdmission\(handle\)/);
-    const dismissHandler = src.slice(
-      src.indexOf("function handleDismissAdmission"),
-      src.indexOf("function handleDismissAdmission") + 220,
-    );
-    assert.ok(!dismissHandler.includes("addUrl"));
+    assert.match(src, /async function handleDismissAdmission\(handle: string\): Promise<void>/);
+    assert.match(src, /await controller\.dismissAdmission\(handle\)/);
+    const dismissStart = src.indexOf("async function handleDismissAdmission");
+    const dismissEnd = src.indexOf("function handleCollisionChoose", dismissStart);
+    const dismissHandler = src.slice(dismissStart, dismissEnd);
+    assert.ok(!dismissHandler.includes("controller.add"));
+    assert.ok(!dismissHandler.includes("controller.checkAdmissionStatus"));
     assert.ok(!dismissHandler.includes("restoreUnconfirmed"));
     assert.ok(!dismissHandler.includes("unconfirmedLines"));
   });
 
-  it("uses one-based user batch entry labels and preserves a distinct single add label", () => {
+  it("does not present attempt and batch index as a unique saved-link association", () => {
     const src = fs.readFileSync(appPath, "utf8");
     const template = templateOf(src);
-    assert.match(src, /function admissionEntryLabel\(notice: AdmissionNotice\): string \{/);
-    assert.ok(src.includes('return notice.singleAdd ? "single add" : `batch entry ${notice.batchIndex + 1}`;'));
-    assert.ok(template.includes("Attempt {notice.attempt} · {admissionEntryLabel(notice)}"));
-    assert.ok(template.includes("aria-label={`Check status for attempt ${notice.attempt}, ${admissionEntryLabel(notice)}`}"));
-    assert.ok(template.includes("aria-label={`Dismiss admission notice for attempt ${notice.attempt}, ${admissionEntryLabel(notice)}`}"));
-    assert.ok(!template.includes("batch entry index {notice.batchIndex}"));
+    assert.ok(!src.includes("admissionEntryLabel"));
+    assert.ok(template.includes("Attempt {notice.attempt} · saved link not identified"));
+    assert.ok(template.includes("cannot identify which saved link it belongs to and must not be used on its own to resend anything"));
+    assert.ok(template.includes("This warning cannot identify which saved link it belongs to and must not be used alone to resend."));
+    assert.ok(!template.includes("batch entry"));
+    assert.ok(!template.includes("batchIndex"));
+    assert.ok(!template.includes("single add"));
+    assert.ok(template.includes("aria-label={`Check status for admission warning ${notice.attempt}, saved link not identified`}"));
+    assert.ok(template.includes("aria-label={`Dismiss admission warning ${notice.attempt}, saved link not identified`}"));
+    assert.ok(template.includes("Unconfirmed links stay separate and are restored only through the explicit Restore confirmation."));
+  });
+
+  it("moves focus after an explicit admission dismissal and tags notice controls", () => {
+    const src = fs.readFileSync(appPath, "utf8");
+    const template = templateOf(src);
+    assert.match(src, /import \{ focusAfterAdmissionDismiss \} from "\.\/queue\/admission-focus";/);
+    assert.ok(src.includes("await tick();"));
+    assert.ok(src.includes("focusAfterAdmissionDismiss(handle, {"));
+    assert.ok(src.includes("data-admission-action=\"check\""));
+    assert.ok(src.includes("data-admission-action=\"dismiss\""));
+    assert.ok(src.includes("data-admission-handle={notice.handle}"));
+    assert.ok(src.includes("addInput: addUrlInput"));
   });
 
   it("controller exposes bounded safe notices and epoch-fenced check and dismiss paths", () => {
@@ -78,5 +97,7 @@ describe("admission status and dismiss wiring", () => {
     assert.ok(src.includes("admissionIpcTimeoutMs"));
     assert.ok(src.includes("raceAdmissionIpc"));
     assert.ok(src.includes("admissionCheckIpcOutstanding"));
+    assert.ok(src.includes("handleAdmissionConnectionChange"));
+    assert.ok(src.includes('binding.check = "inconclusive";'));
   });
 });

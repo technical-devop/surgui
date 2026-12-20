@@ -5,7 +5,8 @@
   import type { BulkAction, QueueItem } from "./queue/types";
   import { NativeQueueController } from "./queue/native-controller";
   import { projectBatchRecovery } from "./queue/native-controller";
-  import type { AdmissionNotice, BatchRecoveryView, CollisionAction, NativeState } from "./queue/native-controller";
+  import type { BatchRecoveryView, CollisionAction, NativeState } from "./queue/native-controller";
+  import { focusAfterAdmissionDismiss } from "./queue/admission-focus";
   import {
     BATCH_STATUS_LABELS,
     MAX_BATCH_LINES,
@@ -1043,18 +1044,37 @@
     controller?.dismissHashIntentWarningOverflow();
   }
 
-  function admissionEntryLabel(notice: AdmissionNotice): string {
-    return notice.singleAdd ? "single add" : `batch entry ${notice.batchIndex + 1}`;
-  }
-
   function handleCheckAdmission(handle: string) {
     if (!isTauri || !controller) return;
     void controller.checkAdmissionStatus(handle);
   }
 
-  function handleDismissAdmission(handle: string) {
+  async function handleDismissAdmission(handle: string): Promise<void> {
     if (!isTauri || !controller) return;
-    void controller.dismissAdmission(handle);
+    const handles = admissionNotices.map((notice) => notice.handle);
+    const dismissed = await controller.dismissAdmission(handle);
+    if (!dismissed) return;
+    await tick();
+    const buttons =
+      typeof document === "undefined"
+        ? []
+        : Array.from(
+            document.querySelectorAll<HTMLButtonElement>(
+              "[data-admission-action][data-admission-handle]",
+            ),
+          );
+    const controls = buttons
+      .filter((button) => button.dataset.admissionHandle !== undefined)
+      .map((button) => ({
+        handle: button.dataset.admissionHandle ?? "",
+        disabled: button.disabled,
+        focus: () => button.focus(),
+      }));
+    focusAfterAdmissionDismiss(handle, {
+      handles,
+      controls,
+      addInput: addUrlInput,
+    });
   }
 
   function handleCollisionChoose(action: CollisionAction) {
@@ -1318,26 +1338,27 @@
         {/if}
         {#if admissionNotices.length > 0}
           <div class="admission-notices" role="group" aria-label="Unconfirmed admission status">
-            <p class="add-feedback">Initial add attempts could not be confirmed. Check status is read-only and advisory; it never retries, adds, or deletes. Unconfirmed links stay separate and are restored only through the explicit Restore confirmation.</p>
+            <p class="add-feedback">Initial add attempts could not be confirmed. Status checks are historical advisories: a matching daemon record may belong to an earlier attempt and cannot prove this attempt was admitted, is running, or that the file is safe. Check status never retries, adds, or deletes. This warning cannot identify which saved link it belongs to and must not be used on its own to resend anything; unconfirmed links stay separate and are restored only through the explicit Restore confirmation.</p>
             <ul class="admission-list">
               {#each admissionNotices as notice (notice.handle)}
                 <li
                   class="admission-row"
+                  data-admission-handle={notice.handle}
                   aria-busy={notice.checking || notice.dismissing ? "true" : undefined}
                 >
-                  <p class="admission-meta">Attempt {notice.attempt} · {admissionEntryLabel(notice)}</p>
+                  <p class="admission-meta">Attempt {notice.attempt} · saved link not identified</p>
                   {#if !notice.available}
-                    <p class="admission-status" role="status">Status unavailable after the connection changed. Check status is disabled; Dismiss clears only this local notice.</p>
+                    <p class="admission-status" role="status">Status unavailable after the connection changed. Check status is disabled; Dismiss clears only this local warning.</p>
                   {:else if notice.checking}
-                    <p class="admission-status" role="status">Checking status…</p>
+                    <p class="admission-status" role="status">Checking historical status…</p>
                   {:else if notice.check === "intent"}
-                    <p class="admission-status" role="status">Intent: initial admission was recorded, but the add result is unclear.</p>
+                    <p class="admission-status" role="status">Historical advisory: a matching intent record may belong to an earlier attempt. It cannot prove this attempt was admitted; the add result is unclear. Check status does not retry, add, or delete anything.</p>
                   {:else if notice.check === "committed"}
-                    <p class="admission-status" role="status">Committed: initial admission was recorded, but this does not prove the download is running or the file is safe.</p>
+                    <p class="admission-status" role="status">Historical advisory: a matching committed record may belong to an earlier attempt. It cannot prove this attempt was admitted, is running, or that the file is safe. Check status does not retry, add, or delete anything.</p>
                   {:else if notice.check === "inconclusive"}
                     <p class="admission-status" role="status">Inconclusive: status cannot be determined. Checking status did not retry, add, or delete anything.</p>
                   {:else}
-                    <p class="admission-status" role="note">Outcome unclear. Check status does not retry, add, or delete anything.</p>
+                    <p class="admission-status" role="note">Outcome unclear. This warning cannot identify which saved link it belongs to and must not be used alone to resend. Check status does not retry, add, or delete anything.</p>
                   {/if}
                   {#if notice.error}
                     <p class="conn-error" role="alert">{notice.error}</p>
@@ -1346,20 +1367,24 @@
                     <button
                       type="button"
                       class="btn"
+                      data-admission-action="check"
+                      data-admission-handle={notice.handle}
                       onclick={() => handleCheckAdmission(notice.handle)}
                       disabled={!notice.available || notice.checking || notice.dismissing}
                       aria-busy={notice.checking ? "true" : undefined}
-                      aria-label={`Check status for attempt ${notice.attempt}, ${admissionEntryLabel(notice)}`}
+                      aria-label={`Check status for admission warning ${notice.attempt}, saved link not identified`}
                     >
                       {notice.checking ? "Checking…" : "Check status"}
                     </button>
                     <button
                       type="button"
                       class="btn"
+                      data-admission-action="dismiss"
+                      data-admission-handle={notice.handle}
                       onclick={() => handleDismissAdmission(notice.handle)}
                       disabled={notice.dismissing || notice.checking}
                       aria-busy={notice.dismissing ? "true" : undefined}
-                      aria-label={`Dismiss admission notice for attempt ${notice.attempt}, ${admissionEntryLabel(notice)}`}
+                      aria-label={`Dismiss admission warning ${notice.attempt}, saved link not identified`}
                     >
                       {notice.dismissing ? "Dismissing…" : "Dismiss"}
                     </button>
