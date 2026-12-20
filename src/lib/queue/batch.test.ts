@@ -373,6 +373,29 @@ describe("App recovery draft wiring", () => {
     );
   });
 
+  it("renders generic batch labels as plain text without titles or raw recovery fields", () => {
+    const src = fs.readFileSync(appPath, "utf8");
+    const template = src.slice(src.indexOf("</script>"));
+    for (const marker of [
+      '<ol class="batch-results recovery-results"',
+      '<ol class="batch-results" aria-label="Add outcomes">',
+    ]) {
+      const start = template.indexOf(marker);
+      assert.ok(start >= 0, `expected batch list ${marker}`);
+      const end = template.indexOf("</ol>", start);
+      assert.ok(end > start);
+      const block = template.slice(start, end);
+      assert.ok(block.includes('<span class="batch-url">{result.line}</span>'));
+      assert.ok(!block.includes("title="), "batch labels must not leak through title attributes");
+      assert.ok(!block.includes("{@html"));
+      assert.ok(
+        !/recovery\.(uncertain|unsent|rejected)\b/.test(block),
+        "raw recovery fields must never be rendered in the public batch projection",
+      );
+      assert.ok(!/https?:|example\.com|secret/i.test(block));
+    }
+  });
+
   it("stores only redacted notices and moves raw lines into the editable draft", () => {
     const src = fs.readFileSync(appPath, "utf8");
     assert.ok(

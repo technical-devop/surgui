@@ -8,11 +8,11 @@ import type {
   QueueItem,
 } from "./types.ts";
 import {
+  batchLinkDisplayLabel,
   batchStatusMessage,
   isValidDownloadDirValue,
   isValidMaxConcurrentValue,
   planUrlLines,
-  redactUrlForDisplay,
   validateDownloadDirValue,
   validateDownloadUrl,
   type BatchLinkStatus,
@@ -56,7 +56,7 @@ export interface CollisionPromptState {
 
 export interface BatchLinkResult {
   index: number;
-  /** Redacted display label; the full line stays only in the editable input. */
+  /** Generic ordinal display label; the full line stays only in the editable input. */
   line: string;
   status: BatchLinkStatus;
   message: string;
@@ -153,7 +153,10 @@ export function projectBatchRecovery(recovery: BatchRecovery): {
   return {
     view: {
       id: recovery.id,
-      results: recovery.results.map((result) => ({ ...result })),
+      results: recovery.results.map((result) => ({
+        ...result,
+        line: batchLinkDisplayLabel(result.index),
+      })),
       acceptedCount: recovery.acceptedCount,
       uncertainCount: recovery.uncertain.length,
       unsentCount: recovery.unsent.length,
@@ -4754,7 +4757,7 @@ export class NativeQueueController {
   ): BatchLinkResult {
     return {
       index: entry.index,
-      line: redactUrlForDisplay(entry.line),
+      line: batchLinkDisplayLabel(entry.index),
       status,
       message: message ?? batchStatusMessage(status, reason),
       ...(reason ? { reason } : {}),

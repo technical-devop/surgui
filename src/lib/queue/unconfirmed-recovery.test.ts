@@ -872,12 +872,24 @@ describe("batch duplicate suppression on recovery", () => {
       assert.deepEqual(recovery.uncertain, [a]);
       assert.deepEqual(recovery.unsent, [b]);
       assert.deepEqual(recovery.rejected, []);
+      assert.deepEqual(
+        recovery.results.map((entry) => entry.line),
+        ["Link 1", "Link 2", "Link 3"],
+      );
+      assert.deepEqual(recovery.results.map((entry) => entry.index), [0, 1, 2]);
       const projected = projectBatchRecovery(recovery);
       assert.deepEqual(projected.lines, [b]);
       assert.deepEqual(projected.unconfirmed, [a]);
+      assert.deepEqual(
+        projected.view.results.map((entry) => entry.line),
+        ["Link 1", "Link 2", "Link 3"],
+      );
+      assert.ok(!JSON.stringify(recovery.results).includes("example.com"));
+      assert.deepEqual(projected.view.results.map((entry) => entry.index), [0, 1, 2]);
       assert.equal(projected.view.uncertainCount, 1);
       assert.equal(projected.view.unsentCount, 1);
       assert.ok(!JSON.stringify(projected.view).includes("signature="));
+      assert.ok(!JSON.stringify(projected.view).includes("example.com"));
       assert.equal(
         calls.filter((call) => call.command === "add_download").length,
         1,

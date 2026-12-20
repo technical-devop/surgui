@@ -3,7 +3,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { NativeQueueController, projectBatchRecovery } from "./native-controller.ts";
-import { mergeRecoverableLines, redactUrlForDisplay } from "./queue.ts";
+import { mergeRecoverableLines } from "./queue.ts";
 
 const TEST_ENDPOINT = "http://127.0.0.1:9";
 const TEST_TOKEN = "test-only-token-batch-settings";
@@ -76,8 +76,14 @@ describe("NativeQueueController batch add", () => {
         result.results.map((entry) => entry.status),
         ["queued", "duplicate", "pendingApproval", "ambiguous", "unattempted"],
       );
-      assert.equal(result.results[3].line, "https://example.com/d.bin");
-      assert.equal(result.results[4].line, "https://example.com/e.bin");
+      assert.deepEqual(
+        result.results.map((entry) => entry.line),
+        ["Link 1", "Link 2", "Link 3", "Link 4", "Link 5"],
+      );
+      assert.deepEqual(
+        result.results.map((entry) => entry.index),
+        [0, 1, 2, 3, 4],
+      );
       assert.deepEqual(result.recoverable, [
         "https://example.com/e.bin",
       ]);
@@ -139,9 +145,15 @@ describe("NativeQueueController batch add", () => {
       await c.connect(TEST_ENDPOINT, TEST_TOKEN);
       const result = await c.addBatch(secretUrl);
       assert.equal(result.results[0].status, "invalid");
+      assert.equal(result.results[0].index, 0);
+      assert.equal(
+        result.results[0].line,
+        "Link 1",
+        "the public label must be a generic ordinal, not the malformed input",
+      );
       assert.ok(
         !result.results[0].line.includes("secret123"),
-        "the redacted display label must not echo the malformed query secret",
+        "the display label must not echo the malformed query secret",
       );
       assert.ok(
         !JSON.stringify(c.state.batch?.results ?? []).includes("secret123"),
@@ -311,7 +323,7 @@ describe("NativeQueueController batch add", () => {
       assert.equal(c.state.batch.total, 2);
       assert.deepEqual(
         c.state.batch.results.map((entry) => entry.line),
-        ["https://example.com/b1.bin", "https://example.com/b2.bin"],
+        ["Link 1", "Link 2"],
       );
       assert.equal(
         calls.filter((call) => call.command === "add_download").length,
@@ -348,8 +360,19 @@ describe("NativeQueueController batch add", () => {
         ["pendingApproval", "duplicateInBatch", "pendingApproval"],
       );
       assert.match(result.results[1].message, /earlier in the batch/i);
+      assert.deepEqual(
+        result.results.map((entry) => entry.line),
+        ["Link 1", "Link 2", "Link 3"],
+        "duplicate entries keep distinct per-input ordinal labels",
+      );
+      assert.deepEqual(
+        result.results.map((entry) => entry.index),
+        [0, 1, 2],
+      );
       assert.deepEqual(result.recoverable, [], "a repeated link is not recoverable for resend");
       assert.equal(c.state.batch.results[1].status, "duplicateInBatch");
+      assert.ok(!JSON.stringify(result.results).includes("example.com"));
+      assert.ok(!JSON.stringify(c.state.batch).includes("example.com"));
     } finally {
       c.dispose();
     }
@@ -410,11 +433,19 @@ describe("NativeQueueController detached batch recovery", () => {
         recovery.results.map((entry) => entry.status),
         ["queued", "ambiguous", "unattempted", "unattempted"],
       );
-      assert.equal(recovery.results[0].line, redactUrlForDisplay(head));
-      assert.equal(recovery.results[1].line, redactUrlForDisplay(inFlight));
+      assert.deepEqual(
+        recovery.results.map((entry) => entry.line),
+        ["Link 1", "Link 2", "Link 3", "Link 4"],
+      );
+      assert.equal(recovery.results[0].line, "Link 1");
+      assert.equal(recovery.results[1].line, "Link 2");
       assert.ok(
         !JSON.stringify(recovery.results).includes("signature="),
         "recovery display data must stay redacted",
+      );
+      assert.ok(
+        !JSON.stringify(recovery.results).includes("example.com"),
+        "recovery display data must not expose hosts or paths",
       );
 
       // Reconnect, start a newer batch, and keep a newer draft before A settles.
@@ -470,7 +501,7 @@ describe("NativeQueueController detached batch recovery", () => {
         ["pendingApproval"],
       );
       assert.equal(c.state.batch.running, false);
-      assert.equal(c.state.batch.results[0].line, redactUrlForDisplay(newUrl));
+      assert.equal(c.state.batch.results[0].line, "Link 1");
       assert.ok(
         !JSON.stringify(c.state).includes("signature="),
         "the newer batch state must not expose signed queries",
@@ -550,6 +581,167 @@ describe("NativeQueueController detached batch recovery", () => {
   });
 });
 
+describe("NativeQueueController generic batch display labels", () => {
+  it("uses ordinal labels for secret paths, signed queries, roots, malformed and duplicate inputs", async () => {
+    const pathSecret = "https://example.com/private/PATH_TOKEN_123/download.bin";
+    const signed = "https://example.com/download.bin?X-Amz-Signature=QUERY_SECRET_456&token=TOKEN_789";
+    const root = "https://example.com/";
+    const malformed = "https://[bad?token=MALFORMED_SECRET_000";
+    const sent = [];
+    const { invoke } = makeInvoke((command, args) => {
+      if (command === "connect_surge") return [];
+      if (command === "list_downloads") return [];
+      if (command === "add_download") {
+        sent.push(args.url);
+        if (args.url === pathSecret) return "queued";
+        if (args.url === signed) return "duplicate";
+        if (args.url === root) return "pendingApproval";
+        throw new Error(`unexpected add url: ${args.url}`);
+      }
+      throw new Error(`unexpected command: ${command}`);
+    });
+    const c = new NativeQueueController(invoke, () => {}, 60_000);
+    try {
+      await c.connect(TEST_ENDPOINT, TEST_TOKEN);
+      const result = await c.addBatch(
+        [pathSecret, signed, pathSecret, root, malformed].join("\n"),
+      );
+      assert.deepEqual(
+        sent,
+        [pathSecret, signed, root],
+        "the exact duplicate is suppressed and malformed input is never sent",
+      );
+      assert.deepEqual(
+        result.results.map((entry) => entry.status),
+        ["queued", "duplicate", "duplicateInBatch", "pendingApproval", "invalid"],
+        "statuses and error semantics stay intact",
+      );
+      assert.deepEqual(
+        result.results.map((entry) => entry.line),
+        ["Link 1", "Link 2", "Link 3", "Link 4", "Link 5"],
+      );
+      assert.deepEqual(
+        result.results.map((entry) => entry.index),
+        [0, 1, 2, 3, 4],
+      );
+      assert.deepEqual(result.recoverable, [malformed], "raw recoverable stays exact and private");
+      assert.deepEqual(result.unconfirmed, []);
+      const publicResults = JSON.stringify(result.results);
+      const publicState = JSON.stringify(c.state.batch);
+      for (const sensitive of [
+        pathSecret,
+        signed,
+        root,
+        malformed,
+        "private",
+        "PATH_TOKEN_123",
+        "download.bin",
+        "example.com",
+        "https://",
+        "X-Amz-Signature",
+        "QUERY_SECRET_456",
+        "TOKEN_789",
+        "MALFORMED_SECRET_000",
+      ]) {
+        assert.ok(!publicResults.includes(sensitive), `public results leaked ${sensitive}`);
+        assert.ok(!publicState.includes(sensitive), `public batch state leaked ${sensitive}`);
+      }
+    } finally {
+      c.dispose();
+    }
+  });
+
+  it("keeps detached duplicate labels generic while preserving raw uncertain and unsent order", async () => {
+    const inFlight = "https://example.com/private/DETACHED_PATH_SECRET/a.bin";
+    const signedTail = "https://example.com/tail.bin?X-Amz-Signature=DETACHED_QUERY_SECRET";
+    const rootTail = "https://example.com/";
+    const started = deferred();
+    const release = deferred();
+    const { invoke } = makeInvoke((command, args) => {
+      if (command === "connect_surge") return [];
+      if (command === "disconnect_surge") return { ok: true };
+      if (command === "list_downloads") return [];
+      if (command === "add_download") {
+        if (args.url === inFlight) {
+          started.resolve();
+          return release.promise;
+        }
+        throw new Error(`unexpected add url: ${args.url}`);
+      }
+      throw new Error(`unexpected command: ${command}`);
+    });
+    const c = new NativeQueueController(invoke, () => {}, 60_000);
+    try {
+      await c.connect(TEST_ENDPOINT, TEST_TOKEN);
+      const batch = c.addBatch([inFlight, inFlight, signedTail, rootTail].join("\n"));
+      await started.promise;
+      await c.disconnect();
+      const recoveries = c.drainBatchRecoveries();
+      assert.equal(recoveries.length, 1);
+      const recovery = recoveries[0];
+      assert.deepEqual(
+        recovery.results.map((entry) => entry.status),
+        ["ambiguous", "duplicateInBatch", "unattempted", "unattempted"],
+      );
+      assert.deepEqual(
+        recovery.results.map((entry) => entry.line),
+        ["Link 1", "Link 2", "Link 3", "Link 4"],
+      );
+      assert.deepEqual(
+        recovery.results.map((entry) => entry.index),
+        [0, 1, 2, 3],
+      );
+      assert.deepEqual(recovery.uncertain, [inFlight], "exact raw uncertain stays private");
+      assert.deepEqual(
+        recovery.unsent,
+        [signedTail, rootTail],
+        "exact raw unsent tail keeps original order",
+      );
+      assert.deepEqual(recovery.rejected, []);
+
+      const projected = projectBatchRecovery(recovery);
+      assert.deepEqual(projected.view.results.map((entry) => entry.line), [
+        "Link 1",
+        "Link 2",
+        "Link 3",
+        "Link 4",
+      ]);
+      assert.deepEqual(projected.view.results.map((entry) => entry.index), [0, 1, 2, 3]);
+      assert.deepEqual(projected.lines, [signedTail, rootTail], "safe tail order is exact");
+      assert.deepEqual(projected.unconfirmed, [inFlight], "exact uncertain remains private");
+      const publicProjection = JSON.stringify({
+        state: c.state,
+        recoveryResults: recovery.results,
+        view: projected.view,
+      });
+      for (const sensitive of [
+        inFlight,
+        signedTail,
+        rootTail,
+        "DETACHED_PATH_SECRET",
+        "DETACHED_QUERY_SECRET",
+        "private",
+        "example.com",
+        "https://",
+      ]) {
+        assert.ok(!publicProjection.includes(sensitive), `public projection leaked ${sensitive}`);
+      }
+
+      release.resolve("queued");
+      const result = await batch;
+      assert.ok(
+        result.results.every((entry, index) => entry.line === `Link ${index + 1}`),
+        "settled detached results keep generic ordinal labels",
+      );
+      assert.ok(!JSON.stringify(result.results).includes("example.com"));
+      assert.ok(!JSON.stringify(c.state).includes("example.com"));
+      assert.equal(c.drainBatchRecoveries().length, 0);
+    } finally {
+      c.dispose();
+    }
+  });
+});
+
 describe("NativeQueueController recovery availability", () => {
   it("drains captured recovery synchronously while a reconnect is still blocked", async () => {
     const head = "https://example.com/head.bin?signature=head-secret";
@@ -591,7 +783,7 @@ describe("NativeQueueController recovery availability", () => {
       assert.equal(recoveries.length, 1, "recovery must be available before connect settles");
       assert.deepEqual(recoveries[0].uncertain, [inFlight]);
       assert.deepEqual(recoveries[0].unsent, [tail]);
-      assert.equal(recoveries[0].results[0].line, redactUrlForDisplay(head));
+      assert.equal(recoveries[0].results[0].line, "Link 1");
       assert.ok(!JSON.stringify(recoveries[0].results).includes("signature="));
       assert.equal(c.drainBatchRecoveries().length, 0, "a drained redacted notice is not replayed");
 
@@ -669,7 +861,7 @@ describe("recovered batch display projection", () => {
       results: [
         {
           index: 0,
-          line: redactUrlForDisplay(secret),
+          line: "https://example.com/legacy?redacted",
           status: "queued",
           message: "Daemon queued it.",
         },
@@ -700,6 +892,17 @@ describe("recovered batch display projection", () => {
     assert.equal(view.rejectedCount, 1);
     assert.ok(!JSON.stringify(view).includes("SECRET"), "the view never carries raw secrets");
     assert.ok(!JSON.stringify(view).includes("signature="), "the view never carries signed queries");
+    assert.ok(!JSON.stringify(view).includes("example.com"), "the view never carries hosts or paths");
+    assert.deepEqual(
+      view.results.map((entry) => entry.line),
+      ["Link 1", "Link 2", "Link 3", "Link 4"],
+      "the public projection always derives generic ordinal labels",
+    );
+    assert.deepEqual(
+      view.results.map((entry) => entry.index),
+      [0, 1, 2, 3],
+      "the public projection preserves original entry indices",
+    );
 
     recovery.uncertain.length = 0;
     recovery.unsent.length = 0;

@@ -95,6 +95,45 @@ describe("admission original-link reveal", () => {
     }
   });
 
+  it("keeps a secret URL path private in public batch projection until exact reveal is called", async () => {
+    let sequence = 0;
+    const pathSecret = "https://cdn.example.test/private/PATH_SECRET_ABC/file.iso";
+    const malformed = "https://[bad?token=PATH_MALFORMED_SECRET";
+    const { controller: c, snapshots } = setup((command) => {
+      if (command === "reserve_correlated_admission") return { id: fixtureId(++sequence) };
+      if (command === "add_correlated_admission") throw new Error("lost");
+      throw new Error("unexpected command");
+    });
+    try {
+      const result = await c.addBatch(pathSecret, false);
+      assert.equal(result.results[0].index, 0);
+      assert.equal(result.results[0].line, "Link 1");
+      assert.equal(result.results[0].status, "ambiguous");
+      assert.deepEqual(result.unconfirmed, [pathSecret], "exact raw unconfirmed stays private");
+      const notice = c.state.admissionNotices![0];
+      assert.ok(notice);
+      assert.equal(c.revealAdmissionLink("missing"), null);
+      assert.ok(!JSON.stringify(result.results).includes("PATH_SECRET_ABC"));
+      assert.ok(!JSON.stringify(result.results).includes("cdn.example.test"));
+      assert.ok(!JSON.stringify(c.state).includes("PATH_SECRET_ABC"));
+      assert.ok(!JSON.stringify(c.state).includes("cdn.example.test"));
+      assert.ok(!JSON.stringify(snapshots).includes("PATH_SECRET_ABC"));
+
+      assert.equal(c.revealAdmissionLink(notice.handle), pathSecret);
+      assert.ok(!JSON.stringify(c.state).includes("PATH_SECRET_ABC"));
+      assert.ok(!JSON.stringify(c.state.admissionNotices).includes("PATH_SECRET_ABC"));
+
+      const malformedResult = await c.addBatch(malformed, false);
+      assert.equal(malformedResult.results[0].line, "Link 1");
+      assert.equal(malformedResult.results[0].status, "invalid");
+      assert.deepEqual(malformedResult.recoverable, [malformed]);
+      assert.ok(!JSON.stringify(malformedResult.results).includes("PATH_MALFORMED_SECRET"));
+      assert.ok(!JSON.stringify(c.state).includes("PATH_MALFORMED_SECRET"));
+    } finally {
+      c.dispose();
+    }
+  });
+
   it("reveals distinct exact links for mixed batches, repeated URLs and identical entry indices across reconnect", async () => {
     let sequence = 0;
     const { controller: c, calls } = setup((command) => {
