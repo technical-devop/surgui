@@ -1222,11 +1222,13 @@ async function runRevealViewport(browser, viewport) {
       const value = await revealedPanel.textContent();
       return value === SAMPLE.ambiguous ? value : null;
     }, "reveal-shown-exact-link");
-    await waitFor(async () =>
-      (await hideButton.getAttribute("aria-expanded").catch(() => null)) === "true"
-        ? true
-        : null,
-    }, "reveal-shown-aria-expanded");
+    await waitFor(
+      async () =>
+        (await hideButton.getAttribute("aria-expanded").catch(() => null)) === "true"
+          ? true
+          : null,
+      "reveal-shown-aria-expanded",
+    );
     await captureState(page, viewport, "reveal-shown");
     const shownText = await pageText(page);
     recordCheck(
