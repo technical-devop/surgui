@@ -61,6 +61,35 @@ export interface BatchLinkResult {
   reason?: UrlLineError;
 }
 
+export type AdmissionCheckOutcome =
+  | "idle"
+  | "checking"
+  | "intent"
+  | "committed"
+  | "inconclusive";
+
+/**
+ * Display-safe projection of one initial correlated-add ambiguity. It never
+ * contains a URL, path, bearer token, backend admission id or raw IPC error.
+ * The handle is a local opaque controller token used only to target actions.
+ */
+export interface AdmissionNotice {
+  handle: string;
+  /** Local attempt sequence number; never a backend identifier. */
+  attempt: number;
+  /** Original batch entry index (zero-based) or 0 for a single add. */
+  batchIndex: number;
+  /** True when this notice came from the single-add path, not a batch. */
+  singleAdd: boolean;
+  /** True only while the binding still belongs to the active managed connection. */
+  available: boolean;
+  checking: boolean;
+  dismissing: boolean;
+  check: AdmissionCheckOutcome;
+  /** Fixed dismiss failure text, when present. */
+  error: string | null;
+}
+
 export interface BatchState {
   running: boolean;
   total: number;
@@ -157,6 +186,12 @@ export interface NativeState {
   /** Pending destination collision prompt; null when nothing is waiting. */
   collision?: CollisionPromptState | null;
   batch?: BatchState | null;
+  /**
+   * Session-only notices for initial correlated-add ambiguity on the managed
+   * hash-off route. Notices survive connection changes (marked unavailable)
+   * and are dismissed individually; they never include URLs or backend ids.
+   */
+  admissionNotices?: AdmissionNotice[];
   /** True only when the active connection is the owned bundled (managed) daemon. */
   managed?: boolean;
   /** Confirmed global limit in bytes/s; 0 = unlimited; null = unknown/not loaded. */
@@ -872,18 +907,36 @@ const MAX_CLEANUP_RETRIES_PER_ADD = 3;
 const CLEANUP_WAIT_MS = 100;
 const CLEANUP_RETRY_AFTER_MS = 1000;
 const MAX_CLEANUP_IPC_OUTSTANDING = 8;
+const DEFAULT_ADMISSION_IPC_TIMEOUT_MS = 5000;
 // Module-wide: disposed controllers and prior epochs can still have IPC pending.
 let cleanupIpcOutstanding = 0;
+// Module-wide bound on unresolved status-check replies.
+const MAX_ADMISSION_CHECK_IPC_OUTSTANDING = 8;
+let admissionCheckIpcOutstanding = 0;
 const ADMISSION_CLEANUP_BLOCKED_MESSAGE =
   "Admission cleanup is unavailable. Restart the app to clear stuck local cleanup. No new download was sent.";
+const ADMISSION_DISMISS_FAILED_MESSAGE =
+  "Dismiss could not be confirmed. The notice was kept and nothing was retried, added, or removed; try Dismiss again.";
+const ADMISSION_DISMISS_BLOCKED_MESSAGE =
+  "Dismiss could not be started because local cleanup is busy. The notice was kept; try Dismiss again.";
+const ADMISSION_DISMISS_STALE_MESSAGE =
+  "Connection changed before dismissal was confirmed. The notice was kept; dismiss again to clear it locally without contacting the new connection.";
+const ADMISSION_DISMISS_TIMEOUT_MESSAGE =
+  "Dismiss was not confirmed in time. The notice was kept; nothing was retried, added, or removed. Restart the app if Dismiss stays unavailable.";
 interface AdmissionBinding {
   handle: string;
+  attempt: number;
+  batchIndex: number;
+  singleAdd: boolean;
   id: string | null;
   epoch: number;
   phase: "reserving" | "submitting" | "ambiguous" | "cleanup" | "unavailable";
   cleanupInFlight: boolean;
   cleanupStartedAt: number;
   cleanupGeneration: number;
+  check: AdmissionCheckOutcome;
+  dismissInFlight: boolean;
+  dismissError: string | null;
 }
 
 /**
@@ -909,6 +962,7 @@ export class NativeQueueController {
     addOutcome: null,
     collision: null,
     batch: null,
+    admissionNotices: [],
     managed: false,
     rateLimitBps: null,
     rateLoading: false,
@@ -998,6 +1052,7 @@ export class NativeQueueController {
   private admissionCleanupCursor = 0;
   private admissionCleanupNow: () => number;
   private admissionCleanupTimeoutMs: number;
+  private admissionIpcTimeoutMs: number;
   /**
    * Monotonic id for the prompt currently owned by this controller. A late
    * continuation from an old prompt must never clear or overwrite a newer one.
@@ -1102,6 +1157,7 @@ export class NativeQueueController {
       hashDefaultStore?: HashDefaultStoreCoordinator;
       admissionCleanupNow?: () => number;
       admissionCleanupTimeoutMs?: number;
+      admissionIpcTimeoutMs?: number;
     },
   ) {
     this.invoke = invoke;
@@ -1109,6 +1165,13 @@ export class NativeQueueController {
     this.pollMs = pollMs;
     this.admissionCleanupNow = options?.admissionCleanupNow ?? Date.now;
     this.admissionCleanupTimeoutMs = options?.admissionCleanupTimeoutMs ?? CLEANUP_RETRY_AFTER_MS;
+    const admissionIpcTimeout = options?.admissionIpcTimeoutMs;
+    this.admissionIpcTimeoutMs =
+      typeof admissionIpcTimeout === "number" &&
+      Number.isFinite(admissionIpcTimeout) &&
+      admissionIpcTimeout > 0
+        ? admissionIpcTimeout
+        : DEFAULT_ADMISSION_IPC_TIMEOUT_MS;
     this.streamListen = typeof listen === "function" ? listen : null;
     this.reconcileRetryMs = options?.reconcileRetryMs ?? RECONCILE_RETRY_MS;
     const listenerTimeout = options?.listenerTimeoutMs;
@@ -1146,21 +1209,234 @@ export class NativeQueueController {
       .map((binding) => binding.handle);
   }
 
+  /** Display-safe notices for every retained initial ambiguous admission. */
+  admissionNotices(): AdmissionNotice[] {
+    return this.admissionNoticeList().map((notice) => ({ ...notice }));
+  }
+
+  private admissionNoticeList(): AdmissionNotice[] {
+    const notices: AdmissionNotice[] = [];
+    for (const binding of this.admissionBindings.values()) {
+      if (binding.phase !== "ambiguous") continue;
+      notices.push({
+        handle: binding.handle,
+        attempt: binding.attempt,
+        batchIndex: binding.batchIndex,
+        singleAdd: binding.singleAdd,
+        available:
+          !this.disposed &&
+          binding.epoch === this.epoch &&
+          this.state.phase === "connected" &&
+          this.state.managed === true,
+        checking: binding.check === "checking",
+        dismissing: binding.dismissInFlight,
+        check: binding.check,
+        error: binding.dismissError,
+      });
+    }
+    return notices;
+  }
+
+  private emitAdmissionChanged(binding: AdmissionBinding): void {
+    if (this.disposed) return;
+    if (this.admissionBindings.get(binding.handle) !== binding) return;
+    this.emit();
+  }
+
+  /**
+   * Race one admission IPC against a fixed deadline. The underlying IPC still
+   * counts as outstanding until it actually settles, even after the caller has
+   * returned the bounded timeout outcome, so repeated retries cannot spawn
+   * unbounded unresolved calls.
+   */
+  private async raceAdmissionIpc(
+    start: () => Promise<unknown>,
+    onUnderlyingSettled: () => void,
+  ): Promise<
+    | { kind: "reply"; value: unknown }
+    | { kind: "error" }
+    | { kind: "timeout" }
+  > {
+    let underlying: Promise<unknown>;
+    try {
+      underlying = Promise.resolve(start());
+    } catch {
+      underlying = Promise.reject(new Error("ipc"));
+    }
+    const settled = underlying.then(
+      (value) => {
+        onUnderlyingSettled();
+        return { kind: "reply" as const, value };
+      },
+      () => {
+        onUnderlyingSettled();
+        return { kind: "error" as const };
+      },
+    );
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<{ kind: "timeout" }>((resolve) => {
+      timer = setTimeout(() => resolve({ kind: "timeout" }), this.admissionIpcTimeoutMs);
+    });
+    try {
+      return await Promise.race([settled, timeout]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
   /** Historical observation only; never a completion fence or retry authority. */
   async checkAdmissionStatus(handle: string): Promise<{ advisory: true; status: "intent" | "committed" | "inconclusive" }> {
     const inconclusive = { advisory: true, status: "inconclusive" } as const;
     const binding = this.admissionBindings.get(handle);
-    if (!binding || binding.phase !== "ambiguous" || binding.id === null || this.disposed || binding.epoch !== this.epoch || this.state.phase !== "connected" || !this.state.managed) return inconclusive;
-    try {
-      const raw = await this.invoke("check_correlated_admission", { id: binding.id });
-      if (this.disposed || this.epoch !== binding.epoch || this.admissionBindings.get(handle) !== binding || binding.phase !== "ambiguous") return inconclusive;
-      if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return inconclusive;
-      const result = raw as Record<string, unknown>;
-      if (result.advisory !== true || (result.status !== "intent" && result.status !== "committed" && result.status !== "inconclusive")) return inconclusive;
-      return { advisory: true, status: result.status };
-    } catch {
+    if (
+      !binding ||
+      binding.phase !== "ambiguous" ||
+      binding.id === null ||
+      this.disposed ||
+      binding.epoch !== this.epoch ||
+      this.state.phase !== "connected" ||
+      !this.state.managed
+    ) {
       return inconclusive;
     }
+    // One in-flight check per notice: a second click while checking sends no IPC.
+    if (binding.check === "checking" || binding.dismissInFlight) return inconclusive;
+    if (admissionCheckIpcOutstanding >= MAX_ADMISSION_CHECK_IPC_OUTSTANDING) {
+      return inconclusive;
+    }
+    const epoch = binding.epoch;
+    const id = binding.id;
+    binding.check = "checking";
+    this.emitAdmissionChanged(binding);
+    admissionCheckIpcOutstanding += 1;
+    const outcome = await this.raceAdmissionIpc(
+      () => this.invoke("check_correlated_admission", { id }),
+      () => {
+        admissionCheckIpcOutstanding -= 1;
+      },
+    );
+    if (this.disposed) return inconclusive;
+    if (this.admissionBindings.get(handle) !== binding || binding.phase !== "ambiguous") {
+      return inconclusive;
+    }
+    if (outcome.kind === "timeout") {
+      if (this.epoch === epoch) {
+        binding.check = "inconclusive";
+      } else if (binding.check === "checking") {
+        binding.check = "idle";
+      }
+      this.emitAdmissionChanged(binding);
+      return inconclusive;
+    }
+    if (this.epoch !== epoch) {
+      // Fence stale results: never repaint a newer connection or binding.
+      if (binding.check === "checking") {
+        binding.check = "idle";
+        this.emitAdmissionChanged(binding);
+      }
+      return inconclusive;
+    }
+    let status: "intent" | "committed" | "inconclusive" = "inconclusive";
+    if (outcome.kind === "reply") {
+      const raw = outcome.value;
+      if (raw !== null && typeof raw === "object" && !Array.isArray(raw)) {
+        const result = raw as Record<string, unknown>;
+        if (
+          result.advisory === true &&
+          (result.status === "intent" ||
+            result.status === "committed" ||
+            result.status === "inconclusive")
+        ) {
+          status = result.status;
+        }
+      }
+    }
+    binding.check = status;
+    this.emitAdmissionChanged(binding);
+    return { advisory: true, status };
+  }
+
+  /**
+   * Dismiss one local admission notice. On the same live connection this asks
+   * the backend to release the unused reservation and removes the notice only
+   * after confirmation; failure keeps the notice with fixed error text so the
+   * user can try again. After a connection change the stale notice is removed
+   * locally without contacting the replacement daemon. This never resubmits,
+   * deletes a download, or restores an unconfirmed link.
+   */
+  async dismissAdmission(handle: string): Promise<boolean> {
+    if (this.disposed) return false;
+    const binding = this.admissionBindings.get(handle);
+    if (!binding || binding.phase !== "ambiguous") return false;
+    if (binding.dismissInFlight || binding.check === "checking") return false;
+    const sameConnection =
+      binding.epoch === this.epoch &&
+      binding.id !== null &&
+      this.state.phase === "connected" &&
+      this.state.managed === true;
+    if (!sameConnection) {
+      this.admissionBindings.delete(handle);
+      this.emit();
+      return true;
+    }
+    if (cleanupIpcOutstanding >= MAX_CLEANUP_IPC_OUTSTANDING) {
+      binding.dismissError = ADMISSION_DISMISS_BLOCKED_MESSAGE;
+      this.emitAdmissionChanged(binding);
+      return false;
+    }
+    const epoch = binding.epoch;
+    const id = binding.id;
+    if (id === null) return false;
+    binding.dismissInFlight = true;
+    binding.dismissError = null;
+    this.emitAdmissionChanged(binding);
+    cleanupIpcOutstanding += 1;
+    const outcome = await this.raceAdmissionIpc(
+      () => this.invoke("release_correlated_admission", { id }),
+      () => {
+        cleanupIpcOutstanding -= 1;
+      },
+    );
+    if (this.disposed) return false;
+    if (this.admissionBindings.get(handle) !== binding || binding.phase !== "ambiguous") {
+      return false;
+    }
+    if (outcome.kind === "timeout") {
+      binding.dismissInFlight = false;
+      binding.dismissError =
+        this.epoch !== epoch
+          ? ADMISSION_DISMISS_STALE_MESSAGE
+          : ADMISSION_DISMISS_TIMEOUT_MESSAGE;
+      this.emitAdmissionChanged(binding);
+      return false;
+    }
+    if (this.epoch !== epoch) {
+      binding.dismissInFlight = false;
+      binding.dismissError = ADMISSION_DISMISS_STALE_MESSAGE;
+      this.emitAdmissionChanged(binding);
+      return false;
+    }
+    if (outcome.kind === "error") {
+      binding.dismissInFlight = false;
+      binding.dismissError = ADMISSION_DISMISS_FAILED_MESSAGE;
+      this.emitAdmissionChanged(binding);
+      return false;
+    }
+    const reply = outcome.value;
+    if (reply !== null && reply !== undefined) {
+      binding.dismissInFlight = false;
+      binding.dismissError = ADMISSION_DISMISS_FAILED_MESSAGE;
+      this.emitAdmissionChanged(binding);
+      return false;
+    }
+    this.admissionBindings.delete(handle);
+    this.emit();
+    return true;
+  }
+
+  /** Alias for the per-notice dismiss action. */
+  async dismissAdmissionNotice(handle: string): Promise<boolean> {
+    return this.dismissAdmission(handle);
   }
 
   private releaseAdmission(binding: AdmissionBinding): void {
@@ -1358,6 +1634,8 @@ export class NativeQueueController {
     // Project the real connection epoch into public state so direct
     // `state.connectionSeq` reads never go stale; snapshots below clone it.
     this.state.connectionSeq = this.epoch;
+    const admissionNotices = this.admissionNoticeList();
+    this.state.admissionNotices = admissionNotices;
     this.onChange({
       phase: this.state.phase,
       connectionSeq: this.state.connectionSeq,
@@ -1374,6 +1652,7 @@ export class NativeQueueController {
             results: this.state.batch.results.map((result) => ({ ...result })),
           }
         : null,
+      admissionNotices: admissionNotices.map((notice) => ({ ...notice })),
       managed: this.state.managed ?? false,
       rateLimitBps: this.state.rateLimitBps ?? null,
       rateLoading: this.state.rateLoading ?? false,
@@ -3804,6 +4083,8 @@ export class NativeQueueController {
     onAck?: (outcome: AcceptedAddOutcome, hashWarning?: string) => void,
     hashEnabled?: boolean,
     onInflightChange?: (inflight: boolean) => void,
+    batchIndex = 0,
+    singleAdd = false,
   ): Promise<AddAttempt> {
     if (this.disposed) return { kind: "stopped", code: "disposed" };
     if (this.state.phase !== "connected") return { kind: "stopped", code: "notconnected" };
@@ -3837,8 +4118,23 @@ export class NativeQueueController {
             if (reportError) this.state.error = message;
             return { kind: "failed", code: "admissionUnavailable", message };
           }
-          const handle = `admission-${++this.admissionHandleSeq}`;
-          binding = { handle, id: null, epoch, phase: "reserving", cleanupInFlight: false, cleanupStartedAt: 0, cleanupGeneration: 0 };
+          const attempt = ++this.admissionHandleSeq;
+          const handle = `admission-${attempt}`;
+          binding = {
+            handle,
+            attempt,
+            batchIndex,
+            singleAdd,
+            id: null,
+            epoch,
+            phase: "reserving",
+            cleanupInFlight: false,
+            cleanupStartedAt: 0,
+            cleanupGeneration: 0,
+            check: "idle",
+            dismissInFlight: false,
+            dismissError: null,
+          };
           this.admissionBindings.set(handle, binding);
           let reservation: unknown;
           try {
@@ -3874,10 +4170,12 @@ export class NativeQueueController {
           } catch {
             binding.phase = "ambiguous";
             if (reportError && epoch === this.epoch && !this.disposed) this.state.error = ADD_AMBIGUOUS_MESSAGE;
+            this.emitAdmissionChanged(binding);
             return { kind: "ambiguous", code: "admissionUnconfirmed" };
           }
           if (this.disposed || epoch !== this.epoch || this.addEpoch !== epoch) {
             binding.phase = "ambiguous";
+            this.emitAdmissionChanged(binding);
             return { kind: "ambiguous", code: "superseded" };
           }
           const receipt = raw !== null && typeof raw === "object" && !Array.isArray(raw)
@@ -3895,6 +4193,7 @@ export class NativeQueueController {
               (receipt.status !== "collision" && receipt.collision != null)) {
             binding.phase = "ambiguous";
             if (reportError && epoch === this.epoch && !this.disposed) this.state.error = ADD_AMBIGUOUS_MESSAGE;
+            this.emitAdmissionChanged(binding);
             return { kind: "ambiguous", code: "admissionUnconfirmed" };
           }
           raw = { status: receipt.status, collision: challenge };
@@ -3910,6 +4209,7 @@ export class NativeQueueController {
         if (binding?.phase === "submitting") {
           binding.phase = "ambiguous";
           if (reportError && epoch === this.epoch && !this.disposed) this.state.error = ADD_AMBIGUOUS_MESSAGE;
+          this.emitAdmissionChanged(binding);
           return { kind: "ambiguous", code: "admissionUnconfirmed" };
         }
         if (this.disposed) return { kind: "stopped", code: "disposed" };
@@ -4017,7 +4317,15 @@ export class NativeQueueController {
    * uses correlated admission and a manual connection keeps the legacy route.
    */
   async add(url: string): Promise<boolean> {
-    const result = await this.addAttempt(url, true);
+    const result = await this.addAttempt(
+      url,
+      true,
+      undefined,
+      undefined,
+      undefined,
+      0,
+      true,
+    );
     return result.kind === "ok";
   }
 
@@ -4174,6 +4482,7 @@ export class NativeQueueController {
             (inflight) => {
               if (ownsBatch()) context.inFlight = inflight;
             },
+            index,
           );
         } finally {
           context.inFlight = false;

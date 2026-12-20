@@ -5,7 +5,7 @@
   import type { BulkAction, QueueItem } from "./queue/types";
   import { NativeQueueController } from "./queue/native-controller";
   import { projectBatchRecovery } from "./queue/native-controller";
-  import type { BatchRecoveryView, CollisionAction, NativeState } from "./queue/native-controller";
+  import type { AdmissionNotice, BatchRecoveryView, CollisionAction, NativeState } from "./queue/native-controller";
   import {
     BATCH_STATUS_LABELS,
     MAX_BATCH_LINES,
@@ -60,7 +60,7 @@
   // folder and advanced connection. Drafts live outside the tab conditional so
   // switching tabs never clears edits and never restarts the daemon.
   let activeTab = $state<AppTab>("downloads");
-  let snapshot = $state<NativeState>({ phase: "offline", connectionSeq: 0, items: [], error: null, refreshing: false, controllingId: null, adding: false, addOutcome: null, collision: null, batch: null, managed: false, rateLimitBps: null, rateLoading: false, rateSaving: false, rateError: null, rateUnconfirmed: false, maxConcurrent: null, maxConcurrentLoading: false, maxConcurrentSaving: false, maxConcurrentError: null, maxConcurrentUnconfirmed: false, maxConcurrentRestartPending: false, downloadDir: null, downloadDirLoading: false, downloadDirSaving: false, downloadDirError: null, downloadDirUnconfirmed: false, locationOpeningId: null, locationError: null, locationErrorId: null, bulkAction: null, bulkSummary: null, bulkUncertainties: [], bulkUncertaintyOverflow: 0, hashIntentWarnings: [], hashIntentWarningOverflow: 0, hashDefaultEnabled: null, hashDefaultLoading: false, hashDefaultSaving: false, hashDefaultError: null, hashes: [], hashesLoading: false, hashError: null });
+  let snapshot = $state<NativeState>({ phase: "offline", connectionSeq: 0, items: [], error: null, refreshing: false, controllingId: null, adding: false, addOutcome: null, collision: null, batch: null, admissionNotices: [], managed: false, rateLimitBps: null, rateLoading: false, rateSaving: false, rateError: null, rateUnconfirmed: false, maxConcurrent: null, maxConcurrentLoading: false, maxConcurrentSaving: false, maxConcurrentError: null, maxConcurrentUnconfirmed: false, maxConcurrentRestartPending: false, downloadDir: null, downloadDirLoading: false, downloadDirSaving: false, downloadDirError: null, downloadDirUnconfirmed: false, locationOpeningId: null, locationError: null, locationErrorId: null, bulkAction: null, bulkSummary: null, bulkUncertainties: [], bulkUncertaintyOverflow: 0, hashIntentWarnings: [], hashIntentWarningOverflow: 0, hashDefaultEnabled: null, hashDefaultLoading: false, hashDefaultSaving: false, hashDefaultError: null, hashes: [], hashesLoading: false, hashError: null });
   // Per-batch hash choice. Initialized from the persisted default; the user
   // may override per batch without changing the default. Snapshotted once at
   // submission so an in-flight toggle cannot retarget the running batch.
@@ -145,6 +145,7 @@
   const isManaged = $derived(snapshot.managed === true);
   const batch = $derived(snapshot.batch ?? null);
   const collisionPrompt = $derived(snapshot.collision ?? null);
+  const admissionNotices = $derived(snapshot.admissionNotices ?? []);
   const batchRunning = $derived(batch?.running === true);
   // Disable the whole add surface for the entire batch, not just the gaps
   // between individual add requests.
@@ -156,6 +157,7 @@
       addUrl.trim().length > 0 ||
       pendingRecoveryLines.length > 0 ||
       unconfirmedCount > 0 ||
+      admissionNotices.length > 0 ||
       recoveredBatches.length > 0,
   );
   const batchHasAmbiguous = $derived(
@@ -1041,6 +1043,20 @@
     controller?.dismissHashIntentWarningOverflow();
   }
 
+  function admissionEntryLabel(notice: AdmissionNotice): string {
+    return notice.singleAdd ? "single add" : `batch entry ${notice.batchIndex + 1}`;
+  }
+
+  function handleCheckAdmission(handle: string) {
+    if (!isTauri || !controller) return;
+    void controller.checkAdmissionStatus(handle);
+  }
+
+  function handleDismissAdmission(handle: string) {
+    if (!isTauri || !controller) return;
+    void controller.dismissAdmission(handle);
+  }
+
   function handleCollisionChoose(action: CollisionAction) {
     if (!isTauri) return;
     controller?.resolveCollision(action);
@@ -1298,6 +1314,59 @@
             {:else}
               <button type="button" class="btn" bind:this={restoreTriggerButton} disabled={addBusy} onclick={beginUnconfirmedRestore}>Restore unconfirmed links</button>
             {/if}
+          </div>
+        {/if}
+        {#if admissionNotices.length > 0}
+          <div class="admission-notices" role="group" aria-label="Unconfirmed admission status">
+            <p class="add-feedback">Initial add attempts could not be confirmed. Check status is read-only and advisory; it never retries, adds, or deletes. Unconfirmed links stay separate and are restored only through the explicit Restore confirmation.</p>
+            <ul class="admission-list">
+              {#each admissionNotices as notice (notice.handle)}
+                <li
+                  class="admission-row"
+                  aria-busy={notice.checking || notice.dismissing ? "true" : undefined}
+                >
+                  <p class="admission-meta">Attempt {notice.attempt} · {admissionEntryLabel(notice)}</p>
+                  {#if !notice.available}
+                    <p class="admission-status" role="status">Status unavailable after the connection changed. Check status is disabled; Dismiss clears only this local notice.</p>
+                  {:else if notice.checking}
+                    <p class="admission-status" role="status">Checking status…</p>
+                  {:else if notice.check === "intent"}
+                    <p class="admission-status" role="status">Intent: initial admission was recorded, but the add result is unclear.</p>
+                  {:else if notice.check === "committed"}
+                    <p class="admission-status" role="status">Committed: initial admission was recorded, but this does not prove the download is running or the file is safe.</p>
+                  {:else if notice.check === "inconclusive"}
+                    <p class="admission-status" role="status">Inconclusive: status cannot be determined. Checking status did not retry, add, or delete anything.</p>
+                  {:else}
+                    <p class="admission-status" role="note">Outcome unclear. Check status does not retry, add, or delete anything.</p>
+                  {/if}
+                  {#if notice.error}
+                    <p class="conn-error" role="alert">{notice.error}</p>
+                  {/if}
+                  <div class="add-actions">
+                    <button
+                      type="button"
+                      class="btn"
+                      onclick={() => handleCheckAdmission(notice.handle)}
+                      disabled={!notice.available || notice.checking || notice.dismissing}
+                      aria-busy={notice.checking ? "true" : undefined}
+                      aria-label={`Check status for attempt ${notice.attempt}, ${admissionEntryLabel(notice)}`}
+                    >
+                      {notice.checking ? "Checking…" : "Check status"}
+                    </button>
+                    <button
+                      type="button"
+                      class="btn"
+                      onclick={() => handleDismissAdmission(notice.handle)}
+                      disabled={notice.dismissing || notice.checking}
+                      aria-busy={notice.dismissing ? "true" : undefined}
+                      aria-label={`Dismiss admission notice for attempt ${notice.attempt}, ${admissionEntryLabel(notice)}`}
+                    >
+                      {notice.dismissing ? "Dismissing…" : "Dismiss"}
+                    </button>
+                  </div>
+                </li>
+              {/each}
+            </ul>
           </div>
         {/if}
         <form class="add-form" onsubmit={handleAdd}>
@@ -2128,6 +2197,65 @@
   .batch-summary {
     margin-top: var(--space-sm);
     min-width: 0;
+  }
+
+  .admission-notices {
+    margin-top: var(--space-sm);
+    border: 1px solid var(--color-rule);
+    border-radius: 0;
+    background: var(--color-paper);
+    padding: var(--space-sm) var(--space-md);
+    min-width: 0;
+  }
+
+  .admission-list {
+    list-style: none;
+    margin: var(--space-xs) 0 0;
+    padding: 0;
+    border-top: 1px solid var(--color-rule);
+    min-width: 0;
+  }
+
+  .admission-row {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2xs);
+    padding-block: var(--space-sm);
+    border-bottom: 1px solid var(--color-rule);
+    min-width: 0;
+  }
+
+  .admission-row:last-child {
+    border-bottom: 0;
+  }
+
+  .admission-meta {
+    margin: 0;
+    font-family: var(--font-mono);
+    font-size: var(--text-xs);
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--color-ink);
+    overflow-wrap: anywhere;
+    min-width: 0;
+  }
+
+  .admission-status {
+    margin: 0;
+    font-size: var(--text-sm);
+    line-height: 1.5;
+    color: var(--color-muted);
+    overflow-wrap: anywhere;
+    min-width: 0;
+  }
+
+  .admission-row .conn-error {
+    margin: 0;
+  }
+
+  .admission-row .add-actions {
+    margin-top: var(--space-2xs);
   }
 
   .batch-results {
