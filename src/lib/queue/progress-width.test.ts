@@ -13,6 +13,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { progressRatio } from "./queue.ts";
+import { queueRowInspectLabel } from "./selected-pause.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const src = fs.readFileSync(path.join(here, "..", "QueueScreen.svelte"), "utf8");
@@ -79,16 +80,31 @@ describe("QueueScreen progress-fill fractional width", () => {
     const pctDefs = [...src.matchAll(/\{@const pct = ([^}]+)\}/g)].map((m) => m[1]);
     assert.equal(pctDefs.length, 2, `expected rounded pct consts for row + detail, got ${pctDefs.length}`);
     for (const def of pctDefs) {
-      assert.ok(def.includes("Math.round"), `pct must stay Math.round for display/aria: ${def}`);
+      assert.match(def, /^Math\.round\(\s*ratio\s*\*\s*100\s*\)$/, `pct must round ratio * 100 for display/aria: ${def}`);
     }
     const ariaNow = [...src.matchAll(/aria-valuenow=\{([^}]+)\}/g)].map((m) => m[1]);
     assert.equal(ariaNow.length, 2, "row and detail progressbars expose aria-valuenow");
     for (const v of ariaNow) assert.equal(v, "pct", "aria-valuenow must use the rounded pct");
     assert.ok(src.includes("<span>{pct}%</span>"), "row meta percent text must use rounded pct");
     assert.ok(src.includes("<div><dt>Progress</dt><dd>{pct}%</dd></div>"), "detail percent text must use rounded pct");
-    assert.ok(
-      src.includes("${pct} percent"),
-      "row aria-label must keep the rounded percent",
+    assert.match(
+      src,
+      /aria-label=\{queueRowInspectLabel\(\s*item\.name\s*,\s*item\.status\s*,\s*lifecycleSuffix\(item\)\s*,\s*pct\s*,\s*requestOrdinal\s*\)\}/,
+      "row aria-label must pass the rounded pct to the label helper",
     );
+    assert.match(src, /\{@const ratio = progressRatio\(item\)\}\s*\{@const pct = Math\.round\(ratio \* 100\)\}/,
+      "row pct must round the row's progress ratio");
+  });
+
+  it("row label includes the rounded percent with or without a request ordinal", () => {
+    const item = { id: "f3", name: "live", status: "active", bytesDone: 0, bytesTotal: 1000, speedBps: 1, addedAt: 1 };
+    for (const [bytesDone, expected] of [[0, 0], [4, 0], [5, 1], [501, 50], [506, 51], [1000, 100]]) {
+      const pct = Math.round(progressRatio({ ...item, bytesDone }) * 100);
+      assert.equal(pct, expected);
+      assert.equal(queueRowInspectLabel("live", "active", " (downloading)", pct),
+        `Inspect live, status active (downloading), ${expected} percent`);
+      assert.equal(queueRowInspectLabel("live", "active", " (downloading)", pct, 2),
+        `Inspect live, status active (downloading), ${expected} percent, Request 2`);
+    }
   });
 });
