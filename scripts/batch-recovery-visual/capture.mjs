@@ -10,9 +10,11 @@
 //            the uncertain signed URL appears nowhere (redacted label only)
 //   confirm  warning shown; draft unchanged; zero add IPC during the step
 //   cancel   warning gone, notice kept, draft unchanged, zero add IPC
-//   restored confirm appends the signed line after the preserved draft;
-//            still zero add IPC; the explicit resubmit then sends each
-//            expected line exactly once (invalid line never sent)
+//   restored confirm inserts the signed line before the first
+//            still-present later tail line (invalid, uncertain, tail,
+//            draftExtra); still zero add IPC; the explicit resubmit
+//            then sends each expected line exactly once (invalid
+//            line never sent)
 //
 // Outputs (CI artifact only): PNG screenshots, manifest.json (counts and
 // labels only — never URLs, args, tokens, or page text), and on failure a
@@ -335,7 +337,7 @@ async function runViewport(browser, viewport) {
     const addsBeforeRestore = calls.filter((c) => c.command.startsWith("add_")).length;
     await page.getByRole("button", { name: "Restore unconfirmed links", exact: true }).click();
     await page.getByRole("button", { name: "Confirm restore", exact: true }).click();
-    const expectedRestored = `${draftPreserved}\n${SAMPLE.uncertain}`;
+    const expectedRestored = `${SAMPLE.invalid}\n${SAMPLE.uncertain}\n${SAMPLE.tail}\n${SAMPLE.draftExtra}`;
     await waitFor(async () => {
       const value = await textareaValue(page);
       return value === expectedRestored ? value : null;
