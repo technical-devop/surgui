@@ -643,6 +643,159 @@ describe("mixed normal, manual, hash and collision batch recovery", () => {
       if (batch) void batch.catch(() => {});
     }
   });
+
+  it("pending collision A+A+B keeps A safe unsent and suppresses only the later repeat", async () => {
+    const a = "https://example.com/dup-pending-collision-a.bin?signature=a-secret";
+    const b = "https://example.com/dup-pending-collision-b.bin?signature=b-secret";
+    let prompts = 0;
+    const { invoke, calls } = makeInvoke((command, args) => {
+      if (command === "connect_surge") return [];
+      if (command === "list_downloads") return [];
+      if (command === "disconnect_surge") return { ok: true };
+      if (command === "add_download_with_options") {
+        const url = requiredStringArg(args, "url");
+        if (url !== a) throw new Error(`unexpected add url: ${url}`);
+        prompts += 1;
+        return {
+          status: "collision",
+          collision: { handle: "pending-dup-handle", filename: "a.bin" },
+        };
+      }
+      throw new Error(`unexpected command: ${command}`);
+    });
+    const c = new NativeQueueController(invoke, () => {}, 60_000);
+    let batch: Promise<BatchResult> | null = null;
+    try {
+      await c.connect(TEST_ENDPOINT, TEST_TOKEN);
+      batch = c.addBatch(`${a}\n${a}\n${b}`, false);
+      await waitFor(() => c.state.collision?.phase === "pending", "collision prompt");
+      assert.equal(prompts, 1, "only the first A opens the collision prompt");
+      assert.equal(c.state.collision?.handle, "pending-dup-handle");
+      assert.equal(calls.filter((call) => call.command === "resolve_download_collision").length, 0);
+      await c.disconnect();
+      const recoveries = c.drainBatchRecoveries();
+      assert.equal(recoveries.length, 1);
+      const recovery = recoveries[0];
+      assert.equal(recovery.acceptedCount, 0);
+      assert.deepEqual(recovery.uncertain, [], "no decision was dispatched");
+      assert.deepEqual(recovery.unsent, [a, b]);
+      assert.deepEqual(recovery.rejected, []);
+      assert.deepEqual(
+        recovery.results.map((entry) => entry.status),
+        ["unattempted", "duplicateInBatch", "unattempted"],
+      );
+      const projected = projectBatchRecovery(recovery);
+      assert.deepEqual(projected.lines, [a, b]);
+      assert.deepEqual(projected.unconfirmed, []);
+      assert.equal(projected.view.uncertainCount, 0);
+      assert.equal(projected.view.unsentCount, 2);
+      assert.ok(!JSON.stringify(recovery.results).includes("signature="));
+      assert.ok(!JSON.stringify(projected.view).includes("signature="));
+      assert.ok(!JSON.stringify(c.state).includes("signature="));
+      assert.equal(
+        calls.filter((call) => call.command === "add_download_with_options").length,
+        1,
+        "no unintended resend of A or B",
+      );
+      assert.equal(calls.filter((call) => call.command === "resolve_download_collision").length, 0);
+      assert.ok(batch);
+      await batch;
+      batch = null;
+      assert.equal(c.drainBatchRecoveries().length, 0, "late settlement must not duplicate recovery");
+      assert.equal(
+        calls.filter((call) => call.command === "add_download_with_options").length,
+        1,
+        "nothing is retried automatically",
+      );
+      assert.equal(calls.filter((call) => call.command === "resolve_download_collision").length, 0);
+      assert.equal(prompts, 1, "exactly one prompt");
+    } finally {
+      c.dispose();
+      if (batch) void batch.catch(() => {});
+    }
+  });
+
+  it("collision decision in flight for A+A+B keeps A private uncertain and suppresses the repeat", async () => {
+    const a = "https://example.com/dup-inflight-collision-a.bin?signature=a-secret";
+    const b = "https://example.com/dup-inflight-collision-b.bin?signature=b-secret";
+    const releaseDecision: { resolve: ((value: unknown) => void) | null } = { resolve: null };
+    let prompts = 0;
+    const { invoke, calls } = makeInvoke((command, args) => {
+      if (command === "connect_surge") return [];
+      if (command === "list_downloads") return [];
+      if (command === "disconnect_surge") return { ok: true };
+      if (command === "add_download_with_options") {
+        const url = requiredStringArg(args, "url");
+        if (url !== a) throw new Error(`unexpected add url: ${url}`);
+        prompts += 1;
+        return {
+          status: "collision",
+          collision: { handle: "inflight-dup-handle", filename: "a.bin" },
+        };
+      }
+      if (command === "resolve_download_collision") {
+        assert.equal(args?.handle, "inflight-dup-handle");
+        assert.equal(args?.action, "download_anyway");
+        return new Promise<unknown>((resolve) => {
+          releaseDecision.resolve = resolve;
+        });
+      }
+      throw new Error(`unexpected command: ${command}`);
+    });
+    const c = new NativeQueueController(invoke, () => {}, 60_000);
+    let batch: Promise<BatchResult> | null = null;
+    try {
+      await c.connect(TEST_ENDPOINT, TEST_TOKEN);
+      batch = c.addBatch(`${a}\n${a}\n${b}`, false);
+      await waitFor(() => c.state.collision?.phase === "pending", "collision prompt");
+      assert.equal(prompts, 1, "only the first A opens the collision prompt");
+      assert.equal(c.resolveCollision("download_anyway"), true);
+      await waitFor(() => typeof releaseDecision.resolve === "function", "decision POST in flight");
+      await c.disconnect();
+      const recoveries = c.drainBatchRecoveries();
+      assert.equal(recoveries.length, 1);
+      const recovery = recoveries[0];
+      assert.equal(recovery.acceptedCount, 0);
+      assert.deepEqual(recovery.uncertain, [a], "the dispatched decision stays ambiguous privately");
+      assert.deepEqual(recovery.unsent, [b]);
+      assert.deepEqual(recovery.rejected, []);
+      assert.deepEqual(
+        recovery.results.map((entry) => entry.status),
+        ["ambiguous", "duplicateInBatch", "unattempted"],
+      );
+      const projected = projectBatchRecovery(recovery);
+      assert.deepEqual(projected.lines, [b]);
+      assert.deepEqual(projected.unconfirmed, [a]);
+      assert.deepEqual([...projected.unconfirmed, ...projected.lines], [a, b]);
+      assert.equal(projected.view.uncertainCount, 1);
+      assert.equal(projected.view.unsentCount, 1);
+      assert.ok(!JSON.stringify(recovery.results).includes("signature="));
+      assert.ok(!JSON.stringify(projected.view).includes("signature="));
+      assert.equal(
+        calls.filter((call) => call.command === "add_download_with_options").length,
+        1,
+        "the in-flight URL and its repeat are never sent again",
+      );
+      assert.equal(calls.filter((call) => call.command === "resolve_download_collision").length, 1);
+      assert.ok(releaseDecision.resolve);
+      releaseDecision.resolve({ status: "queued", id: "dl-inflight-dup", filename: "a.bin" });
+      assert.ok(batch);
+      await batch;
+      batch = null;
+      assert.equal(c.drainBatchRecoveries().length, 0, "late reply must not duplicate recovery");
+      assert.equal(
+        calls.filter((call) => call.command === "add_download_with_options").length,
+        1,
+        "nothing is retried automatically",
+      );
+      assert.equal(calls.filter((call) => call.command === "resolve_download_collision").length, 1);
+      assert.equal(prompts, 1, "exactly one prompt");
+      assert.ok(!JSON.stringify(c.state).includes("signature="));
+    } finally {
+      c.dispose();
+      if (batch) void batch.catch(() => {});
+    }
+  });
 });
 
 describe("batch duplicate suppression on recovery", () => {

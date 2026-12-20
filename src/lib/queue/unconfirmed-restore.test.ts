@@ -225,7 +225,9 @@ describe("cross-batch unconfirmed restore ordering", () => {
     });
     assert.equal(withEditedSecond.draft, `keep\n${b2}-edited\n${a1}\n${a2}`);
     assert.ok(!withEditedSecond.draft.includes(b1));
-    assert.ok(!withEditedSecond.draft.includes(b2));
+    const editedLines = withEditedSecond.draft.split("\n");
+    assert.ok(editedLines.includes(`${b2}-edited`), "edited line is preserved");
+    assert.ok(!editedLines.includes(b2), "original B2 line is not resurrected");
   });
 
   it("retains same-batch A/B anchors and avoids duplicate lines", () => {
