@@ -1,4 +1,5 @@
-name: Linux build (manual)
+# CI-ONLY: isolated visual proof. Never merge into the product branch.
+name: Selected Pause synthetic visual proof (CI only)
 
 on:
   workflow_dispatch:
@@ -6,108 +7,55 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  build-linux-x64:
-    name: Build Linux x64 deb + AppImage
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
+  visual:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-
-      - name: Install Tauri system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            build-essential \
-            curl \
-            wget \
-            file \
-            libxdo-dev \
-            libssl-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev
-
-      - name: Setup Node.js 24
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: 24
-          cache: npm
-
-      - name: Setup stable Rust
-        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          components: rustfmt, clippy
-
-      - name: Setup Go 1.26.0
-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
-        with:
-          go-version: '1.26.0'
-          cache: false
-
-      - name: Build pinned Surge (loopback, Linux x64)
-        run: bash scripts/build-surge-linux.sh
-
-      - name: Install frontend dependencies
-        run: npm ci
-
-      - name: Check frontend
-        run: npm run check
-
-      - name: Test frontend
-        run: npm test
-
-      - name: Build frontend
-        run: npm run build
-
-      - name: Check Rust formatting
-        working-directory: src-tauri
-        run: cargo fmt --check
-
-      - name: Test Rust
-        working-directory: src-tauri
-        env:
-          SURGUI_TEST_DAEMON: ${{ github.workspace }}/src-tauri/resources/surge-x86_64-unknown-linux-gnu
+      - name: Install locked frontend and pinned browser driver
         run: |
-          test -x "$SURGUI_TEST_DAEMON"
-          cargo build --bin hash-state-helper
-          export SURGUI_HASH_HELPER_EXE="$PWD/target/debug/hash-state-helper"
-          test -x "$SURGUI_HASH_HELPER_EXE"
-          cargo test -- --test-threads=1
-
-      - name: Clippy
-        working-directory: src-tauri
-        run: cargo clippy --all-targets -- -D warnings
-
-      - name: Check Surge Tauri resources
+          npm ci
+          npm install --no-save --package-lock=false --ignore-scripts playwright@1.52.0
+          npx playwright install --with-deps chromium
+      - name: Capture actual QueueScreen fixture
+        timeout-minutes: 5
         run: |
-          test -f src-tauri/resources/Surge-LICENSE
-          test -f src-tauri/resources/surge-x86_64-unknown-linux-gnu
-          test -x src-tauri/resources/surge-x86_64-unknown-linux-gnu
-          ls -l src-tauri/resources/
-
-      - name: Build Tauri deb + AppImage
-        run: npm run tauri build -- --bundles deb,appimage
-
-      - name: Upload deb artifact
+          set -eu
+          env -i PATH="$PATH" HOME="$HOME" ./node_modules/.bin/vite --host 127.0.0.1 --port 1420 --strictPort > "$RUNNER_TEMP/selected-pause-vite.log" 2>&1 &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          for i in $(seq 1 60); do
+            if curl --silent --fail http://127.0.0.1:1420/scripts/selected-pause-visual/ > /dev/null; then break; fi
+            kill -0 "$server"
+            sleep 1
+          done
+          curl --silent --fail http://127.0.0.1:1420/scripts/selected-pause-visual/ > /dev/null
+          timeout 180s node scripts/selected-pause-visual/capture.mjs
+      - name: Upload only verified fixture pixels and manifest
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: surgui-linux-x64-deb
-          path: src-tauri/target/release/bundle/deb/*.deb
-          if-no-files-found: error
-          retention-days: 7
-
-      - name: Upload AppImage artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: surgui-linux-x64-appimage
-          path: src-tauri/target/release/bundle/appimage/*.AppImage
+          name: selected-pause-synthetic-visual
+          path: |
+            visual-artifact/desktop-no-selection.png
+            visual-artifact/desktop-selected.png
+            visual-artifact/desktop-hidden-selection.png
+            visual-artifact/desktop-running.png
+            visual-artifact/desktop-results.png
+            visual-artifact/desktop-previous-connection.png
+            visual-artifact/desktop-epoch-unavailable.png
+            visual-artifact/narrow-no-selection.png
+            visual-artifact/narrow-selected.png
+            visual-artifact/narrow-hidden-selection.png
+            visual-artifact/narrow-running.png
+            visual-artifact/narrow-results.png
+            visual-artifact/narrow-previous-connection.png
+            visual-artifact/narrow-epoch-unavailable.png
+            visual-artifact/manifest.json
           if-no-files-found: error
           retention-days: 7
