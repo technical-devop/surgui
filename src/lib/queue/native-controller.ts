@@ -1299,7 +1299,8 @@ export class NativeQueueController {
       (max, result) => Math.max(max, result.index + 1),
       context.nextIndex,
     );
-    if (context.inFlight && next < context.plan.length) {
+    const collisionDecisionInFlight = this.state.collision?.phase === "submitting";
+    if ((context.inFlight || collisionDecisionInFlight) && next < context.plan.length) {
       const entry = context.plan[next];
       uncertain.push(entry.line);
       displayResults.push(
@@ -1312,6 +1313,20 @@ export class NativeQueueController {
       );
       if (entry.kind === "url") seenUrls.add(entry.url);
       next += 1;
+    } else if (
+      this.state.collision?.phase === "pending" &&
+      next < context.plan.length
+    ) {
+      const entry = context.plan[next];
+      if (entry.kind === "url" && context.attemptedUrls.has(entry.url)) {
+        // The original add definitively collided and no decision was sent, so
+        // the URL is safe to restore as unattempted; only later exact repeats
+        // are duplicates.
+        unsent.push(entry.line);
+        displayResults.push(this.batchResult(entry, "unattempted"));
+        seenUrls.add(entry.url);
+        next += 1;
+      }
     }
     for (let index = next; index < context.plan.length; index++) {
       const entry = context.plan[index];
