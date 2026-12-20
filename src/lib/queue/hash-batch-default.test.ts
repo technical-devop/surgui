@@ -134,6 +134,7 @@ function createHarness() {
   const addCalls = [];
   let deferredAdds = 0;
   const addResolvers = [];
+  let admissionSequence = 0;
 
   const invoke = async (command, args) => {
     if (command === "start_managed_surge") return [];
@@ -166,6 +167,21 @@ function createHarness() {
     }
     if (command === "get_download_hashes") return [];
     if (command === "refresh_download_hashes") return [];
+    if (command === "reserve_correlated_admission") {
+      admissionSequence += 1;
+      return { id: `01234567-89ab-4cde-8fab-${admissionSequence.toString(16).padStart(12, "0")}` };
+    }
+    if (command === "release_correlated_admission") return undefined;
+    if (command === "check_correlated_admission") return { advisory: true, status: "inconclusive" };
+    if (command === "add_correlated_admission") {
+      assert.match(args.id, /^[0-9a-f-]{36}$/);
+      addCalls.push({ url: args.url, hash: false });
+      if (deferredAdds > 0) {
+        deferredAdds -= 1;
+        return new Promise((resolve) => addResolvers.push(resolve));
+      }
+      return { status: "queued" };
+    }
     if (command === "add_download_with_options") {
       addCalls.push(args);
       if (deferredAdds > 0) {

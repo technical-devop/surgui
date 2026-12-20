@@ -12,6 +12,7 @@ const TEST_ENDPOINT = "http://127.0.0.1:9";
 const TEST_TOKEN = "collision-test-token-red-002";
 const URL_ONE = "https://example.com/one.iso";
 const URL_TWO = "https://example.com/two.iso";
+const ADMISSION_ID = "01234567-89ab-4cde-8fab-0123456789ab";
 
 function makeInvoke(handler) {
   const calls = [];
@@ -610,8 +611,11 @@ describe("NativeQueueController destination collisions", () => {
     };
     const { invoke, calls } = makeInvoke((command, args) => {
       if (command === "start_managed_surge") return [];
-      if (command === "add_download_with_options") {
-        assert.equal(args.hash, false, "a no-hash add must still send the options route");
+      if (command === "reserve_correlated_admission") return { id: ADMISSION_ID };
+      if (command === "release_correlated_admission") return undefined;
+      if (command === "check_correlated_admission") return { advisory: true, status: "inconclusive" };
+      if (command === "add_correlated_admission") {
+        assert.deepEqual(args, { url: URL_ONE, id: ADMISSION_ID });
         return collisionReceipt("nohash-handle", "one.iso");
       }
       if (command === "resolve_download_collision") {
@@ -643,9 +647,13 @@ describe("NativeQueueController destination collisions", () => {
         "the no-hash controller add must not bypass the collision prompt",
       );
       assert.equal(
-        calls.filter((call) => call.command === "add_download_with_options").length,
+        calls.filter((call) => call.command === "add_correlated_admission").length,
         1,
       );
+      assert.equal(calls.filter((call) => call.command === "reserve_correlated_admission").length, 1);
+      assert.equal(calls.filter((call) => call.command === "release_correlated_admission").length, 1);
+      assert.equal(calls.filter((call) => call.command === "resolve_download_collision").length, 1);
+      assert.equal(calls.filter((call) => call.command === "check_correlated_admission").length, 0);
     } finally {
       c.dispose();
       if (pendingAdd) void pendingAdd.catch(() => {});
@@ -655,7 +663,10 @@ describe("NativeQueueController destination collisions", () => {
   it("fails a pending no-hash prompt closed when the UI cannot present it", async () => {
     const { invoke, calls } = makeInvoke((command) => {
       if (command === "start_managed_surge") return [];
-      if (command === "add_download_with_options") return collisionReceipt("unsupported-1", "one.iso");
+      if (command === "reserve_correlated_admission") return { id: ADMISSION_ID };
+      if (command === "release_correlated_admission") return undefined;
+      if (command === "check_correlated_admission") return { advisory: true, status: "inconclusive" };
+      if (command === "add_correlated_admission") return collisionReceipt("unsupported-1", "one.iso");
       if (command === "list_downloads") return [];
       throw new Error(`unexpected command: ${command}`);
     });
@@ -692,6 +703,8 @@ describe("NativeQueueController destination collisions", () => {
       );
       assert.equal(discards.length, 1, "the unsupported handle is discarded once");
       assert.deepEqual(discards[0].args, { handle: "unsupported-1" });
+      assert.equal(calls.filter((call) => call.command === "add_correlated_admission").length, 1);
+      assert.equal(calls.filter((call) => call.command === "release_correlated_admission").length, 1);
     } finally {
       c.dispose();
       if (pendingAdd) void pendingAdd.catch(() => {});
@@ -702,7 +715,10 @@ describe("NativeQueueController destination collisions", () => {
     let promptCount = 0;
     const { invoke, calls } = makeInvoke((command) => {
       if (command === "start_managed_surge") return [];
-      if (command === "add_download_with_options") {
+      if (command === "reserve_correlated_admission") return { id: ADMISSION_ID };
+      if (command === "release_correlated_admission") return undefined;
+      if (command === "check_correlated_admission") return { advisory: true, status: "inconclusive" };
+      if (command === "add_correlated_admission") {
         promptCount += 1;
         return collisionReceipt(
           `unsupported-repeat-${promptCount}`,
@@ -753,6 +769,9 @@ describe("NativeQueueController destination collisions", () => {
         0,
         "repeated unsupported prompts must never send a decision",
       );
+      assert.equal(calls.filter((call) => call.command === "reserve_correlated_admission").length, 4);
+      assert.equal(calls.filter((call) => call.command === "add_correlated_admission").length, 4);
+      assert.equal(calls.filter((call) => call.command === "release_correlated_admission").length, 4);
       assert.equal(
         calls.filter((call) => call.command === "add_download").length,
         0,
@@ -766,7 +785,10 @@ describe("NativeQueueController destination collisions", () => {
   it("fails a pending batch link closed with the useful error on the row", async () => {
     const { invoke, calls } = makeInvoke((command) => {
       if (command === "start_managed_surge") return [];
-      if (command === "add_download_with_options") return collisionReceipt("unsupported-2", "one.iso");
+      if (command === "reserve_correlated_admission") return { id: ADMISSION_ID };
+      if (command === "release_correlated_admission") return undefined;
+      if (command === "check_correlated_admission") return { advisory: true, status: "inconclusive" };
+      if (command === "add_correlated_admission") return collisionReceipt("unsupported-2", "one.iso");
       if (command === "list_downloads") return [];
       throw new Error(`unexpected command: ${command}`);
     });
@@ -785,6 +807,8 @@ describe("NativeQueueController destination collisions", () => {
       assert.equal(result.results[0].status, "failed");
       assert.equal(result.results[0].message, message);
       assert.equal(c.state.collision, null);
+      assert.equal(calls.filter((call) => call.command === "add_correlated_admission").length, 1);
+      assert.equal(calls.filter((call) => call.command === "release_correlated_admission").length, 1);
       assert.equal(
         calls.filter((call) => call.command === "resolve_download_collision").length,
         0,
