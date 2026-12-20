@@ -81,8 +81,14 @@ try {
       'Request 2 — SYNTHETIC duplicate — Request unconfirmed; do not retry automatically',
       'Request 3 — SYNTHETIC third — Not attempted',
     ]);
-    for (const [id, n] of [['a', 1], ['b', 2], ['c', 3]]) {
-      check = `result ordinal ${n}`; assert.equal(await page.locator(`#queue-check-fixture-${id} + button`).getAttribute('aria-label').then(x => x.startsWith(`Request ${n}, inspect `)), true);
+    for (const [id, n, name, status, percent] of [
+      ['a', 1, 'SYNTHETIC duplicate', 'active', 25],
+      ['b', 2, 'SYNTHETIC duplicate', 'queued', 0],
+      ['c', 3, 'SYNTHETIC third', 'paused', 50],
+    ]) {
+      check = `result ordinal ${n}`;
+      assert.equal(await page.locator(`#queue-check-fixture-${id} + button`).getAttribute('aria-label'),
+        `Inspect ${name}, status ${status}, ${percent} percent, Request ${n}`);
     }
     await save('results');
     check = 'set previous connection'; await setState('previous');
