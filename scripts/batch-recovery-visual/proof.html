@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Surgui — CI batch-recovery proof (synthetic IPC only)</title>
+    <!-- CI-only entry. Marks this browser page as Tauri-shaped BEFORE the
+         real src/main.ts module loads, so the unmodified App.svelte builds
+         its real NativeQueueController against the aliased synthetic IPC
+         fixtures (vite.visual.config.ts). Product index.html is untouched. -->
+    <script>
+      window.__TAURI_INTERNALS__ = window.__TAURI_INTERNALS__ || {};
+    </script>
+  </head>
+  <body>
+    <div id="app"></div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

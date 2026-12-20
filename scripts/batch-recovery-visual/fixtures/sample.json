@@ -1,0 +1,7 @@
+{
+  "accepted": "https://example.com/visual/accepted.iso?signature=visual-proof-accepted",
+  "invalid": "ftp://example.com/visual/invalid.iso?signature=visual-proof-invalid",
+  "uncertain": "https://example.com/visual/uncertain.iso?signature=visual-proof-uncertain-token",
+  "tail": "https://example.com/visual/tail.iso?signature=visual-proof-tail",
+  "draftExtra": "https://example.com/visual/draft-extra.iso?signature=visual-proof-draft"
+}

@@ -1,4 +1,12 @@
-name: Linux build (manual)
+# CI-BRANCH ONLY — DO NOT MERGE INTO PRODUCT.
+# This file replaces the product Linux build workflow ONLY on the dedicated
+# CI branch that carries it, to produce browser-proof screenshots of the
+# batch-recovery UI states. It never builds a daemon, never touches files
+# outside the workspace, and the app under proof talks only to a loopback
+# Vite server through synthetic Tauri IPC fixtures
+# (scripts/batch-recovery-visual/). Screenshots/manifest are CI artifacts
+# only (7-day retention).
+name: Batch recovery visual proof (CI branch only)
 
 on:
   workflow_dispatch:
@@ -11,29 +19,15 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build-linux-x64:
-    name: Build Linux x64 deb + AppImage
+  batch-recovery-visual:
+    name: Browser proof — desktop + 390px (synthetic IPC)
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-
-      - name: Install Tauri system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            build-essential \
-            curl \
-            wget \
-            file \
-            libxdo-dev \
-            libssl-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev
 
       - name: Setup Node.js 24
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
@@ -41,73 +35,37 @@ jobs:
           node-version: 24
           cache: npm
 
-      - name: Setup stable Rust
-        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          components: rustfmt, clippy
-
-      - name: Setup Go 1.26.0
-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
-        with:
-          go-version: '1.26.0'
-          cache: false
-
-      - name: Build pinned Surge (loopback, Linux x64)
-        run: bash scripts/build-surge-linux.sh
-
-      - name: Install frontend dependencies
+      - name: Install product frontend dependencies (Vite/Svelte only)
         run: npm ci
 
-      - name: Check frontend
-        run: npm run check
+      - name: Install pinned browser tooling (Playwright 1.49.1, exact)
+        run: npm install --prefix scripts/batch-recovery-visual --ignore-scripts --no-audit --no-fund
 
-      - name: Test frontend
-        run: npm test
+      - name: Install pinned Chromium browser
+        run: scripts/batch-recovery-visual/node_modules/.bin/playwright install --with-deps chromium
 
-      - name: Build frontend
-        run: npm run build
-
-      - name: Check Rust formatting
-        working-directory: src-tauri
-        run: cargo fmt --check
-
-      - name: Test Rust
-        working-directory: src-tauri
+      - name: Capture batch-recovery proof (loopback server, synthetic IPC)
         env:
-          SURGUI_TEST_DAEMON: ${{ github.workspace }}/src-tauri/resources/surge-x86_64-unknown-linux-gnu
-        run: |
-          test -x "$SURGUI_TEST_DAEMON"
-          cargo build --bin hash-state-helper
-          export SURGUI_HASH_HELPER_EXE="$PWD/target/debug/hash-state-helper"
-          test -x "$SURGUI_HASH_HELPER_EXE"
-          cargo test -- --test-threads=1
+          VISUAL_PROOF_OUT: ${{ github.workspace }}/artifacts/batch-recovery-visual
+        run: node scripts/batch-recovery-visual/capture.mjs
 
-      - name: Clippy
-        working-directory: src-tauri
-        run: cargo clippy --all-targets -- -D warnings
-
-      - name: Check Surge Tauri resources
-        run: |
-          test -f src-tauri/resources/Surge-LICENSE
-          test -f src-tauri/resources/surge-x86_64-unknown-linux-gnu
-          test -x src-tauri/resources/surge-x86_64-unknown-linux-gnu
-          ls -l src-tauri/resources/
-
-      - name: Build Tauri deb + AppImage
-        run: npm run tauri build -- --bundles deb,appimage
-
-      - name: Upload deb artifact
+      - name: Upload proof screenshots + manifest
+        if: success()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: surgui-linux-x64-deb
-          path: src-tauri/target/release/bundle/deb/*.deb
+          name: batch-recovery-visual
+          path: artifacts/batch-recovery-visual/
           if-no-files-found: error
           retention-days: 7
 
-      - name: Upload AppImage artifact
+      - name: Upload fixed diagnostics on failure
+        if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: surgui-linux-x64-appimage
-          path: src-tauri/target/release/bundle/appimage/*.AppImage
-          if-no-files-found: error
+          name: batch-recovery-visual-diagnostics
+          path: |
+            artifacts/batch-recovery-visual/diagnostics.json
+            artifacts/batch-recovery-visual/failure-*.png
+            artifacts/batch-recovery-visual/manifest.json
+          if-no-files-found: warn
           retention-days: 7
