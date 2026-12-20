@@ -19,8 +19,8 @@ describe("admission status and dismiss wiring", () => {
     assert.match(src, /snapshot\.admissionNotices \?\? \[\]/);
     assert.match(src, /admissionNotices\.length > 0/);
     assert.match(template, /\{#each admissionNotices as notice \(notice\.handle\)\}/);
-    assert.ok(template.includes("Attempt {notice.attempt} · saved link not identified"));
-    assert.ok(template.includes("Status checks are historical advisories: a matching daemon record may belong to an earlier attempt"));
+    assert.ok(template.includes("Attempt {notice.attempt}</p>"));
+    assert.ok(template.includes("Initial add attempts could not be confirmed. A matching status record may belong to an earlier attempt; it does not prove this request was admitted, is running, or that its file is safe. Checking status never retries, adds, or deletes. Reveal link can show the original request, if available. Do not resend based on status alone. Unconfirmed links remain separate until you explicitly restore them."));
     assert.ok(template.includes("Historical advisory: a matching intent record may belong to an earlier attempt. It cannot prove this attempt was admitted; the add result is unclear. Check status does not retry, add, or delete anything."));
     assert.ok(template.includes("Historical advisory: a matching committed record may belong to an earlier attempt. It cannot prove this attempt was admitted, is running, or that the file is safe. Check status does not retry, add, or delete anything."));
     assert.ok(template.includes("Inconclusive: status cannot be determined. Checking status did not retry, add, or delete anything."));
@@ -36,8 +36,8 @@ describe("admission status and dismiss wiring", () => {
     assert.match(template, /disabled=\{notice\.dismissing \|\| notice\.checking\}/);
     assert.match(template, /aria-busy=\{notice\.checking \? "true" : undefined\}/);
     assert.match(template, /aria-busy=\{notice\.dismissing \? "true" : undefined\}/);
-    assert.ok(template.includes("aria-label={`Check status for admission warning ${notice.attempt}, saved link not identified`}"));
-    assert.ok(template.includes("aria-label={`Dismiss admission warning ${notice.attempt}, saved link not identified`}"));
+    assert.ok(template.includes("aria-label={`Check status for admission warning ${notice.attempt}`}"));
+    assert.ok(template.includes("aria-label={`Dismiss admission warning ${notice.attempt}`}"));
     assert.ok(!template.includes("{notice.line}"));
     assert.ok(!template.includes("{notice.url}"));
     assert.ok(!template.includes("{notice.id}"));
@@ -58,15 +58,24 @@ describe("admission status and dismiss wiring", () => {
     const src = fs.readFileSync(appPath, "utf8");
     const template = templateOf(src);
     assert.ok(!src.includes("admissionEntryLabel"));
-    assert.ok(template.includes("Attempt {notice.attempt} · saved link not identified"));
-    assert.ok(template.includes("cannot identify which saved link it belongs to and must not be used on its own to resend anything"));
-    assert.ok(template.includes("This warning cannot identify which saved link it belongs to and must not be used alone to resend."));
+    assert.ok(template.includes("Attempt {notice.attempt}</p>"));
+    assert.ok(template.includes("Reveal link can show the original request, if available."));
+    assert.ok(template.includes("Do not resend based on status alone."));
+    assert.ok(template.includes("Outcome unclear. Reveal link can show the original request, if available. Status alone does not confirm it was admitted. Check status does not retry, add, or delete anything."));
     assert.ok(!template.includes("batch entry"));
     assert.ok(!template.includes("batchIndex"));
     assert.ok(!template.includes("single add"));
-    assert.ok(template.includes("aria-label={`Check status for admission warning ${notice.attempt}, saved link not identified`}"));
-    assert.ok(template.includes("aria-label={`Dismiss admission warning ${notice.attempt}, saved link not identified`}"));
-    assert.ok(template.includes("unconfirmed links stay separate and are restored only through the explicit Restore confirmation."));
+    assert.ok(template.includes("aria-label={`Check status for admission warning ${notice.attempt}`}"));
+    assert.ok(template.includes("aria-label={`Dismiss admission warning ${notice.attempt}`}"));
+    assert.ok(template.includes("Unconfirmed links remain separate until you explicitly restore them."));
+  });
+
+  it("does not use contradictory saved-link copy now that Reveal link can show the original request, if available", () => {
+    const src = fs.readFileSync(appPath, "utf8");
+    const template = templateOf(src);
+    assert.ok(!template.includes("saved link not identified"));
+    assert.ok(!template.includes("This warning cannot identify which saved link it belongs to"));
+    assert.ok(!template.includes("cannot identify which saved link it belongs to"));
   });
 
   it("moves focus after an explicit admission dismissal and tags notice controls", () => {
