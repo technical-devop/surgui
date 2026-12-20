@@ -644,3 +644,177 @@ describe("mixed normal, manual, hash and collision batch recovery", () => {
     }
   });
 });
+
+describe("batch duplicate suppression on recovery", () => {
+  it("normal A+A ambiguous reports the repeat duplicateInBatch and keeps B unsent", async () => {
+    const a = "https://example.com/dup-normal-a.bin?signature=a-secret";
+    const b = "https://example.com/dup-normal-b.bin?signature=b-secret";
+    const { invoke, calls } = makeInvoke((command, args) => {
+      if (command === "connect_surge") return [];
+      if (command === "list_downloads") return [];
+      if (command === "disconnect_surge") return { ok: true };
+      if (command === "add_download") {
+        const url = requiredStringArg(args, "url");
+        if (url === a) throw new Error("timeout");
+        throw new Error(`unexpected add url: ${url}`);
+      }
+      throw new Error(`unexpected command: ${command}`);
+    });
+    const c = new NativeQueueController(invoke, () => {}, 60_000);
+    try {
+      await c.connect(TEST_ENDPOINT, TEST_TOKEN);
+      const result = await c.addBatch(`${a}\n${a}\n${b}`);
+      assert.deepEqual(
+        result.results.map((entry) => entry.status),
+        ["ambiguous", "duplicateInBatch", "unattempted"],
+      );
+      assert.deepEqual(result.recoverable, [b]);
+      assert.deepEqual(result.unconfirmed, [a]);
+      assert.equal(
+        calls.filter((call) => call.command === "add_download").length,
+        1,
+        "the repeated URL is never sent again",
+      );
+      assert.equal(c.drainBatchRecoveries().length, 0);
+      assert.ok(!JSON.stringify(result.results).includes("signature="));
+      assert.ok(!JSON.stringify(c.state).includes("signature="));
+    } finally {
+      c.dispose();
+    }
+  });
+
+  it("detached A+A in flight keeps A private, labels the repeat duplicateInBatch and preserves B unsent", async () => {
+    const a = "https://example.com/dup-detached-a.bin?signature=a-secret";
+    const b = "https://example.com/dup-detached-b.bin?signature=b-secret";
+    const started = deferred<undefined>();
+    const release = deferred<string>();
+    const { invoke, calls } = makeInvoke((command, args) => {
+      if (command === "connect_surge") return [];
+      if (command === "list_downloads") return [];
+      if (command === "disconnect_surge") return { ok: true };
+      if (command === "add_download") {
+        const url = requiredStringArg(args, "url");
+        if (url === a) {
+          started.resolve(undefined);
+          return release.promise;
+        }
+        throw new Error(`unexpected add url: ${url}`);
+      }
+      throw new Error(`unexpected command: ${command}`);
+    });
+    const c = new NativeQueueController(invoke, () => {}, 60_000);
+    try {
+      await c.connect(TEST_ENDPOINT, TEST_TOKEN);
+      const batch = c.addBatch(`${a}\n${a}\n${b}`);
+      await started.promise;
+      await c.disconnect();
+      const recoveries = c.drainBatchRecoveries();
+      assert.equal(recoveries.length, 1);
+      const recovery = recoveries[0];
+      assert.equal(recovery.acceptedCount, 0);
+      assert.deepEqual(
+        recovery.results.map((entry) => entry.status),
+        ["ambiguous", "duplicateInBatch", "unattempted"],
+      );
+      assert.deepEqual(recovery.uncertain, [a]);
+      assert.deepEqual(recovery.unsent, [b]);
+      assert.deepEqual(recovery.rejected, []);
+      const projected = projectBatchRecovery(recovery);
+      assert.deepEqual(projected.lines, [b]);
+      assert.deepEqual(projected.unconfirmed, [a]);
+      assert.equal(projected.view.uncertainCount, 1);
+      assert.equal(projected.view.unsentCount, 1);
+      assert.ok(!JSON.stringify(projected.view).includes("signature="));
+      assert.equal(
+        calls.filter((call) => call.command === "add_download").length,
+        1,
+        "the in-flight URL is never sent again",
+      );
+      release.resolve("queued");
+      await batch;
+      assert.equal(c.drainBatchRecoveries().length, 0, "late settlement must not add recovery");
+      assert.equal(
+        calls.filter((call) => call.command === "add_download").length,
+        1,
+        "neither the ambiguous link nor its repeat is retried automatically",
+      );
+      assert.ok(!JSON.stringify(c.state).includes("signature="));
+    } finally {
+      c.dispose();
+    }
+  });
+
+  it("accepted A then B ambiguous then A reports the trailing A duplicateInBatch", async () => {
+    const a = "https://example.com/dup-accepted-a.bin?signature=a-secret";
+    const b = "https://example.com/dup-accepted-b.bin?signature=b-secret";
+    const sent: string[] = [];
+    const { invoke, calls } = makeInvoke((command, args) => {
+      if (command === "connect_surge") return [];
+      if (command === "list_downloads") return [];
+      if (command === "disconnect_surge") return { ok: true };
+      if (command === "add_download") {
+        const url = requiredStringArg(args, "url");
+        sent.push(url);
+        if (url === a) return "queued";
+        if (url === b) throw new Error("timeout");
+        throw new Error(`unexpected add url: ${url}`);
+      }
+      throw new Error(`unexpected command: ${command}`);
+    });
+    const c = new NativeQueueController(invoke, () => {}, 60_000);
+    try {
+      await c.connect(TEST_ENDPOINT, TEST_TOKEN);
+      const result = await c.addBatch(`${a}\n${b}\n${a}`);
+      assert.deepEqual(
+        result.results.map((entry) => entry.status),
+        ["queued", "ambiguous", "duplicateInBatch"],
+      );
+      assert.deepEqual(result.recoverable, []);
+      assert.deepEqual(result.unconfirmed, [b]);
+      assert.deepEqual(sent, [a, b]);
+      assert.equal(
+        calls.filter((call) => call.command === "add_download").length,
+        2,
+        "the second A is never sent after the ambiguous B",
+      );
+      assert.equal(c.drainBatchRecoveries().length, 0);
+      assert.ok(!JSON.stringify(result.results).includes("signature="));
+      assert.ok(!JSON.stringify(c.state).includes("signature="));
+    } finally {
+      c.dispose();
+    }
+  });
+
+  it("B+B entirely unattempted keeps exactly one safe B", async () => {
+    const b = "https://example.com/dup-unsent-b.bin?signature=b-secret";
+    const { invoke, calls } = makeInvoke((command) => {
+      if (command === "connect_surge") return [];
+      if (command === "list_downloads") return [];
+      if (command === "disconnect_surge") return { ok: true };
+      if (command === "add_download") throw new Error("must not send an unattempted URL");
+      throw new Error(`unexpected command: ${command}`);
+    });
+    const c = new NativeQueueController(invoke, () => {}, 60_000);
+    try {
+      await c.connect(TEST_ENDPOINT, TEST_TOKEN);
+      await c.disconnect();
+      const result = await c.addBatch(`${b}\n${b}`);
+      assert.deepEqual(
+        result.results.map((entry) => entry.status),
+        ["unattempted", "duplicateInBatch"],
+      );
+      assert.deepEqual(result.recoverable, [b]);
+      assert.deepEqual(result.unconfirmed, []);
+      assert.equal(
+        calls.filter((call) => call.command === "add_download").length,
+        0,
+        "an entirely unattempted batch sends nothing",
+      );
+      assert.equal(c.drainBatchRecoveries().length, 0);
+      assert.ok(!JSON.stringify(result.results).includes("signature="));
+      assert.ok(!JSON.stringify(c.state).includes("signature="));
+    } finally {
+      c.dispose();
+    }
+  });
+});

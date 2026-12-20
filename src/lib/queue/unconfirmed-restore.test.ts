@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  buildUnconfirmedRestoreEntries,
   focusRestoreStep,
   restoreUnconfirmedToDraft,
   type FocusableTarget,
@@ -146,6 +147,126 @@ describe("confirmed unconfirmed restore helper", () => {
       }).draft,
       result.draft,
     );
+  });
+});
+
+describe("cross-batch unconfirmed restore ordering", () => {
+  const a1 = "https://example.com/a1.bin?signature=a1-secret";
+  const b1 = "https://example.com/b1.bin?signature=b1-secret";
+  const a2 = "https://example.com/a2.bin?signature=a2-secret";
+  const b2 = "https://example.com/b2.bin?signature=b2-secret";
+
+  function crossBatchEntries(): UnconfirmedRestoreEntry[] {
+    return [
+      ...buildUnconfirmedRestoreEntries([
+        { line: a1, kind: "ambiguous" },
+        { line: b1, kind: "recoverable" },
+      ]),
+      ...buildUnconfirmedRestoreEntries([
+        { line: a2, kind: "ambiguous" },
+        { line: b2, kind: "recoverable" },
+      ]),
+    ];
+  }
+
+  it("keeps earlier batch ahead of later batch when its anchor was deleted", () => {
+    const result = restoreUnconfirmedToDraft({
+      draft: `keep\n${b2}`,
+      unconfirmed: [a1, a2],
+      entries: crossBatchEntries(),
+      confirmed: true,
+      busy: false,
+    });
+    assert.equal(result.draft, `keep\n${a1}\n${a2}\n${b2}`);
+    assert.ok(!result.draft.includes(b1));
+  });
+
+  it("keeps input order when no anchors survive", () => {
+    const result = restoreUnconfirmedToDraft({
+      draft: "keep",
+      unconfirmed: [a1, a2],
+      entries: crossBatchEntries(),
+      confirmed: true,
+      busy: false,
+    });
+    assert.equal(result.draft, `keep\n${a1}\n${a2}`);
+    assert.ok(!result.draft.includes(b1));
+    assert.ok(!result.draft.includes(b2));
+  });
+
+  it("places an earlier missing group ahead of a later restored group and its user tail", () => {
+    const result = restoreUnconfirmedToDraft({
+      draft: `keep\n${b2}\nuser-tail`,
+      unconfirmed: [a1, a2],
+      entries: crossBatchEntries(),
+      confirmed: true,
+      busy: false,
+    });
+    assert.equal(result.draft, `keep\n${a1}\n${a2}\n${b2}\nuser-tail`);
+    assert.ok(!result.draft.includes(b1));
+  });
+
+  it("does not treat an edited tail as an anchor or overwrite it", () => {
+    const withEditedFirst = restoreUnconfirmedToDraft({
+      draft: `keep\n${b1}-edited\n${b2}`,
+      unconfirmed: [a1, a2],
+      entries: crossBatchEntries(),
+      confirmed: true,
+      busy: false,
+    });
+    assert.equal(withEditedFirst.draft, `keep\n${b1}-edited\n${a1}\n${a2}\n${b2}`);
+
+    const withEditedSecond = restoreUnconfirmedToDraft({
+      draft: `keep\n${b2}-edited`,
+      unconfirmed: [a1, a2],
+      entries: crossBatchEntries(),
+      confirmed: true,
+      busy: false,
+    });
+    assert.equal(withEditedSecond.draft, `keep\n${b2}-edited\n${a1}\n${a2}`);
+    assert.ok(!withEditedSecond.draft.includes(b1));
+    assert.ok(!withEditedSecond.draft.includes(b2));
+  });
+
+  it("retains same-batch A/B anchors and avoids duplicate lines", () => {
+    const entries = crossBatchEntries();
+    const bothAnchors = restoreUnconfirmedToDraft({
+      draft: `newer\n${b1}\n${b2}`,
+      unconfirmed: [a1, a2],
+      entries,
+      confirmed: true,
+      busy: false,
+    });
+    assert.equal(bothAnchors.draft, `newer\n${a1}\n${b1}\n${a2}\n${b2}`);
+
+    const earlierAnchorOnly = restoreUnconfirmedToDraft({
+      draft: b1,
+      unconfirmed: [a1, a2],
+      entries,
+      confirmed: true,
+      busy: false,
+    });
+    assert.equal(earlierAnchorOnly.draft, `${a1}\n${b1}\n${a2}`);
+
+    const repeated = restoreUnconfirmedToDraft({
+      draft: bothAnchors.draft,
+      unconfirmed: [a1, a2],
+      entries,
+      confirmed: true,
+      busy: false,
+    });
+    assert.equal(repeated.draft, bothAnchors.draft);
+  });
+
+  it("preserves user-rearranged anchor order deterministically", () => {
+    const result = restoreUnconfirmedToDraft({
+      draft: `${b2}\n${b1}`,
+      unconfirmed: [a1, a2],
+      entries: crossBatchEntries(),
+      confirmed: true,
+      busy: false,
+    });
+    assert.equal(result.draft, `${a2}\n${b2}\n${a1}\n${b1}`);
   });
 });
 
@@ -338,6 +459,26 @@ describe("App.svelte unconfirmed restore wiring", () => {
     assert.ok(
       !/\bcontroller\?\.|\baddBatch\s*\(|\bhandleAdd\s*\(/.test(restoreBody),
       "restore must only edit the draft and never submit",
+    );
+  });
+
+  it("keeps the batch ambiguous warning neutral so it stays true after restore", () => {
+    const warningAt = appSrc.indexOf("{#if !batch.running && batchHasAmbiguous}");
+    assert.ok(warningAt > -1, "batch ambiguous warning must keep its condition");
+    const warningSrc = appSrc.slice(warningAt, appSrc.indexOf("</p>", warningAt));
+    assert.ok(
+      warningSrc.includes(
+        "Unconfirmed requests may already be in the daemon queue. Check the queue before resending.",
+      ),
+      "warning must use neutral copy that remains true before and after restore",
+    );
+    assert.ok(
+      !warningSrc.includes("Unconfirmed links are kept separately and are not retried."),
+      "warning must not imply links are still held separately after restore",
+    );
+    assert.ok(
+      !warningSrc.includes("kept separately"),
+      "warning must not claim links are kept separately",
     );
   });
 });
