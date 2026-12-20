@@ -1,0 +1,71 @@
+# CI-BRANCH ONLY — DO NOT MERGE INTO PRODUCT.
+# This file is the admission-status counterpart of the batch-recovery
+# visual workflow (linux-build.yml). It produces browser-proof
+# screenshots of the admission notice states in the real App.svelte. It
+# never builds a daemon, never touches files outside the workspace, and
+# the app under proof talks only to a loopback Vite server through
+# synthetic Tauri IPC fixtures (scripts/admission-status-visual/).
+# Screenshots/manifest are CI artifacts only (7-day retention).
+name: Admission status visual proof (CI branch only)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  admission-status-visual:
+    name: Browser proof — desktop + 390px (synthetic IPC)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install product frontend dependencies (Vite/Svelte only)
+        run: npm ci
+
+      - name: Install pinned browser tooling (Playwright 1.49.1, exact)
+        run: npm install --prefix scripts/admission-status-visual --ignore-scripts --no-audit --no-fund
+
+      - name: Install pinned Chromium browser
+        run: scripts/admission-status-visual/node_modules/.bin/playwright install --with-deps chromium
+
+      - name: Capture admission-status proof (loopback server, synthetic IPC)
+        env:
+          VISUAL_PROOF_OUT: ${{ github.workspace }}/artifacts/admission-status-visual
+        run: node scripts/admission-status-visual/capture.mjs
+
+      - name: Upload proof screenshots + manifest
+        if: success()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: admission-status-visual
+          path: artifacts/admission-status-visual/
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload fixed diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: admission-status-visual-diagnostics
+          path: |
+            artifacts/admission-status-visual/diagnostics.json
+            artifacts/admission-status-visual/failure-*.png
+            artifacts/admission-status-visual/manifest.json
+          if-no-files-found: warn
+          retention-days: 7

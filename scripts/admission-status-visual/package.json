@@ -1,0 +1,10 @@
+{
+  "name": "surgui-admission-status-visual",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "description": "CI-only browser proof fixtures. Never install into the product bundle; the workflow that uses this is CI-branch-only and must never merge into product.",
+  "dependencies": {
+    "playwright": "1.49.1"
+  }
+}
