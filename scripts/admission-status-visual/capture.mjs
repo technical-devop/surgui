@@ -43,6 +43,17 @@
 //                    its selection stay visible; the admission notice is
 //                    kept separate and the queue is untouched by it
 //
+// Independent reveal scenario (fresh page per viewport, same real App):
+//   reveal-hidden    ambiguous notice with the privacy warning and the
+//                    real Reveal link button; the exact synthetic link is
+//                    absent from the rendered DOM and the draft
+//   reveal-shown     real Reveal link activated by keyboard (Enter) on
+//                    the focused button; the exact synthetic original is
+//                    shown as plain text and the button becomes Hide link
+//   reveal-rehidden  real Hide link activated the same way; the exact
+//                    link is absent from DOM and draft again and focus
+//                    stays on the toggle
+//
 // Pause is asserted from bounded IPC labels only (never ids): exactly one
 // chosen-row pause_from_queue_snapshot call, no other/unknown pause, and
 // no add/stop/remove/delete/control/bulk command caused by the pause step.
@@ -53,8 +64,12 @@
 //
 // At every step the proof asserts, from IPC counts only: checks never add
 // or delete, dismiss releases only on the live connection, check/release
-// ids match the issued reservation, and the ambiguous sample value never
-// appears on the page or in the draft. The visible caveats are asserted
+// ids match the issued reservation, and — outside the explicitly clicked
+// reveal scenario — the ambiguous sample value never appears on the page
+// or in the draft. In that scenario the exact synthetic original is shown
+// only after the real Reveal link click and is absent again after Hide;
+// its screenshot (PNG only) may contain it, but JSON outputs never do.
+// The visible caveats are asserted
 // verbatim too: status checks are historical advisories that cannot prove
 // this attempt, the warning cannot identify which saved link it belongs
 // to and must not be used to resend, and checking never retries, adds, or
@@ -86,6 +101,10 @@ const SAMPLE = JSON.parse(
   fs.readFileSync(path.join(HERE, "fixtures", "sample.json"), "utf8"),
 );
 const AMBIGUOUS_SIGNATURE = SAMPLE.ambiguous.split("?signature=")[1] ?? "";
+// Verbatim privacy warning rendered above every admission notice's
+// Reveal/Hide toggle (App.svelte .admission-link-warning).
+const REVEAL_PRIVACY_WARNING =
+  "Warning: revealing shows the full original link for this attempt as plain text. Links can contain secrets and can be visible to anyone viewing this screen.";
 
 // Queue scenario rows live in the same fixture sample the IPC mock serves
 // (single source; capture only ever reads names + ids for locators and
@@ -333,6 +352,61 @@ async function assertAmbiguousAbsent(page, checkId) {
   );
 }
 
+// Stricter than assertAmbiguousAbsent for the reveal scenario: the exact
+// synthetic original and its signature must be absent from the whole
+// rendered DOM (outerHTML + every text node), not just visible innerText,
+// and from the draft textarea's current value. Boolean only — the values
+// themselves never enter any check record or output file.
+async function sensitiveAbsentFromDom(page) {
+  return page.evaluate(
+    ([url, signature]) => {
+      const html = document.documentElement?.outerHTML ?? "";
+      const text = document.body?.textContent ?? "";
+      const draftEl = document.querySelector("#add-url");
+      const draft = draftEl instanceof HTMLTextAreaElement ? draftEl.value : "";
+      return (
+        !html.includes(url) &&
+        !html.includes(signature) &&
+        !text.includes(url) &&
+        !text.includes(signature) &&
+        !draft.includes(url) &&
+        !draft.includes(signature)
+      );
+    },
+    [SAMPLE.ambiguous, AMBIGUOUS_SIGNATURE],
+  );
+}
+
+// The Reveal/Hide toggle is one persistent button; after keyboard
+// activation focus must still be on that same element.
+async function toggleButtonHasFocus(page) {
+  return page.evaluate(() => {
+    const active = document.activeElement;
+    return (
+      active instanceof HTMLButtonElement &&
+      active === document.querySelector('button[data-admission-action="reveal"]')
+    );
+  });
+}
+
+// Reveal/Hide are local UI only: a toggle must cause zero IPC of any
+// kind (which subsumes add/delete/retry/recover) — asserted from call
+// counts only, never args.
+function recordToggleNoIpc(state, viewportId, before, after) {
+  recordCheck(
+    `${state}.${viewportId}.no-ipc-on-toggle`,
+    after.calls.length === before.calls.length,
+  );
+  recordCheck(
+    `${state}.${viewportId}.no-retry-recover-on-toggle`,
+    commandDeltaCount(
+      before.calls,
+      after.calls,
+      (command) => /retry|recover/.test(command),
+    ) === 0,
+  );
+}
+
 // Counts-only invariants for a step in which no add/delete may happen and
 // the correlated check/release totals must move by exactly the expected
 // amounts (usually zero). Args and ids never leave the page.
@@ -494,6 +568,20 @@ async function runViewport(browser, viewport) {
       ambiguousText.includes(
         "unconfirmed links stay separate and are restored only through the explicit Restore confirmation.",
       ),
+    );
+    // Current truthful copy (P10 reveal): the top warning now also states
+    // what Reveal does and does not prove, and every notice carries the
+    // privacy warning above its Reveal link toggle. Both are asserted
+    // verbatim; no earlier caveat above was dropped or loosened.
+    recordCheck(
+      `ambiguous.${viewport.id}.reveal-copy-caveat`,
+      ambiguousText.includes(
+        "Reveal link shows this attempt's exact original submitted link as plain text only after an explicit click; it does not prove admission or identify a saved daemon record.",
+      ),
+    );
+    recordCheck(
+      `ambiguous.${viewport.id}.reveal-privacy-warning`,
+      ambiguousText.includes(REVEAL_PRIVACY_WARNING),
     );
     await assertAmbiguousAbsent(page, `ambiguous.${viewport.id}.no-ambiguous-shown`);
     let snap = await snapshotProof(page);
@@ -1003,6 +1091,249 @@ async function runQueueViewport(browser, viewport) {
   }
 }
 
+// Independent reveal scenario: a fresh page (its own mock state) per
+// viewport. The ambiguous line is submitted through the real add form;
+// every later state is reached by keyboard-activating the real focused
+// Reveal link / Hide link buttons — never by touching App state. The
+// exact synthetic original may appear only in the reveal-shown PNG.
+async function runRevealViewport(browser, viewport) {
+  currentViewport = viewport.id;
+  const context = await browser.newContext({
+    viewport: { width: viewport.width, height: viewport.height },
+    isMobile: viewport.isMobile,
+    hasTouch: viewport.hasTouch,
+  });
+  await context.route("**/*", (route) => {
+    const url = new URL(route.request().url());
+    if (url.hostname === HOST || url.hostname === "localhost") {
+      void route.continue();
+    } else {
+      externalBlocked += 1;
+      void route.abort();
+    }
+  });
+  const page = await context.newPage();
+  page.on("console", (msg) => {
+    if (msg.type() === "error") consoleErrorCount += 1;
+  });
+  page.on("pageerror", () => {
+    pageErrorCount += 1;
+  });
+  let navigations = 0;
+  page.on("framenavigated", (frame) => {
+    if (frame === page.mainFrame()) navigations += 1;
+  });
+
+  const revealButton = page.getByRole("button", {
+    name: /^Reveal link for admission warning 1$/,
+  });
+  const hideButton = page.getByRole("button", {
+    name: /^Hide link for admission warning 1$/,
+  });
+  const revealedPanel = page.locator(".admission-link-value");
+
+  try {
+    currentStep = "reveal-hidden";
+    await page.goto(PROOF_URL, { waitUntil: "domcontentloaded" });
+    await waitFor(async () => {
+      const badge = await page.locator(".conn-badge").textContent().catch(() => "");
+      return badge?.includes("Connected") ? badge : null;
+    }, "reveal-connected-badge");
+    await waitFor(async () => {
+      const help = await page.locator("#hash-batch-help").textContent().catch(() => "");
+      return help?.includes("Default for future batches: off.") ? help : null;
+    }, "reveal-hash-default-loaded");
+    const addForm = page.locator('section[aria-label="Add downloads"]').locator("form").first();
+    await page.locator("#add-url").fill(SAMPLE.ambiguous);
+    await addForm.locator('button[type="submit"]').click();
+    await waitForText(
+      page,
+      "Outcome unclear. This warning cannot identify which saved link it belongs to and must not be used alone to resend. Check status does not retry, add, or delete anything.",
+      "reveal-ambiguous-notice",
+    );
+    await waitForText(page, "1 unconfirmed link kept separately from the editor.", "reveal-unconfirmed-note");
+    await waitForText(page, REVEAL_PRIVACY_WARNING, "reveal-privacy-warning");
+    // Hidden (before any click): privacy warning present and wired to
+    // the toggle, toggle collapsed, exact link absent from DOM + draft.
+    recordCheck(
+      `reveal-hidden.${viewport.id}.privacy-warning-before-click`,
+      (await pageText(page)).includes(REVEAL_PRIVACY_WARNING),
+    );
+    const describedByWarning = await page.evaluate(() => {
+      const toggle = document.querySelector('button[data-admission-action="reveal"]');
+      const targetId = toggle?.getAttribute("aria-describedby") ?? "";
+      const target = targetId ? document.getElementById(targetId) : null;
+      return (
+        !!target &&
+        (target.textContent ?? "").includes(
+          "Warning: revealing shows the full original link for this attempt as plain text. Links can contain secrets and can be visible to anyone viewing this screen.",
+        )
+      );
+    });
+    recordCheck(
+      `reveal-hidden.${viewport.id}.privacy-warning-describedby`,
+      describedByWarning,
+    );
+    recordCheck(
+      `reveal-hidden.${viewport.id}.aria-expanded-false-before`,
+      (await revealButton.getAttribute("aria-expanded")) === "false",
+    );
+    recordCheck(
+      `reveal-hidden.${viewport.id}.signature-absent-dom-draft`,
+      await sensitiveAbsentFromDom(page),
+    );
+    recordCheck(
+      `reveal-hidden.${viewport.id}.exact-link-not-rendered`,
+      (await revealedPanel.count()) === 0,
+    );
+    recordCheck(
+      `reveal-hidden.${viewport.id}.draft-empty`,
+      (await textareaValue(page)) === "",
+    );
+    const hiddenSnap = await snapshotProof(page);
+    recordCheck(
+      `reveal-hidden.${viewport.id}.correlated-once`,
+      hiddenSnap.admission !== null &&
+        hiddenSnap.admission.reserve === 1 &&
+        hiddenSnap.admission.addMatched === 1 &&
+        hiddenSnap.admission.addUnmatched === 0 &&
+        hiddenSnap.admission.checkMatched === 0 &&
+        hiddenSnap.admission.releaseMatched === 0 &&
+        otherAddCount(hiddenSnap.calls) === 0 &&
+        deleteCount(hiddenSnap.calls) === 0,
+    );
+    await captureState(page, viewport, "reveal-hidden");
+
+    // Shown: focus the real Reveal link button (keyboard focus lands on
+    // it), then activate it with a real Enter key press.
+    currentStep = "reveal-shown";
+    const beforeReveal = await snapshotProof(page);
+    const urlBeforeReveal = page.url();
+    const navigationsBeforeReveal = navigations;
+    const externalBeforeReveal = externalBlocked;
+    await revealButton.focus();
+    recordCheck(
+      `reveal-hidden.${viewport.id}.focus-to-toggle`,
+      await toggleButtonHasFocus(page),
+    );
+    await revealButton.press("Enter");
+    await waitFor(async () => {
+      if ((await revealedPanel.count()) !== 1) return null;
+      const value = await revealedPanel.textContent();
+      return value === SAMPLE.ambiguous ? value : null;
+    }, "reveal-shown-exact-link");
+    await waitFor(async () =>
+      (await hideButton.getAttribute("aria-expanded").catch(() => null)) === "true"
+        ? true
+        : null,
+    }, "reveal-shown-aria-expanded");
+    await captureState(page, viewport, "reveal-shown");
+    const shownText = await pageText(page);
+    recordCheck(
+      `reveal-shown.${viewport.id}.exact-original-visible`,
+      ((await revealedPanel.textContent().catch(() => "")) ?? "") === SAMPLE.ambiguous &&
+        shownText.includes(SAMPLE.ambiguous),
+    );
+    recordCheck(
+      `reveal-shown.${viewport.id}.aria-expanded-true`,
+      (await hideButton.getAttribute("aria-expanded")) === "true",
+    );
+    recordCheck(
+      `reveal-shown.${viewport.id}.privacy-warning-still-present`,
+      shownText.includes(REVEAL_PRIVACY_WARNING),
+    );
+    recordCheck(
+      `reveal-shown.${viewport.id}.draft-empty`,
+      (await textareaValue(page)) === "",
+    );
+    recordCheck(
+      `reveal-shown.${viewport.id}.focus-on-toggle`,
+      await toggleButtonHasFocus(page),
+    );
+    recordCheck(
+      `reveal-shown.${viewport.id}.no-navigation`,
+      page.url() === urlBeforeReveal && navigations === navigationsBeforeReveal,
+    );
+    recordCheck(
+      `reveal-shown.${viewport.id}.no-external-requests`,
+      externalBlocked === externalBeforeReveal,
+    );
+    const afterReveal = await snapshotProof(page);
+    recordStepInvariants("reveal-shown", viewport.id, beforeReveal, afterReveal, {});
+    recordToggleNoIpc("reveal-shown", viewport.id, beforeReveal, afterReveal);
+
+    // Re-hidden: Enter on the still-focused Hide link button. The exact
+    // link must leave the DOM entirely and focus must stay on the toggle.
+    currentStep = "reveal-rehidden";
+    const beforeHide = afterReveal;
+    const urlBeforeHide = page.url();
+    const navigationsBeforeHide = navigations;
+    const externalBeforeHide = externalBlocked;
+    await hideButton.press("Enter");
+    await waitFor(
+      async () => ((await revealedPanel.count()) === 0 ? true : null),
+      "reveal-rehidden-panel-gone",
+    );
+    await waitFor(
+      async () =>
+        (await revealButton.getAttribute("aria-expanded").catch(() => null)) === "false"
+          ? true
+          : null,
+      "reveal-rehidden-aria-expanded",
+    );
+    recordCheck(
+      `reveal-rehidden.${viewport.id}.signature-absent-dom-draft`,
+      await sensitiveAbsentFromDom(page),
+    );
+    recordCheck(
+      `reveal-rehidden.${viewport.id}.exact-link-not-rendered`,
+      (await revealedPanel.count()) === 0,
+    );
+    recordCheck(
+      `reveal-rehidden.${viewport.id}.draft-empty`,
+      (await textareaValue(page)) === "",
+    );
+    recordCheck(
+      `reveal-rehidden.${viewport.id}.aria-expanded-false-after`,
+      (await revealButton.getAttribute("aria-expanded")) === "false",
+    );
+    recordCheck(
+      `reveal-rehidden.${viewport.id}.focus-on-toggle`,
+      await toggleButtonHasFocus(page),
+    );
+    recordCheck(
+      `reveal-rehidden.${viewport.id}.no-navigation`,
+      page.url() === urlBeforeHide && navigations === navigationsBeforeHide,
+    );
+    recordCheck(
+      `reveal-rehidden.${viewport.id}.no-external-requests`,
+      externalBlocked === externalBeforeHide,
+    );
+    const afterHide = await snapshotProof(page);
+    recordStepInvariants("reveal-rehidden", viewport.id, beforeHide, afterHide, {});
+    recordToggleNoIpc("reveal-rehidden", viewport.id, beforeHide, afterHide);
+    await captureState(page, viewport, "reveal-rehidden");
+  } catch (failure) {
+    try {
+      const file = `failure-${viewport.id}-${currentStep}.png`;
+      await page.screenshot({ path: path.join(OUT_DIR, file), fullPage: true });
+      const bytes = fs.statSync(path.join(OUT_DIR, file)).size;
+      screenshots.push({ file, state: currentStep, viewport: viewport.id, width: viewport.width, height: viewport.height, bytes });
+    } catch {
+      // Page may already be gone; diagnostics.json is the fixed record.
+    }
+    throw failure;
+  } finally {
+    // Best-effort: settle any held mock IPC so no promise outlives the page.
+    await page
+      .evaluate(() => {
+        window.__VISUAL_PROOF__?.control.settleAllHeld();
+      })
+      .catch(() => {});
+    await context.close();
+  }
+}
+
 function writeManifest(ok) {
   const manifest = {
     schema: 1,
@@ -1067,6 +1398,8 @@ async function main() {
       await runViewport(browser, viewport);
       currentStep = "queue-normal";
       await runQueueViewport(browser, viewport);
+      currentStep = "reveal-hidden";
+      await runRevealViewport(browser, viewport);
     }
     recordCheck("global.external-requests-zero", externalBlocked === 0);
     const allCommands = [
