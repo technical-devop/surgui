@@ -261,8 +261,10 @@ describe("initial admission ambiguity notices", () => {
       assert.equal(count(calls, "check_correlated_admission"), 0);
 
       assert.equal(await c.dismissAdmission(handle), false);
-      assert.equal(c.state.admissionNotices.length, 1);
-      assert.match(c.state.admissionNotices[0].error ?? "", /try Dismiss again/i);
+      const keptNotices = c.state.admissionNotices;
+      assert.ok(keptNotices, "dismiss failure keeps the notice list");
+      assert.equal(keptNotices.length, 1);
+      assert.match(keptNotices[0].error ?? "", /try Dismiss again/i);
       assert.equal(releaseCalls, 2);
 
       assert.equal(await c.dismissAdmission(handle), true);
@@ -336,7 +338,9 @@ describe("initial admission ambiguity notices", () => {
       await c.disconnect();
       pendingRelease.resolve(undefined);
       assert.equal(await dismissing, false);
-      const notice = c.state.admissionNotices[0];
+      const noticesAfterReconnect = c.state.admissionNotices;
+      assert.ok(noticesAfterReconnect, "reconnect keeps the unavailable notice");
+      const notice = noticesAfterReconnect[0];
       assert.equal(notice.available, false);
       assert.equal(notice.dismissing, false);
       assert.match(notice.error ?? "", /dismiss again/i);
@@ -675,6 +679,233 @@ describe("initial admission ambiguity notices", () => {
     } finally {
       for (const pending of releases) pending.resolve(undefined);
       c.dispose();
+    }
+  });
+
+  it("marks a committed notice inconclusive and emits when checks are saturated", async () => {
+    let sequence = 0;
+    const pending: Array<ReturnType<typeof deferred<unknown>>> = [];
+    const committed = new Map<unknown, unknown>();
+    const { controller: c, calls, snapshots } = setup((command, args) => {
+      if (command === "reserve_correlated_admission") return { id: fixtureId(++sequence) };
+      if (command === "add_correlated_admission") throw new Error("lost");
+      if (command === "check_correlated_admission") {
+        const id = args?.id;
+        if (committed.has(id)) return committed.get(id);
+        const wait = deferred<unknown>();
+        pending.push(wait);
+        return wait.promise;
+      }
+      throw new Error("unexpected command");
+    });
+    try {
+      for (let index = 0; index < 9; index++) {
+        assert.equal(await c.add(`https://example.test/saturated-${index}`), false);
+      }
+      const notices = c.state.admissionNotices;
+      assert.ok(notices, "notices exist before saturation");
+      const committedHandle = notices[0].handle;
+      committed.set(fixtureId(1), { advisory: true, status: "committed" });
+      assert.deepEqual(await c.checkAdmissionStatus(committedHandle), {
+        advisory: true,
+        status: "committed",
+      });
+      assert.equal(c.state.admissionNotices?.[0].check, "committed");
+
+      const checksBefore = count(calls, "check_correlated_admission");
+      const pendingChecks = notices.slice(1).map((notice) => c.checkAdmissionStatus(notice.handle));
+      assert.equal(count(calls, "check_correlated_admission"), checksBefore + 8);
+      assert.equal(pending.length, 8);
+
+      const snapshotsBefore = snapshots.length;
+      assert.deepEqual(await c.checkAdmissionStatus(committedHandle), inconclusive);
+      assert.equal(count(calls, "check_correlated_admission"), checksBefore + 8);
+      assert.equal(c.state.admissionNotices?.[0].check, "inconclusive");
+      assert.ok(snapshots.length > snapshotsBefore);
+      assert.equal(
+        snapshots[snapshots.length - 1].admissionNotices?.[0]?.check,
+        "inconclusive",
+      );
+
+      for (const wait of pending) wait.resolve({ advisory: true, status: "inconclusive" });
+      await Promise.all(pendingChecks);
+    } finally {
+      for (const wait of pending) wait.resolve(undefined);
+      c.dispose();
+    }
+  });
+
+  it("surfaces a dispatched add that never settled after reconnect and dismisses it locally", async () => {
+    const pendingAdd = deferred<unknown>();
+    const { controller: c, calls, snapshots } = setup((command) => {
+      if (command === "reserve_correlated_admission") return { id: fixtureId(1) };
+      if (command === "add_correlated_admission") return pendingAdd.promise;
+      if (command === "release_correlated_admission") {
+        throw new Error("replacement connection must not receive release");
+      }
+      throw new Error("unexpected command");
+    });
+    try {
+      const pendingResult = c.add(URL);
+      await waitFor(() => count(calls, "add_correlated_admission") === 1);
+      assert.deepEqual(c.state.admissionNotices ?? [], []);
+      assert.equal(c.state.adding, true);
+
+      await c.disconnect();
+      const notices = c.state.admissionNotices;
+      assert.ok(notices, "notice becomes visible after reconnect");
+      assert.equal(notices.length, 1);
+      assert.equal(notices[0].available, false);
+      assert.equal(notices[0].check, "idle");
+      assert.equal(await c.dismissAdmission(notices[0].handle), true);
+      assert.deepEqual(c.state.admissionNotices, []);
+      assert.equal(count(calls, "release_correlated_admission"), 0);
+
+      const addsBeforeSettle = count(calls, "add_correlated_admission");
+      const snapshotsBeforeSettle = snapshots.length;
+      pendingAdd.resolve({ status: "queued" });
+      assert.equal(await pendingResult, false);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      assert.deepEqual(c.state.admissionNotices, []);
+      assert.equal(count(calls, "add_correlated_admission"), addsBeforeSettle);
+      assert.equal(count(calls, "release_correlated_admission"), 0);
+      assert.ok(
+        snapshots
+          .slice(snapshotsBeforeSettle)
+          .every((state) => (state.admissionNotices ?? []).length === 0),
+      );
+    } finally {
+      pendingAdd.resolve(undefined);
+      c.dispose();
+    }
+  });
+
+  it("drops a reserved but undispatched attempt on reconnect and frees its slot", async () => {
+    let reserveCalls = 0;
+    const pendingReserve = deferred<unknown>();
+    const { controller: c, calls } = setup((command, args) => {
+      if (command === "reserve_correlated_admission") {
+        reserveCalls += 1;
+        if (reserveCalls === 32) return pendingReserve.promise;
+        return { id: fixtureId(reserveCalls) };
+      }
+      if (command === "add_correlated_admission") {
+        if (args?.id === fixtureId(33)) return { status: "queued" };
+        throw new Error("lost");
+      }
+      if (command === "release_correlated_admission") return undefined;
+      throw new Error("unexpected command");
+    });
+    try {
+      for (let index = 0; index < 31; index++) {
+        assert.equal(await c.add(`https://example.test/reserved-${index}`), false);
+      }
+      const pendingAdd = c.add(URL);
+      await waitFor(() => reserveCalls === 32);
+      assert.equal(c.state.admissionNotices?.length, 31);
+      assert.equal(count(calls, "add_correlated_admission"), 31);
+
+      await c.disconnect();
+      assert.equal(c.state.admissionNotices?.length, 31);
+      pendingReserve.resolve({ id: fixtureId(32) });
+      assert.equal(await pendingAdd, false);
+      assert.equal(count(calls, "add_correlated_admission"), 31);
+      assert.equal(c.state.admissionNotices?.length, 31);
+
+      c.state.phase = "connected";
+      c.state.managed = true;
+      assert.equal(await c.add("https://example.test/after-reconnect"), true);
+      assert.equal(reserveCalls, 33);
+      assert.equal(count(calls, "add_correlated_admission"), 32);
+      assert.equal(c.state.admissionNotices?.length, 31);
+    } finally {
+      pendingReserve.resolve(undefined);
+      c.dispose();
+    }
+  });
+
+  it("rechecks epoch and binding after the synchronous checking emit before dispatch", async () => {
+    let sequence = 0;
+    let triggered = false;
+    const calls: Call[] = [];
+    const snapshots: NativeState[] = [];
+    const invoke = async (command: string, args?: Record<string, unknown>): Promise<unknown> => {
+      calls.push({ command, args });
+      if (command === "list_downloads_snapshot") return { epoch: 1, streamSeq: 0, items: [] };
+      if (command === "disconnect_surge") return undefined;
+      if (command === "reserve_correlated_admission") return { id: fixtureId(++sequence) };
+      if (command === "add_correlated_admission") throw new Error("lost");
+      if (command === "check_correlated_admission") return { advisory: true, status: "committed" };
+      throw new Error("unexpected command");
+    };
+    const controller = new NativeQueueController(
+      invoke,
+      (state) => {
+        snapshots.push(state);
+        if (!triggered && state.admissionNotices?.[0]?.check === "checking") {
+          triggered = true;
+          void controller.disconnect();
+        }
+      },
+      60_000,
+    );
+    controller.state.phase = "connected";
+    controller.state.managed = true;
+    try {
+      await controller.add(URL);
+      const handle = controller.state.admissionNotices![0].handle;
+      assert.deepEqual(await controller.checkAdmissionStatus(handle), inconclusive);
+      assert.equal(count(calls, "check_correlated_admission"), 0);
+      assert.equal(controller.state.admissionNotices?.[0].check, "idle");
+      assert.equal(controller.state.admissionNotices?.[0].available, false);
+      assert.ok(snapshots.some((state) => state.admissionNotices?.[0]?.check === "checking"));
+      assert.equal(snapshots[snapshots.length - 1].admissionNotices?.[0]?.check, "idle");
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it("rechecks epoch and binding after the synchronous dismissing emit before dispatch", async () => {
+    let sequence = 0;
+    let triggered = false;
+    const calls: Call[] = [];
+    const invoke = async (command: string, args?: Record<string, unknown>): Promise<unknown> => {
+      calls.push({ command, args });
+      if (command === "list_downloads_snapshot") return { epoch: 1, streamSeq: 0, items: [] };
+      if (command === "disconnect_surge") return undefined;
+      if (command === "reserve_correlated_admission") return { id: fixtureId(++sequence) };
+      if (command === "add_correlated_admission") throw new Error("lost");
+      if (command === "release_correlated_admission") return undefined;
+      throw new Error("unexpected command");
+    };
+    const controller = new NativeQueueController(
+      invoke,
+      (state) => {
+        if (!triggered && state.admissionNotices?.[0]?.dismissing === true) {
+          triggered = true;
+          void controller.disconnect();
+        }
+      },
+      60_000,
+    );
+    controller.state.phase = "connected";
+    controller.state.managed = true;
+    try {
+      await controller.add(URL);
+      const handle = controller.state.admissionNotices![0].handle;
+      assert.equal(await controller.dismissAdmission(handle), false);
+      assert.equal(count(calls, "release_correlated_admission"), 0);
+      const kept = controller.state.admissionNotices?.[0];
+      assert.ok(kept, "notice is kept when dismissal races a connection change");
+      assert.equal(kept.dismissing, false);
+      assert.equal(kept.available, false);
+      assert.match(kept.error ?? "", /dismiss again/i);
+
+      assert.equal(await controller.dismissAdmission(handle), true);
+      assert.equal(count(calls, "release_correlated_admission"), 0);
+      assert.deepEqual(controller.state.admissionNotices, []);
+    } finally {
+      controller.dispose();
     }
   });
 });

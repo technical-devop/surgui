@@ -1244,6 +1244,22 @@ export class NativeQueueController {
   }
 
   /**
+   * On a connection change, an already dispatched correlated add may have
+   * reached the old daemon, so keep a local unavailable notice for explicit
+   * dismissal. A reservation that was never dispatched sent no POST and is
+   * dropped instead of becoming a notice or holding a slot.
+   */
+  private handleAdmissionConnectionChange(): void {
+    for (const [handle, binding] of this.admissionBindings) {
+      if (binding.phase === "submitting") {
+        binding.phase = "ambiguous";
+      } else if (binding.phase === "reserving") {
+        this.admissionBindings.delete(handle);
+      }
+    }
+  }
+
+  /**
    * Race one admission IPC against a fixed deadline. The underlying IPC still
    * counts as outstanding until it actually settles, even after the caller has
    * returned the bounded timeout outcome, so repeated retries cannot spawn
@@ -1302,12 +1318,32 @@ export class NativeQueueController {
     // One in-flight check per notice: a second click while checking sends no IPC.
     if (binding.check === "checking" || binding.dismissInFlight) return inconclusive;
     if (admissionCheckIpcOutstanding >= MAX_ADMISSION_CHECK_IPC_OUTSTANDING) {
+      binding.check = "inconclusive";
+      this.emitAdmissionChanged(binding);
       return inconclusive;
     }
     const epoch = binding.epoch;
     const id = binding.id;
     binding.check = "checking";
     this.emitAdmissionChanged(binding);
+    if (this.disposed) return inconclusive;
+    if (this.admissionBindings.get(handle) !== binding) return inconclusive;
+    if (binding.phase !== "ambiguous") {
+      if (binding.check === "checking") binding.check = "idle";
+      return inconclusive;
+    }
+    if (
+      binding.epoch !== epoch ||
+      this.epoch !== epoch ||
+      this.state.phase !== "connected" ||
+      !this.state.managed
+    ) {
+      if (binding.check === "checking") {
+        binding.check = "idle";
+        this.emitAdmissionChanged(binding);
+      }
+      return inconclusive;
+    }
     admissionCheckIpcOutstanding += 1;
     const outcome = await this.raceAdmissionIpc(
       () => this.invoke("check_correlated_admission", { id }),
@@ -1390,6 +1426,23 @@ export class NativeQueueController {
     binding.dismissInFlight = true;
     binding.dismissError = null;
     this.emitAdmissionChanged(binding);
+    if (this.disposed) return false;
+    if (this.admissionBindings.get(handle) !== binding) return false;
+    if (binding.phase !== "ambiguous") {
+      if (binding.dismissInFlight) binding.dismissInFlight = false;
+      return false;
+    }
+    if (
+      binding.epoch !== epoch ||
+      this.epoch !== epoch ||
+      this.state.phase !== "connected" ||
+      !this.state.managed
+    ) {
+      binding.dismissInFlight = false;
+      binding.dismissError = ADMISSION_DISMISS_STALE_MESSAGE;
+      this.emitAdmissionChanged(binding);
+      return false;
+    }
     cleanupIpcOutstanding += 1;
     const outcome = await this.raceAdmissionIpc(
       () => this.invoke("release_correlated_admission", { id }),
@@ -3148,6 +3201,7 @@ export class NativeQueueController {
     if (this.disposed) return;
     this.epoch += 1;
     this.state.connectionSeq = this.epoch;
+    this.handleAdmissionConnectionChange();
     this.captureAbandonedBatch();
     this.cancelPendingCollision();
     const epoch = this.epoch;
@@ -3307,6 +3361,7 @@ export class NativeQueueController {
     if (this.managedEpoch === this.epoch) return false;
     this.epoch += 1;
     this.state.connectionSeq = this.epoch;
+    this.handleAdmissionConnectionChange();
     this.captureAbandonedBatch();
     this.cancelPendingCollision();
     const epoch = this.epoch;
@@ -5280,6 +5335,7 @@ export class NativeQueueController {
     this.epoch += 1;
     const epoch = this.epoch;
     this.state.connectionSeq = this.epoch;
+    this.handleAdmissionConnectionChange();
     this.captureAbandonedBatch();
     this.cancelPendingCollision();
     this.clearStreamState();
