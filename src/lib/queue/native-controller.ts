@@ -14,6 +14,7 @@ import {
   planUrlLines,
   redactUrlForDisplay,
   validateDownloadDirValue,
+  validateDownloadUrl,
   type BatchLinkStatus,
   type BatchPlanEntry,
   type UrlLineError,
@@ -932,6 +933,7 @@ interface AdmissionBinding {
   attempt: number;
   batchIndex: number;
   singleAdd: boolean;
+  originalLink: string | null;
   id: string | null;
   epoch: number;
   phase: "reserving" | "submitting" | "ambiguous" | "cleanup" | "unavailable";
@@ -1221,6 +1223,31 @@ export class NativeQueueController {
     return this.admissionNoticeList().map((notice) => ({ ...notice }));
   }
 
+  revealAdmissionLink(handle: string): string | null {
+    if (this.disposed) return null;
+    const binding = this.admissionBindings.get(handle);
+    if (!binding || binding.phase !== "ambiguous") return null;
+    return typeof binding.originalLink === "string" && binding.originalLink.length > 0
+      ? binding.originalLink
+      : null;
+  }
+
+  private retainAdmissionLink(url: string): string | null {
+    if (typeof url !== "string" || url.length === 0) return null;
+    return validateDownloadUrl(url).ok ? url : null;
+  }
+
+  private scrubAdmissionLink(binding: AdmissionBinding | null | undefined): void {
+    if (binding) binding.originalLink = null;
+  }
+
+  private deleteAdmissionBinding(handle: string): void {
+    const binding = this.admissionBindings.get(handle);
+    if (!binding) return;
+    this.scrubAdmissionLink(binding);
+    this.admissionBindings.delete(handle);
+  }
+
   private admissionNoticeList(): AdmissionNotice[] {
     const notices: AdmissionNotice[] = [];
     for (const binding of this.admissionBindings.values()) {
@@ -1257,11 +1284,13 @@ export class NativeQueueController {
    * dropped instead of becoming a notice or holding a slot.
    */
   private handleAdmissionConnectionChange(): void {
-    for (const [handle, binding] of this.admissionBindings) {
+    for (const [handle, binding] of [...this.admissionBindings]) {
       if (binding.phase === "submitting") {
         binding.phase = "ambiguous";
       } else if (binding.phase === "reserving") {
-        this.admissionBindings.delete(handle);
+        this.deleteAdmissionBinding(handle);
+      } else if (binding.phase !== "ambiguous") {
+        this.scrubAdmissionLink(binding);
       }
     }
   }
@@ -1418,7 +1447,7 @@ export class NativeQueueController {
       this.state.phase === "connected" &&
       this.state.managed === true;
     if (!sameConnection) {
-      this.admissionBindings.delete(handle);
+      this.deleteAdmissionBinding(handle);
       this.emit();
       return true;
     }
@@ -1489,7 +1518,7 @@ export class NativeQueueController {
       this.emitAdmissionChanged(binding);
       return false;
     }
-    this.admissionBindings.delete(handle);
+    this.deleteAdmissionBinding(handle);
     this.emit();
     return true;
   }
@@ -1500,6 +1529,7 @@ export class NativeQueueController {
   }
 
   private releaseAdmission(binding: AdmissionBinding): void {
+    this.scrubAdmissionLink(binding);
     binding.phase = "cleanup";
     if (binding.epoch !== this.epoch || this.disposed) return;
     void this.tryReleaseAdmission(binding);
@@ -1521,7 +1551,7 @@ export class NativeQueueController {
       const reply = await this.invoke("release_correlated_admission", { id });
       if ((reply === null || reply === undefined) && !this.disposed && this.epoch === binding.epoch &&
           binding.phase === "cleanup" && this.admissionBindings.get(binding.handle) === binding) {
-        this.admissionBindings.delete(binding.handle);
+        this.deleteAdmissionBinding(binding.handle);
       }
     } catch {
       // Cleanup cannot change an already captured result.
@@ -1533,8 +1563,8 @@ export class NativeQueueController {
 
   /** Drop only cleanup present when a successful backend connection reset completed. */
   private discardResetAdmissionCleanup(epoch: number): void {
-    for (const [handle, binding] of this.admissionBindings) {
-      if (binding.phase === "cleanup" && binding.epoch < epoch) this.admissionBindings.delete(handle);
+    for (const [handle, binding] of [...this.admissionBindings]) {
+      if (binding.phase === "cleanup" && binding.epoch < epoch) this.deleteAdmissionBinding(handle);
     }
   }
 
@@ -4254,6 +4284,7 @@ export class NativeQueueController {
             attempt,
             batchIndex,
             singleAdd,
+            originalLink: null,
             id: null,
             epoch,
             phase: "reserving",
@@ -4271,7 +4302,7 @@ export class NativeQueueController {
           } catch {
             // No POST was attempted. An undelivered backend Prepared reservation
             // may nevertheless remain there until its connection is reset.
-            this.admissionBindings.delete(handle);
+            this.deleteAdmissionBinding(handle);
             if (reportError && epoch === this.epoch && !this.disposed) this.state.error = ADD_FALLBACK;
             return { kind: "failed", code: "admissionUnavailable" };
           }
@@ -4279,7 +4310,7 @@ export class NativeQueueController {
             ? (reservation as Record<string, unknown>).id : undefined;
           if (typeof id !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id)) {
             // No usable ID was received; no frontend cleanup is possible.
-            this.admissionBindings.delete(handle);
+            this.deleteAdmissionBinding(handle);
             if (reportError && epoch === this.epoch && !this.disposed) this.state.error = ADD_FALLBACK;
             return { kind: "failed", code: "admissionUnavailable" };
           }
@@ -4289,10 +4320,11 @@ export class NativeQueueController {
             // after the reset can remain orphaned in the backend until its next
             // session reset; it is unavailable to this controller.
             binding.phase = "unavailable";
-            if (this.admissionBindings.get(handle) === binding) this.admissionBindings.delete(handle);
+            if (this.admissionBindings.get(handle) === binding) this.deleteAdmissionBinding(handle);
             return { kind: "stopped", code: "superseded" };
           }
           binding.id = id;
+          binding.originalLink = this.retainAdmissionLink(url);
           binding.phase = "submitting";
           try {
             raw = await this.invoke("add_correlated_admission", { url, id });
@@ -5480,6 +5512,11 @@ export class NativeQueueController {
     }
     this.activeBatch = null;
     this.batchRecoveries = [];
+    for (const binding of this.admissionBindings.values()) {
+      this.scrubAdmissionLink(binding);
+    }
+    this.admissionBindings.clear();
+    this.state.admissionNotices = [];
     this.resetBulkState();
     this.stopTimer();
     this.state.controllingId = null;
