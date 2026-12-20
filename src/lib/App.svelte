@@ -1540,6 +1540,9 @@
       mode={queueMode}
       connectionKey={snapshot.connectionSeq ?? snapshot.phase}
       controllingId={snapshot.controllingId ?? null}
+      selectedPauseAvailable={snapshot.selectedPauseAvailable ?? false}
+      selectedPause={snapshot.selectedPause ?? null}
+      onPauseSelected={(targets) => { void controller?.pauseSelected(targets); }}
       onControl={handleNativeControl}
       isManaged={isManaged}
       openingId={locationOpeningId}
