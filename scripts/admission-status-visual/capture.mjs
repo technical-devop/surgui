@@ -341,7 +341,7 @@ async function runViewport(browser, viewport) {
     await waitForText(page, "1 unconfirmed link kept separately from the editor.", "unconfirmed-note");
     await waitFor(async () => {
       const value = await textareaValue(page);
-      return value === "" ? value : null;
+      return value === "" ? true : null;
     }, "ambiguous-draft-empty");
     recordCheck(
       `ambiguous.${viewport.id}.restore-still-separate`,
