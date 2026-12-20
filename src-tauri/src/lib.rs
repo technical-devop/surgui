@@ -36,6 +36,7 @@ pub fn run() {
             commands::set_default_download_dir,
             commands::disconnect_surge,
             commands::control_download,
+            commands::pause_from_queue_snapshot,
             commands::bulk_control,
             commands::add_download,
             commands::add_download_with_options,

@@ -126,7 +126,7 @@ impl fmt::Debug for QueueSnapshotDto {
 #[allow(dead_code)]
 #[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct QueuePauseAckDto {
+pub struct QueuePauseAckDto {
     acknowledged: bool,
     action: &'static str,
     id: String,
@@ -5495,6 +5495,17 @@ pub async fn set_default_download_dir(
 #[tauri::command]
 pub fn disconnect_surge(state: tauri::State<'_, ConnectionManager>) {
     state.disconnect();
+}
+
+/// Request pause only through the client bound to the supplied snapshot epoch.
+/// An acknowledgment is request receipt, not proof of a paused state.
+#[tauri::command]
+pub async fn pause_from_queue_snapshot(
+    snapshot_epoch: u64,
+    id: String,
+    state: tauri::State<'_, ConnectionManager>,
+) -> Result<QueuePauseAckDto, BridgeError> {
+    state.pause_from_queue_snapshot(snapshot_epoch, &id).await
 }
 
 /// Forward a queue control action over the active connection.
@@ -17274,10 +17285,15 @@ mod tests {
             .list_downloads_snapshot()
             .await
             .expect("snapshot on listener");
-        manager
+        let ack = manager
             .pause_from_queue_snapshot(snapshot.epoch, "selected-a")
             .await
             .expect("current epoch exact pause ack must succeed");
+        assert_eq!(serde_json::to_value(ack).expect("serialize ack"), serde_json::json!({
+            "acknowledged": true,
+            "action": "pause",
+            "id": "selected-a"
+        }), "acknowledgment contains no paused lifecycle claim");
 
         let captured = server.finish();
         assert_eq!(

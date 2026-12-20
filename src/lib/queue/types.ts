@@ -11,6 +11,8 @@ export interface QueueItem {
   /** bytes per second; 0 when stalled or not started */
   speedBps: number;
   addedAt: number;
+  /** Whether the raw snapshot timestamp survived without coercion or clamping. */
+  selectedPauseGenerationReliable?: boolean;
   error?: string;
   /** Sanitized daemon phase; absent when an older daemon omits it. */
   phase?: QueuePhase;
