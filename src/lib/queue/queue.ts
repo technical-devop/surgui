@@ -389,12 +389,12 @@ export function redactUrlForDisplay(raw: string): string {
 /**
  * Merge recoverable batch lines into the editable input without discarding a
  * draft the user started while the request was in flight. Existing draft text
- * stays first; exact duplicate lines already present are not appended again.
+ * stays first and unchanged; exact duplicate lines already present (or repeated
+ * in the recovery input) are not appended again.
  */
 export function mergeRecoverableLines(draft: string, recoverable: string[]): string {
-  const base = draft.trim();
   const seen = new Set(
-    base
+    draft
       .split(/\r?\n/)
       .map((line) => line.trim())
       .filter((line) => line.length > 0),
@@ -406,8 +406,16 @@ export function mergeRecoverableLines(draft: string, recoverable: string[]): str
     seen.add(trimmed);
     extras.push(line);
   }
-  if (extras.length === 0) return base;
-  return base.length > 0 ? `${base}\n${extras.join("\n")}` : extras.join("\n");
+  if (extras.length === 0) return draft;
+  const separator = draft.length > 0 && !draft.endsWith("\n") ? "\n" : "";
+  return `${draft}${separator}${extras.join("\n")}`;
+}
+
+/** Append the exact lines without rewriting the user's draft or deduplicating. */
+export function appendRecoveryLines(draft: string, lines: string[]): string {
+  if (lines.length === 0) return draft;
+  const separator = draft.length > 0 && !draft.endsWith("\n") ? "\n" : "";
+  return `${draft}${separator}${lines.join("\n")}`;
 }
 
 /**

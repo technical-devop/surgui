@@ -25,9 +25,13 @@
     resolveFolderPickerResult,
     validateDownloadDirValue,
   } from "./queue/queue";
+  import {
+    focusRestoreStep,
+    restoreUnconfirmedToDraft,
+  } from "./queue/unconfirmed-restore";
   import { draftAfterConnectionLoss, resolveAppTab, type AppTab } from "./queue/view-tabs";
   import { onDestroy, onMount } from "svelte";
-  import { untrack } from "svelte";
+  import { tick, untrack } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
   import logoUrl from "../assets/surge-logo.webp";
@@ -80,6 +84,13 @@
   let downloadDirSaveSeq = 0;
   let recoveredBatches = $state<BatchRecoveryView[]>([]);
   let pendingRecoveryLines = $state<string[]>([]);
+  // Never included in rendered state or automatic recovery. Session only.
+  let unconfirmedLines: string[] = [];
+  let unconfirmedCount = $state(0);
+  let confirmUnconfirmedRestore = $state(false);
+  let addUrlInput = $state<HTMLTextAreaElement | null>(null);
+  let restoreTriggerButton = $state<HTMLButtonElement | null>(null);
+  let cancelRestoreButton = $state<HTMLButtonElement | null>(null);
   const maxConcurrentOptions = Array.from(
     { length: MAX_CONCURRENT_DOWNLOADS_MAX - MAX_CONCURRENT_DOWNLOADS_MIN + 1 },
     (_, index) => MAX_CONCURRENT_DOWNLOADS_MIN + index,
@@ -138,6 +149,7 @@
     isConnected ||
       addUrl.trim().length > 0 ||
       pendingRecoveryLines.length > 0 ||
+      unconfirmedCount > 0 ||
       recoveredBatches.length > 0,
   );
   const batchHasAmbiguous = $derived(
@@ -813,6 +825,7 @@
       const projected = projectBatchRecovery(recovery);
       notices.push(projected.view);
       lines.push(...projected.lines);
+      unconfirmedLines.push(...projected.unconfirmed);
       // Drop the raw signed arrays now that only redacted results and the
       // editable-draft lines remain.
       recovery.results.length = 0;
@@ -821,6 +834,7 @@
       recovery.rejected.length = 0;
     }
     recoveredBatches = [...recoveredBatches, ...notices];
+    unconfirmedCount = unconfirmedLines.length;
     pendingRecoveryLines = [...pendingRecoveryLines, ...lines];
     if (!addBusy) restoreRecoveredDraft();
   }
@@ -1045,6 +1059,8 @@
     const hashChoiceRevisionAtSubmit = hashChoiceRevision;
     addUrl = "";
     const result = await activeController.addBatch(input, hashSnapshot);
+    unconfirmedLines.push(...result.unconfirmed);
+    unconfirmedCount = unconfirmedLines.length;
     // A reconnect, a newer submission or a disposed controller makes this
     // result stale; the resolver returns null and leaves the input untouched.
     // Accepted, pending and duplicate links are complete. Recoverable lines
@@ -1082,6 +1098,49 @@
     }
     // A newly queued batch may carry hash intents; reconcile visible rows.
     if (isManaged) void activeController.refreshHashes();
+  }
+
+  async function beginUnconfirmedRestore(): Promise<void> {
+    if (addBusy || unconfirmedLines.length === 0) return;
+    confirmUnconfirmedRestore = true;
+    await tick();
+    focusRestoreStep("open", {
+      trigger: restoreTriggerButton,
+      cancel: cancelRestoreButton,
+      editor: addUrlInput,
+    });
+  }
+
+  function cancelUnconfirmedRestore(): void {
+    confirmUnconfirmedRestore = false;
+    void tick().then(() => {
+      focusRestoreStep("cancel", {
+        trigger: restoreTriggerButton,
+        cancel: cancelRestoreButton,
+        editor: addUrlInput,
+      });
+    });
+  }
+
+  async function restoreUnconfirmed(): Promise<void> {
+    const outcome = restoreUnconfirmedToDraft({
+      draft: addUrl,
+      unconfirmed: unconfirmedLines,
+      confirmed: confirmUnconfirmedRestore,
+      busy: addBusy,
+    });
+    if (!outcome.applied) return;
+    // This only edits the draft. It never submits or invokes the controller.
+    addUrl = outcome.draft;
+    unconfirmedLines = outcome.remaining;
+    unconfirmedCount = 0;
+    confirmUnconfirmedRestore = false;
+    await tick();
+    focusRestoreStep("confirmed", {
+      trigger: restoreTriggerButton,
+      cancel: cancelRestoreButton,
+      editor: addUrlInput,
+    });
   }
 </script>
 
@@ -1198,12 +1257,26 @@
             </button>
           </div>
         {/each}
-        <p class="add-feedback">Each link above carries its exact outcome. Unconfirmed means the daemon may have accepted it; Not attempted means it was never sent; Invalid or Failed means it was rejected. Full original links are available only in the editable field; nothing was retried automatically.</p>
+        <p class="add-feedback">Unconfirmed means the daemon may have accepted it; those links are kept separately. Not attempted means it was never sent; Invalid or Failed means it was rejected. Nothing was retried automatically.</p>
       </section>
     {/if}
     <div id="panel-downloads" role="tabpanel" aria-labelledby="tab-downloads" tabindex="0" hidden={activeTab !== "downloads"}>
     {#if showAddPanel}
       <section class="add-panel" aria-label="Add downloads">
+        {#if unconfirmedCount > 0}
+          <div class="batch-summary" aria-label="Unconfirmed links">
+            <p class="add-feedback" role="status">{unconfirmedCount} unconfirmed link{unconfirmedCount === 1 ? "" : "s"} kept separately from the editor.</p>
+            {#if confirmUnconfirmedRestore}
+              <p class="add-feedback" role="alert">These may already have been added; restoring can lead to duplicates. Restoring only places the links in the editor; it does not submit them.</p>
+              <div class="add-actions">
+                <button type="button" class="btn" disabled={addBusy} onclick={restoreUnconfirmed}>Confirm restore</button>
+                <button type="button" class="btn" bind:this={cancelRestoreButton} onclick={cancelUnconfirmedRestore}>Cancel</button>
+              </div>
+            {:else}
+              <button type="button" class="btn" bind:this={restoreTriggerButton} disabled={addBusy} onclick={beginUnconfirmedRestore}>Restore unconfirmed links</button>
+            {/if}
+          </div>
+        {/if}
         <form class="add-form" onsubmit={handleAdd}>
           <div class="field add-field">
             <label class="field-label" for="add-url">Download URLs</label>
@@ -1215,6 +1288,7 @@
               autocomplete="off"
               spellcheck="false"
               placeholder="https://example.com/file.iso"
+              bind:this={addUrlInput}
               bind:value={addUrl}
               disabled={addBusy}
             ></textarea>
@@ -1326,7 +1400,7 @@
               </ol>
             {/if}
             {#if !batch.running && batchHasAmbiguous}
-              <p class="add-feedback">Unconfirmed links stay above and are not retried. Check the daemon queue before resending.</p>
+              <p class="add-feedback">Unconfirmed links are kept separately and are not retried. Check the daemon queue before resending.</p>
             {/if}
           </div>
         {:else if isAdding}
