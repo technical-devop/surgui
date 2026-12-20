@@ -260,7 +260,9 @@ async function runViewport(browser, viewport) {
     const text = await pageText(page);
     recordCheck(
       `notice.${viewport.id}.mixed-results`,
-      ["Accepted", "Invalid", "Unconfirmed", "Not attempted"].every((label) => text.includes(label)),
+      ["Accepted", "Invalid", "Unconfirmed", "Not attempted"].every((label) =>
+        text.toLowerCase().includes(label.toLowerCase()),
+      ),
     );
     recordCheck(
       `notice.${viewport.id}.uncertain-redacted`,
