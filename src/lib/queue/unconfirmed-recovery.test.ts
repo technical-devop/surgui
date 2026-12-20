@@ -589,7 +589,7 @@ describe("mixed normal, manual, hash and collision batch recovery", () => {
   it("collision decision in flight on reconnect is uncertain and the tail is unsent", async () => {
     const line = "https://example.com/collision-inflight.bin?signature=collision-secret";
     const tail = "https://example.com/collision-tail.bin?signature=collision-tail-secret";
-    let releaseDecision: ((value: unknown) => void) | null = null;
+    const releaseDecision: { resolve: ((value: unknown) => void) | null } = { resolve: null };
     const { invoke, calls } = makeInvoke((command, args) => {
       if (command === "connect_surge") return [];
       if (command === "list_downloads") return [];
@@ -601,7 +601,7 @@ describe("mixed normal, manual, hash and collision batch recovery", () => {
         assert.equal(args?.handle, "inflight-handle");
         assert.equal(args?.action, "download_anyway");
         return new Promise<unknown>((resolve) => {
-          releaseDecision = resolve;
+          releaseDecision.resolve = resolve;
         });
       }
       throw new Error(`unexpected command: ${command}`);
@@ -613,7 +613,7 @@ describe("mixed normal, manual, hash and collision batch recovery", () => {
       batch = c.addBatch([line, tail].join("\n"), false);
       await waitFor(() => c.state.collision?.phase === "pending", "collision prompt");
       assert.equal(c.resolveCollision("download_anyway"), true);
-      await waitFor(() => typeof releaseDecision === "function", "decision POST in flight");
+      await waitFor(() => typeof releaseDecision.resolve === "function", "decision POST in flight");
       await c.disconnect();
       const recoveries = c.drainBatchRecoveries();
       assert.equal(recoveries.length, 1);
@@ -627,8 +627,8 @@ describe("mixed normal, manual, hash and collision batch recovery", () => {
       assert.ok(!JSON.stringify(recoveries[0].results).includes("signature="));
       assert.equal(calls.filter((call) => call.command === "resolve_download_collision").length, 1);
 
-      assert.ok(releaseDecision);
-      releaseDecision({ status: "queued", id: "dl-collision", filename: "file.iso" });
+      assert.ok(releaseDecision.resolve);
+      releaseDecision.resolve({ status: "queued", id: "dl-collision", filename: "file.iso" });
       assert.ok(batch);
       await batch;
       batch = null;
