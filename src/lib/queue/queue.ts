@@ -387,6 +387,15 @@ export function redactUrlForDisplay(raw: string): string {
 }
 
 /**
+ * Non-sensitive stable label for publicly projected batch outcomes. The
+ * original input line is retained separately for editing/restore, so the
+ * public projection never includes a host, path, query or fragment.
+ */
+export function batchLinkDisplayLabel(index: number): string {
+  return `Link ${index + 1}`;
+}
+
+/**
  * Merge recoverable batch lines into the editable input without discarding a
  * draft the user started while the request was in flight. Existing draft text
  * stays first and unchanged; exact duplicate lines already present (or repeated

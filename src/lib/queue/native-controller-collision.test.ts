@@ -191,9 +191,13 @@ describe("NativeQueueController destination collisions", () => {
       const recoveries = c.drainBatchRecoveries();
       assert.ok(
         recoveries.some((recovery) =>
-          recovery.results.some((entry) => entry.line.includes("example.com")),
+          recovery.results.some((entry) => entry.line === "Link 1"),
         ),
-        "the abandoned link must remain recoverable, never retried",
+        "the abandoned link must remain recoverable with a generic ordinal label, never retried",
+      );
+      assert.ok(
+        !JSON.stringify(recoveries.map((recovery) => recovery.results)).includes("example.com"),
+        "the public recovery projection must not expose hosts or paths",
       );
     } finally {
       c.dispose();
