@@ -27,6 +27,7 @@ import {
   sanitizeStreamState,
 } from "./progress.ts";
 import { sanitizeDownloadHashes, type DownloadHash } from "./hashes.ts";
+import { reliableSelectedGeneration, safeSelectedName, type SelectedPauseTarget } from "./selected-pause.ts";
 
 export type NativePhase = "offline" | "connecting" | "connected" | "error";
 
@@ -142,6 +143,8 @@ export interface NativeState {
   error: string | null;
   refreshing: boolean;
   controllingId?: string | null;
+  selectedPauseAvailable?: boolean;
+  selectedPause?: { running: boolean; previousConnection?: boolean; results: Array<{ id: string; addedAt: number; name: string; status: "acknowledged" | "unconfirmed" | "not-attempted" }> } | null;
   adding?: boolean;
   addOutcome?: AddOutcome | null;
   /** Pending destination collision prompt; null when nothing is waiting. */
@@ -353,6 +356,7 @@ function sanitizeItem(raw: unknown): QueueItem {
     bytesTotal,
     speedBps: toSafeSpeed(r.speedBps),
     addedAt: toSafeNumber(r.addedAt),
+    selectedPauseGenerationReliable: reliableSelectedGeneration(r.addedAt),
     phase: sanitizePhase(r.phase),
     processing: r.processing === true,
     processed: r.processed === true,
@@ -874,6 +878,8 @@ export class NativeQueueController {
     error: null,
     refreshing: false,
     controllingId: null,
+    selectedPauseAvailable: false,
+    selectedPause: null,
     adding: false,
     addOutcome: null,
     collision: null,
@@ -916,6 +922,7 @@ export class NativeQueueController {
   };
 
   private epoch = 0;
+  private backendSnapshotEpoch: number | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
   private disposed = false;
   private streamListen: ListenFn | null;
@@ -1208,6 +1215,8 @@ export class NativeQueueController {
       error: this.state.error,
       refreshing: this.state.refreshing,
       controllingId: this.state.controllingId,
+      selectedPauseAvailable: this.state.selectedPauseAvailable ?? false,
+      selectedPause: this.state.selectedPause ? { ...this.state.selectedPause, results: this.state.selectedPause.results.map(r => ({ ...r })) } : null,
       adding: this.state.adding ?? false,
       addOutcome: this.state.addOutcome ?? null,
       collision: this.state.collision ? { ...this.state.collision } : null,
@@ -1357,6 +1366,11 @@ export class NativeQueueController {
   }
 
   private resetBulkState(): void {
+    this.backendSnapshotEpoch = null;
+    this.state.selectedPauseAvailable = false;
+    if (this.state.selectedPause) {
+      this.state.selectedPause = { ...this.state.selectedPause, running: false, previousConnection: true };
+    }
     this.noteBulkUncertainty();
     this.bulkEpoch = null;
     this.bulkSeq += 1;
@@ -3082,11 +3096,14 @@ export class NativeQueueController {
     if (seq !== this.refreshSeq) return { ok: true, code: null };
     let items: QueueItem[];
     let cursor = 0;
+    let backendEpoch: number | null = null;
     try {
       const snapshot = sanitizeSnapshotPayload(raw);
       if (snapshot === null) throw "invalidResponse";
       items = sanitizeList(snapshot.items);
       cursor = snapshot.streamSeq;
+      const candidate = !Array.isArray(raw) && raw !== null && typeof raw === "object" ? (raw as Record<string, unknown>).epoch : null;
+      backendEpoch = typeof candidate === "number" && Number.isSafeInteger(candidate) && candidate >= 0 && snapshot.epoch === candidate ? candidate : null;
     } catch (err) {
       if (epoch !== this.epoch || this.disposed) return { ok: true, code: null };
       if (seq !== this.refreshSeq) return { ok: true, code: null };
@@ -3098,6 +3115,8 @@ export class NativeQueueController {
     if (epoch !== this.epoch || this.disposed) return { ok: true, code: null };
     if (seq !== this.refreshSeq) return { ok: true, code: null };
     this.state.phase = "connected";
+    this.backendSnapshotEpoch = backendEpoch;
+    this.state.selectedPauseAvailable = backendEpoch !== null;
     // Capture the current suspicion set before this read replaces it, so a
     // fresh follow-up read that is still ambiguous does not trigger an
     // unbounded chain of reads. Only a newly suspected id starts one.
@@ -3166,6 +3185,61 @@ export class NativeQueueController {
       this.requestReconcile();
     }
     return { ok: true, code: null };
+  }
+
+  /** Acknowledgments are request receipts, never optimistic lifecycle updates. */
+  async pauseSelected(targets: SelectedPauseTarget[]): Promise<boolean> {
+    const epoch = this.epoch;
+    const snapshotEpoch = this.backendSnapshotEpoch;
+    const captured = targets.map(target => ({ id: target.id, addedAt: target.addedAt }));
+    const current = (target: SelectedPauseTarget): boolean => {
+      const matching = this.state.items.filter(row => row.id === target.id);
+      return matching.length === 1 && matching[0].selectedPauseGenerationReliable === true &&
+        reliableSelectedGeneration(target.addedAt) && matching[0].addedAt === target.addedAt;
+    };
+    if (this.disposed || this.state.phase !== "connected" || snapshotEpoch === null ||
+        this.controlEpoch === epoch || this.bulkEpoch === epoch || captured.length === 0 || captured.length > 100 ||
+        new Set(captured.map(target => target.id)).size !== captured.length ||
+        captured.some(target => !current(target))) return false;
+    this.controlEpoch = epoch;
+    const operation = { running: true, results: captured.map(target => ({ ...target,
+      name: safeSelectedName(this.state.items.find(row => row.id === target.id && row.addedAt === target.addedAt)!.name, target.id),
+      status: "not-attempted" as "acknowledged" | "unconfirmed" | "not-attempted" })) };
+    this.state.selectedPause = operation;
+    this.emit();
+    try {
+      for (const result of operation.results) {
+        if (this.disposed || this.epoch !== epoch || this.backendSnapshotEpoch !== snapshotEpoch ||
+            !current(result)) break;
+        result.status = "unconfirmed";
+        this.emit();
+        // An observer can synchronously trigger a state update during emit.
+        if (this.disposed || this.epoch !== epoch || this.backendSnapshotEpoch !== snapshotEpoch ||
+            !current(result)) {
+          result.status = "not-attempted";
+          break;
+        }
+        try {
+          const raw = await this.invoke("pause_from_queue_snapshot", { snapshotEpoch, id: result.id });
+          if (this.disposed || this.epoch !== epoch) break;
+          if (raw === null || typeof raw !== "object") break;
+          const ack = raw as Record<string, unknown>;
+          if (ack.acknowledged !== true || ack.action !== "pause" || ack.id !== result.id) break;
+          result.status = "acknowledged";
+          this.emit();
+        } catch { break; }
+      }
+      // A superseded request may still have applied to the old daemon. Follow
+      // the existing bulk reconciliation path without sending another action.
+      if (!this.disposed) await this.reconcileAfterBulk();
+      return !this.disposed && this.epoch === epoch && operation.results.every(r => r.status === "acknowledged");
+    } finally {
+      if (this.epoch === epoch && this.controlEpoch === epoch) {
+        this.controlEpoch = null;
+        operation.running = false;
+        if (!this.disposed) this.emit();
+      }
+    }
   }
 
   async control(action: "pause" | "resume" | "removeRecord", id: string): Promise<void> {
