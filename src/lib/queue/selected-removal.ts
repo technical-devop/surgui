@@ -127,7 +127,7 @@ export function captureSelectedRemovalTargets(
   if (!validConnectionKey(connectionKey)) return [];
   if (!(checked instanceof Map) || !Array.isArray(visible)) return [];
 
-  const visibleById = new Map<string, QueueItem>();
+  const visibleById = new Map<string, Record<string, unknown>>();
   const duplicateIds = new Set<string>();
   for (const row of visible) {
     if (!isRecord(row)) continue;
