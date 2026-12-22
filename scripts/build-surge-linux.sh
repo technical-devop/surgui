@@ -223,6 +223,8 @@ COLLISION_API_TEST_NAMES=(
   "TestSurguiAttemptRecordRemovalHelpRetainsIncompleteFile"
   "TestSurguiAttemptStartupIntegrityRetainsRemovedWorkingFileBesideActive"
   "TestSurguiAttemptStartupIntegrityDefersManagedCleanup"
+  "TestSurguiRecordRetirementHTTPConditionalPreservesFilesAndRejectsReplacement"
+  "TestSurguiRecordRetirementHTTPUnsupportedPendingAndMissingFailClosed"
 )
 COLLISION_TEST_NAME="TestCollisionNamingBrowserSuffixPreservesExistingFile"
 REPLACEMENT_TEST_NAME="TestCollisionNamingReplacePolicyPreservesOriginalAsBackup"
@@ -326,6 +328,7 @@ COLLISION_TEST_NAMES=(
   "TestSurguiAttemptResumeAdmissionGuardMarked"
   "TestSurguiAttemptResumeAdmissionGuardUnmarked"
   "TestSurguiAttemptResumeBatchAdmissionGuard"
+  "TestSurguiAttemptConditionalRetirementTOCTOURetainsReplacement"
 )
 ATTEMPT_API_TEST_NAMES=(
   "TestSurguiAttemptSameURLUniqueIDsAndSafeRemoval"
@@ -337,6 +340,8 @@ ATTEMPT_API_TEST_NAMES=(
   "TestSurguiAttemptRecordRemovalHelpRetainsIncompleteFile"
   "TestSurguiAttemptStartupIntegrityRetainsRemovedWorkingFileBesideActive"
   "TestSurguiAttemptStartupIntegrityDefersManagedCleanup"
+  "TestSurguiRecordRetirementHTTPConditionalPreservesFilesAndRejectsReplacement"
+  "TestSurguiRecordRetirementHTTPUnsupportedPendingAndMissingFailClosed"
 )
 ATTEMPT_ORCH_TEST_NAMES=(
   "TestSurguiAttemptActiveCancelSettlesAndSuppressesRetry"
@@ -367,6 +372,7 @@ ATTEMPT_ORCH_TEST_NAMES=(
   "TestSurguiAttemptResumeAdmissionGuardMarked"
   "TestSurguiAttemptResumeAdmissionGuardUnmarked"
   "TestSurguiAttemptResumeBatchAdmissionGuard"
+  "TestSurguiAttemptConditionalRetirementTOCTOURetainsReplacement"
 )
 ADMISSION_COMMIT_TEST_NAMES=(
   "TestAdmissionRecoverySnapshotCases"
@@ -385,6 +391,12 @@ ADMISSION_COMMIT_TEST_NAMES=(
   "TestStartupCleanupCommittedAndLegacyControls"
   "TestStartupCleanupStrictUnsupportedMasterPreserved"
   "TestStartupCleanupAdmissionGuardBoundedNoDeadlock"
+  "TestSurguiRecordIncarnationPersistenceAndRestart"
+  "TestSurguiRecordRetirementConditionalPreservesFilesAndRejectsReplacement"
+  "TestSurguiRecordRetirementConditionalTOCTOU"
+  "TestSurguiPendingRetirementRecoveryRejectsReplacementOnRestart"
+  "TestSurguiPendingRetirementRecoveryValidMatchAndLegacyUnconditional"
+  "TestSurguiPendingRetirementRecoveryCorruptAndOrphanFailClosed"
 )
 STARTUP_CMD_TEST_NAMES=(
   "TestAdmissionHTTPRouter"
@@ -417,6 +429,8 @@ STARTUP_SERVICE_TEST_NAMES=(
   "TestLocalDownloadService_ListMembershipWithoutScheduler"
   "TestLocalDownloadService_ListStoreFailurePreservesErrorIdentity"
   "TestLocalDownloadService_ListStoreFailureRedactsPath"
+  "TestLocalDownloadService_ConditionalRetirementPreservesFilesAndRejectsReplacement"
+  "TestRemoteDownloadService_RecordRetirementFailClosed"
 )
 
 echo "Surge pinned build: version=${VERSION}"

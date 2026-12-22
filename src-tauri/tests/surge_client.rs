@@ -439,7 +439,6 @@ async fn control_download_rejects_mismatched_ack_without_leaking_body() {
         (ControlAction::Pause, "resume_requested"),
         (ControlAction::Resume, "pause_requested"),
         (ControlAction::Pause, "paused-extra"),
-        (ControlAction::RemoveRecord, "pause_requested"),
     ] {
         let control_body = format!(r#"{{"status":"{status}","id":"{SENTINEL_ID}"}}"#);
         let (base, server) = spawn_connect_then_control(LIST_BODY.to_string(), control_body);
@@ -997,16 +996,11 @@ async fn control_download_posts_exact_authenticated_path() {
     use surge_desktop_lib::surge_client::ControlAction;
 
     const FIXTURE_ID: &str = "file 1 & 2";
-    let routes = [
-        ("/pause", "pause_requested"),
-        ("/resume", "resume_requested"),
-        ("/delete", "deleted"),
-    ];
+    let routes = [("/pause", "pause_requested"), ("/resume", "resume_requested")];
     for (index, (path, status)) in routes.iter().enumerate() {
         let action = match index {
             0 => ControlAction::Pause,
-            1 => ControlAction::Resume,
-            _ => ControlAction::RemoveRecord,
+            _ => ControlAction::Resume,
         };
         let control_body = format!(r#"{{"status":"{status}","id":"{FIXTURE_ID}"}}"#);
         let (base, server) = spawn_connect_then_control(LIST_BODY.to_string(), control_body);
@@ -1041,8 +1035,8 @@ async fn control_download_posts_exact_authenticated_path() {
             "control request must include an origin-form target"
         );
         assert!(
-            !target.contains("/purge"),
-            "remove-record must use exact delete path, never purge"
+            !target.contains("/purge") && !target.contains("/delete"),
+            "single-step control must never use delete or purge"
         );
         assert!(
             !target.contains(FIXTURE_ID),

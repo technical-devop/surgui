@@ -28,7 +28,7 @@ import {
   sanitizeStreamState,
 } from "./progress.ts";
 import { sanitizeDownloadHashes, type DownloadHash } from "./hashes.ts";
-import { reliableSelectedGeneration, safeSelectedName, type SelectedPauseTarget } from "./selected-pause.ts";
+import { reliableSelectedGeneration, safeSelectedName, validRecordIncarnation, type SelectedPauseTarget } from "./selected-pause.ts";
 
 export type NativePhase = "offline" | "connecting" | "connected" | "error";
 
@@ -386,6 +386,10 @@ function sanitizePhase(value: unknown): QueueItem["phase"] {
   return KNOWN_PHASES.has(phase) ? (phase as NonNullable<QueueItem["phase"]>) : "unknown";
 }
 
+function sanitizeIncarnation(value: unknown): string | undefined {
+  return validRecordIncarnation(value) ? value : undefined;
+}
+
 function sanitizeItem(raw: unknown): QueueItem {
   const r = (raw ?? {}) as Record<string, unknown>;
   const statusRaw = typeof r.status === "string" ? r.status : "unknown";
@@ -406,6 +410,7 @@ function sanitizeItem(raw: unknown): QueueItem {
     speedBps: toSafeSpeed(r.speedBps),
     addedAt: toSafeNumber(r.addedAt),
     selectedPauseGenerationReliable: reliableSelectedGeneration(r.addedAt),
+    incarnation: sanitizeIncarnation(r.incarnation),
     phase: sanitizePhase(r.phase),
     processing: r.processing === true,
     processed: r.processed === true,
@@ -437,6 +442,20 @@ function extractCodeText(err: unknown): string {
   }
 }
 
+const RECORD_RETIRE_UNSUPPORTED_MESSAGE =
+  "This daemon does not support conditional record removal. Nothing was removed; update the daemon before trying again.";
+const RECORD_RETIRE_LEGACY_MESSAGE =
+  "This row has no supported daemon-issued record identity (legacy record or older daemon). Nothing was removed.";
+const RECORD_RETIRE_STALE_MESSAGE =
+  "The selected row changed or no longer exists before removal. Nothing was retargeted or removed.";
+const RECORD_RETIRE_MALFORMED_MESSAGE =
+  "The record identity was malformed. Nothing was sent and nothing was removed.";
+const RECORD_RETIRE_CONNECTION_CHANGED_MESSAGE =
+  "The connection changed before removal. Nothing was sent and nothing was removed.";
+const RECORD_RETIRE_UNCONFIRMED_MESSAGE =
+  "Record removal could not be confirmed. The daemon may finish it later or after a restart; nothing was retried automatically.";
+const RECORD_RETIRE_FALLBACK = "Could not remove the record. Nothing was removed; check the connection and try again.";
+
 function mapToSafeMessage(err: unknown, fallback: string): string | null {
   const text = extractCodeText(err).toLowerCase();
   if (text.includes("invalidendpoint")) return "Check the daemon address and try again.";
@@ -448,6 +467,11 @@ function mapToSafeMessage(err: unknown, fallback: string): string | null {
   if (text.includes("collisionpromptrequired")) {
     return "This add route cannot show the destination collision prompt. Nothing was queued; add the link from the app's add field.";
   }
+  if (text.includes("retireunsupported")) return RECORD_RETIRE_UNSUPPORTED_MESSAGE;
+  if (text.includes("retirelegacy")) return RECORD_RETIRE_LEGACY_MESSAGE;
+  if (text.includes("retirestale")) return RECORD_RETIRE_STALE_MESSAGE;
+  if (text.includes("retiremalformed")) return RECORD_RETIRE_MALFORMED_MESSAGE;
+  if (text.includes("retireunconfirmed")) return RECORD_RETIRE_UNCONFIRMED_MESSAGE;
   if (text.includes("bodytoolarge")) return "Daemon response was too large. Try again.";
   if (text.includes("invalidresponse")) return "Daemon returned an unexpected response.";
   if (text.includes("notconnected")) return "Not connected to a daemon.";
@@ -456,6 +480,14 @@ function mapToSafeMessage(err: unknown, fallback: string): string | null {
   if (text.includes("superseded")) return "Connection was replaced. Try again.";
   if (/\bstate\b/.test(text)) return "Connection state unavailable. Try again.";
   return fallback;
+}
+
+function mapRetireToSafeMessage(err: unknown): string {
+  const text = extractCodeText(err).toLowerCase();
+  if (text.includes("superseded") || text.includes("notconnected")) {
+    return RECORD_RETIRE_CONNECTION_CHANGED_MESSAGE;
+  }
+  return mapToSafeMessage(err, RECORD_RETIRE_FALLBACK) ?? RECORD_RETIRE_FALLBACK;
 }
 
 const CONNECT_FALLBACK = "Could not connect. Check the address and try again.";
@@ -542,7 +574,7 @@ function isHashUnconfirmed(err: unknown): boolean {
 const KNOWN_BULK_ACTIONS: ReadonlySet<string> = new Set(["pauseAll", "resumeAll"]);
 const MAX_BULK_RESULTS = 100_000;
 const MAX_BULK_ID_LENGTH = 1024;
-/** Bounded number of independent unresolved bulk notices retained for display. */
+/** Bounded number of independent unresolved action notices retained for display. */
 const MAX_BULK_UNCERTAINTIES = 5;
 /** Bounded number of independent unresolved hash-intent warnings retained. */
 const MAX_HASH_INTENT_WARNINGS = 5;
@@ -556,16 +588,32 @@ const BULK_UNCONFIRMED_MESSAGE =
   "Bulk action outcome could not be confirmed. Downloads may have changed; the queue keeps refreshing periodically. Not retried automatically.";
 const BULK_NOT_CONNECTED_MESSAGE = "Not connected. No bulk action was sent.";
 const BULK_ITEM_ERROR_MESSAGE = "Daemon reported an error for this item.";
+const RECORD_RETIRE_UNCERTAIN_NOTICE =
+  "A record-only removal request from the previous connection may have been sent and may have completed. Its outcome was not confirmed and it was not retried automatically.";
+
+type UncertaintyAction = BulkAction | "retireRecord";
 
 function isBulkAction(value: unknown): value is BulkAction {
   return typeof value === "string" && KNOWN_BULK_ACTIONS.has(value);
 }
 
-function bulkLabel(action: BulkAction): string {
-  return action === "pauseAll" ? "Pause all" : "Resume all";
+function uncertaintyActionLabel(action: UncertaintyAction): string {
+  if (action === "pauseAll") return "Pause all";
+  if (action === "resumeAll") return "Resume all";
+  return "Record removal";
 }
 
-function bulkUncertaintyMessage(action: BulkAction, sameConnection: boolean): string {
+function bulkLabel(action: BulkAction): string {
+  return uncertaintyActionLabel(action);
+}
+
+function bulkUncertaintyMessage(action: UncertaintyAction, sameConnection: boolean): string {
+  if (action === "retireRecord") {
+    if (sameConnection) {
+      return "A record-only removal request may have been sent on this connection, but its outcome was not confirmed. It may still complete; it was not retried automatically.";
+    }
+    return RECORD_RETIRE_UNCERTAIN_NOTICE;
+  }
   const scope = sameConnection
     ? "was sent on this connection, but its outcome was not confirmed. It may still apply here."
     : "was sent on a previous connection, but its outcome was never confirmed. The current connection may be the same daemon, so the action may still apply here.";
@@ -1048,6 +1096,13 @@ export class NativeQueueController {
   private bulkEpoch: number | null = null;
   private bulkSeq = 0;
   private bulkUncertaintySeq = 0;
+  private retireSeq = 0;
+  /**
+   * In-flight record-only retirement operations by local sequence. Each entry
+   * records once when its connection epoch is superseded, so a late success or
+   * error can never clear or duplicate that persistent notice.
+   */
+  private retirePending = new Map<number, { epoch: number; recorded: boolean }>();
   private hashIntentWarningSeq = 0;
   /**
    * Connection epoch that produced the currently displayed bulk summary. Used
@@ -1809,7 +1864,22 @@ export class NativeQueueController {
     this.recordBulkUncertainty(action, this.bulkSummaryEpoch === this.epoch);
   }
 
-  private recordBulkUncertainty(action: BulkAction, sameConnection: boolean): void {
+  /**
+   * Promote every still-pending retirement from a superseded connection into
+   * one conservative notice on the new connection. The controller cannot know
+   * whether the old daemon received the POST before the epoch changed, so the
+   * notice says it may have been sent and may have completed; it never retries
+   * or targets the replacement connection.
+   */
+  private noteRetireUncertainties(): void {
+    for (const pending of this.retirePending.values()) {
+      if (pending.epoch === this.epoch || pending.recorded) continue;
+      pending.recorded = true;
+      this.recordBulkUncertainty("retireRecord", false);
+    }
+  }
+
+  private recordBulkUncertainty(action: UncertaintyAction, sameConnection: boolean): void {
     const notices = this.state.bulkUncertainties ?? [];
     notices.push({
       id: ++this.bulkUncertaintySeq,
@@ -1893,7 +1963,14 @@ export class NativeQueueController {
     if (this.state.selectedPause) {
       this.state.selectedPause = { ...this.state.selectedPause, running: false, previousConnection: true };
     }
-    this.noteBulkUncertainty();
+    if (this.disposed) {
+      this.retirePending.clear();
+      this.state.bulkUncertainties = [];
+      this.state.bulkUncertaintyOverflow = 0;
+    } else {
+      this.noteBulkUncertainty();
+      this.noteRetireUncertainties();
+    }
     this.bulkEpoch = null;
     this.bulkSeq += 1;
     this.bulkAwaitingReply = false;
@@ -3768,7 +3845,7 @@ export class NativeQueueController {
     }
   }
 
-  async control(action: "pause" | "resume" | "removeRecord", id: string): Promise<void> {
+  async control(action: "pause" | "resume", id: string): Promise<void> {
     if (this.disposed) return;
     if (this.state.phase !== "connected") return;
     if (this.controlEpoch === this.epoch) return;
@@ -3808,6 +3885,123 @@ export class NativeQueueController {
   }
 
   /**
+   * Retire only the selected record metadata using the exact daemon-issued
+   * incarnation captured from the row snapshot and the UI connection key.
+   *
+   * Failures before IPC (connection changed, missing/malformed token, row
+   * missing/replaced/legacy) send no request and publish a fixed, honest
+   * message. The daemon revalidates the token under its per-record authority;
+   * a definitive rejection is classified without raw errors and an uncertain
+   * outcome is reported without retrying or claiming the queue refreshed.
+   * A confirmed receipt starts one post-action reconciliation read. If the
+   * connection changes while the request is in flight, its outcome becomes a
+   * persistent previous-connection notice on the replacement connection and is
+   * never retried or attributed to the new daemon.
+   */
+  async retireRecord(
+    id: string,
+    incarnation: string,
+    connectionKey: number,
+  ): Promise<boolean> {
+    if (this.disposed) return false;
+    if (this.state.phase !== "connected") return false;
+    if (this.controlEpoch === this.epoch) return false;
+    if (this.bulkEpoch === this.epoch) return false;
+    const epoch = this.epoch;
+    const snapshotEpoch = this.backendSnapshotEpoch;
+    const failLocal = (message: string): false => {
+      this.state.error = message;
+      this.emit();
+      return false;
+    };
+    if (
+      typeof connectionKey !== "number" ||
+      !Number.isSafeInteger(connectionKey) ||
+      connectionKey !== epoch
+    ) {
+      return failLocal(RECORD_RETIRE_CONNECTION_CHANGED_MESSAGE);
+    }
+    if (snapshotEpoch === null) {
+      return failLocal(RECORD_RETIRE_UNSUPPORTED_MESSAGE);
+    }
+    if (typeof id !== "string" || id.length === 0) {
+      return failLocal(RECORD_RETIRE_MALFORMED_MESSAGE);
+    }
+    if (!validRecordIncarnation(incarnation)) {
+      return failLocal(RECORD_RETIRE_MALFORMED_MESSAGE);
+    }
+    const matching = this.state.items.filter((row) => row.id === id);
+    if (matching.length !== 1) {
+      return failLocal(RECORD_RETIRE_STALE_MESSAGE);
+    }
+    const currentToken = matching[0].incarnation;
+    if (typeof currentToken !== "string" || currentToken.length === 0) {
+      return failLocal(RECORD_RETIRE_LEGACY_MESSAGE);
+    }
+    if (currentToken !== incarnation) {
+      return failLocal(RECORD_RETIRE_STALE_MESSAGE);
+    }
+
+    const opId = ++this.retireSeq;
+    this.retirePending.set(opId, { epoch, recorded: false });
+    this.controlEpoch = epoch;
+    this.state.controllingId = id;
+    this.emit();
+    try {
+      if (this.disposed || epoch !== this.epoch) return false;
+      const raw = await this.invoke("retire_from_queue_snapshot", {
+        snapshotEpoch,
+        id,
+        incarnation,
+      });
+      if (this.disposed || epoch !== this.epoch) return false;
+      if (raw === null || typeof raw !== "object") {
+        this.state.error = RECORD_RETIRE_UNCONFIRMED_MESSAGE;
+        this.emit();
+        return false;
+      }
+      const ack = raw as Record<string, unknown>;
+      if (ack.acknowledged !== true || ack.action !== "retireRecord" || ack.id !== id) {
+        this.state.error = RECORD_RETIRE_UNCONFIRMED_MESSAGE;
+        this.emit();
+        return false;
+      }
+      // Exact ack validated: this op is no longer an unconfirmed POST, so a
+      // reconnect during the refresh below must not raise an uncertainty
+      // notice for it. Only this opId is cleared; busy protection via
+      // controlEpoch stays until the finally below settles.
+      this.retirePending.delete(opId);
+      const prior = this.refreshPromise !== null && this.refreshEpoch === epoch ? this.refreshPromise : null;
+      if (prior) {
+        await prior.then(() => {}, () => {});
+        if (epoch !== this.epoch || this.disposed) return false;
+      }
+      if (epoch !== this.epoch || this.disposed) return false;
+      await this.startRefresh();
+      return !this.disposed && epoch === this.epoch;
+    } catch (err) {
+      if (epoch !== this.epoch || this.disposed) return false;
+      this.state.error = mapRetireToSafeMessage(err);
+      const owned = this.refreshPromise !== null && this.refreshEpoch === epoch;
+      if (!owned) {
+        this.state.refreshing = false;
+      }
+      this.emit();
+      return false;
+    } finally {
+      this.retirePending.delete(opId);
+      const ownsControl = this.controlEpoch === epoch;
+      if (ownsControl) this.controlEpoch = null;
+      if (ownsControl && epoch === this.epoch && !this.disposed) {
+        if (this.state.controllingId === id) {
+          this.state.controllingId = null;
+          this.emit();
+        }
+      }
+    }
+  }
+
+  /**
    * Apply Pause all or Resume all to the daemon's whole queue.
    *
    * A single bulk request is sent; results and errors are fenced by connection
@@ -3819,7 +4013,7 @@ export class NativeQueueController {
    * If the connection changes before the daemon answers, the outcome becomes a
    * persistent, previous-connection-scoped uncertainty notice instead of being
    * attributed to the replacement connection.
-   * Shares the single-control exclusion: one Pause/Resume/Remove or bulk op can
+   * Shares the single-control exclusion: one Pause/Resume/Retire or bulk op can
    * be in flight per connection epoch.
    */
   async bulkControl(action: BulkAction): Promise<boolean> {

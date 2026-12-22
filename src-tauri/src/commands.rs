@@ -20,11 +20,12 @@ use crate::open_location::{
 };
 use crate::progress_stream::ProgressStream;
 use crate::surge_client::{
-    valid_canonical_admission_id, validate_download_url, AddOutcome, AdmissionLookupOutcome,
-    BulkControlAction, BulkControlOutcome, CollisionAction, CollisionChallenge,
-    CollisionRecoveryLookup, CollisionResolution, ConnectError, ControlAction, CorrelatedAddError,
-    CorrelatedAddOutcome, Download, SurgeClient, MAX_CONCURRENT_DOWNLOADS_MAX,
-    MAX_CONCURRENT_DOWNLOADS_MIN, MAX_DOWNLOAD_DIR_LEN, MAX_RATE_LIMIT_BPS,
+    valid_canonical_admission_id, valid_record_incarnation, validate_download_url, AddOutcome,
+    AdmissionLookupOutcome, BulkControlAction, BulkControlOutcome, CollisionAction,
+    CollisionChallenge, CollisionRecoveryLookup, CollisionResolution, ConnectError,
+    ControlAction, CorrelatedAddError, CorrelatedAddOutcome, Download, SurgeClient,
+    MAX_CONCURRENT_DOWNLOADS_MAX, MAX_CONCURRENT_DOWNLOADS_MIN, MAX_DOWNLOAD_DIR_LEN,
+    MAX_RATE_LIMIT_BPS,
 };
 
 /// How often an async lifecycle operation checks the app-shutdown flag.
@@ -76,6 +77,12 @@ pub struct QueueItemDto {
     pub bytes_total: i64,
     pub speed_bps: f64,
     pub added_at: i64,
+    /// Daemon-owned immutable identity from the same authoritative `/list`
+    /// snapshot that rendered this row. Absent for legacy/unsupported rows and
+    /// older daemons; the frontend relays it only into the conditional retire
+    /// request and never synthesizes one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub incarnation: Option<String>,
 }
 
 impl fmt::Debug for QueueItemDto {
@@ -130,6 +137,24 @@ pub struct QueuePauseAckDto {
     acknowledged: bool,
     action: &'static str,
     id: String,
+}
+
+/// Confirmed conditional record-retirement request receipt.
+#[derive(Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueRetireAckDto {
+    acknowledged: bool,
+    action: &'static str,
+    id: String,
+}
+
+impl fmt::Debug for QueueRetireAckDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QueueRetireAckDto")
+            .field("acknowledged", &self.acknowledged)
+            .field("action", &self.action)
+            .finish()
+    }
 }
 
 impl fmt::Debug for QueuePauseAckDto {
@@ -364,6 +389,21 @@ pub enum BridgeError {
     /// The collision decision may have reached the daemon but could not be
     /// confirmed. The decision was consumed locally and is never retried.
     CollisionUnconfirmed,
+    /// The daemon does not expose conditional record retirement (older/remote
+    /// daemon or unsupported route). Nothing was removed; no fallback.
+    RetireUnsupported,
+    /// The selected row has no supported daemon-issued identity (legacy row).
+    RetireLegacy,
+    /// The captured identity no longer matches the current daemon record
+    /// (replaced, already retired, or missing). Nothing was retargeted.
+    RetireStale,
+    /// The request or snapshot carried a malformed record identity; nothing
+    /// was sent or removed.
+    RetireMalformed,
+    /// Conditional record retirement may have reached the daemon but its
+    /// durable settlement could not be confirmed; it may settle later or after
+    /// a daemon restart. Nothing is retried automatically.
+    RetireUnconfirmed,
 }
 
 impl fmt::Debug for BridgeError {
@@ -398,6 +438,11 @@ impl fmt::Debug for BridgeError {
             Self::CollisionApprovalUnsupported => "CollisionApprovalUnsupported",
             Self::CollisionPromptRequired => "CollisionPromptRequired",
             Self::CollisionUnconfirmed => "CollisionUnconfirmed",
+            Self::RetireUnsupported => "RetireUnsupported",
+            Self::RetireLegacy => "RetireLegacy",
+            Self::RetireStale => "RetireStale",
+            Self::RetireMalformed => "RetireMalformed",
+            Self::RetireUnconfirmed => "RetireUnconfirmed",
         };
         f.write_str(code)
     }
@@ -439,6 +484,13 @@ impl fmt::Display for BridgeError {
                 "the legacy add route cannot show the destination collision prompt; nothing was queued"
             }
             Self::CollisionUnconfirmed => "collision decision could not be confirmed",
+            Self::RetireUnsupported => "record retirement is not supported by this daemon",
+            Self::RetireLegacy => "selected record has no supported daemon-issued identity",
+            Self::RetireStale => "selected record no longer matches the captured identity",
+            Self::RetireMalformed => "record identity is malformed",
+            Self::RetireUnconfirmed => {
+                "record retirement could not be confirmed; it may settle later or after restart"
+            }
         };
         f.write_str(message)
     }
@@ -567,6 +619,11 @@ impl From<ConnectError> for BridgeError {
             ConnectError::BulkUnconfirmed => Self::BulkUnconfirmed,
             ConnectError::CollisionApprovalUnsupported => Self::CollisionApprovalUnsupported,
             ConnectError::CollisionUnconfirmed => Self::CollisionUnconfirmed,
+            ConnectError::RetireUnsupported => Self::RetireUnsupported,
+            ConnectError::RetireLegacy => Self::RetireLegacy,
+            ConnectError::RetireStale => Self::RetireStale,
+            ConnectError::RetireMalformed => Self::RetireMalformed,
+            ConnectError::RetireUnconfirmed => Self::RetireUnconfirmed,
         }
     }
 }
@@ -3017,6 +3074,50 @@ impl ConnectionManager {
         })
     }
 
+    /// Request conditional record-only retirement through the exact client
+    /// bound to the supplied snapshot epoch, using the immutable incarnation
+    /// captured with the rendered row.
+    ///
+    /// The snapshot epoch fence rejects a stale/replaced connection before any
+    /// POST. The daemon is the authority that checks the captured incarnation
+    /// against the current record under its per-record lock, so a same-ID
+    /// replacement fails closed instead of being retargeted. Invalid or missing
+    /// tokens never produce a request, and there is no ID-only fallback.
+    pub async fn retire_from_queue_snapshot(
+        &self,
+        snapshot_epoch: u64,
+        id: &str,
+        incarnation: &str,
+    ) -> Result<QueueRetireAckDto, BridgeError> {
+        let binding = self.bind_queue_snapshot(snapshot_epoch)?;
+        if id.is_empty() {
+            return Err(BridgeError::InvalidResponse);
+        }
+        if !valid_record_incarnation(incarnation) {
+            return Err(BridgeError::RetireMalformed);
+        }
+        binding
+            .client
+            .retire_record_only(id, incarnation)
+            .await?;
+        // The POST has already been dispatched. A poisoned state lock or an
+        // epoch change after the await cannot prove the old daemon did not
+        // retire the record, so report uncertainty instead of State/Superseded.
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| BridgeError::RetireUnconfirmed)?;
+        if state.epoch != binding.epoch {
+            return Err(BridgeError::RetireUnconfirmed);
+        }
+        drop(state);
+        Ok(QueueRetireAckDto {
+            acknowledged: true,
+            action: "retireRecord",
+            id: id.to_owned(),
+        })
+    }
+
     /// Re-query `/list` on the active connection.
     ///
     /// The client handle is cloned under the lock; the network round trip and
@@ -3276,14 +3377,16 @@ impl ConnectionManager {
         Ok(LocationLaunchReservation { _permit: permit })
     }
 
-    /// Apply a released control action to the active connection.
+    /// Apply a single-step queue control action to the active connection.
     ///
     /// Mirrors [`Self::refresh`]: the client and epoch are cloned/taken under
     /// the lock, the network round trip runs without it, and the epoch is
-    /// re-checked after a successful POST so a superseding
-    /// `connect`/`disconnect` cannot let a stale acknowledgment surface as
-    /// success. The cached queue snapshot is never mutated here; this only
-    /// forwards the action and reports that Surge acknowledged it.
+    /// re-checked after success so a superseding `connect`/`disconnect` cannot
+    /// let a stale acknowledgment surface as success. Record retirement is a
+    /// distinct conditional request via [`Self::retire_from_queue_snapshot`];
+    /// this method has no remove action and never falls back to `/delete`. The
+    /// cached queue snapshot is never mutated here; this only forwards the
+    /// action and reports its outcome.
     pub async fn control_download(
         &self,
         action: ControlAction,
@@ -5049,6 +5152,11 @@ fn project_item(download: &Download) -> QueueItemDto {
         bytes_total,
         speed_bps: sanitize_speed(download.speed),
         added_at: clamp_index(download.added_at),
+        incarnation: download
+            .incarnation
+            .as_deref()
+            .filter(|token| valid_record_incarnation(token))
+            .map(str::to_owned),
     }
 }
 
@@ -5508,14 +5616,35 @@ pub async fn pause_from_queue_snapshot(
     state.pause_from_queue_snapshot(snapshot_epoch, &id).await
 }
 
-/// Forward a queue control action over the active connection.
+/// Request conditional record-only retirement using the immutable incarnation
+/// captured from the authoritative snapshot that rendered the selected row.
+///
+/// The snapshot epoch fences the request to the connection that produced that
+/// row; the daemon revalidates the incarnation against the current record
+/// under its per-record authority before deleting any metadata. Missing,
+/// malformed, legacy, replaced, or unsupported identities fail closed with no
+/// ID-only `/delete` fallback and no payload deletion. An unconfirmed outcome is
+/// reported without automatic retry; the frontend owns any reconciliation.
+#[tauri::command]
+pub async fn retire_from_queue_snapshot(
+    snapshot_epoch: u64,
+    id: String,
+    incarnation: String,
+    state: tauri::State<'_, ConnectionManager>,
+) -> Result<QueueRetireAckDto, BridgeError> {
+    state
+        .retire_from_queue_snapshot(snapshot_epoch, &id, &incarnation)
+        .await
+}
+
+/// Forward a single-step queue control action over the active connection.
 ///
 /// `action` is matched against a strict, case-sensitive allowlist; anything
-/// unrecognized becomes a sanitized [`BridgeError::InvalidResponse`]. There is
-/// no mapping to Surge's `/purge` route, so this command never explicitly
-/// purges completed final files (released `/delete` cancels active transfers
-/// and may clean partial bytes). Returns only an acknowledgment — the
-/// frontend owns any queue refresh.
+/// unrecognized becomes a sanitized [`BridgeError::InvalidResponse`]. Record
+/// retirement is only available through the distinct conditional
+/// [`retire_from_queue_snapshot`] command carrying the captured incarnation.
+/// There is no mapping to Surge's `/delete` or `/purge` routes. Returns only an
+/// acknowledgment — the frontend owns any queue refresh.
 #[tauri::command]
 pub async fn control_download(
     action: String,
@@ -5525,7 +5654,6 @@ pub async fn control_download(
     let action = match action.as_str() {
         "pause" => ControlAction::Pause,
         "resume" => ControlAction::Resume,
-        "removeRecord" => ControlAction::RemoveRecord,
         _ => return Err(BridgeError::InvalidResponse),
     };
     state.control_download(action, &id).await
@@ -6759,7 +6887,7 @@ mod tests {
             manager.refresh(),
             manager.list_downloads(),
             manager.refresh(),
-            manager.control_download(ControlAction::RemoveRecord, "missing-test-id"),
+            manager.control_download(ControlAction::Pause, "missing-test-id"),
         );
         assert!(r1.is_ok(), "concurrent refresh 1 failed: {r1:?}");
         assert!(r2.is_ok(), "concurrent list failed: {r2:?}");
@@ -7699,6 +7827,14 @@ mod tests {
     }
 
     const RATE_TEST_LIST: &str = r#"[{"id":"r-001","url":"https://dl.example.test/rate.bin","filename":"rate.bin","total_size":10,"downloaded":1,"progress":10.0,"speed":0.0,"status":"downloading","eta":1}]"#;
+
+    const RATE_TEST_RETIRE_TOKEN: &str = "11111111-1111-4111-8111-111111111111";
+
+    fn rate_test_retire_list(incarnation: &str) -> String {
+        format!(
+            r#"[{{"id":"retire-id","url":"https://dl.example.test/retire.bin","filename":"retire.bin","total_size":10,"downloaded":1,"progress":10.0,"speed":0.0,"status":"paused","eta":1,"incarnation":"{incarnation}"}}]"#
+        )
+    }
 
     fn rate_test_write_response(stream: &mut TcpStream, status_line: &str, body: &str) {
         let response = format!(
@@ -17680,5 +17816,550 @@ mod tests {
             );
             manager.disconnect();
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn conditional_record_retirement_uses_captured_snapshot_token_without_lookup() {
+        let list = rate_test_retire_list(RATE_TEST_RETIRE_TOKEN);
+        let (base, server) = rate_test_spawn_scripted(vec![
+            ("200 OK", list.clone()),
+            ("200 OK", list),
+            (
+                "200 OK",
+                r#"{"status":"record_retired","id":"retire-id"}"#.to_string(),
+            ),
+        ]);
+        let manager = ConnectionManager::default();
+        let items = manager
+            .connect(&base, "test-token")
+            .await
+            .expect("connect loopback client");
+        assert_eq!(
+            items[0].incarnation.as_deref(),
+            Some(RATE_TEST_RETIRE_TOKEN),
+            "connect row must carry the daemon snapshot incarnation"
+        );
+        let snapshot = manager
+            .list_downloads_snapshot()
+            .await
+            .expect("authoritative snapshot");
+        assert_eq!(
+            snapshot.items[0].incarnation.as_deref(),
+            Some(RATE_TEST_RETIRE_TOKEN),
+            "snapshot row must carry the same immutable incarnation"
+        );
+        let ack = manager
+            .retire_from_queue_snapshot(
+                snapshot.epoch,
+                "retire-id",
+                snapshot.items[0].incarnation.as_deref().unwrap_or_default(),
+            )
+            .await
+            .expect("conditional record retirement");
+        assert!(ack.acknowledged);
+        assert_eq!(ack.action, "retireRecord");
+        assert_eq!(ack.id, "retire-id");
+        let captured = server.join().expect("server thread panicked");
+        assert_eq!(captured.len(), 3);
+        assert_eq!(rate_test_path(&captured[2]), "/download/retire?id=retire-id");
+        assert!(captured[2].request_line.starts_with("POST "));
+        let body: serde_json::Value =
+            serde_json::from_str(&captured[2].body).expect("retire request JSON");
+        assert_eq!(body["incarnation"], RATE_TEST_RETIRE_TOKEN);
+        assert!(
+            captured.iter().all(|request| {
+                let path = rate_test_path(request);
+                !path.contains("/delete")
+                    && !path.contains("/purge")
+                    && !path.contains("/download/incarnation")
+            }),
+            "retirement must use the captured snapshot token directly, with no fresh lookup or fallback"
+        );
+        manager.disconnect();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn conditional_record_retirement_rejects_replaced_row_without_retargeting() {
+        let list = rate_test_retire_list(RATE_TEST_RETIRE_TOKEN);
+        let (base, server) = rate_test_spawn_scripted(vec![
+            ("200 OK", list.clone()),
+            ("200 OK", list),
+            (
+                "409 Conflict",
+                "Record identity does not match the selected record\n".to_string(),
+            ),
+        ]);
+        let manager = ConnectionManager::default();
+        manager
+            .connect(&base, "test-token")
+            .await
+            .expect("connect loopback client");
+        let snapshot = manager
+            .list_downloads_snapshot()
+            .await
+            .expect("authoritative snapshot");
+        let captured_token = snapshot.items[0]
+            .incarnation
+            .clone()
+            .expect("snapshot token");
+        // The daemon now holds replacement B under the same ID. The request
+        // must carry captured A's token and fail closed as stale; daemon/store
+        // HTTP fixtures assert B's metadata and all payload bytes remain.
+        let error = manager
+            .retire_from_queue_snapshot(snapshot.epoch, "retire-id", &captured_token)
+            .await
+            .expect_err("same-ID replacement must not be retargeted");
+        assert_eq!(error, BridgeError::RetireStale);
+        let captured = server.join().expect("server thread panicked");
+        assert_eq!(captured.len(), 3);
+        assert_eq!(rate_test_path(&captured[2]), "/download/retire?id=retire-id");
+        let body: serde_json::Value =
+            serde_json::from_str(&captured[2].body).expect("retire request JSON");
+        assert_eq!(body["incarnation"], RATE_TEST_RETIRE_TOKEN);
+        assert_eq!(
+            captured
+                .iter()
+                .filter(|request| request.request_line.starts_with("POST "))
+                .count(),
+            1,
+            "a stale/replaced row must not be retried or retargeted"
+        );
+        assert!(
+            captured.iter().all(|request| {
+                let path = rate_test_path(request);
+                !path.contains("/delete")
+                    && !path.contains("/purge")
+                    && !path.contains("/download/incarnation")
+            }),
+            "same-ID replacement must never trigger a fresh lookup or legacy delete"
+        );
+        manager.disconnect();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn conditional_record_retirement_classifies_unsupported_legacy_and_stale_without_fallback() {
+        let cases = [
+            ("404 Not Found", "404 page not found\n", ConnectError::RetireUnsupported),
+            ("405 Method Not Allowed", "Method not allowed\n", ConnectError::RetireUnsupported),
+            (
+                "501 Not Implemented",
+                "Record retirement is unavailable on this server\n",
+                ConnectError::RetireUnsupported,
+            ),
+            (
+                "503 Service Unavailable",
+                "Record retirement service is unavailable\n",
+                ConnectError::RetireUnsupported,
+            ),
+            ("409 Conflict", "Record identity is unsupported\n", ConnectError::RetireLegacy),
+            (
+                "409 Conflict",
+                "Record identity does not match the selected record\n",
+                ConnectError::RetireStale,
+            ),
+            ("404 Not Found", "Download not found\n", ConnectError::RetireStale),
+            (
+                "400 Bad Request",
+                "Invalid record retirement request\n",
+                ConnectError::RetireMalformed,
+            ),
+        ];
+        for (status_line, body, expected) in cases {
+            let (base, server) = rate_test_spawn_scripted(vec![
+                ("200 OK", RATE_TEST_LIST.to_string()),
+                (status_line, body.to_string()),
+            ]);
+            let client = SurgeClient::connect(&base, "test-token")
+                .await
+                .expect("connect loopback client");
+            let error = client
+                .retire_record_only("retire-id", RATE_TEST_RETIRE_TOKEN)
+                .await
+                .expect_err("unsupported/rejected retirement must fail closed");
+            assert_eq!(error, expected, "case {status_line} {body:?}");
+            let rendered = format!("{error:?} {error}");
+            assert!(
+                !rendered.contains(body.trim()),
+                "classification must not leak raw daemon body"
+            );
+            let captured = server.join().expect("server thread panicked");
+            assert_eq!(captured.len(), 2);
+            assert_eq!(rate_test_path(&captured[1]), "/download/retire?id=retire-id");
+            assert!(captured[1].request_line.starts_with("POST "));
+            assert!(
+                captured.iter().all(|request| {
+                    let path = rate_test_path(request);
+                    !path.contains("/delete")
+                        && !path.contains("/purge")
+                        && !path.contains("/download/incarnation")
+                }),
+                "unsupported/legacy/stale retirement must have no fallback or fresh lookup"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn conditional_record_retirement_pending_unknown_and_timeout_not_retried() {
+        let cases = [
+            (
+                "409 Conflict",
+                "Record retirement is pending and may settle later or after restart\n",
+            ),
+            (
+                "409 Conflict",
+                "Record retirement could not be confirmed; it may settle later or after restart\n",
+            ),
+            ("500 Internal Server Error", "internal error\n"),
+            ("200 OK", "not-json"),
+            ("200 OK", r#"{"status":"record_retired","id":"other"}"#),
+            ("DROP", ""),
+        ];
+        for (status_line, body) in cases {
+            let (base, server) = rate_test_spawn_scripted(vec![
+                ("200 OK", RATE_TEST_LIST.to_string()),
+                (status_line, body.to_string()),
+            ]);
+            let client = SurgeClient::connect(&base, "test-token")
+                .await
+                .expect("connect loopback client");
+            let error = client
+                .retire_record_only("retire-id", RATE_TEST_RETIRE_TOKEN)
+                .await
+                .expect_err("uncertain retirement must not report success");
+            assert_eq!(error, ConnectError::RetireUnconfirmed);
+            let captured = server.join().expect("server thread panicked");
+            assert_eq!(captured.len(), 2);
+            assert_eq!(rate_test_path(&captured[1]), "/download/retire?id=retire-id");
+            assert_eq!(
+                captured
+                    .iter()
+                    .filter(|request| request.request_line.starts_with("POST "))
+                    .count(),
+                1,
+                "uncertain retirement must not be retried"
+            );
+            assert!(
+                captured.iter().all(|request| {
+                    let path = rate_test_path(request);
+                    !path.contains("/delete")
+                        && !path.contains("/purge")
+                        && !path.contains("/download/incarnation")
+                }),
+                "uncertain retirement must not fall back to delete, purge, or fresh lookup"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn conditional_record_retirement_rejects_missing_or_malformed_identity_before_send() {
+        let (base, server) = rate_test_spawn_scripted(vec![
+            ("200 OK", RATE_TEST_LIST.to_string()),
+            ("200 OK", RATE_TEST_LIST.to_string()),
+        ]);
+        let manager = ConnectionManager::default();
+        manager
+            .connect(&base, "test-token")
+            .await
+            .expect("connect loopback client");
+        let snapshot = manager
+            .list_downloads_snapshot()
+            .await
+            .expect("legacy snapshot without incarnation");
+        assert!(
+            snapshot.items[0].incarnation.is_none(),
+            "legacy/unsupported snapshot must omit the identity"
+        );
+        let missing = manager
+            .retire_from_queue_snapshot(snapshot.epoch, "r-001", "")
+            .await
+            .expect_err("missing snapshot token must fail closed");
+        assert_eq!(missing, BridgeError::RetireMalformed);
+        let malformed = manager
+            .retire_from_queue_snapshot(snapshot.epoch, "r-001", "malformed token")
+            .await
+            .expect_err("malformed snapshot token must fail closed");
+        assert_eq!(malformed, BridgeError::RetireMalformed);
+        let captured = server.join().expect("server thread panicked");
+        assert_eq!(captured.len(), 2, "local rejection must not send a POST");
+        assert!(
+            captured.iter().all(|request| {
+                let path = rate_test_path(request);
+                !path.contains("/download/retire")
+                    && !path.contains("/delete")
+                    && !path.contains("/purge")
+                    && !path.contains("/download/incarnation")
+            }),
+            "missing/malformed identity must never reach a retirement route"
+        );
+        manager.disconnect();
+
+        let (base, server) = rate_test_spawn_scripted(vec![("200 OK", RATE_TEST_LIST.to_string())]);
+        let client = SurgeClient::connect(&base, "test-token")
+            .await
+            .expect("connect loopback client");
+        let error = client
+            .retire_record_only("retire-id", "malformed token")
+            .await
+            .expect_err("malformed local token must fail before any request");
+        assert_eq!(error, ConnectError::RetireMalformed);
+        let captured = server.join().expect("server thread panicked");
+        assert_eq!(captured.len(), 1, "only the connect /list may be sent");
+        assert_eq!(captured[0].request_line.split_whitespace().next(), Some("GET"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn conditional_record_retirement_rejects_superseded_snapshot_epoch_before_post() {
+        let list = rate_test_retire_list(RATE_TEST_RETIRE_TOKEN);
+        let (base_a, server_a) = rate_test_spawn_scripted(vec![
+            ("200 OK", list.clone()),
+            ("200 OK", list),
+        ]);
+        let (base_b, server_b) =
+            rate_test_spawn_scripted(vec![("200 OK", RATE_TEST_LIST.to_string())]);
+        let manager = ConnectionManager::default();
+        manager
+            .connect(&base_a, "test-token")
+            .await
+            .expect("connect listener A");
+        let snapshot_a = manager
+            .list_downloads_snapshot()
+            .await
+            .expect("snapshot on listener A");
+        let token_a = snapshot_a.items[0]
+            .incarnation
+            .clone()
+            .expect("snapshot A token");
+        manager
+            .connect(&base_b, "test-token")
+            .await
+            .expect("connect listener B");
+        let error = manager
+            .retire_from_queue_snapshot(snapshot_a.epoch, "retire-id", &token_a)
+            .await
+            .expect_err("stale connection snapshot must fail closed");
+        assert_eq!(error, BridgeError::Superseded);
+        let captured_a = server_a.join().expect("server A thread panicked");
+        let captured_b = server_b.join().expect("server B thread panicked");
+        assert_eq!(captured_a.len(), 2, "listener A must see only connect + snapshot");
+        assert_eq!(captured_b.len(), 1, "listener B must see only its connect /list");
+        assert!(
+            captured_a
+                .iter()
+                .chain(captured_b.iter())
+                .all(|request| {
+                    let path = rate_test_path(request);
+                    !path.contains("/download/retire")
+                        && !path.contains("/delete")
+                        && !path.contains("/purge")
+                        && !path.contains("/download/incarnation")
+                }),
+            "superseded connection must send no retirement request"
+        );
+        manager.disconnect();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pause_route_remains_unchanged_by_conditional_retirement() {
+        let (base, server) = rate_test_spawn_scripted(vec![
+            ("200 OK", RATE_TEST_LIST.to_string()),
+            ("200 OK", r#"{"status":"pause_requested","id":"pause-id"}"#.to_string()),
+        ]);
+        let client = SurgeClient::connect(&base, "test-token")
+            .await
+            .expect("connect loopback client");
+        client
+            .control_download(ControlAction::Pause, "pause-id")
+            .await
+            .expect("pause route");
+        let captured = server.join().expect("server thread panicked");
+        assert_eq!(captured.len(), 2);
+        assert_eq!(rate_test_path(&captured[1]), "/pause?id=pause-id");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn conditional_record_retirement_reconnect_after_dispatch_is_unconfirmed_without_retry() {
+        let list = rate_test_retire_list(RATE_TEST_RETIRE_TOKEN);
+        let (observed_tx, observed_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        let server_a = pause_test_spawn_scripted(vec![
+            pause_test_reply("200 OK", &list),
+            pause_test_reply("200 OK", &list),
+            PauseTestStep::Gated {
+                status_line: "200 OK",
+                body: r#"{"status":"record_retired","id":"retire-id"}"#.to_string(),
+                observed: observed_tx,
+                release: release_rx,
+            },
+        ]);
+        let server_b = pause_test_spawn_scripted(vec![pause_test_reply("200 OK", RATE_TEST_LIST)]);
+        let manager = Arc::new(ConnectionManager::default());
+        manager
+            .connect(server_a.base(), "test-token")
+            .await
+            .expect("connect listener A");
+        let snapshot_a = manager
+            .list_downloads_snapshot()
+            .await
+            .expect("snapshot on listener A");
+        let token_a = snapshot_a.items[0]
+            .incarnation
+            .clone()
+            .expect("snapshot A token");
+        let retire = tokio::spawn({
+            let manager = Arc::clone(&manager);
+            async move {
+                manager
+                    .retire_from_queue_snapshot(snapshot_a.epoch, "retire-id", &token_a)
+                    .await
+            }
+        });
+        observed_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("listener A must capture the dispatched retirement POST");
+        assert_eq!(
+            server_a.captured_count(),
+            3,
+            "listener A must capture connect, snapshot, and one retirement POST"
+        );
+        assert!(
+            !retire.is_finished(),
+            "retirement must remain blocked until the old listener reply is released"
+        );
+
+        manager
+            .connect(server_b.base(), "test-token")
+            .await
+            .expect("reconnect listener B acknowledgement");
+        assert_eq!(
+            server_b.captured_count(),
+            1,
+            "listener B must capture only its reconnect /list"
+        );
+        release_tx
+            .send(())
+            .expect("release old listener reply after reconnect");
+        let result = tokio::time::timeout(std::time::Duration::from_secs(15), retire)
+            .await
+            .expect("retirement task must finish within bounded window")
+            .expect("retirement task");
+        assert_eq!(
+            result,
+            Err(BridgeError::RetireUnconfirmed),
+            "a post-dispatch epoch change must stay uncertain, not Superseded"
+        );
+
+        let captured_a = server_a.finish();
+        let captured_b = server_b.finish();
+        assert_eq!(captured_a.len(), 3);
+        assert!(pause_test_is_list_only(&captured_a[0]));
+        assert!(pause_test_is_list_only(&captured_a[1]));
+        assert_eq!(rate_test_path(&captured_a[2]), "/download/retire?id=retire-id");
+        assert!(captured_a[2].request_line.starts_with("POST "));
+        let body: serde_json::Value =
+            serde_json::from_str(&captured_a[2].body).expect("retire request JSON");
+        assert_eq!(body["incarnation"], RATE_TEST_RETIRE_TOKEN);
+        assert_eq!(captured_b.len(), 1);
+        assert!(pause_test_is_list_only(&captured_b[0]));
+        assert_eq!(
+            captured_a
+                .iter()
+                .chain(captured_b.iter())
+                .filter(|request| rate_test_path(request).contains("/download/retire"))
+                .count(),
+            1,
+            "only the single dispatched retirement POST may target the old listener"
+        );
+        assert!(
+            captured_a.iter().chain(captured_b.iter()).all(|request| {
+                let path = rate_test_path(request);
+                !path.contains("/delete")
+                    && !path.contains("/purge")
+                    && !path.contains("/download/incarnation")
+            }),
+            "the replacement listener must never receive delete, purge, lookup, or retirement fallback"
+        );
+        manager.disconnect();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn conditional_record_retirement_poisoned_state_lock_after_dispatch_is_unconfirmed() {
+        let list = rate_test_retire_list(RATE_TEST_RETIRE_TOKEN);
+        let (observed_tx, observed_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        let server = pause_test_spawn_scripted(vec![
+            pause_test_reply("200 OK", &list),
+            pause_test_reply("200 OK", &list),
+            PauseTestStep::Gated {
+                status_line: "200 OK",
+                body: r#"{"status":"record_retired","id":"retire-id"}"#.to_string(),
+                observed: observed_tx,
+                release: release_rx,
+            },
+        ]);
+        let manager = Arc::new(ConnectionManager::default());
+        manager
+            .connect(server.base(), "test-token")
+            .await
+            .expect("connect loopback listener");
+        let snapshot = manager
+            .list_downloads_snapshot()
+            .await
+            .expect("authoritative snapshot");
+        let token = snapshot.items[0]
+            .incarnation
+            .clone()
+            .expect("snapshot token");
+        let retire = tokio::spawn({
+            let manager = Arc::clone(&manager);
+            async move {
+                manager
+                    .retire_from_queue_snapshot(snapshot.epoch, "retire-id", &token)
+                    .await
+            }
+        });
+        observed_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("listener must capture the dispatched retirement POST");
+        assert_eq!(server.captured_count(), 3);
+
+        let poison_state = Arc::clone(&manager.state);
+        let poison = std::thread::spawn(move || {
+            let _guard = poison_state.lock().expect("state lock");
+            panic!("intentionally poison the state lock");
+        });
+        assert!(poison.join().is_err(), "poison thread must panic");
+        assert!(
+            manager.state.lock().is_err(),
+            "state lock must be poisoned before the POST reply is released"
+        );
+        release_tx.send(()).expect("release old listener reply");
+        let result = tokio::time::timeout(std::time::Duration::from_secs(15), retire)
+            .await
+            .expect("retirement task must finish within bounded window")
+            .expect("retirement task");
+        assert_eq!(
+            result,
+            Err(BridgeError::RetireUnconfirmed),
+            "a post-dispatch state-lock failure must stay uncertain, not State"
+        );
+
+        let captured = server.finish();
+        assert_eq!(captured.len(), 3);
+        assert_eq!(rate_test_path(&captured[2]), "/download/retire?id=retire-id");
+        assert!(captured[2].request_line.starts_with("POST "));
+        let body: serde_json::Value =
+            serde_json::from_str(&captured[2].body).expect("retire request JSON");
+        assert_eq!(body["incarnation"], RATE_TEST_RETIRE_TOKEN);
+        assert!(
+            captured.iter().all(|request| {
+                let path = rate_test_path(request);
+                !path.contains("/delete")
+                    && !path.contains("/purge")
+                    && !path.contains("/download/incarnation")
+            }),
+            "poisoned post-await path must not fall back or retry"
+        );
     }
 }

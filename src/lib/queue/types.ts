@@ -13,6 +13,12 @@ export interface QueueItem {
   addedAt: number;
   /** Whether the raw snapshot timestamp survived without coercion or clamping. */
   selectedPauseGenerationReliable?: boolean;
+  /**
+   * Daemon-owned immutable record identity from the same authoritative snapshot
+   * row. Absent for legacy/unsupported rows and older daemons; never generated
+   * by the client and never inferred from a later lookup.
+   */
+  incarnation?: string;
   error?: string;
   /** Sanitized daemon phase; absent when an older daemon omits it. */
   phase?: QueuePhase;
@@ -22,6 +28,13 @@ export interface QueueItem {
   processed?: boolean;
   /** Only the failed bit is exposed; hook text/commands/secrets never cross IPC. */
   hookFailed?: boolean;
+}
+
+/** Captured at selection/confirmation for a distinct conditional retire request. */
+export interface RecordRetireTarget {
+  id: string;
+  incarnation: string;
+  connectionKey: string | number | null;
 }
 
 export type StatusFilter = "all" | DownloadStatus;
@@ -55,14 +68,17 @@ export interface BulkSummary {
 }
 
 /**
- * Persistent warning for a bulk request whose outcome was never confirmed. It
- * survives reconnect, is dismissed individually, and never claims the current
- * connection is unaffected (it may be the same daemon); nothing is retried.
+ * Persistent notice for a bulk request or conditional record retirement whose
+ * outcome was never confirmed. It survives reconnect, is dismissed
+ * individually, and never claims the current connection is unaffected (it may
+ * be the same daemon); nothing is retried.
  */
+export type UncertaintyAction = BulkAction | "retireRecord";
+
 export interface BulkUncertainty {
   /** Locally generated monotonic id; never a daemon/server identifier. */
   id: number;
-  action: BulkAction;
+  action: UncertaintyAction;
   message: string;
 }
 

@@ -2,7 +2,7 @@
   import QueueScreen from "./QueueScreen.svelte";
   import CollisionDialog from "./CollisionDialog.svelte";
   import { SAMPLE_ITEMS } from "./sampleData";
-  import type { BulkAction, QueueItem } from "./queue/types";
+  import type { BulkAction, QueueItem, RecordRetireTarget } from "./queue/types";
   import { NativeQueueController } from "./queue/native-controller";
   import { projectBatchRecovery } from "./queue/native-controller";
   import type { BatchRecoveryView, CollisionAction, NativeState } from "./queue/native-controller";
@@ -1035,11 +1035,18 @@
     }
   }
 
-  function handleNativeControl(action: "pause" | "resume" | "removeRecord", id: string) {
+  function handleNativeControl(action: "pause" | "resume", id: string) {
     // Native-only: always route through the controller bridge. Never mutate
     // rows locally; ack does not mean the daemon transitioned (it settles async).
     if (!isTauri) return;
     void controller?.control(action, id);
+  }
+
+  function handleNativeRetire(target: RecordRetireTarget) {
+    // Native-only: relay the exact captured ID+incarnation+connection key.
+    // Never retarget from a fresher row or fetch a new token.
+    if (!isTauri || typeof target.connectionKey !== "number") return;
+    void controller?.retireRecord(target.id, target.incarnation, target.connectionKey);
   }
 
   function handleBulkControl(action: BulkAction) {
@@ -1626,6 +1633,7 @@
       selectedPause={snapshot.selectedPause ?? null}
       onPauseSelected={(targets) => { void controller?.pauseSelected(targets); }}
       onControl={handleNativeControl}
+      onRetireRecord={handleNativeRetire}
       isManaged={isManaged}
       openingId={locationOpeningId}
       locationError={locationError}

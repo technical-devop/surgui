@@ -169,7 +169,9 @@ $CollisionAPITestNames = @(
   'TestSurguiAttemptPurgeFailsClosedWithoutDeleting',
   'TestSurguiAttemptRecordRemovalHelpRetainsIncompleteFile',
   'TestSurguiAttemptStartupIntegrityRetainsRemovedWorkingFileBesideActive',
-  'TestSurguiAttemptStartupIntegrityDefersManagedCleanup'
+  'TestSurguiAttemptStartupIntegrityDefersManagedCleanup',
+  'TestSurguiRecordRetirementHTTPConditionalPreservesFilesAndRejectsReplacement',
+  'TestSurguiRecordRetirementHTTPUnsupportedPendingAndMissingFailClosed'
 )
 $CollisionTestName = 'TestCollisionNamingBrowserSuffixPreservesExistingFile'
 $ReplacementTestName = 'TestCollisionNamingReplacePolicyPreservesOriginalAsBackup'
@@ -272,7 +274,8 @@ $CollisionTestNames = @(
   'TestSurguiAttemptHeldQueuedPublicationCancelRetainsFiles',
   'TestSurguiAttemptResumeAdmissionGuardMarked',
   'TestSurguiAttemptResumeAdmissionGuardUnmarked',
-  'TestSurguiAttemptResumeBatchAdmissionGuard'
+  'TestSurguiAttemptResumeBatchAdmissionGuard',
+  'TestSurguiAttemptConditionalRetirementTOCTOURetainsReplacement'
 )
 $AttemptAPITestNames = @(
   'TestSurguiAttemptSameURLUniqueIDsAndSafeRemoval',
@@ -283,7 +286,9 @@ $AttemptAPITestNames = @(
   'TestSurguiAttemptPurgeFailsClosedWithoutDeleting',
   'TestSurguiAttemptRecordRemovalHelpRetainsIncompleteFile',
   'TestSurguiAttemptStartupIntegrityRetainsRemovedWorkingFileBesideActive',
-  'TestSurguiAttemptStartupIntegrityDefersManagedCleanup'
+  'TestSurguiAttemptStartupIntegrityDefersManagedCleanup',
+  'TestSurguiRecordRetirementHTTPConditionalPreservesFilesAndRejectsReplacement',
+  'TestSurguiRecordRetirementHTTPUnsupportedPendingAndMissingFailClosed'
 )
 $AttemptOrchTestNames = @(
   'TestSurguiAttemptActiveCancelSettlesAndSuppressesRetry',
@@ -313,7 +318,8 @@ $AttemptOrchTestNames = @(
   'TestSurguiAttemptHeldQueuedPublicationCancelRetainsFiles',
   'TestSurguiAttemptResumeAdmissionGuardMarked',
   'TestSurguiAttemptResumeAdmissionGuardUnmarked',
-  'TestSurguiAttemptResumeBatchAdmissionGuard'
+  'TestSurguiAttemptResumeBatchAdmissionGuard',
+  'TestSurguiAttemptConditionalRetirementTOCTOURetainsReplacement'
 )
 $AdmissionCommitTestNames = @(
   'TestAdmissionRecoverySnapshotCases',
@@ -331,7 +337,13 @@ $AdmissionCommitTestNames = @(
   'TestStartupCleanupAdmissionGuardDefersMixedRows',
   'TestStartupCleanupCommittedAndLegacyControls',
   'TestStartupCleanupStrictUnsupportedMasterPreserved',
-  'TestStartupCleanupAdmissionGuardBoundedNoDeadlock'
+  'TestStartupCleanupAdmissionGuardBoundedNoDeadlock',
+  'TestSurguiRecordIncarnationPersistenceAndRestart',
+  'TestSurguiRecordRetirementConditionalPreservesFilesAndRejectsReplacement',
+  'TestSurguiRecordRetirementConditionalTOCTOU',
+  'TestSurguiPendingRetirementRecoveryRejectsReplacementOnRestart',
+  'TestSurguiPendingRetirementRecoveryValidMatchAndLegacyUnconditional',
+  'TestSurguiPendingRetirementRecoveryCorruptAndOrphanFailClosed'
 )
 $StartupCmdTestNames = @(
   'TestAdmissionHTTPRouter',
@@ -363,7 +375,9 @@ $StartupTuiMandatorySubtests = @(
 $StartupServiceTestNames = @(
   'TestLocalDownloadService_ListMembershipWithoutScheduler',
   'TestLocalDownloadService_ListStoreFailurePreservesErrorIdentity',
-  'TestLocalDownloadService_ListStoreFailureRedactsPath'
+  'TestLocalDownloadService_ListStoreFailureRedactsPath',
+  'TestLocalDownloadService_ConditionalRetirementPreservesFilesAndRejectsReplacement',
+  'TestRemoteDownloadService_RecordRetirementFailClosed'
 )
 $Out = Join-Path $RepoRoot 'src-tauri\resources\surge-x86_64-pc-windows-msvc.exe'
 $CommittedLicense = Join-Path $RepoRoot 'src-tauri\resources\Surge-LICENSE'
