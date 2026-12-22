@@ -22,10 +22,9 @@ use crate::progress_stream::ProgressStream;
 use crate::surge_client::{
     valid_canonical_admission_id, valid_record_incarnation, validate_download_url, AddOutcome,
     AdmissionLookupOutcome, BulkControlAction, BulkControlOutcome, CollisionAction,
-    CollisionChallenge, CollisionRecoveryLookup, CollisionResolution, ConnectError,
-    ControlAction, CorrelatedAddError, CorrelatedAddOutcome, Download, SurgeClient,
-    MAX_CONCURRENT_DOWNLOADS_MAX, MAX_CONCURRENT_DOWNLOADS_MIN, MAX_DOWNLOAD_DIR_LEN,
-    MAX_RATE_LIMIT_BPS,
+    CollisionChallenge, CollisionRecoveryLookup, CollisionResolution, ConnectError, ControlAction,
+    CorrelatedAddError, CorrelatedAddOutcome, Download, SurgeClient, MAX_CONCURRENT_DOWNLOADS_MAX,
+    MAX_CONCURRENT_DOWNLOADS_MIN, MAX_DOWNLOAD_DIR_LEN, MAX_RATE_LIMIT_BPS,
 };
 
 /// How often an async lifecycle operation checks the app-shutdown flag.
@@ -3096,10 +3095,7 @@ impl ConnectionManager {
         if !valid_record_incarnation(incarnation) {
             return Err(BridgeError::RetireMalformed);
         }
-        binding
-            .client
-            .retire_record_only(id, incarnation)
-            .await?;
+        binding.client.retire_record_only(id, incarnation).await?;
         // The POST has already been dispatched. A poisoned state lock or an
         // epoch change after the await cannot prove the old daemon did not
         // retire the record, so report uncertainty instead of State/Superseded.
@@ -17861,7 +17857,10 @@ mod tests {
         assert_eq!(ack.id, "retire-id");
         let captured = server.join().expect("server thread panicked");
         assert_eq!(captured.len(), 3);
-        assert_eq!(rate_test_path(&captured[2]), "/download/retire?id=retire-id");
+        assert_eq!(
+            rate_test_path(&captured[2]),
+            "/download/retire?id=retire-id"
+        );
         assert!(captured[2].request_line.starts_with("POST "));
         let body: serde_json::Value =
             serde_json::from_str(&captured[2].body).expect("retire request JSON");
@@ -17912,7 +17911,10 @@ mod tests {
         assert_eq!(error, BridgeError::RetireStale);
         let captured = server.join().expect("server thread panicked");
         assert_eq!(captured.len(), 3);
-        assert_eq!(rate_test_path(&captured[2]), "/download/retire?id=retire-id");
+        assert_eq!(
+            rate_test_path(&captured[2]),
+            "/download/retire?id=retire-id"
+        );
         let body: serde_json::Value =
             serde_json::from_str(&captured[2].body).expect("retire request JSON");
         assert_eq!(body["incarnation"], RATE_TEST_RETIRE_TOKEN);
@@ -17937,10 +17939,19 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn conditional_record_retirement_classifies_unsupported_legacy_and_stale_without_fallback() {
+    async fn conditional_record_retirement_classifies_unsupported_legacy_and_stale_without_fallback(
+    ) {
         let cases = [
-            ("404 Not Found", "404 page not found\n", ConnectError::RetireUnsupported),
-            ("405 Method Not Allowed", "Method not allowed\n", ConnectError::RetireUnsupported),
+            (
+                "404 Not Found",
+                "404 page not found\n",
+                ConnectError::RetireUnsupported,
+            ),
+            (
+                "405 Method Not Allowed",
+                "Method not allowed\n",
+                ConnectError::RetireUnsupported,
+            ),
             (
                 "501 Not Implemented",
                 "Record retirement is unavailable on this server\n",
@@ -17951,13 +17962,21 @@ mod tests {
                 "Record retirement service is unavailable\n",
                 ConnectError::RetireUnsupported,
             ),
-            ("409 Conflict", "Record identity is unsupported\n", ConnectError::RetireLegacy),
+            (
+                "409 Conflict",
+                "Record identity is unsupported\n",
+                ConnectError::RetireLegacy,
+            ),
             (
                 "409 Conflict",
                 "Record identity does not match the selected record\n",
                 ConnectError::RetireStale,
             ),
-            ("404 Not Found", "Download not found\n", ConnectError::RetireStale),
+            (
+                "404 Not Found",
+                "Download not found\n",
+                ConnectError::RetireStale,
+            ),
             (
                 "400 Bad Request",
                 "Invalid record retirement request\n",
@@ -17984,7 +18003,10 @@ mod tests {
             );
             let captured = server.join().expect("server thread panicked");
             assert_eq!(captured.len(), 2);
-            assert_eq!(rate_test_path(&captured[1]), "/download/retire?id=retire-id");
+            assert_eq!(
+                rate_test_path(&captured[1]),
+                "/download/retire?id=retire-id"
+            );
             assert!(captured[1].request_line.starts_with("POST "));
             assert!(
                 captured.iter().all(|request| {
@@ -18029,7 +18051,10 @@ mod tests {
             assert_eq!(error, ConnectError::RetireUnconfirmed);
             let captured = server.join().expect("server thread panicked");
             assert_eq!(captured.len(), 2);
-            assert_eq!(rate_test_path(&captured[1]), "/download/retire?id=retire-id");
+            assert_eq!(
+                rate_test_path(&captured[1]),
+                "/download/retire?id=retire-id"
+            );
             assert_eq!(
                 captured
                     .iter()
@@ -18104,16 +18129,17 @@ mod tests {
         assert_eq!(error, ConnectError::RetireMalformed);
         let captured = server.join().expect("server thread panicked");
         assert_eq!(captured.len(), 1, "only the connect /list may be sent");
-        assert_eq!(captured[0].request_line.split_whitespace().next(), Some("GET"));
+        assert_eq!(
+            captured[0].request_line.split_whitespace().next(),
+            Some("GET")
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn conditional_record_retirement_rejects_superseded_snapshot_epoch_before_post() {
         let list = rate_test_retire_list(RATE_TEST_RETIRE_TOKEN);
-        let (base_a, server_a) = rate_test_spawn_scripted(vec![
-            ("200 OK", list.clone()),
-            ("200 OK", list),
-        ]);
+        let (base_a, server_a) =
+            rate_test_spawn_scripted(vec![("200 OK", list.clone()), ("200 OK", list)]);
         let (base_b, server_b) =
             rate_test_spawn_scripted(vec![("200 OK", RATE_TEST_LIST.to_string())]);
         let manager = ConnectionManager::default();
@@ -18140,19 +18166,24 @@ mod tests {
         assert_eq!(error, BridgeError::Superseded);
         let captured_a = server_a.join().expect("server A thread panicked");
         let captured_b = server_b.join().expect("server B thread panicked");
-        assert_eq!(captured_a.len(), 2, "listener A must see only connect + snapshot");
-        assert_eq!(captured_b.len(), 1, "listener B must see only its connect /list");
+        assert_eq!(
+            captured_a.len(),
+            2,
+            "listener A must see only connect + snapshot"
+        );
+        assert_eq!(
+            captured_b.len(),
+            1,
+            "listener B must see only its connect /list"
+        );
         assert!(
-            captured_a
-                .iter()
-                .chain(captured_b.iter())
-                .all(|request| {
-                    let path = rate_test_path(request);
-                    !path.contains("/download/retire")
-                        && !path.contains("/delete")
-                        && !path.contains("/purge")
-                        && !path.contains("/download/incarnation")
-                }),
+            captured_a.iter().chain(captured_b.iter()).all(|request| {
+                let path = rate_test_path(request);
+                !path.contains("/download/retire")
+                    && !path.contains("/delete")
+                    && !path.contains("/purge")
+                    && !path.contains("/download/incarnation")
+            }),
             "superseded connection must send no retirement request"
         );
         manager.disconnect();
@@ -18162,7 +18193,10 @@ mod tests {
     async fn pause_route_remains_unchanged_by_conditional_retirement() {
         let (base, server) = rate_test_spawn_scripted(vec![
             ("200 OK", RATE_TEST_LIST.to_string()),
-            ("200 OK", r#"{"status":"pause_requested","id":"pause-id"}"#.to_string()),
+            (
+                "200 OK",
+                r#"{"status":"pause_requested","id":"pause-id"}"#.to_string(),
+            ),
         ]);
         let client = SurgeClient::connect(&base, "test-token")
             .await
@@ -18254,7 +18288,10 @@ mod tests {
         assert_eq!(captured_a.len(), 3);
         assert!(pause_test_is_list_only(&captured_a[0]));
         assert!(pause_test_is_list_only(&captured_a[1]));
-        assert_eq!(rate_test_path(&captured_a[2]), "/download/retire?id=retire-id");
+        assert_eq!(
+            rate_test_path(&captured_a[2]),
+            "/download/retire?id=retire-id"
+        );
         assert!(captured_a[2].request_line.starts_with("POST "));
         let body: serde_json::Value =
             serde_json::from_str(&captured_a[2].body).expect("retire request JSON");
@@ -18347,7 +18384,10 @@ mod tests {
 
         let captured = server.finish();
         assert_eq!(captured.len(), 3);
-        assert_eq!(rate_test_path(&captured[2]), "/download/retire?id=retire-id");
+        assert_eq!(
+            rate_test_path(&captured[2]),
+            "/download/retire?id=retire-id"
+        );
         assert!(captured[2].request_line.starts_with("POST "));
         let body: serde_json::Value =
             serde_json::from_str(&captured[2].body).expect("retire request JSON");

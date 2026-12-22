@@ -996,7 +996,10 @@ async fn control_download_posts_exact_authenticated_path() {
     use surge_desktop_lib::surge_client::ControlAction;
 
     const FIXTURE_ID: &str = "file 1 & 2";
-    let routes = [("/pause", "pause_requested"), ("/resume", "resume_requested")];
+    let routes = [
+        ("/pause", "pause_requested"),
+        ("/resume", "resume_requested"),
+    ];
     for (index, (path, status)) in routes.iter().enumerate() {
         let action = match index {
             0 => ControlAction::Pause,
