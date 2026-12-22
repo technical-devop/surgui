@@ -54,6 +54,54 @@
 //                    link is absent from DOM and draft again and focus
 //                    stays on the toggle
 //
+// Independent conditional record-retirement scenario (fresh page per
+// viewport, same real App/QueueScreen/controller):
+//   retire-selected       supported snapshot row with a valid daemon
+//                         incarnation; selected detail Remove is enabled
+//   retire-confirm        real Remove click opens the confirmation with the
+//                         metadata-only/files-retained warning and keyboard
+//                         focus on Confirm remove
+//   retire-replaced       controlled same-ID replacement arrives via real
+//                         Refresh; pending confirmation clears, Remove is
+//                         disabled with the explanatory note, and no retire
+//                         IPC is sent (never retarget)
+//   retire-held           real Confirm remove with held retire IPC; busy
+//                         note, row still present, one invocation
+//   retire-acknowledged   held ACK released; at least one snapshot is
+//                         observed after the fixture ACK (the first such
+//                         invocation is fixture-tagged
+//                         "post-ack-first-observed"; tagging shows timing
+//                         only, so a concurrent poll could supply that
+//                         read) and the real UI shows the row removed
+//   retire-legacy-missing snapshot row omits the identity; disabled Remove
+//                         plus the explanatory note, zero retire IPC
+//   retire-legacy-malformed
+//                         snapshot row carries a malformed token (sanitized
+//                         away) at a distinct synthetic speed; the rendered
+//                         speed is the DOM barrier proving this snapshot
+//                         replaced the preceding missing snapshot; same
+//                         disabled note, zero retire IPC
+//   retire-reconnect      retire held across real Disconnect + Start bundled
+//                         daemon (snapshot/frontend epoch changes); the
+//                         persistent previous-connection record-removal
+//                         notice is visible with its accessible Dismiss
+//                         control, the warning is dismissed via that real
+//                         button, and only then is the late ACK released:
+//                         it is ignored with no notice resurrection, no row
+//                         mutation, and no new retirement IPC
+//   retire-rejected       daemon rejection after Confirm (fixed safe copy,
+//                         raw code/detail absent), one invocation, no retry
+//   retire-ambiguous      malformed/ambiguous reply after Confirm (fixed
+//                         unconfirmed copy), one invocation, no retry/mutation
+//
+// Fixture assumptions: rows carry explicit daemon-issued UUID incarnations
+// from sample.json (replacement/malformed values are synthetic too; none may
+// enter reports), the product's capability is represented by supported
+// snapshot incarnation + retire_from_queue_snapshot ACK, and connection epoch
+// changes on real Disconnect/Start bundled daemon. Current product warning
+// and persistent uncertainty-notice copies are asserted verbatim and may
+// change with the pending correction.
+//
 // Pause is asserted from bounded IPC labels only (never ids): exactly one
 // chosen-row pause_from_queue_snapshot call, no other/unknown pause, and
 // no add/stop/remove/delete/control/bulk command caused by the pause step.
@@ -81,8 +129,9 @@
 //
 // Outputs (CI artifact only): PNG screenshots, manifest.json (names,
 // viewports, and bounded counts only — never URLs, args, tokens, page
-// text, or admission/queue ids), and on failure a fixed-schema
-// diagnostics.json plus a failure screenshot.
+// text, or admission/queue ids), and on failure a bounded fixed-schema
+// diagnostics.json only. No failure screenshot is ever written: the page
+// at failure may render forbidden synthetic values.
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -129,6 +178,67 @@ const QUEUE_IDS = QUEUE_ROWS.map((row) => row.id).filter(Boolean);
 const CHOSEN_QUEUE_RESULT_NAME = CHOSEN_QUEUE_ROW
   ? CHOSEN_QUEUE_ROW.name.replace(/\./g, "·")
   : "";
+const OTHER_QUEUE_NAME = OTHER_QUEUE_ROW?.name ?? "";
+
+const RETIRE = SAMPLE.retire ?? {};
+const RETIRE_REPLACEMENT_NAME = RETIRE.replacementName ?? "";
+const RETIRE_REPLACEMENT_INCARNATION = RETIRE.replacementIncarnation ?? "";
+const RETIRE_MALFORMED_INCARNATION = RETIRE.malformedIncarnation ?? "";
+const RETIRE_MALFORMED_SPEED_BPS = RETIRE.malformedSpeedBps ?? 0;
+// Mirrors queue.ts formatBytes/trim for the MB range these synthetic speeds
+// live in; only used to recognise the malformed row's rendered speed label.
+function syntheticMbSpeedLabel(bps) {
+  const rounded = Math.round((bps / 1_000_000) * 10) / 10;
+  const text = Number.isInteger(rounded) ? `${rounded}.0` : `${rounded}`;
+  return `${text} MB/s`;
+}
+const CHOSEN_SPEED_LABEL = syntheticMbSpeedLabel(CHOSEN_QUEUE_ROW?.speedBps ?? 0);
+const MALFORMED_SPEED_LABEL = syntheticMbSpeedLabel(RETIRE_MALFORMED_SPEED_BPS);
+const RETIRE_REJECTED_RAW_ERROR = RETIRE.rejectedRawError ?? "";
+const RETIRE_REJECTED_CODE = RETIRE_REJECTED_RAW_ERROR.split(":")[0].trim();
+// Current product copy (QueueScreen/controller); warning copy may change with
+// the pending correction, so keep these as named contract assumptions.
+const REMOVE_CONFIRM_WARNING =
+  "Removing retires only the queue record metadata for the captured row identity. Completed final files, partial working files, and backups remain. Partial bytes may change.";
+const REMOVE_UNAVAILABLE_NOTE =
+  "Record removal is unavailable for this selection. The current daemon snapshot did not include a matching supported immutable record identity; nothing was removed.";
+const REMOVE_BUSY_NOTE = "Sending to daemon… state settles asynchronously.";
+const RETIRE_REJECTED_MESSAGE =
+  "The selected row changed or no longer exists before removal. Nothing was retargeted or removed.";
+const RETIRE_UNCONFIRMED_MESSAGE =
+  "Record removal could not be confirmed. The daemon may finish it later or after a restart; nothing was retried automatically.";
+// Current product's persistent previous-connection uncertainty notice
+// (QueueScreen .bulk-uncertain-text + controller record retirement notice).
+const RETIRE_RECONNECT_NOTICE =
+  "A record-only removal request from the previous connection may have been sent and may have completed. Its outcome was not confirmed and it was not retried automatically.";
+const RETIRE_RECONNECT_DISMISS_LABEL = "Dismiss record removal warning";
+const REMOVE_UNAVAILABLE_LABEL_SUFFIX =
+  "(unavailable — no matching supported record identity)";
+
+// Every synthetic value that must never enter manifest/diagnostics text.
+// Incarnation values are synthetic daemon tokens, not secrets in production,
+// but the proof treats them as raw identifiers that stay off reports.
+const RETIRE_INCARNATIONS = [
+  ...new Set(
+    [
+      ...QUEUE_ROWS.map((row) => row.incarnation),
+      RETIRE_REPLACEMENT_INCARNATION,
+    ].filter((value) => typeof value === "string" && value.length > 0),
+  ),
+];
+const REPORT_FORBIDDEN_VALUES = [
+  SAMPLE.ambiguous,
+  AMBIGUOUS_SIGNATURE,
+  AMBIGUOUS_PATH,
+  "signature=",
+  "Bearer",
+  "01234567-89ab",
+  RETIRE_MALFORMED_INCARNATION,
+  RETIRE_REJECTED_RAW_ERROR,
+  RETIRE_REJECTED_CODE,
+  ...QUEUE_IDS,
+  ...RETIRE_INCARNATIONS,
+].filter((value) => typeof value === "string" && value.length > 0);
 
 const VIEWPORTS = [
   { id: "desktop", width: 1280, height: 800, isMobile: false, hasTouch: false },
@@ -142,6 +252,7 @@ const screenshots = [];
 const overflowByState = {};
 const ipcByViewport = {};
 const queuePauseByViewport = {};
+const retireByViewport = {};
 let externalBlocked = 0;
 let consoleErrorCount = 0;
 let pageErrorCount = 0;
@@ -303,6 +414,55 @@ async function proofQueuePause(page) {
     const proof = window.__VISUAL_PROOF__;
     return proof ? { heldPauses: proof.control.heldCounts().pauses ?? 0 } : null;
   });
+}
+
+async function proofRetire(page) {
+  return page.evaluate(() => {
+    const proof = window.__VISUAL_PROOF__;
+    return proof ? { heldRetires: proof.control.heldCounts().retires ?? 0 } : null;
+  });
+}
+
+function retireLabelCounts(calls) {
+  const labels = {
+    chosen: 0,
+    other: 0,
+    "stale-token": 0,
+    "stale-epoch": 0,
+    unsupported: 0,
+    malformed: 0,
+    missing: 0,
+    unknown: 0,
+  };
+  for (const call of calls) {
+    if (call.command === "retire_from_queue_snapshot" && call.label in labels) {
+      labels[call.label] += 1;
+    }
+  }
+  return labels;
+}
+
+function retireInvocationCount(calls) {
+  return calls.filter((call) => call.command === "retire_from_queue_snapshot").length;
+}
+
+function snapshotCommandCount(calls) {
+  return calls.filter((call) => call.command === "list_downloads_snapshot").length;
+}
+
+// First snapshot observed after an applying retire ACK: the fixture labels
+// only the first snapshot invoked after the ACK mutation as
+// "post-ack-first-observed"; every other snapshot stays "unknown". The
+// tag reflects invocation timing only, not the caller, so a concurrent
+// scheduled poll could supply that first observed read. Counting it can
+// therefore show at least one post-ACK snapshot was observed, never that
+// the retire action itself issued it or how many snapshots in total
+// followed the ACK.
+function postAckFirstObservedCount(calls) {
+  return calls.filter(
+    (call) =>
+      call.command === "list_downloads_snapshot" && call.label === "post-ack-first-observed",
+  ).length;
 }
 
 async function assertQueueIdsAbsent(page, checkId) {
@@ -473,6 +633,123 @@ function recordStepInvariants(state, viewportId, before, after, expected) {
     after.admission.releaseMatched ===
       before.admission.releaseMatched + (expected.releases ?? 0) &&
       after.admission.releaseUnmatched === 0,
+  );
+}
+
+// Counts-only invariants for one retirement step: exact retire invocations,
+// no automatic retry/recover call, no legacy delete/remove fallback, no
+// per-row/bulk control, no add/pause, and only the chosen row label.
+function recordRetireCounts(state, viewportId, before, after, expectedRetire) {
+  const beforeLabels = retireLabelCounts(before.calls);
+  const afterLabels = retireLabelCounts(after.calls);
+  recordCheck(
+    `${state}.${viewportId}.retire-invocations-exact`,
+    retireInvocationCount(after.calls) ===
+      retireInvocationCount(before.calls) + expectedRetire,
+  );
+  recordCheck(
+    `${state}.${viewportId}.retire-chosen-only`,
+    afterLabels.chosen === beforeLabels.chosen + expectedRetire &&
+      afterLabels.other === beforeLabels.other &&
+      afterLabels["stale-token"] === beforeLabels["stale-token"] &&
+      afterLabels["stale-epoch"] === beforeLabels["stale-epoch"] &&
+      afterLabels.unsupported === beforeLabels.unsupported &&
+      afterLabels.malformed === beforeLabels.malformed &&
+      afterLabels.missing === beforeLabels.missing &&
+      afterLabels.unknown === beforeLabels.unknown,
+  );
+  recordCheck(
+    `${state}.${viewportId}.no-retry-recover`,
+    commandDeltaCount(
+      before.calls,
+      after.calls,
+      (command) => /retry|recover/.test(command),
+    ) === 0,
+  );
+  recordCheck(
+    `${state}.${viewportId}.no-extra-mutation`,
+    commandDeltaCount(
+      before.calls,
+      after.calls,
+      (command) =>
+        /delete|remove/.test(command) ||
+        command === "control_download" ||
+        command === "bulk_control" ||
+        command === "pause_from_queue_snapshot" ||
+        /^add_/.test(command),
+    ) === 0,
+  );
+}
+
+// Boolean-only synthetic-value absence check: no incarnation token, malformed
+// fixture token, rejected raw error detail, signature, or queue/admission id
+// may appear in visible text, the draft, or (for non-id secrets) outerHTML.
+async function assertRetireSecretsAbsent(page, checkId) {
+  const ignoredTextOnly = new Set(["signature=", "Bearer"]);
+  const queueIdSet = new Set(QUEUE_IDS);
+  const textForbidden = REPORT_FORBIDDEN_VALUES.filter((value) => !ignoredTextOnly.has(value));
+  const htmlForbidden = textForbidden.filter((value) => !queueIdSet.has(value));
+  const result = await page.evaluate(
+    ([htmlValues, textValues]) => {
+      const html = document.documentElement?.outerHTML ?? "";
+      const text = document.body?.textContent ?? "";
+      const draftEl = document.querySelector("#add-url");
+      const draft = draftEl instanceof HTMLTextAreaElement ? draftEl.value : "";
+      const clean = (value) =>
+        typeof value !== "string" ||
+        value.length === 0 ||
+        (!text.includes(value) && !draft.includes(value));
+      const htmlClean = (value) =>
+        typeof value !== "string" || value.length === 0 || !html.includes(value);
+      return htmlValues.every(htmlClean) && textValues.every(clean);
+    },
+    [htmlForbidden, textForbidden],
+  );
+  recordCheck(checkId, result);
+}
+
+// Rendered speed of one queue row (first .row-meta span), matched by exact
+// row name; "" when the row is absent. Used only as a boolean DOM barrier.
+async function rowSpeedLabel(page, name) {
+  return page.evaluate((rowName) => {
+    const rows = Array.from(document.querySelectorAll("li.row"));
+    const row = rows.find(
+      (item) => (item.querySelector(".row-name")?.textContent ?? "").trim() === rowName,
+    );
+    return (row?.querySelector(".row-meta span")?.textContent ?? "").trim();
+  }, name);
+}
+
+async function recordControlInViewport(page, locator, checkId) {
+  // Scroll the real control into view first, then require its full box
+  // (left/right/top/bottom) inside the actual viewport on both axes.
+  await locator.scrollIntoViewIfNeeded();
+  const metrics = await locator.evaluate((el) => {
+    const rect = el.getBoundingClientRect();
+    return {
+      left: rect.left,
+      right: rect.right,
+      top: rect.top,
+      bottom: rect.bottom,
+      width: rect.width,
+      height: rect.height,
+      scrollWidth: el.scrollWidth,
+      clientWidth: el.clientWidth,
+    };
+  });
+  const viewport = await page.evaluate(() => ({
+    width: window.innerWidth,
+    height: window.innerHeight,
+  }));
+  recordCheck(
+    checkId,
+    metrics.width > 0 &&
+      metrics.height > 0 &&
+      metrics.left >= -0.5 &&
+      metrics.right <= viewport.width + 0.5 &&
+      metrics.top >= -0.5 &&
+      metrics.bottom <= viewport.height + 0.5 &&
+      metrics.scrollWidth <= metrics.clientWidth + 1,
   );
 }
 
@@ -844,14 +1121,9 @@ async function runViewport(browser, viewport) {
       },
     };
   } catch (failure) {
-    try {
-      const file = `failure-${viewport.id}-${currentStep}.png`;
-      await page.screenshot({ path: path.join(OUT_DIR, file), fullPage: true });
-      const bytes = fs.statSync(path.join(OUT_DIR, file)).size;
-      screenshots.push({ file, state: currentStep, viewport: viewport.id, width: viewport.width, height: viewport.height, bytes });
-    } catch {
-      // Page may already be gone; diagnostics.json is the fixed record.
-    }
+    // No failure screenshot is written: the rendered page may contain
+    // forbidden synthetic tokens/ids. Bounded sanitized diagnostics.json
+    // (written by main) is the only failure record.
     throw failure;
   } finally {
     // Best-effort: settle any held mock IPC so no promise outlives the page.
@@ -1120,14 +1392,9 @@ async function runQueueViewport(browser, viewport) {
       rows: QUEUE_ROWS.length,
     };
   } catch (failure) {
-    try {
-      const file = `failure-${viewport.id}-${currentStep}.png`;
-      await page.screenshot({ path: path.join(OUT_DIR, file), fullPage: true });
-      const bytes = fs.statSync(path.join(OUT_DIR, file)).size;
-      screenshots.push({ file, state: currentStep, viewport: viewport.id, width: viewport.width, height: viewport.height, bytes });
-    } catch {
-      // Page may already be gone; diagnostics.json is the fixed record.
-    }
+    // No failure screenshot is written: the rendered page may contain
+    // forbidden synthetic tokens/ids. Bounded sanitized diagnostics.json
+    // (written by main) is the only failure record.
     throw failure;
   } finally {
     // Best-effort: settle any held mock IPC so no promise outlives the page.
@@ -1368,14 +1635,9 @@ async function runRevealViewport(browser, viewport) {
     recordToggleNoIpc("reveal-rehidden", viewport.id, beforeHide, afterHide);
     await captureState(page, viewport, "reveal-rehidden");
   } catch (failure) {
-    try {
-      const file = `failure-${viewport.id}-${currentStep}.png`;
-      await page.screenshot({ path: path.join(OUT_DIR, file), fullPage: true });
-      const bytes = fs.statSync(path.join(OUT_DIR, file)).size;
-      screenshots.push({ file, state: currentStep, viewport: viewport.id, width: viewport.width, height: viewport.height, bytes });
-    } catch {
-      // Page may already be gone; diagnostics.json is the fixed record.
-    }
+    // No failure screenshot is written: the rendered page may contain
+    // forbidden synthetic tokens/ids. Bounded sanitized diagnostics.json
+    // (written by main) is the only failure record.
     throw failure;
   } finally {
     // Best-effort: settle any held mock IPC so no promise outlives the page.
@@ -1386,6 +1648,750 @@ async function runRevealViewport(browser, viewport) {
       .catch(() => {});
     await context.close();
   }
+}
+
+// Independent conditional record-retirement scenario: a fresh page (its own
+// synthetic IPC mock state) per viewport. Every visible state is reached by
+// clicking real Refresh/row/Remove/Confirm/Disconnect/Start buttons; control
+// only arms the fixture's next snapshot/replacement/retire reply. No DOM
+// state is forged and no screenshot is fabricated.
+async function runRetireViewport(browser, viewport) {
+  currentViewport = viewport.id;
+  const context = await browser.newContext({
+    viewport: { width: viewport.width, height: viewport.height },
+    isMobile: viewport.isMobile,
+    hasTouch: viewport.hasTouch,
+  });
+  await context.route("**/*", (route) => {
+    const url = new URL(route.request().url());
+    if (url.hostname === HOST || url.hostname === "localhost") {
+      void route.continue();
+    } else {
+      externalBlocked += 1;
+      void route.abort();
+    }
+  });
+  const page = await context.newPage();
+  page.on("console", (msg) => {
+    if (msg.type() === "error") consoleErrorCount += 1;
+  });
+  page.on("pageerror", () => {
+    pageErrorCount += 1;
+  });
+
+  const chosenName = CHOSEN_QUEUE_ROW?.name ?? "";
+  const replacementName = RETIRE_REPLACEMENT_NAME;
+  const rowMain = (name) =>
+    page.locator("li.row").filter({ hasText: name }).locator("button.row-main");
+  const removeEnabled = (name) =>
+    page.getByRole("button", { name: `Remove ${name} from queue`, exact: true });
+  const removeUnavailable = (name) =>
+    page.getByRole("button", {
+      name: `Remove ${name} from queue ${REMOVE_UNAVAILABLE_LABEL_SUFFIX}`,
+      exact: true,
+    });
+  const confirmGroup = (name) =>
+    page.getByRole("group", { name: `Confirm removal of ${name}`, exact: true });
+  const confirmButton = page.getByRole("button", { name: /^Confirm remove$/i });
+  const cancelButton = page.getByRole("button", { name: /^Cancel$/i });
+  const refreshButton = page.getByRole("button", { name: "Refresh", exact: true });
+  const unavailableNote = page.getByText(REMOVE_UNAVAILABLE_NOTE, { exact: true });
+  const busyNote = page.getByText(REMOVE_BUSY_NOTE, { exact: true });
+  const refreshAndWait = async (label) => {
+    const before = await snapshotProof(page);
+    const beforeSnapshots = snapshotCommandCount(before.calls);
+    await refreshButton.click();
+    // Deterministic rendered-snapshot barrier, evaluated atomically in one
+    // page task: a post-click snapshot invocation must exist AND the App DOM
+    // must show that read settled (Daemon-connection Refresh button enabled
+    // labelled "Refresh", badge exactly "Connected" — not "Refreshing…").
+    // The controller emits items + refreshing=false together and the Svelte
+    // flush (microtask) precedes the next evaluate task, so settled DOM
+    // implies the snapshot was rendered; a stale pre-click render cannot
+    // satisfy it once the click's read is in flight. No fixed sleep is used
+    // as a barrier (waitFor only polls the observation).
+    await waitFor(async () => {
+      const rendered = await page.evaluate((beforeCount) => {
+        const proof = window.__VISUAL_PROOF__;
+        const invocations = proof
+          ? proof.calls.filter((c) => c.command === "list_downloads_snapshot").length
+          : 0;
+        const conn = document.querySelector('section[aria-label="Daemon connection"]');
+        const btn = conn
+          ? Array.from(conn.querySelectorAll("button")).find((b) =>
+              ["Refresh", "Refreshing…"].includes((b.textContent ?? "").trim()),
+            )
+          : undefined;
+        const badge = (document.querySelector(".conn-badge")?.textContent ?? "").trim();
+        const settled =
+          btn instanceof HTMLButtonElement &&
+          !btn.disabled &&
+          (btn.textContent ?? "").trim() === "Refresh" &&
+          badge === "Connected";
+        return invocations > beforeCount && settled;
+      }, beforeSnapshots);
+      return rendered ? true : null;
+    }, `${label}-refresh-rendered`);
+  };
+  const waitHeldRetire = (count, label) =>
+    waitFor(async () => {
+      const held = await proofRetire(page);
+      return held && held.heldRetires === count ? held : null;
+    }, label);
+  const openConfirm = async (name, label) => {
+    await removeEnabled(name).click();
+    await waitFor(
+      async () => ((await confirmGroup(name).count()) === 1 ? true : null),
+      `${label}-confirm-group`,
+    );
+  };
+
+  try {
+    currentStep = "retire-selected";
+    await page.goto(PROOF_URL, { waitUntil: "domcontentloaded" });
+    await waitFor(async () => {
+      const badge = await page.locator(".conn-badge").textContent().catch(() => "");
+      return badge?.includes("Connected") ? badge : null;
+    }, "retire-connected-badge");
+    await waitFor(async () => {
+      const help = await page.locator("#hash-batch-help").textContent().catch(() => "");
+      return help?.includes("Default for future batches: off.") ? help : null;
+    }, "retire-hash-default-loaded");
+    await page.evaluate(() => window.__VISUAL_PROOF__.control.enableRetireScenario());
+    await refreshAndWait("retire-selected");
+    await waitFor(
+      async () => ((await rowMain(chosenName).count()) === 1 ? true : null),
+      "retire-chosen-row-visible",
+    );
+    await waitFor(
+      async () => ((await removeEnabled(chosenName).count()) === 1 ? true : null),
+      "retire-remove-enabled-visible",
+    );
+    const selectedRemove = removeEnabled(chosenName);
+    recordCheck(
+      `retire-selected.${viewport.id}.remove-enabled`,
+      !(await selectedRemove.isDisabled()) &&
+        (await selectedRemove.getAttribute("aria-expanded")) === "false",
+    );
+    await recordControlInViewport(
+      page,
+      selectedRemove,
+      `retire-selected.${viewport.id}.remove-in-viewport`,
+    );
+    recordCheck(
+      `retire-selected.${viewport.id}.fixture-supported-identity`,
+      Boolean(CHOSEN_QUEUE_ROW?.incarnation && OTHER_QUEUE_ROW?.incarnation),
+    );
+    await assertRetireSecretsAbsent(
+      page,
+      `retire-selected.${viewport.id}.no-synthetic-secrets`,
+    );
+    await captureState(page, viewport, "retire-selected");
+
+    // Confirmation: real Remove click; the product moves keyboard focus to the
+    // Confirm remove button via queueMicrotask (observed, never forced here).
+    currentStep = "retire-confirm";
+    const beforeConfirm = await snapshotProof(page);
+    await openConfirm(chosenName, "retire-confirm");
+    await waitForText(page, REMOVE_CONFIRM_WARNING, "retire-confirm-warning");
+    await waitFor(
+      async () =>
+        (await confirmButton
+          .evaluate((el) => el === document.activeElement)
+          .catch(() => false))
+          ? true
+          : null,
+      "retire-confirm-focus",
+    );
+    const confirmText = await pageText(page);
+    const confirmWarning = page.locator(".remove-explain");
+    const confirmFocused = await confirmButton.evaluate((el) => el === document.activeElement);
+    recordCheck(
+      `retire-confirm.${viewport.id}.warning-exact`,
+      confirmText.includes(REMOVE_CONFIRM_WARNING) &&
+        confirmText.includes("Completed final files, partial working files, and backups remain."),
+    );
+    recordCheck(
+      `retire-confirm.${viewport.id}.confirm-focus`,
+      confirmFocused,
+    );
+    recordCheck(
+      `retire-confirm.${viewport.id}.controls-enabled-accessible`,
+      !(await confirmButton.isDisabled()) &&
+        !(await cancelButton.isDisabled()) &&
+        (await confirmGroup(chosenName).count()) === 1 &&
+        (await removeEnabled(chosenName).count()) === 0,
+    );
+    await recordControlInViewport(
+      page,
+      confirmWarning,
+      `retire-confirm.${viewport.id}.warning-in-viewport`,
+    );
+    await recordControlInViewport(
+      page,
+      confirmButton,
+      `retire-confirm.${viewport.id}.confirm-in-viewport`,
+    );
+    await recordControlInViewport(
+      page,
+      cancelButton,
+      `retire-confirm.${viewport.id}.cancel-in-viewport`,
+    );
+    const snapConfirm = await snapshotProof(page);
+    recordRetireCounts("retire-confirm", viewport.id, beforeConfirm, snapConfirm, 0);
+    await assertRetireSecretsAbsent(
+      page,
+      `retire-confirm.${viewport.id}.no-synthetic-secrets`,
+    );
+    await captureState(page, viewport, "retire-confirm");
+
+    // Same-ID replacement while confirmation is pending: the real Refresh
+    // snapshot carries a new incarnation; pending confirmation must clear and
+    // Remove must disable with the explanatory note, sending zero retire IPC.
+    currentStep = "retire-replaced";
+    const beforeReplaced = await snapshotProof(page);
+    await page.evaluate(() => window.__VISUAL_PROOF__.control.replaceChosenRetireRow());
+    await refreshAndWait("retire-replaced");
+    await waitFor(
+      async () => ((await rowMain(replacementName).count()) === 1 ? true : null),
+      "retire-replaced-row-visible",
+    );
+    await waitFor(
+      async () => ((await page.locator(".remove-confirm").count()) === 0 ? true : null),
+      "retire-replaced-confirm-cleared",
+    );
+    await waitFor(
+      async () => ((await removeUnavailable(replacementName).count()) === 1 ? true : null),
+      "retire-replaced-remove-disabled",
+    );
+    await waitForText(page, REMOVE_UNAVAILABLE_NOTE, "retire-replaced-note");
+    const disabledReplacement = removeUnavailable(replacementName);
+    const replacementDetailName = (
+      (await page.locator(".detail-name").textContent().catch(() => "")) ?? ""
+    ).trim();
+    const snapReplaced = await snapshotProof(page);
+    recordCheck(
+      `retire-replaced.${viewport.id}.stale-confirmation-cleared`,
+      (await page.locator(".remove-confirm").count()) === 0 &&
+        (await confirmGroup(chosenName).count()) === 0 &&
+        (await confirmGroup(replacementName).count()) === 0,
+    );
+    recordCheck(
+      `retire-replaced.${viewport.id}.disabled-explanatory-note`,
+      (await disabledReplacement.isDisabled()) &&
+        replacementDetailName === replacementName &&
+        (await pageText(page)).includes(REMOVE_UNAVAILABLE_NOTE),
+    );
+    recordCheck(
+      `retire-replaced.${viewport.id}.never-retargeted`,
+      retireInvocationCount(snapReplaced.calls) === 0,
+    );
+    recordRetireCounts("retire-replaced", viewport.id, beforeReplaced, snapReplaced, 0);
+    await recordControlInViewport(
+      page,
+      disabledReplacement,
+      `retire-replaced.${viewport.id}.remove-in-viewport`,
+    );
+    await recordControlInViewport(
+      page,
+      unavailableNote,
+      `retire-replaced.${viewport.id}.note-in-viewport`,
+    );
+    await assertRetireSecretsAbsent(
+      page,
+      `retire-replaced.${viewport.id}.no-synthetic-secrets`,
+    );
+    await captureState(page, viewport, "retire-replaced");
+
+    // Restore the supported row and select it through its real row button so
+    // its captured incarnation is rebound for the next proof.
+    await page.evaluate(() => window.__VISUAL_PROOF__.control.resetRetireRows());
+    await refreshAndWait("retire-reset-held");
+    await waitFor(
+      async () => ((await rowMain(chosenName).count()) === 1 ? true : null),
+      "retire-reset-chosen-visible",
+    );
+    await rowMain(chosenName).click();
+    await waitFor(
+      async () => ((await removeEnabled(chosenName).count()) === 1 ? true : null),
+      "retire-reset-remove-enabled",
+    );
+
+    // Held retirement: real Confirm click with the IPC held; one invocation,
+    // row still visible, busy note, no enabled remove/confirm action.
+    currentStep = "retire-held";
+    await page.evaluate(() => window.__VISUAL_PROOF__.control.holdNextRetire());
+    const beforeHeld = await snapshotProof(page);
+    await openConfirm(chosenName, "retire-held");
+    await confirmButton.click();
+    await waitForText(page, REMOVE_BUSY_NOTE, "retire-held-busy");
+    await waitHeldRetire(1, "retire-held-ipc");
+    const enabledRemoveActionCount = await page
+      .locator(".detail-actions button")
+      .evaluateAll((buttons) =>
+        buttons.filter((button) => {
+          if (button.disabled) return false;
+          const text = `${button.textContent ?? ""} ${button.getAttribute("aria-label") ?? ""}`;
+          return /remove/i.test(text);
+        }).length,
+      );
+    const snapHeld = await snapshotProof(page);
+    recordCheck(
+      `retire-held.${viewport.id}.row-still-visible-busy`,
+      (await rowMain(chosenName).count()) === 1 &&
+        (await busyNote.count()) === 1 &&
+        enabledRemoveActionCount === 0,
+    );
+    await recordControlInViewport(
+      page,
+      busyNote,
+      `retire-held.${viewport.id}.busy-in-viewport`,
+    );
+    recordRetireCounts("retire-held", viewport.id, beforeHeld, snapHeld, 1);
+    await assertRetireSecretsAbsent(
+      page,
+      `retire-held.${viewport.id}.no-synthetic-secrets`,
+    );
+    await captureState(page, viewport, "retire-held");
+
+    // Acknowledged receipt: release the held ACK and observe at least one
+    // snapshot after the fixture ACK (the first such invocation is
+    // fixture-tagged "post-ack-first-observed"). The tag shows timing
+    // only: a concurrent scheduled poll could supply that first observed
+    // read, so this does not prove the retire action issued it. The real
+    // UI below shows the confirmed row removed, no retry/mutation.
+    currentStep = "retire-acknowledged";
+    const beforeAck = await snapshotProof(page);
+    const beforePostAckFirstObserved = postAckFirstObservedCount(beforeAck.calls);
+    await page.evaluate(() => window.__VISUAL_PROOF__.control.releaseHeldRetire("ack"));
+    await waitHeldRetire(0, "retire-ack-released");
+    // Barrier: wait until at least one snapshot has been observed after
+    // the ACK (its first invocation was tagged) before trusting the
+    // row-removal render below.
+    await waitFor(async () => {
+      const now = await snapshotProof(page);
+      return postAckFirstObservedCount(now.calls) >= beforePostAckFirstObserved + 1
+        ? true
+        : null;
+    }, "retire-ack-postack-first-observed");
+    await waitFor(
+      async () =>
+        (await rowMain(chosenName).count()) === 0 &&
+        (await page.locator("li.row").count()) === 1
+          ? true
+          : null,
+      "retire-ack-row-removed",
+    );
+    await waitFor(
+      async () => ((await page.locator(".conn-error").count()) === 0 ? true : null),
+      "retire-ack-no-error",
+    );
+    const snapAck = await snapshotProof(page);
+    recordCheck(
+      `retire-acknowledged.${viewport.id}.acknowledged-receipt`,
+      (await rowMain(chosenName).count()) === 0 &&
+        (await page.locator("li.row").count()) === 1 &&
+        (await page.locator("li.row").filter({ hasText: OTHER_QUEUE_NAME }).count()) === 1 &&
+        (await page.locator(".conn-error").count()) === 0,
+    );
+    // At least one snapshot was observed after the fixture ACK: the first
+    // such invocation carries the "post-ack-first-observed" tag. A
+    // concurrent poll could have supplied that read, so this asserts
+    // timing/observation only, not who issued the snapshot nor how many
+    // snapshots followed in total.
+    recordCheck(
+      `retire-acknowledged.${viewport.id}.post-ack-first-observed`,
+      postAckFirstObservedCount(snapAck.calls) >= beforePostAckFirstObserved + 1,
+    );
+    recordCheck(
+      `retire-acknowledged.${viewport.id}.retire-invocation-total`,
+      retireInvocationCount(snapAck.calls) === 1,
+    );
+    recordRetireCounts("retire-acknowledged", viewport.id, beforeAck, snapAck, 0);
+    await assertRetireSecretsAbsent(
+      page,
+      `retire-acknowledged.${viewport.id}.no-synthetic-secrets`,
+    );
+    await captureState(page, viewport, "retire-acknowledged");
+
+    // Missing legacy identity: restored row snapshot omits incarnation; real
+    // Refresh + row selection must show disabled Remove with explanatory note.
+    await page.evaluate(() => window.__VISUAL_PROOF__.control.resetRetireRows());
+    await refreshAndWait("retire-reset-legacy");
+    await waitFor(
+      async () => ((await rowMain(chosenName).count()) === 1 ? true : null),
+      "retire-legacy-reset-visible",
+    );
+    await rowMain(chosenName).click();
+    await waitFor(
+      async () => ((await removeEnabled(chosenName).count()) === 1 ? true : null),
+      "retire-legacy-reset-enabled",
+    );
+    currentStep = "retire-legacy-missing";
+    const beforeLegacy = await snapshotProof(page);
+    await page.evaluate(() => window.__VISUAL_PROOF__.control.setChosenRetireIdentity("missing"));
+    await refreshAndWait("retire-legacy-missing");
+    await waitFor(
+      async () => ((await removeUnavailable(chosenName).count()) === 1 ? true : null),
+      "retire-legacy-missing-disabled",
+    );
+    await rowMain(chosenName).click();
+    await waitForText(page, REMOVE_UNAVAILABLE_NOTE, "retire-legacy-missing-note");
+    const disabledMissing = removeUnavailable(chosenName);
+    const snapMissing = await snapshotProof(page);
+    recordCheck(
+      `retire-legacy-missing.${viewport.id}.disabled-explanatory-note`,
+      (await disabledMissing.isDisabled()) &&
+        (await removeEnabled(chosenName).count()) === 0 &&
+        (await page.locator(".remove-confirm").count()) === 0 &&
+        (await pageText(page)).includes(REMOVE_UNAVAILABLE_NOTE),
+    );
+    recordCheck(
+      `retire-legacy-missing.${viewport.id}.zero-retire-ipc`,
+      retireInvocationCount(snapMissing.calls) === 1 &&
+        retireLabelCounts(snapMissing.calls).unsupported === 0,
+    );
+    recordRetireCounts("retire-legacy-missing", viewport.id, beforeLegacy, snapMissing, 0);
+    await recordControlInViewport(
+      page,
+      disabledMissing,
+      `retire-legacy-missing.${viewport.id}.remove-in-viewport`,
+    );
+    await recordControlInViewport(
+      page,
+      unavailableNote,
+      `retire-legacy-missing.${viewport.id}.note-in-viewport`,
+    );
+    await assertRetireSecretsAbsent(
+      page,
+      `retire-legacy-missing.${viewport.id}.no-synthetic-secrets`,
+    );
+    await captureState(page, viewport, "retire-legacy-missing");
+
+    currentStep = "retire-legacy-malformed";
+    // Stale-state guard: in the preceding missing snapshot the chosen row
+    // renders at its fixture speed and the malformed marker is absent, so
+    // the marker wait below can only pass on the malformed render itself.
+    recordCheck(
+      `retire-legacy-malformed.${viewport.id}.missing-speed-baseline`,
+      (await rowSpeedLabel(page, chosenName)) === CHOSEN_SPEED_LABEL &&
+        CHOSEN_SPEED_LABEL !== MALFORMED_SPEED_LABEL,
+    );
+    const beforeMalformed = await snapshotProof(page);
+    await page.evaluate(() => window.__VISUAL_PROOF__.control.setChosenRetireIdentity("malformed"));
+    await refreshAndWait("retire-legacy-malformed");
+    await waitFor(
+      async () =>
+        (await rowSpeedLabel(page, chosenName)) === MALFORMED_SPEED_LABEL ? true : null,
+      "retire-legacy-malformed-rendered",
+    );
+    recordCheck(
+      `retire-legacy-malformed.${viewport.id}.malformed-snapshot-rendered`,
+      (await rowSpeedLabel(page, chosenName)) === MALFORMED_SPEED_LABEL,
+    );
+    await rowMain(chosenName).click();
+    await waitForText(page, REMOVE_UNAVAILABLE_NOTE, "retire-legacy-malformed-note");
+    const disabledMalformed = removeUnavailable(chosenName);
+    const snapMalformed = await snapshotProof(page);
+    recordCheck(
+      `retire-legacy-malformed.${viewport.id}.disabled-explanatory-note`,
+      (await disabledMalformed.isDisabled()) &&
+        (await removeEnabled(chosenName).count()) === 0 &&
+        (await page.locator(".remove-confirm").count()) === 0 &&
+        (await pageText(page)).includes(REMOVE_UNAVAILABLE_NOTE),
+    );
+    recordCheck(
+      `retire-legacy-malformed.${viewport.id}.zero-retire-ipc`,
+      retireInvocationCount(snapMalformed.calls) === 1 &&
+        retireLabelCounts(snapMalformed.calls).malformed === 0,
+    );
+    recordRetireCounts("retire-legacy-malformed", viewport.id, beforeMalformed, snapMalformed, 0);
+    await recordControlInViewport(
+      page,
+      disabledMalformed,
+      `retire-legacy-malformed.${viewport.id}.remove-in-viewport`,
+    );
+    await recordControlInViewport(
+      page,
+      unavailableNote,
+      `retire-legacy-malformed.${viewport.id}.note-in-viewport`,
+    );
+    await assertRetireSecretsAbsent(
+      page,
+      `retire-legacy-malformed.${viewport.id}.no-synthetic-secrets`,
+    );
+    await captureState(page, viewport, "retire-legacy-malformed");
+
+    // Restore supported selection for rejected/ambiguous backend replies.
+    await page.evaluate(() => window.__VISUAL_PROOF__.control.resetRetireRows());
+    await refreshAndWait("retire-reset-rejected");
+    await waitFor(
+      async () => ((await rowMain(chosenName).count()) === 1 ? true : null),
+      "retire-rejected-reset-visible",
+    );
+    await rowMain(chosenName).click();
+    await waitFor(
+      async () => ((await removeEnabled(chosenName).count()) === 1 ? true : null),
+      "retire-rejected-reset-enabled",
+    );
+
+    currentStep = "retire-rejected";
+    const beforeRejected = await snapshotProof(page);
+    await page.evaluate(() => window.__VISUAL_PROOF__.control.setNextRetireOutcome("reject"));
+    await openConfirm(chosenName, "retire-rejected");
+    await confirmButton.click();
+    await waitForText(page, RETIRE_REJECTED_MESSAGE, "retire-rejected-message");
+    await waitFor(
+      async () => {
+        const button = removeEnabled(chosenName);
+        return (await button.count()) === 1 && !(await button.isDisabled()) ? true : null;
+      },
+      "retire-rejected-settled",
+    );
+    const snapRejected = await snapshotProof(page);
+    const rejectedText = await pageText(page);
+    const rejectedAlert = page.locator(".conn-error");
+    recordCheck(
+      `retire-rejected.${viewport.id}.safe-rejection-copy`,
+      rejectedText.includes(RETIRE_REJECTED_MESSAGE) &&
+        !rejectedText.includes(RETIRE_REJECTED_RAW_ERROR) &&
+        (await rejectedAlert.count()) === 1 &&
+        (await rejectedAlert.getAttribute("role")) === "alert" &&
+        (await page.locator(".remove-confirm").count()) === 0 &&
+        (await rowMain(chosenName).count()) === 1,
+    );
+    recordRetireCounts("retire-rejected", viewport.id, beforeRejected, snapRejected, 1);
+    await assertRetireSecretsAbsent(
+      page,
+      `retire-rejected.${viewport.id}.no-synthetic-secrets`,
+    );
+    await captureState(page, viewport, "retire-rejected");
+
+    // Ambiguous/invalid receipt: Outcome unconfirmed; row still present, no
+    // automatic retry, no extra mutation, fixed unconfirmed copy only.
+    currentStep = "retire-ambiguous";
+    const beforeAmbiguous = await snapshotProof(page);
+    await page.evaluate(() => window.__VISUAL_PROOF__.control.setNextRetireOutcome("ambiguous"));
+    await openConfirm(chosenName, "retire-ambiguous");
+    await confirmButton.click();
+    await waitForText(page, RETIRE_UNCONFIRMED_MESSAGE, "retire-ambiguous-message");
+    await waitFor(
+      async () => {
+        const button = removeEnabled(chosenName);
+        return (await button.count()) === 1 && !(await button.isDisabled()) ? true : null;
+      },
+      "retire-ambiguous-settled",
+    );
+    const snapAmbiguous = await snapshotProof(page);
+    const ambiguousText = await pageText(page);
+    const ambiguousAlert = page.locator(".conn-error");
+    recordCheck(
+      `retire-ambiguous.${viewport.id}.unconfirmed-copy`,
+      ambiguousText.includes(RETIRE_UNCONFIRMED_MESSAGE) &&
+        !ambiguousText.includes("could not be confirmed in time") &&
+        (await ambiguousAlert.count()) === 1 &&
+        (await ambiguousAlert.getAttribute("role")) === "alert" &&
+        (await page.locator(".remove-confirm").count()) === 0 &&
+        (await rowMain(chosenName).count()) === 1,
+    );
+    recordCheck(
+      `retire-ambiguous.${viewport.id}.retire-invocation-total`,
+      retireInvocationCount(snapAmbiguous.calls) === 3,
+    );
+    recordRetireCounts("retire-ambiguous", viewport.id, beforeAmbiguous, snapAmbiguous, 1);
+    await assertRetireSecretsAbsent(
+      page,
+      `retire-ambiguous.${viewport.id}.no-synthetic-secrets`,
+    );
+    await captureState(page, viewport, "retire-ambiguous");
+
+    // Held retirement across real Disconnect + Start bundled daemon: clear the
+    // prior error with a real Refresh first (so a stale prior message cannot
+    // masquerade as a reconnect notice), hold retire, reconnect (fixture
+    // bumps snapshot/frontend epoch), assert + screenshot the reconnect
+    // uncertainty notice, dismiss it via its real button, and only then
+    // release the late ACK (see tail below).
+    await page.evaluate(() => window.__VISUAL_PROOF__.control.resetRetireRows());
+    await refreshAndWait("retire-reset-reconnect");
+    await waitFor(
+      async () => ((await rowMain(chosenName).count()) === 1 ? true : null),
+      "retire-reconnect-reset-visible",
+    );
+    await rowMain(chosenName).click();
+    await waitFor(
+      async () => ((await removeEnabled(chosenName).count()) === 1 ? true : null),
+      "retire-reconnect-reset-enabled",
+    );
+    await waitFor(async () => {
+      const text = await pageText(page);
+      return !text.includes(RETIRE_UNCONFIRMED_MESSAGE) &&
+        !text.includes(RETIRE_REJECTED_MESSAGE) &&
+        (await page.locator(".conn-error").count()) === 0
+        ? true
+        : null;
+    }, "retire-reconnect-prior-error-cleared");
+
+    currentStep = "retire-reconnect";
+    const beforeReconnectHeld = await snapshotProof(page);
+    await page.evaluate(() => window.__VISUAL_PROOF__.control.holdNextRetire());
+    await openConfirm(chosenName, "retire-reconnect");
+    await confirmButton.click();
+    await waitForText(page, REMOVE_BUSY_NOTE, "retire-reconnect-busy");
+    await waitHeldRetire(1, "retire-reconnect-held");
+    const snapReconnectHeld = await snapshotProof(page);
+    recordRetireCounts("retire-reconnect-held", viewport.id, beforeReconnectHeld, snapReconnectHeld, 1);
+
+    await page.getByRole("button", { name: "Disconnect", exact: true }).click();
+    await waitFor(async () => {
+      const badge = await page.locator(".conn-badge").textContent().catch(() => "");
+      return badge?.includes("Offline") ? badge : null;
+    }, "retire-reconnect-offline");
+    await waitHeldRetire(1, "retire-reconnect-held-persists");
+    await page.getByRole("button", { name: "Start bundled daemon", exact: true }).click();
+    await waitFor(async () => {
+      const badge = await page.locator(".conn-badge").textContent().catch(() => "");
+      return badge?.includes("Connected") ? badge : null;
+    }, "retire-reconnect-connected");
+    await waitFor(
+      async () => ((await rowMain(chosenName).count()) === 1 ? true : null),
+      "retire-reconnect-row-visible",
+    );
+    await waitFor(
+      async () => ((await removeEnabled(chosenName).count()) === 1 ? true : null),
+      "retire-reconnect-remove-enabled",
+    );
+    const snapReconnectConnected = await snapshotProof(page);
+    recordCheck(
+      `retire-reconnect.${viewport.id}.no-retry-on-reconnect`,
+      retireInvocationCount(snapReconnectConnected.calls) === 4,
+    );
+    recordRetireCounts("retire-reconnect-online", viewport.id, snapReconnectHeld, snapReconnectConnected, 0);
+
+    // The uncertainty notice is recorded at the epoch change while the
+    // retire IPC is still held, so it (and its Dismiss control) is asserted
+    // and screenshotted BEFORE dismissal and BEFORE the late ACK release.
+    // The screenshot therefore keeps the previous notice-visible state; the
+    // late-ACK effect is proven by the post-dismissal assertions below.
+    await waitForText(page, RETIRE_RECONNECT_NOTICE, "retire-reconnect-notice");
+    await waitHeldRetire(1, "retire-reconnect-held-before-dismissal");
+    const reconnectText = await pageText(page);
+    const snapReconnectPreAck = await snapshotProof(page);
+    const reconnectNotice = page
+      .locator(".bulk-uncertain-text")
+      .filter({ hasText: RETIRE_RECONNECT_NOTICE });
+    const reconnectDismiss = page.getByRole("button", {
+      name: RETIRE_RECONNECT_DISMISS_LABEL,
+      exact: true,
+    });
+    recordCheck(
+      `retire-reconnect.${viewport.id}.row-not-retargeted-or-removed`,
+      (await rowMain(chosenName).count()) === 1 &&
+        ((await page.locator(".detail-name").textContent().catch(() => "")) ?? "").trim() ===
+          chosenName &&
+        retireInvocationCount(snapReconnectPreAck.calls) === 4 &&
+        (await page.locator(".conn-error").count()) === 0,
+    );
+    recordRetireCounts("retire-reconnect", viewport.id, snapReconnectConnected, snapReconnectPreAck, 0);
+    await assertRetireSecretsAbsent(
+      page,
+      `retire-reconnect.${viewport.id}.no-synthetic-secrets`,
+    );
+    await captureState(page, viewport, "retire-reconnect");
+    recordCheck(
+      `retire-reconnect.${viewport.id}.explicit-uncertainty-notice`,
+      reconnectText.includes(RETIRE_RECONNECT_NOTICE) &&
+        (await reconnectNotice.count()) === 1 &&
+        (await reconnectNotice.getAttribute("role")) === "status",
+    );
+    recordCheck(
+      `retire-reconnect.${viewport.id}.dismiss-control-accessible`,
+      (await reconnectDismiss.count()) === 1 &&
+        !(await reconnectDismiss.isDisabled()),
+    );
+    await recordControlInViewport(
+      page,
+      reconnectNotice,
+      `retire-reconnect.${viewport.id}.notice-in-viewport`,
+    );
+    await recordControlInViewport(
+      page,
+      reconnectDismiss,
+      `retire-reconnect.${viewport.id}.dismiss-in-viewport`,
+    );
+
+    // Dismissal first: the real Dismiss button clears only the local notice.
+    const beforeDismissal = await snapshotProof(page);
+    await reconnectDismiss.click();
+    await waitFor(async () => {
+      const text = await pageText(page);
+      return !text.includes(RETIRE_RECONNECT_NOTICE) &&
+        (await reconnectNotice.count()) === 0 &&
+        (await reconnectDismiss.count()) === 0
+        ? true
+        : null;
+    }, "retire-reconnect-dismissed-notice");
+    const snapDismissed = await snapshotProof(page);
+    recordCheck(
+      `retire-reconnect-dismissed.${viewport.id}.notice-cleared-locally`,
+      retireInvocationCount(snapDismissed.calls) === 4 &&
+        (await rowMain(chosenName).count()) === 1,
+    );
+    recordRetireCounts("retire-reconnect-dismissed", viewport.id, beforeDismissal, snapDismissed, 0);
+    await assertRetireSecretsAbsent(
+      page,
+      `retire-reconnect-dismissed.${viewport.id}.no-synthetic-secrets`,
+    );
+
+    // Late ACK after dismissal: released only now, fenced by the changed
+    // epoch. A real Refresh + rendered-snapshot barrier then proves a fresh
+    // render resurrects neither the notice nor a retirement, and the row
+    // is neither removed nor retargeted.
+    const beforeLateAck = await snapshotProof(page);
+    await page.evaluate(() => window.__VISUAL_PROOF__.control.releaseHeldRetire("ack"));
+    await waitHeldRetire(0, "retire-reconnect-late-ack-released");
+    await refreshAndWait("retire-reconnect-late-ack");
+    const snapReconnect = await snapshotProof(page);
+    const lateAckText = await pageText(page);
+    recordCheck(
+      `retire-reconnect-late-ack.${viewport.id}.no-resurrection-no-new-retirement`,
+      !lateAckText.includes(RETIRE_RECONNECT_NOTICE) &&
+        (await reconnectNotice.count()) === 0 &&
+        (await reconnectDismiss.count()) === 0 &&
+        (await rowMain(chosenName).count()) === 1 &&
+        ((await page.locator(".detail-name").textContent().catch(() => "")) ?? "").trim() ===
+          chosenName &&
+        retireInvocationCount(snapReconnect.calls) === 4 &&
+        (await page.locator(".conn-error").count()) === 0,
+    );
+    recordRetireCounts("retire-reconnect-late-ack", viewport.id, beforeLateAck, snapReconnect, 0);
+    await assertRetireSecretsAbsent(
+      page,
+      `retire-reconnect-late-ack.${viewport.id}.no-synthetic-secrets`,
+    );
+
+    retireByViewport[viewport.id] = {
+      commands: commandCounts(snapReconnect.calls),
+      retireLabels: retireLabelCounts(snapReconnect.calls),
+      rows: QUEUE_ROWS.length,
+    };
+  } catch (failure) {
+    // No failure screenshot is written: the rendered page may contain
+    // forbidden synthetic tokens/ids. Bounded sanitized diagnostics.json
+    // (written by main) is the only failure record.
+    throw failure;
+  } finally {
+    // Best-effort: settle any held mock IPC so no promise outlives the page.
+    await page
+      .evaluate(() => {
+        window.__VISUAL_PROOF__?.control.settleAllHeld();
+      })
+      .catch(() => {});
+    await context.close();
+  }
+}
+
+function reportContainsSyntheticSecret(json) {
+  return REPORT_FORBIDDEN_VALUES.some((value) => json.includes(value));
 }
 
 function writeManifest(ok) {
@@ -1399,6 +2405,7 @@ function writeManifest(ok) {
     overflowPxByState: overflowByState,
     ipcByViewport,
     queuePauseByViewport,
+    retireByViewport,
     noSecretAssertions: checks.filter(
       (c) => c.pass && c.id.includes("no-ambiguous-shown"),
     ).length,
@@ -1407,13 +2414,7 @@ function writeManifest(ok) {
     pageErrors: pageErrorCount,
   };
   const json = JSON.stringify(manifest, null, 2);
-  if (
-    (AMBIGUOUS_SIGNATURE && json.includes(AMBIGUOUS_SIGNATURE)) ||
-    json.includes("signature=") ||
-    json.includes("Bearer") ||
-    json.includes("01234567-89ab") ||
-    QUEUE_IDS.some((id) => id && json.includes(id))
-  ) {
+  if (reportContainsSyntheticSecret(json)) {
     throw new ProofFailure("manifest:no-secrets", "manifest leaked a synthetic secret value");
   }
   fs.writeFileSync(path.join(OUT_DIR, "manifest.json"), `${json}\n`);
@@ -1432,12 +2433,39 @@ function writeDiagnostics(failure) {
     overflowPxByState: overflowByState,
     ipcByViewport,
     queuePauseByViewport,
+    retireByViewport,
     screenshotCount: screenshots.length,
     externalRequestsBlocked: externalBlocked,
     consoleErrors: consoleErrorCount,
     pageErrors: pageErrorCount,
   };
-  fs.writeFileSync(path.join(OUT_DIR, "diagnostics.json"), `${JSON.stringify(diagnostics, null, 2)}\n`);
+  let json = JSON.stringify(diagnostics, null, 2);
+  if (reportContainsSyntheticSecret(json)) {
+    // Fixed-schema redaction: never write sensitive URLs, synthetic tokens/ids,
+    // or raw error detail into diagnostics even if a future failure id leaks.
+    json = JSON.stringify(
+      {
+        schema: 1,
+        ok: false,
+        step: "redacted",
+        viewport: currentViewport,
+        failedCheck: "redacted:synthetic-value",
+        checksPassed: 0,
+        checksFailed: [],
+        overflowPxByState: {},
+        ipcByViewport: {},
+        queuePauseByViewport: {},
+        retireByViewport: {},
+        screenshotCount: 0,
+        externalRequestsBlocked: externalBlocked,
+        consoleErrors: consoleErrorCount,
+        pageErrors: pageErrorCount,
+      },
+      null,
+      2,
+    );
+  }
+  fs.writeFileSync(path.join(OUT_DIR, "diagnostics.json"), `${json}\n`);
 }
 
 async function main() {
@@ -1454,11 +2482,27 @@ async function main() {
       await runQueueViewport(browser, viewport);
       currentStep = "reveal-hidden";
       await runRevealViewport(browser, viewport);
+      currentStep = "retire-selected";
+      await runRetireViewport(browser, viewport);
     }
     recordCheck("global.external-requests-zero", externalBlocked === 0);
+    recordCheck(
+      "fixture.retire-synthetic-assumptions",
+      QUEUE_ROWS.length === 2 &&
+        Boolean(CHOSEN_QUEUE_ROW?.incarnation) &&
+        Boolean(OTHER_QUEUE_ROW?.incarnation) &&
+        Boolean(RETIRE_REPLACEMENT_NAME) &&
+        Boolean(RETIRE_REPLACEMENT_INCARNATION) &&
+        Boolean(RETIRE_MALFORMED_INCARNATION) &&
+        RETIRE_MALFORMED_SPEED_BPS >= 1_000_000 &&
+        RETIRE_MALFORMED_SPEED_BPS < 1_000_000_000 &&
+        MALFORMED_SPEED_LABEL !== CHOSEN_SPEED_LABEL &&
+        Boolean(RETIRE_REJECTED_RAW_ERROR),
+    );
     const allCommands = [
       ...Object.values(ipcByViewport).flatMap((v) => Object.keys(v.commands)),
       ...Object.values(queuePauseByViewport).flatMap((v) => Object.keys(v.commands)),
+      ...Object.values(retireByViewport).flatMap((v) => Object.keys(v.commands)),
     ];
     recordCheck(
       "global.no-unexpected-commands",
@@ -1486,6 +2530,23 @@ async function main() {
             v.pauseLabels?.chosen === 1 &&
             v.pauseLabels?.other === 0 &&
             v.pauseLabels?.unknown === 0,
+        ),
+    );
+    recordCheck(
+      "global.retire-exact-chosen-invocations",
+      Object.keys(retireByViewport).length === VIEWPORTS.length &&
+        Object.values(retireByViewport).every(
+          (v) =>
+            v.rows === 2 &&
+            v.commands?.retire_from_queue_snapshot === 4 &&
+            v.retireLabels?.chosen === 4 &&
+            v.retireLabels?.other === 0 &&
+            v.retireLabels?.["stale-token"] === 0 &&
+            v.retireLabels?.["stale-epoch"] === 0 &&
+            v.retireLabels?.unsupported === 0 &&
+            v.retireLabels?.malformed === 0 &&
+            v.retireLabels?.missing === 0 &&
+            v.retireLabels?.unknown === 0,
         ),
     );
     writeManifest(true);

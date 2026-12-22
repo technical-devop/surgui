@@ -1,7 +1,7 @@
 <script lang="ts">
   import { filterQueue, formatEta, formatSizePair, formatSpeed, groupByStatus, isAllVisibleChecked, isSomeVisibleChecked, lifecycleLabel, lifecycleSuffix, progressRatio, visibleCheckedIds } from "./queue/queue";
-  import { captureVisibleSelection, pruneSelectedGenerations, queueRowInspectLabel, toggleSelectedGeneration, visibleRequestOrdinals, type SelectedPauseTarget } from "./queue/selected-pause";
-  import type { BulkAction, BulkSummary, BulkUncertainty, HashIntentWarning, QueueItem, StatusFilter } from "./queue/types";
+  import { captureVisibleSelection, pruneSelectedGenerations, queueRowInspectLabel, toggleSelectedGeneration, validRecordIncarnation, visibleRequestOrdinals, type SelectedPauseTarget } from "./queue/selected-pause";
+  import type { BulkAction, BulkSummary, BulkUncertainty, HashIntentWarning, QueueItem, RecordRetireTarget, StatusFilter } from "./queue/types";
   import { STATUS_ORDER } from "./queue/types";
   import { findDownloadHash, hashCopyValue, hashDisplayForRow, isHashComplete } from "./queue/hashes";
   import type { DownloadHash } from "./queue/hashes";
@@ -16,6 +16,7 @@
     selectedPause = null,
     onPauseSelected = undefined,
     onControl = undefined,
+    onRetireRecord = undefined,
     isManaged = false,
     openingId = null,
     locationError = null,
@@ -45,7 +46,8 @@
     selectedPauseAvailable?: boolean;
     selectedPause?: { running: boolean; previousConnection?: boolean; results: Array<{ id: string; addedAt: number; name: string; status: "acknowledged" | "unconfirmed" | "not-attempted" }> } | null;
     onPauseSelected?: (targets: SelectedPauseTarget[]) => void;
-    onControl?: (action: "pause" | "resume" | "removeRecord", id: string) => void;
+    onControl?: (action: "pause" | "resume", id: string) => void;
+    onRetireRecord?: (target: RecordRetireTarget) => void;
     isManaged?: boolean;
     openingId?: string | null;
     locationError?: string | null;
@@ -108,11 +110,23 @@
     });
   });
 
+  function rowIncarnation(row: QueueItem | undefined | null): string | null {
+    const value = row?.incarnation;
+    return validRecordIncarnation(value) ? value : null;
+  }
+
+  function unresolvedActionLabel(action: BulkUncertainty["action"]): string {
+    if (action === "pauseAll") return "Pause all";
+    if (action === "resumeAll") return "Resume all";
+    return "record removal";
+  }
+
   let rows = $state<QueueItem[]>(items.map((i) => ({ ...i })));
   let query = $state("");
   let statusFilter = $state<StatusFilter>("all");
   let selectedId = $state<string | null>(rows.length > 0 ? rows[0].id : null);
-  let pendingRemoveId = $state<string | null>(null);
+  let selectedIncarnation = $state<string | null>(rowIncarnation(rows[0]));
+  let pendingRemove = $state<RecordRetireTarget | null>(null);
 
   // Bulk-checked set is independent from detail selection `selectedId`:
   // checkbox = selected-action intent, row button/detail
@@ -131,8 +145,14 @@
       const current = selectedId;
       if (next.length > 0 && (current === null || !next.some((r) => r.id === current))) {
         selectedId = next[0].id;
+        selectedIncarnation = rowIncarnation(next[0]);
       }
-      if (next.length === 0) selectedId = null;
+      if (next.length === 0) {
+        selectedId = null;
+        selectedIncarnation = null;
+      }
+      // Never rewrite selectedIncarnation for the same selected ID: a
+      // same-ID replacement must remain stale rather than silently retarget.
       // Prune checked ids for records that no longer exist. Hidden-by-filter
       // ids survive (explicit scope); removed ids never do.
       checkedGenerations = pruneSelectedGenerations(checkedGenerations, next);
@@ -151,27 +171,25 @@
     });
   });
 
-  // Pending two-click removal is selection- and connection-scoped: it survives
-  // same-selected-row refresh/poll, and backs out only on actual selection
-  // change, removal of the pending row, leaving native mode, or explicit Cancel.
+  // Pending two-click removal captures ID+incarnation+connection at the
+  // confirmation click. It survives same-row refresh only when that exact
+  // identity is still present; selection change, row replacement, connection
+  // change, leaving native mode, or explicit Cancel fails closed.
   $effect(() => {
     const _sel = selectedId;
     const _mode = mode;
-    const _idsKey = items.map((i) => i.id).join("\0");
+    const _connection = connectionKey;
+    const _items = items;
     untrack(() => {
-      const pending = pendingRemoveId;
+      const pending = pendingRemove;
       if (pending === null) return;
-      if (_mode !== "native") {
-        pendingRemoveId = null;
+      if (_mode !== "native" || _sel !== pending.id || _connection !== pending.connectionKey) {
+        pendingRemove = null;
         return;
       }
-      if (_sel !== pending) {
-        pendingRemoveId = null;
-        return;
-      }
-      const ids = _idsKey === "" ? [] : _idsKey.split("\0");
-      if (!ids.includes(pending)) {
-        pendingRemoveId = null;
+      const matching = _items.filter((item) => item.id === pending.id);
+      if (matching.length !== 1 || rowIncarnation(matching[0]) !== pending.incarnation) {
+        pendingRemove = null;
       }
     });
   });
@@ -199,6 +217,11 @@
   const filtered = $derived(filterQueue(rows, query, statusFilter));
   const requestOrdinals = $derived(visibleRequestOrdinals(selectedPause?.results ?? [], rows, filtered, selectedPause?.previousConnection ?? false));
   const selected = $derived(rows.find((r) => r.id === selectedId) ?? null);
+  const selectedRemoveAvailable = $derived(
+    selected !== null &&
+    selectedIncarnation !== null &&
+    rowIncarnation(selected) === selectedIncarnation,
+  );
   const activeSpeed = $derived(rows.filter((r) => r.status === "active").reduce((n, r) => n + r.speedBps, 0));
   const bulkBusy = $derived(bulkAction !== null);
   // One shared exclusion for row and bulk actions: exactly one action from
@@ -246,7 +269,10 @@
     // ids that still exist survive; only truly removed ids drop, keeping
     // hiddenCheckedCount honest with no stale counts.
     checkedGenerations = pruneSelectedGenerations(checkedGenerations, rows);
-    if (selectedId === id) selectedId = rows.length > 0 ? rows[0].id : null;
+    if (selectedId === id) {
+      selectedId = rows.length > 0 ? rows[0].id : null;
+      selectedIncarnation = rowIncarnation(rows[0]);
+    }
   }
 
   function actionsFor(item: QueueItem): { label: string; run: () => void }[] {
@@ -312,7 +338,7 @@
     </p>
   {:else if mode === "native"}
     <p class="notice notice-live" role="note">
-      <strong>Live daemon queue.</strong> Pause, Resume, and Remove record are available on the selected download. Daemon state can settle asynchronously after an action.
+      <strong>Live daemon queue.</strong> Pause and Resume are available on the selected download; conditional Remove record is available only when the daemon snapshot provides a supported immutable record identity. Daemon state can settle asynchronously after an action.
     </p>
   {:else}
     <p class="notice" role="note">
@@ -476,7 +502,7 @@
   {/if}
 
   {#if bulkUncertainties.length > 0 || bulkUncertaintyOverflow > 0}
-    <section class="bulk-uncertainty-region" aria-label="Unresolved bulk actions">
+    <section class="bulk-uncertainty-region" aria-label="Unresolved bulk actions and record removals">
       {#each bulkUncertainties as notice (notice.id)}
         <div class="bulk-uncertain">
           <p class="bulk-uncertain-text" role="status" aria-live="polite">{notice.message}</p>
@@ -484,7 +510,7 @@
             <button
               type="button"
               class="btn"
-              aria-label={`Dismiss ${notice.action === "pauseAll" ? "Pause all" : "Resume all"} warning`}
+              aria-label={`Dismiss ${unresolvedActionLabel(notice.action)} warning`}
               onclick={() => onDismissBulkUncertainty(notice.id)}
             >
               Dismiss
@@ -495,14 +521,14 @@
       {#if bulkUncertaintyOverflow > 0}
         <div class="bulk-uncertain-overflow-row">
           <p class="bulk-uncertain-overflow" role="status">
-            {bulkUncertaintyOverflow} additional unresolved bulk {bulkUncertaintyOverflow === 1 ? "action is" : "actions are"}
+            {bulkUncertaintyOverflow} additional unresolved bulk or record-removal {bulkUncertaintyOverflow === 1 ? "action is" : "actions are"}
             not listed here. They may still apply; none were retried automatically.
           </p>
           {#if onDismissBulkUncertaintyOverflow}
             <button
               type="button"
               class="btn"
-              aria-label="Dismiss overflowed bulk warnings"
+              aria-label="Dismiss overflowed action warnings"
               onclick={() => onDismissBulkUncertaintyOverflow()}
             >
               Dismiss
@@ -598,7 +624,11 @@
                 class="row-main"
                 aria-label={queueRowInspectLabel(item.name, item.status, lifecycleSuffix(item), pct, requestOrdinal)}
                 aria-current={selectedId === item.id ? "true" : undefined}
-                onclick={() => { selectedId = item.id; }}
+                onclick={() => {
+                  selectedId = item.id;
+                  selectedIncarnation = rowIncarnation(item);
+                  pendingRemove = null;
+                }}
               >
                 <span class="row-top">
                   <span class="status" data-status={item.status}>
@@ -788,6 +818,8 @@
             {@const isOpening = openingId !== null && openingId !== undefined}
             {@const isSelfOpening = openingId === sel.id}
             {@const locationBlocked = !isManaged || isBusy || isOpening}
+            {@const selectedToken = rowIncarnation(sel)}
+            {@const removeAvailable = selectedRemoveAvailable && selectedToken !== null && typeof connectionKey === "number" && onRetireRecord !== undefined}
             {#if nativePrimary !== null}
               <button
                 type="button"
@@ -797,7 +829,7 @@
                 aria-label={`${nativePrimary === "pause" ? "Pause" : "Resume"} ${sel.name}`}
                 onclick={() => {
                   if (isBusy || onControl === undefined) return;
-                  pendingRemoveId = null;
+                  pendingRemove = null;
                   onControl(nativePrimary, sel.id);
                 }}
               >
@@ -827,20 +859,21 @@
                 <p class="control-pending" role="alert">{locationError}</p>
               {/if}
             {/if}
-            {#if pendingRemoveId === sel.id}
+            {#if pendingRemove !== null && pendingRemove.id === sel.id && pendingRemove.connectionKey === connectionKey && selectedToken !== null && pendingRemove.incarnation === selectedToken}
               <div class="remove-confirm" role="group" aria-label={`Confirm removal of ${sel.name}`}>
-                <p class="remove-explain">Removing stops the active transfer. A completed final file remains. Partial bytes may change.</p>
+                <p class="remove-explain">Removing retires only the queue record metadata for the captured row identity. Completed final files, partial working files, and backups remain. Partial bytes may change.</p>
                 <div class="remove-confirm-actions">
                   <button
                     type="button"
                     id={`native-remove-${sel.id}-confirm`}
                     class="btn btn-danger"
-                    disabled={isBusy}
+                    disabled={isBusy || !removeAvailable}
                     aria-busy={isSelfBusy ? "true" : undefined}
                     onclick={() => {
-                      if (isBusy || onControl === undefined) return;
-                      pendingRemoveId = null;
-                      onControl("removeRecord", sel.id);
+                      const target = pendingRemove;
+                      if (isBusy || onRetireRecord === undefined || target === null || !removeAvailable || selectedToken === null || target.id !== sel.id || target.incarnation !== selectedToken || target.connectionKey !== connectionKey) return;
+                      pendingRemove = null;
+                      onRetireRecord({ ...target });
                     }}
                   >
                     {isSelfBusy ? "Removing…" : "Confirm remove"}
@@ -850,7 +883,7 @@
                     class="btn"
                     disabled={isBusy}
                     onclick={() => {
-                      pendingRemoveId = null;
+                      pendingRemove = null;
                       queueMicrotask(() => document.getElementById(`native-remove-${sel.id}`)?.focus());
                     }}
                   >
@@ -863,17 +896,20 @@
                 type="button"
                 id={`native-remove-${sel.id}`}
                 class="btn"
-                disabled={isBusy}
+                disabled={isBusy || !removeAvailable}
                 aria-expanded="false"
-                aria-label={`Remove ${sel.name} from queue`}
+                aria-label={removeAvailable ? `Remove ${sel.name} from queue` : `Remove ${sel.name} from queue (unavailable — no matching supported record identity)`}
                 onclick={() => {
-                  if (isBusy) return;
-                  pendingRemoveId = sel.id;
+                  if (isBusy || !removeAvailable || selectedToken === null) return;
+                  pendingRemove = { id: sel.id, incarnation: selectedToken, connectionKey: connectionKey ?? null };
                   queueMicrotask(() => document.getElementById(`native-remove-${sel.id}-confirm`)?.focus());
                 }}
               >
                 Remove from queue
               </button>
+              {#if !removeAvailable}
+                <p class="control-pending" role="note">Record removal is unavailable for this selection. The current daemon snapshot did not include a matching supported immutable record identity; nothing was removed.</p>
+              {/if}
             {/if}
             {#if isBusy}
               <p class="control-pending" role="status">Sending to daemon… state settles asynchronously.</p>

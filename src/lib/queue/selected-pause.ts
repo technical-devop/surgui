@@ -2,6 +2,12 @@ import type { QueueItem } from "./types.ts";
 
 export interface SelectedPauseTarget { id: string; addedAt: number }
 
+/** Daemon-issued immutable record identity shape; clients only relay it. */
+export function validRecordIncarnation(value: unknown): value is string {
+  return typeof value === "string" &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value);
+}
+
 /** Retain the visible row name; a request number is supplementary. */
 export function queueRowInspectLabel(name: string, status: string, suffix: string, percent: number, ordinal?: number): string {
   return `Inspect ${name}, status ${status}${suffix}, ${percent} percent${ordinal === undefined ? "" : `, Request ${ordinal}`}`;

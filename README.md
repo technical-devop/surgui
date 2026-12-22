@@ -219,8 +219,42 @@ another record.
 `/delete` intentionally leaves file contents on disk; `/purge` (`surge rm
 --purge`) fails closed without removing the record or files because a separate
 explicit file-deletion operation is not implemented by this change and no
-pathname or ownership check is claimed to prove object identity. Category-move
-metadata writes that may have renamed before failing directory sync preserve
+pathname or ownership check is claimed to prove object identity.
+
+### Conditional record-only retirement (patched managed daemon)
+
+Each record inserted into the patched daemon's durable master list receives a
+daemon-generated opaque incarnation token that is never accepted from clients
+and survives daemon restart. Authoritative `/list` row snapshots include that
+immutable binding only for a currently supported, unique, non-retiring record;
+the binding is derived from the same atomic persisted-record snapshot used to
+render the row (legacy, malformed, duplicate, pending, or retired rows omit it).
+The authenticated `POST /download/retire?id=<id>` route with body
+`{"incarnation":"<token>"}` validates the captured binding under the same
+per-record authority that guards admission, retirement, and ID reuse, durably
+records the pending retirement decision, and rechecks the binding under the
+store lock immediately before deleting only record/detail metadata; it never
+refetches a fresh token to reinterpret an old selection. The compatibility
+read-only route `GET /download/incarnation?id=<id>` remains available, but the
+desktop app relays the token captured from the rendered snapshot through
+selection/confirmation and does not call that lookup before retirement. Legacy
+records without a binding, same-ID replacements, missing/stale records,
+pending/retired records, invalid tokens, unsupported services/routes, and
+unsupported/older daemons fail closed without retargeting or metadata/payload
+mutation. The existing ID-only `/delete` route and Pause/Resume routes remain
+present for compatibility; the desktop app never falls back to `/delete` or
+`/purge`, and the old tokenless remove action is not reachable. Completed final
+files, partial `.surge` files, and replacement backups are preserved. A pending
+or unconfirmed retirement is reported as such because it may settle later or
+after a restart; no command retries it automatically. Startup recovery of a
+conditional pending marker requires a validated matching incarnation before
+deleting any detail/master metadata; mismatch/corrupt/unsupported markers fail
+closed and preserve the current record and files, while legacy unconditional
+pending markers keep their prior behavior. These are process-local/store
+cooperative fences for cooperating patched daemons only: older binaries, direct
+state writers, and arbitrary filesystem writers are not excluded.
+
+Category-move metadata writes that may have renamed before failing directory sync preserve
 both source and copied target files and report an unconfirmed failure instead of
 deleting the possibly referenced target.
 New non-replacement downloads publish with fail-if-exists/no-replace semantics
@@ -483,9 +517,18 @@ connection before starting a broadly-listening server.
   leaves the individual warnings in place. A busy/rejected bulk attempt never
   turns a still-confirmed request into an uncertainty warning. Server ids and
   raw per-item error strings are never rendered.
-- **Remove**: asks for confirmation, then calls `/delete`. It never calls `/purge`.
-  Record removal deletes only the queue record and resume metadata; completed
-  final files and incomplete working files remain on disk.
+- **Remove**: asks for confirmation bound to the selected row's captured
+  ID+incarnation snapshot identity, then sends one distinct conditional record
+  retirement request through the snapshot's connection epoch. It never fetches
+  a fresh token, retargets a replacement row, uses the legacy ID-only `/delete`
+  route as a fallback, or calls `/purge`. Unsupported/older daemons, rows with
+  no snapshot identity (legacy/unknown), changed connections, replaced rows,
+  and invalid tokens fail closed without metadata or file changes. Record
+  removal deletes only the queue record and resume metadata; completed final
+  files, partial working files, and backup files remain on disk. A pending or
+  unconfirmed outcome is reported honestly without claiming the queue was
+  refreshed, because retirement may settle later or after a daemon restart and
+  is not retried automatically.
 - **Disconnect**: stops the bundled managed daemon and clears the connection. An externally managed daemon is not stopped.
 - **Open download location**: offered on completed rows. Sends only the row id;
   the backend refreshes `/list` on the owned bundled daemon, requires exactly one

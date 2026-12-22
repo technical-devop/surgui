@@ -22,9 +22,35 @@
 // held, then released as a pause ACK echoing the held row id internally.
 // Queue row ids never leave this module: pause calls are recorded only as
 // the bounded labels "chosen" / "other" / "unknown".
+//
+// The independent retire scenario is gated by enableRetireScenario(). It
+// serves the same synthetic rows with valid daemon-issued incarnation tokens
+// and a snapshot epoch, models missing/malformed legacy identities and a
+// controlled same-ID replacement, bumps its snapshot epoch on
+// disconnect/managed reconnect, and bounds retire_from_queue_snapshot to one
+// held slot plus ACK / rejected / ambiguous replies. Retirement calls are
+// recorded only as bounded match labels; ids, incarnations, and raw fixture
+// errors never leave the page. The first list_downloads_snapshot invoked
+// after an ACK actually applies its row mutation is labelled
+// "post-ack-first-observed" (all other snapshots stay "unknown"); this
+// tags invocation timing only and does not identify the caller, so a
+// concurrent scheduled poll could supply that first observed read. The
+// malformed variant also carries a distinct synthetic speed so the rendered
+// malformed snapshot is DOM-distinguishable from the preceding missing one.
 import sample from "./sample.json";
 
 type Label = "ambiguous" | "unknown";
+type RetireVariant = "supported" | "replaced" | "missing" | "malformed";
+type RetireOutcome = "ack" | "reject" | "ambiguous";
+type RetireLabel =
+  | "chosen"
+  | "other"
+  | "stale-token"
+  | "stale-epoch"
+  | "unsupported"
+  | "malformed"
+  | "missing"
+  | "unknown";
 
 const LABEL_BY_URL = new Map<string, Label>([[sample.ambiguous, "ambiguous"]]);
 
@@ -36,6 +62,31 @@ const QUEUE_EPOCH = 7;
 const QUEUE_ROWS = sample.queueRows;
 const CHOSEN_QUEUE_ID = QUEUE_ROWS[0]?.id ?? "";
 let queueScenarioEnabled = false;
+
+// Independent conditional record-retirement scenario. The daemon capability
+// is represented the way the current product contract exposes it: a valid
+// immutable incarnation on a supported row snapshot plus a matching
+// retire_from_queue_snapshot ACK path. Legacy/malformed rows omit or corrupt
+// that binding, so the UI must fail closed before IPC.
+const RETIRE_BASE_EPOCH = 11;
+const RETIRE_REPLACEMENT_NAME = sample.retire.replacementName;
+const RETIRE_REPLACEMENT_INCARNATION = sample.retire.replacementIncarnation;
+const RETIRE_MALFORMED_INCARNATION = sample.retire.malformedIncarnation;
+// DOM-visible barrier marker only: the malformed row renders at this speed
+// while missing/supported rows render their fixture speed, so capture can
+// prove the malformed snapshot (not stale missing state) was rendered.
+const RETIRE_MALFORMED_SPEED_BPS = sample.retire.malformedSpeedBps ?? 4200000;
+const RETIRE_REJECTED_RAW_ERROR = sample.retire.rejectedRawError;
+let retireScenarioEnabled = false;
+let retireVariant: RetireVariant = "supported";
+let retireEpoch = RETIRE_BASE_EPOCH;
+let retireRows: Array<Record<string, unknown>> = [];
+let holdRetireArmed = false;
+let nextRetireOutcome: RetireOutcome = "ack";
+// Set only when a retire ACK actually mutates retireRows; consumed by the
+// first subsequent snapshot invocation, whichever caller issues it (see
+// header comment).
+let postAckFirstObservedPending = false;
 
 interface VisualProofCall {
   command: string;
@@ -70,14 +121,98 @@ let admissionSeq = 0;
 type HeldCheck = { resolve: (value: unknown) => void };
 type HeldRelease = { id: string; resolve: (value: unknown) => void };
 type HeldQueuePause = { id: string; resolve: (value: unknown) => void };
+type HeldRetire = {
+  id: string;
+  incarnation: string;
+  snapshotEpoch: number;
+  resolve: (value: unknown) => void;
+  reject: (reason?: unknown) => void;
+};
 const heldChecks: HeldCheck[] = [];
 const heldReleases: HeldRelease[] = [];
 const heldQueuePauses: HeldQueuePause[] = [];
+let heldRetire: HeldRetire | null = null;
 let holdCheckArmed = false;
 let nextCheckStatus: string | null = null;
 let failReleaseArmed = false;
 let holdReleaseArmed = false;
 let holdQueuePauseArmed = false;
+
+function cloneRetireRows(rows: Array<Record<string, unknown>>): Array<Record<string, unknown>> {
+  return rows.map((row) => ({ ...row }));
+}
+
+function buildRetireRows(variant: RetireVariant = retireVariant): Array<Record<string, unknown>> {
+  const rows = QUEUE_ROWS.map((row) => ({ ...row }) as Record<string, unknown>);
+  if (rows.length === 0) return rows;
+  if (variant === "replaced") {
+    rows[0].name = RETIRE_REPLACEMENT_NAME;
+    rows[0].incarnation = RETIRE_REPLACEMENT_INCARNATION;
+  } else if (variant === "missing") {
+    delete rows[0].incarnation;
+  } else if (variant === "malformed") {
+    rows[0].incarnation = RETIRE_MALFORMED_INCARNATION;
+    rows[0].speedBps = RETIRE_MALFORMED_SPEED_BPS;
+  }
+  return rows;
+}
+
+function supportedIncarnation(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value)
+  );
+}
+
+function retireLabel(
+  id: string | null,
+  incarnation: string | null,
+  snapshotEpoch: number | null,
+): RetireLabel {
+  if (!retireScenarioEnabled) return "unknown";
+  if (snapshotEpoch !== retireEpoch) return "stale-epoch";
+  if (id === null || id.length === 0) return "unknown";
+  if (id !== CHOSEN_QUEUE_ID) {
+    return QUEUE_ROWS.some((row) => row.id === id) ? "other" : "unknown";
+  }
+  if (!supportedIncarnation(incarnation)) return "malformed";
+  const row = retireRows.find((item) => item.id === id);
+  if (row === undefined) return "missing";
+  if (!supportedIncarnation(row.incarnation)) return "unsupported";
+  if (row.incarnation !== incarnation) return "stale-token";
+  return "chosen";
+}
+
+function retireReply(
+  id: string,
+  incarnation: string,
+  snapshotEpoch: number,
+  outcome: RetireOutcome,
+): unknown {
+  if (outcome === "reject") {
+    // Raw backend detail must be mapped to a fixed safe message by the real
+    // controller; it never enters reports or rendered text.
+    throw RETIRE_REJECTED_RAW_ERROR;
+  }
+  if (outcome === "ambiguous") {
+    // Invalid/malformed receipt: outcome cannot be confirmed, no mutation.
+    return { acknowledged: false, action: "retireRecord", id };
+  }
+  // A confirmed receipt applies once, only on the still-matching connection
+  // epoch and exact captured row identity. A late reply after reconnect does
+  // not mutate the replacement connection's rows.
+  if (retireScenarioEnabled && snapshotEpoch === retireEpoch) {
+    const matching = retireRows.filter((row) => row.id === id);
+    if (matching.length === 1 && matching[0].incarnation === incarnation) {
+      retireRows = retireRows.filter((row) => row.id !== id);
+      // The next snapshot invocation, whichever caller issues it (the
+      // action's continuation or a concurrent scheduled poll), is the
+      // first observed after this ACK; this fixture cannot tell them apart.
+      postAckFirstObservedPending = true;
+    }
+  }
+  return { acknowledged: true, action: "retireRecord", id };
+}
 
 function record(command: string, label: string): void {
   calls.push({ command, label });
@@ -155,12 +290,18 @@ const control = {
       const held = heldQueuePauses.shift() as HeldQueuePause;
       held.resolve({ acknowledged: true, action: "pause", id: held.id });
     }
+    if (heldRetire !== null) {
+      const held = heldRetire;
+      heldRetire = null;
+      held.resolve({ acknowledged: false, action: "retireRecord", id: held.id });
+    }
   },
-  heldCounts(): { checks: number; releases: number; pauses: number } {
+  heldCounts(): { checks: number; releases: number; pauses: number; retires: number } {
     return {
       checks: heldChecks.length,
       releases: heldReleases.length,
       pauses: heldQueuePauses.length,
+      retires: heldRetire === null ? 0 : 1,
     };
   },
   // Queue scenario arming only: the next list_downloads_snapshot (driven by
@@ -177,6 +318,47 @@ const control = {
     const held = heldQueuePauses.shift();
     if (held) held.resolve({ acknowledged: true, action: "pause", id: held.id });
   },
+  // Retire scenario arming only: serves synthetic snapshot rows with a valid
+  // daemon incarnation + supported capability, and lets the capture control
+  // missing/malformed legacy rows, same-ID replacement, and the next bounded
+  // retire reply. It never touches the DOM or mutates App state directly.
+  enableRetireScenario(): void {
+    retireScenarioEnabled = true;
+    retireVariant = "supported";
+    retireRows = buildRetireRows(retireVariant);
+    retireEpoch = RETIRE_BASE_EPOCH;
+    holdRetireArmed = false;
+    nextRetireOutcome = "ack";
+    postAckFirstObservedPending = false;
+  },
+  replaceChosenRetireRow(): void {
+    retireVariant = "replaced";
+    retireRows = buildRetireRows(retireVariant);
+  },
+  setChosenRetireIdentity(mode: "missing" | "malformed"): void {
+    retireVariant = mode;
+    retireRows = buildRetireRows(retireVariant);
+  },
+  resetRetireRows(): void {
+    retireVariant = "supported";
+    retireRows = buildRetireRows(retireVariant);
+  },
+  setNextRetireOutcome(outcome: RetireOutcome): void {
+    nextRetireOutcome = outcome;
+  },
+  holdNextRetire(): void {
+    holdRetireArmed = true;
+  },
+  releaseHeldRetire(outcome: RetireOutcome = "ack"): void {
+    const held = heldRetire;
+    heldRetire = null;
+    if (held === null) return;
+    if (outcome === "reject") {
+      held.reject(RETIRE_REJECTED_RAW_ERROR);
+      return;
+    }
+    held.resolve(retireReply(held.id, held.incarnation, held.snapshotEpoch, outcome));
+  },
 };
 
 const proof = { calls, admission, control };
@@ -187,12 +369,26 @@ export async function invoke(command: string, args?: Record<string, unknown>): P
     case "start_managed_surge":
     case "connect_surge":
       recordUnknown(command);
+      if (retireScenarioEnabled) {
+        retireEpoch += 1;
+        return cloneRetireRows(retireRows);
+      }
       return [];
     case "disconnect_surge":
       recordUnknown(command);
+      if (retireScenarioEnabled) retireEpoch += 1;
       return { ok: true };
-    case "list_downloads_snapshot":
-      recordUnknown(command);
+    case "list_downloads_snapshot": {
+      const label = postAckFirstObservedPending ? "post-ack-first-observed" : "unknown";
+      if (postAckFirstObservedPending) postAckFirstObservedPending = false;
+      record(command, label);
+      if (retireScenarioEnabled) {
+        return {
+          epoch: retireEpoch,
+          streamSeq: 0,
+          items: cloneRetireRows(retireRows),
+        };
+      }
       if (queueScenarioEnabled) {
         return {
           epoch: QUEUE_EPOCH,
@@ -201,6 +397,7 @@ export async function invoke(command: string, args?: Record<string, unknown>): P
         };
       }
       return { epoch: 1, streamSeq: 0, items: [] };
+    }
     case "list_downloads":
       recordUnknown(command);
       return [];
@@ -313,6 +510,40 @@ export async function invoke(command: string, args?: Record<string, unknown>): P
         });
       }
       return { acknowledged: true, action: "pause", id };
+    }
+    case "retire_from_queue_snapshot": {
+      const id = stringArg(args, "id");
+      const incarnation = stringArg(args, "incarnation");
+      const snapshotEpoch =
+        typeof args?.snapshotEpoch === "number" ? args.snapshotEpoch : null;
+      const label = retireLabel(id, incarnation, snapshotEpoch);
+      record(command, label);
+      if (label !== "chosen") {
+        // Never mutate or retarget for a stale/unsupported/other-row call.
+        if (label === "stale-epoch") throw "Superseded";
+        if (label === "unsupported") throw "RetireLegacy";
+        if (label === "malformed") throw "RetireMalformed";
+        throw "RetireStale";
+      }
+      if (holdRetireArmed) {
+        holdRetireArmed = false;
+        if (heldRetire !== null) throw "RetireStale";
+        const heldId = id ?? "";
+        const heldIncarnation = incarnation ?? "";
+        const heldEpoch = snapshotEpoch ?? -1;
+        return new Promise<unknown>((resolve, reject) => {
+          heldRetire = {
+            id: heldId,
+            incarnation: heldIncarnation,
+            snapshotEpoch: heldEpoch,
+            resolve,
+            reject,
+          };
+        });
+      }
+      const outcome = nextRetireOutcome;
+      nextRetireOutcome = "ack";
+      return retireReply(id ?? "", incarnation ?? "", snapshotEpoch ?? -1, outcome);
     }
     default:
       record(`unexpected:${command}`, "unknown");

@@ -100,6 +100,36 @@ and `cmd/fetch_session.go`:
   filesystem writers are not fenced by this lock. It does not add a
   Pause/Remove endpoint or UI/routes and does not claim whole-queue safety.
 
+`surge-attempt-lifecycle.patch` also adds daemon-owned conditional record-only
+retirement. Each newly inserted master record receives an opaque
+daemon-generated incarnation token (never accepted from clients, and persisted
+in the master gob across restart); legacy rows have none. Authoritative `/list`
+row snapshots emit that immutable binding only for a currently supported,
+unique, non-retiring record from the same atomic persisted-record snapshot used
+to render the row; legacy/malformed/duplicate/retiring rows omit it. The
+distinct `POST /download/retire?id=<id>` (`{"incarnation":"..."}`) atomically
+validates the captured binding under the same per-record authority used for
+admission, retirement, and ID reuse, durably records a pending decision bound
+to that incarnation, and revalidates the record under `masterMu` before
+deleting only record/detail metadata. The compatibility read-only
+`GET /download/incarnation?id=<id>` route remains, but clients relay the token
+captured from the rendered snapshot instead of refetching before retirement.
+Stale/replaced/missing/legacy identities, pending or retired states, invalid
+tokens, and unsupported services fail closed without metadata or payload
+mutation. Startup recovery of conditional pending markers requires the matching
+validated incarnation before deleting any detail/master metadata; mismatch,
+corrupt/unsupported identity, or unverifiable orphan detail fails closed while
+legacy unconditional pending markers retain compatibility and already-absent
+master metadata is handled durably. Completed final files, partial `.surge`
+files, and backup files are preserved; `/delete` and Pause remain unchanged,
+and `/purge` remains disabled. Pending/unknown retirement is reported honestly
+because it may settle later or survive through restart; no automatic retry is
+performed. Cooperative patched daemons are fenced; older binaries, direct
+writers, and external filesystem writers are not. Handler, service, store, and
+lifecycle TOCTOU tests use disposable fixtures, explicit barriers, and
+persistence/restart checks, and are registered in both Linux and Windows build
+gates.
+
 `surge-attempt-lifecycle.patch` is applied strictly after the state-lock patch.
 It adds common per-attempt authority across enqueue, resume/batch, cancel, and
 removal (without changing the UUID format or `?id=` response contract for fresh

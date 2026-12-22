@@ -12881,3 +12881,137 @@ func TestSurguiAttemptResumeBatchAdmissionGuard(t *testing.T) {
 		}
 	})
 }
+
+func seedSurguiConditionalRetirementFiles(t *testing.T, root, id, filename string) (string, []byte, []byte, []byte) {
+	t.Helper()
+	target := filepath.Join(root, filename)
+	finalBytes := []byte("conditional retirement final bytes " + id)
+	partialBytes := []byte("conditional retirement partial bytes " + id)
+	backupBytes := []byte("conditional retirement backup bytes " + id)
+	for path, data := range map[string][]byte{
+		target:                          finalBytes,
+		target + types.IncompleteSuffix: partialBytes,
+		target + ".backup":              backupBytes,
+	} {
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatalf("seed conditional retirement file %s: %v", path, err)
+		}
+	}
+	url := "https://example.invalid/" + id
+	record := types.DownloadRecord{
+		ID:         id,
+		URL:        url,
+		URLHash:    store.URLHash(url),
+		Filename:   filename,
+		OutputPath: root,
+		DestPath:   target,
+		Status:     "paused",
+	}
+	if err := store.AddToMasterList(record); err != nil {
+		t.Fatalf("seed conditional retirement master record: %v", err)
+	}
+	if err := store.SaveStateWithOptions(url, target, &record, store.SaveStateOptions{SkipFileHash: true}); err != nil {
+		t.Fatalf("seed conditional retirement detail record: %v", err)
+	}
+	return target, finalBytes, partialBytes, backupBytes
+}
+
+func assertSurguiConditionalRetirementFiles(t *testing.T, target string, finalBytes, partialBytes, backupBytes []byte) {
+	t.Helper()
+	for path, want := range map[string][]byte{
+		target:                          finalBytes,
+		target + types.IncompleteSuffix: partialBytes,
+		target + ".backup":              backupBytes,
+	} {
+		got, err := os.ReadFile(path)
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("conditional retirement changed file %s: got %q err=%v want %q", path, got, err, want)
+		}
+	}
+}
+
+func TestSurguiAttemptConditionalRetirementTOCTOURetainsReplacement(t *testing.T) {
+	root := setupEventStateDB(t)
+	mgr, pool, _ := setupSurguiAttemptRuntime(t)
+
+	const id = "surgui-conditional-retirement-toctou"
+	const filename = "surgui-conditional-toctou.bin"
+	oldTarget, oldFinal, oldPartial, oldBackup := seedSurguiConditionalRetirementFiles(t, root, id, filename)
+	token, err := mgr.LookupRecordIncarnation(id)
+	if err != nil || token == "" {
+		t.Fatalf("lookup conditional incarnation = %q, %v", token, err)
+	}
+
+	reached := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseBarrier := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(releaseBarrier)
+	var hookOnce sync.Once
+	previousHook := attemptBeforeConditionalDeleteHook
+	t.Cleanup(func() { attemptBeforeConditionalDeleteHook = previousHook })
+	attemptBeforeConditionalDeleteHook = func(candidate string) {
+		if candidate != id {
+			return
+		}
+		hookOnce.Do(func() {
+			close(reached)
+			<-release
+		})
+	}
+
+	result := make(chan error, 1)
+	go func() {
+		result <- mgr.RetireRecordConditional(id, token)
+	}()
+	select {
+	case <-reached:
+	case <-time.After(10 * time.Second):
+		t.Fatal("conditional retirement did not reach the mutation barrier")
+	}
+
+	if unavailable, err := store.AttemptIDUnavailable(id); err != nil || !unavailable {
+		t.Fatalf("pending conditional retirement did not fence ID reuse: unavailable=%v err=%v", unavailable, err)
+	}
+	if phase := mgr.attemptSnapshot(id).phase; phase != attemptPhaseRemovalPending {
+		t.Fatalf("conditional retirement phase = %v, want removal pending", phase)
+	}
+
+	// Simulate an older binary or direct writer replacing the same ID after the
+	// pending decision; the conditional mutation must recheck the record under
+	// the same authority and preserve the replacement.
+	if err := store.DeleteState(id); err != nil {
+		t.Fatalf("simulate replacement removing original record: %v", err)
+	}
+	const replacementFilename = "surgui-conditional-toctou-replacement.bin"
+	newTarget, newFinal, newPartial, newBackup := seedSurguiConditionalRetirementFiles(t, root, id, replacementFilename)
+	replacement, err := store.GetDownloadStrict(id)
+	if err != nil || replacement == nil || replacement.Incarnation == "" || replacement.Incarnation == token {
+		t.Fatalf("replacement record identity = %#v, %v; want distinct from %q", replacement, err, token)
+	}
+	releaseBarrier()
+
+	select {
+	case err := <-result:
+		if !errors.Is(err, types.ErrRemovalUnconfirmed) {
+			t.Fatalf("conditional retirement after replacement = %v, want ErrRemovalUnconfirmed", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("conditional retirement did not settle after mutation barrier release")
+	}
+	current, err := store.GetDownloadStrict(id)
+	if err != nil || current == nil || current.Incarnation != replacement.Incarnation || current.DestPath != newTarget {
+		t.Fatalf("failed conditional retirement changed replacement record: %#v %v", current, err)
+	}
+	if detail, err := store.AttemptDetailExists(id); err != nil || !detail {
+		t.Fatalf("failed conditional retirement changed replacement detail: %v %v", detail, err)
+	}
+	assertSurguiConditionalRetirementFiles(t, oldTarget, oldFinal, oldPartial, oldBackup)
+	assertSurguiConditionalRetirementFiles(t, newTarget, newFinal, newPartial, newBackup)
+	if state, err := store.AttemptIdentityState(id); err != nil || state != store.AttemptRetirementPending {
+		t.Fatalf("failed conditional retirement state = %q, %v; want pending", state, err)
+	}
+	if !pool.RemovalSettled(id) {
+		t.Fatal("conditional retirement left scheduler authority unsettled")
+	}
+}

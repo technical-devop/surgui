@@ -379,10 +379,26 @@ describe("QueueScreen source guards: approved geometry, responsive, preserved be
 
   it("preserves native individual actions and sample local actions", () => {
     assert.ok(queueSrc.includes('onControl(nativePrimary, sel.id)'), "native pause/resume must stay");
-    assert.ok(queueSrc.includes('onControl("removeRecord"'), "native remove-record must stay");
+    assert.ok(queueSrc.includes('onRetireRecord({ ...target })'), "native conditional record retirement must stay");
+    assert.ok(!queueSrc.includes('onControl("removeRecord"'), "the ID-only remove control path must not remain");
+    assert.ok(!queueSrc.includes("pendingRemoveId"), "removal confirmation must capture full identity, not just an id");
     assert.ok(queueSrc.includes("Open download location"), "native open-location must stay");
     assert.ok(queueSrc.includes("actionsFor(sel)"), "sample detail actions must stay");
     assert.ok(queueSrc.includes("actionsFor(item)"), "sample per-row actions must stay");
     assert.ok(queueSrc.includes("Pause all") && queueSrc.includes("Resume all"), "daemon-wide bulk bar must stay");
+  });
+
+  it("captures ID plus immutable incarnation at selection and confirmation", () => {
+    assert.ok(queueSrc.includes("let selectedIncarnation = $state"), "selection must capture the snapshot incarnation");
+    assert.ok(queueSrc.includes("selectedIncarnation = rowIncarnation(item)"), "row selection must bind its current snapshot token");
+    assert.ok(queueSrc.includes("pendingRemove = { id: sel.id, incarnation: selectedToken, connectionKey: connectionKey ?? null }"), "confirmation must capture id, token, and connection generation");
+    assert.ok(queueSrc.includes("pendingRemove.incarnation === selectedToken"), "confirmation must fail closed if the identity changed");
+    assert.ok(queueSrc.includes("target.incarnation !== selectedToken"), "confirm click must not silently retarget");
+    assert.ok(queueSrc.includes("Never rewrite selectedIncarnation"), "same-ID replacement must remain stale");
+    assert.ok(queueSrc.includes("rowIncarnation(sel)"), "malformed/absent snapshot token must disable removal");
+    assert.ok(queueSrc.includes("rowIncarnation(matching[0]) !== pending.incarnation"), "confirmation must fail closed on row replacement");
+    assert.ok(appSrc.includes("onRetireRecord={handleNativeRetire}"), "App must wire the distinct retire callback");
+    assert.ok(controllerSrc.includes('invoke("retire_from_queue_snapshot"'), "controller must call the distinct conditional retire bridge");
+    assert.ok(!controllerSrc.includes('action: "removeRecord"'), "controller must not dispatch the legacy remove action");
   });
 });

@@ -1,4 +1,4 @@
---- a/cmd/admission_http_test.go
+--- /dev/null
 +++ b/cmd/admission_http_test.go
 @@ -0,0 +1,102 @@
 +package cmd
@@ -192,7 +192,85 @@
  	mux.HandleFunc("/download/result", requireMethod(http.MethodGet, withRequiredID(func(w http.ResponseWriter, _ *http.Request, id string) {
  		owner, ok := service.(downloadservice.ResultService)
  		if !ok {
-@@ -215,7 +241,11 @@
+@@ -181,6 +207,77 @@
+ 		handleCollisionRecoveryLookup(w, r)
+ 	}))
+ 
++	// Read-only daemon-owned incarnation lookup and distinct conditional
++	// record-only retirement. Authoritative /list row snapshots carry each
++	// supported row's immutable incarnation from the same atomic persisted
++	// record snapshot; clients relay that token into /download/retire without
++	// refetching or synthesizing one. The lookup route remains for
++	// compatibility and never mutates metadata or files. Retirement validates
++	// the opaque binding under the same per-record authority guarding
++	// admission, retirement, and ID reuse. Legacy/unknown records and
++	// unsupported services fail closed. Older ID-only /delete and /pause routes
++	// remain unchanged.
++	mux.HandleFunc("/download/incarnation", requireMethod(http.MethodGet, func(w http.ResponseWriter, r *http.Request) {
++		w.Header().Set("Cache-Control", "no-store")
++		owner, ok := service.(downloadservice.RecordRetirementService)
++		if !ok {
++			http.Error(w, "Record retirement is unavailable on this server", http.StatusNotImplemented)
++			return
++		}
++		id, ok := parseSingleRecordRetirementID(w, r)
++		if !ok {
++			return
++		}
++		incarnation, err := owner.LookupRecordIncarnation(id)
++		if err != nil {
++			writeRecordRetirementError(w, err)
++			return
++		}
++		writeJSONResponse(w, http.StatusOK, struct {
++			ID          string `json:"id"`
++			Incarnation string `json:"incarnation"`
++		}{ID: id, Incarnation: incarnation})
++	}))
++	mux.HandleFunc("/download/retire", requireMethod(http.MethodPost, func(w http.ResponseWriter, r *http.Request) {
++		w.Header().Set("Cache-Control", "no-store")
++		owner, ok := service.(downloadservice.RecordRetirementService)
++		if !ok {
++			http.Error(w, "Record retirement is unavailable on this server", http.StatusNotImplemented)
++			return
++		}
++		id, ok := parseSingleRecordRetirementID(w, r)
++		if !ok {
++			return
++		}
++		r.Body = http.MaxBytesReader(w, r.Body, 4*1024)
++		decoder := json.NewDecoder(r.Body)
++		decoder.DisallowUnknownFields()
++		var request struct {
++			Incarnation string `json:"incarnation"`
++		}
++		if err := decoder.Decode(&request); err != nil {
++			http.Error(w, "Invalid record retirement request", jsonDecodeErrorStatus(err))
++			return
++		}
++		var trailing json.RawMessage
++		if err := decoder.Decode(&trailing); err != io.EOF {
++			http.Error(w, "Invalid record retirement request", http.StatusBadRequest)
++			return
++		}
++		if request.Incarnation == "" {
++			http.Error(w, "Missing incarnation parameter", http.StatusBadRequest)
++			return
++		}
++		if err := owner.RetireRecordConditional(id, request.Incarnation); err != nil {
++			writeRecordRetirementError(w, err)
++			return
++		}
++		writeJSONResponse(w, http.StatusOK, struct {
++			Status string `json:"status"`
++			ID     string `json:"id"`
++		}{Status: "record_retired", ID: id})
++	}))
++
+ 	mux.HandleFunc("/pause", requireMethod(http.MethodPost, withRequiredID(func(w http.ResponseWriter, _ *http.Request, id string) {
+ 		if err := service.Pause(id); err != nil {
+ 			http.Error(w, err.Error(), lifecycleErrorStatus(err))
+@@ -215,7 +312,11 @@
  
  	mux.HandleFunc("/delete", requireMethods(withRequiredID(func(w http.ResponseWriter, _ *http.Request, id string) {
  		if err := service.Delete(id); err != nil {
@@ -205,7 +283,7 @@
  			return
  		}
  		writeJSONResponse(w, http.StatusOK, map[string]string{"status": "deleted", "id": id})
-@@ -223,7 +253,11 @@
+@@ -223,13 +324,18 @@
  
  	mux.HandleFunc("/purge", requireMethods(withRequiredID(func(w http.ResponseWriter, _ *http.Request, id string) {
  		if err := service.Purge(id); err != nil {
@@ -218,7 +296,82 @@
  			return
  		}
  		writeJSONResponse(w, http.StatusOK, map[string]string{"status": "purged", "id": id})
-@@ -908,7 +942,7 @@
+ 	}), http.MethodDelete, http.MethodPost))
+ 
+ 	mux.HandleFunc("/list", requireMethod(http.MethodGet, func(w http.ResponseWriter, _ *http.Request) {
++		w.Header().Set("Cache-Control", "no-store")
+ 		statuses, err := service.List()
+ 		if err != nil {
+ 			http.Error(w, "Failed to list downloads: "+err.Error(), http.StatusInternalServerError)
+@@ -902,13 +1008,75 @@
+ 	AssignCategory(string, string, bool) error
+ }
+ 
++func parseSingleRecordRetirementID(w http.ResponseWriter, r *http.Request) (string, bool) {
++	query, err := url.ParseQuery(r.URL.RawQuery)
++	ids := query["id"]
++	if err != nil || len(query) != 1 || len(ids) != 1 || ids[0] == "" {
++		http.Error(w, "Invalid record id", http.StatusBadRequest)
++		return "", false
++	}
++	return ids[0], true
++}
++
++func recordRetirementErrorStatus(err error) int {
++	switch {
++	case errors.Is(err, types.ErrNotFound):
++		return http.StatusNotFound
++	case errors.Is(err, store.ErrRecordIdentityUnsupported),
++		errors.Is(err, store.ErrRecordIdentityMismatch),
++		errors.Is(err, store.ErrRecordRetirementPending),
++		errors.Is(err, store.ErrRecordRetired),
++		errors.Is(err, types.ErrRemovalUnconfirmed),
++		errors.Is(err, types.ErrLifecycleEventUnconfirmed),
++		errors.Is(err, store.ErrParentSyncUncertain),
++		errors.Is(err, store.ErrMetadataWriteUnconfirmed),
++		errors.Is(err, types.ErrMoving),
++		errors.Is(err, types.ErrAlreadyActive):
++		return http.StatusConflict
++	case errors.Is(err, types.ErrServiceUnavailable),
++		errors.Is(err, types.ErrEngineNotInit),
++		errors.Is(err, types.ErrPoolNotInit):
++		return http.StatusServiceUnavailable
++	default:
++		return http.StatusInternalServerError
++	}
++}
++
++func writeRecordRetirementError(w http.ResponseWriter, err error) {
++	message := "Record retirement failed"
++	switch {
++	case errors.Is(err, store.ErrRecordRetirementPending):
++		message = "Record retirement is pending and may settle later or after restart"
++	case errors.Is(err, store.ErrRecordRetired):
++		message = "Record is already retired"
++	case errors.Is(err, store.ErrRecordIdentityMismatch):
++		message = "Record identity does not match the selected record"
++	case errors.Is(err, store.ErrRecordIdentityUnsupported):
++		message = "Record identity is unsupported"
++	case errors.Is(err, types.ErrNotFound):
++		message = "Download not found"
++	case errors.Is(err, types.ErrMoving):
++		message = "Download is moving"
++	case errors.Is(err, types.ErrRemovalUnconfirmed),
++		errors.Is(err, types.ErrLifecycleEventUnconfirmed),
++		errors.Is(err, store.ErrParentSyncUncertain),
++		errors.Is(err, store.ErrMetadataWriteUnconfirmed):
++		message = "Record retirement could not be confirmed; it may settle later or after restart"
++	case errors.Is(err, types.ErrServiceUnavailable),
++		errors.Is(err, types.ErrEngineNotInit),
++		errors.Is(err, types.ErrPoolNotInit):
++		message = "Record retirement service is unavailable"
++	}
++	http.Error(w, message, recordRetirementErrorStatus(err))
++}
++
+ // lifecycleErrorStatus gives clients a stable distinction between missing jobs,
+ // transition conflicts, and an unavailable engine without parsing diagnostics.
+ func lifecycleErrorStatus(err error) int {
  	switch {
  	case errors.Is(err, types.ErrNotFound):
  		return http.StatusNotFound
@@ -372,9 +525,10 @@
  	if err != nil {
  		if req.CollisionPolicy != "" {
 -			return "", "", errCollisionPolicyUnsupported
-+			return "", "", "", errCollisionPolicyUnsupported
- 		}
+-		}
 -		return "", "", fmt.Errorf("failed to initialize lifecycle manager: %w", err)
++			return "", "", "", errCollisionPolicyUnsupported
++		}
 +		return "", "", "", fmt.Errorf("failed to initialize lifecycle manager: %w", err)
  	}
  	if req.CollisionPolicy != "" && lifecycle == nil {
@@ -388,14 +542,15 @@
  		ctx := currentEnqueueContext()
  		if reqID != "" {
 -			return lifecycle.EnqueueWithID(ctx, dlReq, reqID)
+-		}
+-		return lifecycle.Enqueue(ctx, dlReq)
 +			id, filename, err := lifecycle.EnqueueWithID(ctx, dlReq, reqID)
 +			correlationID := ""
 +			if parsed, parseErr := uuid.Parse(reqID); parseErr == nil && parsed.String() == reqID {
 +				correlationID = reqID
 +			}
 +			return id, filename, correlationID, err
- 		}
--		return lifecycle.Enqueue(ctx, dlReq)
++		}
 +		id, filename, err := lifecycle.Enqueue(ctx, dlReq)
 +		return id, filename, "", err
  	}
@@ -481,7 +636,7 @@
  			continue
  		}
  		if GlobalService == nil || entry.ID == "" {
---- a/cmd/startup_selection_test.go
+--- /dev/null
 +++ b/cmd/startup_selection_test.go
 @@ -0,0 +1,492 @@
 +package cmd
@@ -989,7 +1144,7 @@
  
 --- a/docs/SETTINGS.md
 +++ b/docs/SETTINGS.md
-@@ -114,12 +114,27 @@
+@@ -114,11 +114,26 @@
  | `allow_remote_open_actions` | bool | Allow `/open-file` and `/open-folder` API requests from remote clients. Keep disabled unless you trust your network and auth setup. | `false` |
  | `warn_on_duplicate`    | bool   | Show a warning when adding a download that already exists in the list.                             | `true`  |
  | `extension_prompt`     | bool   | Prompt for confirmation in the TUI when adding downloads via the browser extension.                | `false` |
@@ -999,7 +1154,7 @@
  | `skip_update_check`    | bool   | Disable automatic check for new versions on startup.                                               | `false` |
  | `clipboard_monitor`    | bool   | Watch the system clipboard for URLs and prompt to download them.                                   | `true`  |
  | `log_retention_count`  | int    | Number of recent log files to keep.                                                                | `5`     |
- 
++
 +Live TUI startup and event-loss resync use optional `scheduler_member` status
 +evidence to distinguish queued records resident in the running scheduler from
 +persisted-only held queued records. Scheduler-resident queued records toggle
@@ -1014,10 +1169,9 @@
 +retains Pause or Resume without automatic fallback or mutation. The snapshot
 +race remains, and failed stale commands are reported explicitly rather than
 +hidden or retried with an automatic fallback action.
-+
+ 
  ### Appearance Settings
  
- These options are stored in the `[general]` section of the configuration file.
 --- a/docs/USAGE.md
 +++ b/docs/USAGE.md
 @@ -32,7 +32,7 @@
@@ -1147,9 +1301,9 @@
  
  Stopping a CLI observer does not transfer ownership of daemon jobs. These
  commands affect jobs only through their explicit requests; they do not change
---- a/internal/orchestrator/attempt_lifecycle.go
+--- /dev/null
 +++ b/internal/orchestrator/attempt_lifecycle.go
-@@ -0,0 +1,611 @@
+@@ -0,0 +1,644 @@
 +package orchestrator
 +
 +import (
@@ -1187,14 +1341,15 @@
 +}
 +
 +type attemptRemovalRequest struct {
-+	id         string
-+	token      string
-+	event      types.DownloadEvent
-+	done       chan struct{}
-+	published  bool
-+	processing bool
-+	completed  bool
-+	result     error
++	id          string
++	token       string
++	incarnation string
++	event       types.DownloadEvent
++	done        chan struct{}
++	published   bool
++	processing  bool
++	completed   bool
++	result      error
 +}
 +
 +// Test hooks for deterministic runtime lifecycle interleavings.
@@ -1204,6 +1359,10 @@
 +	attemptBeforeQueuedRollbackHook func(string)
 +	deleteAttemptRecordState        = store.DeleteDownloadStateRecord
 +)
++
++var attemptBeforeConditionalDeleteHook func(string)
++
++var deleteAttemptRecordStateConditional = store.DeleteDownloadStateRecordConditional
 +
 +func (mgr *LifecycleManager) attemptSnapshot(id string) attemptLifecycleState {
 +	mgr.attemptMu.Lock()
@@ -1434,6 +1593,22 @@
 +	return store.AttemptIDUnavailable(id)
 +}
 +
++// LookupRecordIncarnation reads the daemon-owned binding for a supported
++// record under the same per-ID authority as admission and removal. It never
++// mutates metadata or payload files; retiring/pending/unknown records fail
++// closed with stable store errors.
++func (mgr *LifecycleManager) LookupRecordIncarnation(id string) (string, error) {
++	unlock := mgr.lockDownload(id)
++	defer unlock()
++	if mgr.attemptSnapshot(id).phase != attemptPhaseNone || mgr.attemptPublicationPending(id) {
++		return "", store.ErrRecordRetirementPending
++	}
++	if mgr.pool != nil && (mgr.pool.RemovalUnconfirmed(id) || mgr.pool.IsFinalizing(id)) {
++		return "", store.ErrRecordRetirementPending
++	}
++	return store.RecordIncarnation(id)
++}
++
 +func (mgr *LifecycleManager) attemptEventIsStale(id string) bool {
 +	if id == "" {
 +		return false
@@ -1536,7 +1711,7 @@
 +	return types.DownloadEvent{}, false, nil
 +}
 +
-+func (mgr *LifecycleManager) prepareRemovalRequest(event types.DownloadEvent) (*attemptRemovalRequest, bool) {
++func (mgr *LifecycleManager) prepareRemovalRequest(event types.DownloadEvent, expectedIncarnation string) (*attemptRemovalRequest, bool) {
 +	mgr.removalMu.Lock()
 +	defer mgr.removalMu.Unlock()
 +	if mgr.removalRequests == nil {
@@ -1554,11 +1729,12 @@
 +	prepared.Type = types.EventRemoved
 +	prepared.RemovalToken = token
 +	req := &attemptRemovalRequest{
-+		id:        prepared.DownloadID,
-+		token:     token,
-+		event:     prepared,
-+		done:      make(chan struct{}),
-+		published: true,
++		id:          prepared.DownloadID,
++		token:       token,
++		incarnation: expectedIncarnation,
++		event:       prepared,
++		done:        make(chan struct{}),
++		published:   true,
 +	}
 +	mgr.removalRequests[prepared.DownloadID] = req
 +	return req, true
@@ -1615,12 +1791,16 @@
 +// worker to confirm durable retirement. Successful publication alone is never
 +// treated as removal success; a nil/stopped bus or worker failure is explicitly
 +// unconfirmed.
-+func (mgr *LifecycleManager) publishAttemptRemoval(event types.DownloadEvent) error {
++func (mgr *LifecycleManager) publishAttemptRemoval(event types.DownloadEvent, expectedIncarnation ...string) error {
 +	if event.DownloadID == "" {
 +		return types.ErrRemovalUnconfirmed
 +	}
++	incarnation := ""
++	if len(expectedIncarnation) > 0 {
++		incarnation = expectedIncarnation[0]
++	}
 +	deadline := time.Now().Add(attemptRemovalConfirmTimeout)
-+	req, shouldPublish := mgr.prepareRemovalRequest(event)
++	req, shouldPublish := mgr.prepareRemovalRequest(event, incarnation)
 +	if shouldPublish {
 +		if mgr.eventBus == nil || mgr.eventBus.Closed() {
 +			mgr.finishRemovalRequest(req, types.ErrRemovalUnconfirmed)
@@ -1730,7 +1910,14 @@
 +	if err := store.BeginAttemptRetirement(id); err != nil {
 +		return types.DownloadEvent{}, err
 +	}
-+	if err := deleteAttemptRecordState(id); err != nil {
++	if req.incarnation != "" {
++		if attemptBeforeConditionalDeleteHook != nil {
++			attemptBeforeConditionalDeleteHook(id)
++		}
++		if err := deleteAttemptRecordStateConditional(id, req.incarnation); err != nil {
++			return types.DownloadEvent{}, err
++		}
++	} else if err := deleteAttemptRecordState(id); err != nil {
 +		return types.DownloadEvent{}, err
 +	}
 +	if err := store.CompleteAttemptRetirement(id); err != nil {
@@ -1980,16 +2167,16 @@
  }
  
  type inflightEnqueue struct {
-@@ -72,6 +79,9 @@
+@@ -71,6 +78,9 @@
+ 	// NetworkSettings.MaxConcurrentProbes.
  	defaultMaxConcurrentProbes = 3
  )
- 
++
 +// ErrAdmissionCommittedNotScheduled indicates that admission committed but scheduling failed.
 +var ErrAdmissionCommittedNotScheduled = errors.New("download admission was committed but not scheduled; working reservation was retained")
-+
+ 
  var reserveWorkingFile = precreateWorkingFile
  
- // freeDiskBytes is injectable so precheck tests can simulate tight disks.
 @@ -228,7 +238,7 @@
  	MinChunkSize       int64
  	EnqueueTimeout     time.Duration
@@ -1999,10 +2186,12 @@
  	collisionGuarded bool
  }
  
-@@ -337,6 +347,32 @@
+@@ -335,6 +345,32 @@
+ 		return err
+ 	}
  	return nil
- }
- 
++}
++
 +type sanitizedAdmissionError struct {
 +	message string
 +	cause   error
@@ -2027,11 +2216,9 @@
 +		message: message,
 +		cause:   cause,
 +	}
-+}
-+
+ }
+ 
  // replacementEnqueueFailure sanitizes a replacement enqueue failure and turns a
- // retained working file into an explicit cleanup-required result. It never
- // includes the path or the underlying filesystem error.
 @@ -656,9 +692,23 @@
  			}
  		}
@@ -2061,9 +2248,10 @@
  		}
  
 -		surgePath := filepath.Join(finalPath, finalFilename) + types.IncompleteSuffix
-+		surgePath := finalDest + types.IncompleteSuffix
- 
+-
 -		cfg, err := mgr.buildDownloadRecord(req, requestID, finalPath, finalFilename, probeResult)
++		surgePath := finalDest + types.IncompleteSuffix
++
 +		cfg, err := mgr.buildDownloadRecord(req, attemptID, finalPath, finalFilename, probeResult)
  		if err != nil {
  			_ = os.Remove(surgePath)
@@ -2199,7 +2387,11 @@
  				}
  				if err := store.SaveStateWithOptions(cfg.URL, queuedEvent.DestPath, snapshot, store.SaveStateOptions{SkipFileHash: true}); err != nil {
 -					rollbackErr := store.DeleteState(cfg.ID)
--					if replacement {
++					if errors.Is(err, store.ErrParentSyncUncertain) {
++						commitOutcomeUnknown = true
++						return sanitizeAdmissionFailure(fmt.Errorf("%w: %w", store.ErrAdmissionOutcomeUnknown, err))
++					}
+ 					if replacement {
 -						// Never log the raw header-persistence or rollback error:
 -						// both can contain paths. Surface a stable cleanup signal
 -						// only when the rollback did not complete.
@@ -2208,15 +2400,11 @@
 -							return errReplacementCleanupRequired
 -						}
 -						return errReplacementFailed
-+					if errors.Is(err, store.ErrParentSyncUncertain) {
-+						commitOutcomeUnknown = true
-+						return sanitizeAdmissionFailure(fmt.Errorf("%w: %w", store.ErrAdmissionOutcomeUnknown, err))
++						return fmt.Errorf("%w: %w", errReplacementCleanupRequired, sanitizeAdmissionFailure(err))
  					}
 -					if rollbackErr != nil {
 -						utils.Debug("Lifecycle: Failed to roll back queued download after header persistence failure: %v", rollbackErr)
-+					if replacement {
-+						return fmt.Errorf("%w: %w", errReplacementCleanupRequired, sanitizeAdmissionFailure(err))
- 					}
+-					}
 -					return fmt.Errorf("persist queued download headers: %w", err)
 +					return sanitizeAdmissionFailure(err)
  				}
@@ -2227,14 +2415,15 @@
  		if err != nil {
 -			if replacement {
 -				return "", "", replacementEnqueueFailure(surgePath, err)
+-			}
+-			_ = os.Remove(surgePath)
 +			if finishPublication != nil {
 +				finishPublication(err)
 +				finishPublication = nil
 +			}
 +			if !attemptReleased {
 +				releaseAttempt()
- 			}
--			_ = os.Remove(surgePath)
++			}
  			return "", "", err
  		}
  		if !accepted {
@@ -2244,6 +2433,11 @@
 -		if mgr.eventBus != nil {
 -			if mgr.beforeQueuedPublish != nil {
 -				mgr.beforeQueuedPublish()
+-			}
+-			_ = mgr.eventBus.Publish(queuedEvent)
+-			if probeResult.Warning != "" {
+-				_ = mgr.eventBus.Publish(types.DownloadEvent{Type: types.EventSystem, DownloadID: cfg.ID, Message: probeResult.Warning})
+-			}
 +			var finalErr error
 +			if commitConfirmed {
 +				finalErr = &sanitizedAdmissionError{
@@ -2254,17 +2448,14 @@
 +				finalErr = sanitizeAdmissionFailure(store.ErrAdmissionOutcomeUnknown)
 +			} else {
 +				finalErr = types.ErrIDExists
- 			}
--			_ = mgr.eventBus.Publish(queuedEvent)
--			if probeResult.Warning != "" {
--				_ = mgr.eventBus.Publish(types.DownloadEvent{Type: types.EventSystem, DownloadID: cfg.ID, Message: probeResult.Warning})
++			}
 +			if finishPublication != nil {
 +				finishPublication(finalErr)
 +				finishPublication = nil
 +			}
 +			if !attemptReleased {
 +				releaseAttempt()
- 			}
++			}
 +			return "", "", finalErr
 +		}
 +		if finishPublication != nil {
@@ -2316,29 +2507,34 @@
  	}
  	if errs[0] != nil {
 -		t.Errorf("expected no error for id-valid, got %v", errs[0])
-+		t.Errorf("expected no error for id-valid missing-detail safe case, got %v", errs[0])
- 	}
+-	}
 -	if errs[1] != nil {
 -		// Even for the corrupt one, it should fallback to the master list and successfully enqueue a fresh resume
 -		t.Errorf("expected no error for id-corrupt, got %v", errs[1])
+-	}
+-
+-	// Check that pool has both downloads enqueued/started
++		t.Errorf("expected no error for id-valid missing-detail safe case, got %v", errs[0])
++	}
 +	if !errors.Is(errs[1], types.ErrIntegrityMismatch) {
 +		t.Errorf("expected corrupt detail to fail closed with ErrIntegrityMismatch, got %v", errs[1])
- 	}
- 
--	// Check that pool has both downloads enqueued/started
++	}
++
 +	// The missing-detail safe case may resume; corrupt detail must not be admitted.
  	if pool.GetStatus("id-valid") == nil {
  		t.Errorf("expected id-valid to be in pool")
  	}
 -	if pool.GetStatus("id-corrupt") == nil {
 -		t.Errorf("expected id-corrupt to be in pool")
+-	}
+-}
 +	if pool.GetStatus("id-corrupt") != nil {
 +		t.Errorf("corrupt detail must not be admitted to pool")
 +	}
 +	if data, err := os.ReadFile(corruptStateFile); err != nil || string(data) != string(corruptBytes) {
 +		t.Fatalf("corrupt detail bytes changed: %q %v", data, err)
- 	}
- }
++	}
++}
 --- a/internal/orchestrator/pause_resume.go
 +++ b/internal/orchestrator/pause_resume.go
 @@ -1,6 +1,7 @@
@@ -2512,30 +2708,21 @@
  	}
 -	if mgr.pool == nil {
 -		return types.ErrEngineNotInit
+-	}
+-
+-	// Guard: still transitioning to paused
 +	if err := mgr.attemptCheckResume(id); err != nil {
 +		return err
- 	}
- 
--	// Guard: still transitioning to paused
++	}
++
 +	// Guard: still transitioning to paused or already active.
  	if st := mgr.pool.GetStatus(id); st != nil {
  		switch st.Status {
  		case "pausing":
-@@ -108,26 +204,39 @@
+@@ -108,6 +204,48 @@
  		}
  	}
  
--	// Hot path: pool still holds the paused download in memory.
--	if cfg := mgr.pool.ExtractPausedConfig(id); cfg != nil {
--		hydrateConfigFromDisk(cfg)
--		cfg.IsResume = true
--		if !replacementResumeAllowed(id, cfg.Artifact) {
--			return errReplacementNotAuthorized
--		}
--
--		if mgr.eventBus != nil {
--			cfg.ProgressCh = mgr.eventBus.InputCh
--		}
 +	record, err := mgr.resumeAdmissionGuard(id)
 +	if err != nil {
 +		return err
@@ -2552,35 +2739,61 @@
 +	if attemptResumeAfterCheckHook != nil {
 +		attemptResumeAfterCheckHook(id)
 +	}
- 
--		accepted, resumeErr := mgr.pool.AddWithBeforeStart(*cfg, func() error {
++
 +	addResumed := func(cfg types.DownloadRecord, filename string) error {
 +		var finishPublication func(error)
 +		var publishErr error
 +		beforeStart := func() error {
- 			if mgr.eventBus != nil {
--				if err := mgr.eventBus.Publish(types.DownloadEvent{Type: types.EventResumed, DownloadID: id, Filename: cfg.Filename}); err != nil {
--					utils.Debug("Lifecycle: Failed to publish resumed event for %s: %v", id, err)
--				}
++			if mgr.eventBus != nil {
 +				finishPublication = mgr.beginAttemptPublication(id)
 +				release()
 +				publishErr = mgr.publishAttemptEvent(types.DownloadEvent{Type: types.EventResumed, DownloadID: id, Filename: filename}, mgr.beforeResumedPublish)
 +				return publishErr
- 			}
- 			return nil
--		})
++			}
++			return nil
 +		}
 +		accepted, resumeErr := mgr.pool.AddWithBeforeStart(cfg, beforeStart)
 +		if finishPublication != nil {
 +			finishPublication(publishErr)
 +		}
- 		if resumeErr != nil {
- 			return resumeErr
++		if resumeErr != nil {
++			return resumeErr
++		}
++		if !accepted {
++			return types.ErrAlreadyActive
++		}
++		return nil
++	}
++
+ 	// Hot path: pool still holds the paused download in memory.
+ 	if cfg := mgr.pool.ExtractPausedConfig(id); cfg != nil {
+ 		hydrateConfigFromDisk(cfg)
+@@ -115,295 +253,239 @@
+ 		if !replacementResumeAllowed(id, cfg.Artifact) {
+ 			return errReplacementNotAuthorized
  		}
-@@ -137,57 +246,43 @@
- 		return nil
- 	}
- 
+-
+ 		if mgr.eventBus != nil {
+ 			cfg.ProgressCh = mgr.eventBus.InputCh
+ 		}
+-
+-		accepted, resumeErr := mgr.pool.AddWithBeforeStart(*cfg, func() error {
+-			if mgr.eventBus != nil {
+-				if err := mgr.eventBus.Publish(types.DownloadEvent{Type: types.EventResumed, DownloadID: id, Filename: cfg.Filename}); err != nil {
+-					utils.Debug("Lifecycle: Failed to publish resumed event for %s: %v", id, err)
+-				}
+-			}
+-			return nil
+-		})
+-		if resumeErr != nil {
+-			return resumeErr
+-		}
+-		if !accepted {
+-			return types.ErrAlreadyActive
+-		}
+-		return nil
+-	}
+-
 -	// Cold path: download from a prior session (only in DB).
 -	entry, err := store.GetDownload(id)
 -	if err != nil || entry == nil {
@@ -2589,42 +2802,28 @@
 -
 -	if entry.Status == "completed" {
 -		return types.ErrCompleted
-+	// Hot path: pool still holds the paused download in memory.
-+	if cfg := mgr.pool.ExtractPausedConfig(id); cfg != nil {
-+		hydrateConfigFromDisk(cfg)
-+		cfg.IsResume = true
-+		if !replacementResumeAllowed(id, cfg.Artifact) {
-+			return errReplacementNotAuthorized
-+		}
-+		if mgr.eventBus != nil {
-+			cfg.ProgressCh = mgr.eventBus.InputCh
-+		}
-+		return addResumed(*cfg, cfg.Filename)
- 	}
- 
-+	// Cold path: download from a prior session (only persisted state).
- 	settings := mgr.GetSettings()
+-	}
 -
- 	outputPath := config.Resolve[string](settings.General.DefaultDownloadDir)
- 	if outputPath == "" {
- 		outputPath = "."
- 	}
+-	settings := mgr.GetSettings()
+-
+-	outputPath := config.Resolve[string](settings.General.DefaultDownloadDir)
+-	if outputPath == "" {
+-		outputPath = "."
+-	}
 -
 -	savedState, stateErr := store.LoadState(entry.URL, entry.DestPath)
-+	savedState, stateErr := store.LoadState(record.URL, record.DestPath)
- 	if stateErr != nil {
- 		savedState = nil
- 	}
+-	if stateErr != nil {
+-		savedState = nil
+-	}
 -
 -	cfg := buildResumeConfig(id, outputPath, entry, savedState, settings)
-+	cfg := buildResumeConfig(id, outputPath, record, savedState, settings)
- 	if !replacementResumeAllowed(id, cfg.Artifact) {
- 		return errReplacementNotAuthorized
- 	}
+-	if !replacementResumeAllowed(id, cfg.Artifact) {
+-		return errReplacementNotAuthorized
+-	}
 -
- 	if mgr.eventBus != nil {
- 		cfg.ProgressCh = mgr.eventBus.InputCh
- 	}
+-	if mgr.eventBus != nil {
+-		cfg.ProgressCh = mgr.eventBus.InputCh
+-	}
 -	accepted, resumeErr := mgr.pool.AddWithBeforeStart(cfg, func() error {
 -		if mgr.eventBus != nil {
 -			if err := mgr.eventBus.Publish(types.DownloadEvent{Type: types.EventResumed, DownloadID: id, Filename: entry.Filename}); err != nil {
@@ -2640,33 +2839,59 @@
 -		return types.ErrAlreadyActive
 -	}
 -	return nil
-+	return addResumed(cfg, record.Filename)
- }
- 
--// ResumeBatch resumes multiple paused downloads efficiently.
-+// ResumeBatch resumes multiple paused downloads, acquiring and releasing the
-+// common per-attempt authority independently for each ID.
- func (mgr *LifecycleManager) ResumeBatch(ids []string) []error {
- 	errs := make([]error, len(ids))
+-}
 -
- 	if mgr.pool == nil {
- 		for i := range errs {
- 			errs[i] = types.ErrEngineNotInit
-@@ -195,215 +290,166 @@
- 		return errs
- 	}
- 
--	settings := mgr.GetSettings()
--	outputPath := config.Resolve[string](settings.General.DefaultDownloadDir)
--	if outputPath == "" {
--		outputPath = "."
+-// ResumeBatch resumes multiple paused downloads efficiently.
+-func (mgr *LifecycleManager) ResumeBatch(ids []string) []error {
+-	errs := make([]error, len(ids))
+-
+-	if mgr.pool == nil {
+-		for i := range errs {
+-			errs[i] = types.ErrEngineNotInit
+-		}
+-		return errs
 -	}
+-
++		return addResumed(*cfg, cfg.Filename)
++	}
++
++	// Cold path: download from a prior session (only persisted state).
+ 	settings := mgr.GetSettings()
+ 	outputPath := config.Resolve[string](settings.General.DefaultDownloadDir)
+ 	if outputPath == "" {
+ 		outputPath = "."
+ 	}
 -
 -	// Partition: downloads still in pool memory (hot) vs cold (DB-only).
 -	var coldIDs []string
 -	coldIdx := make(map[string]int)
 -
 -	// Only the first occurrence of a duplicated ID goes through resume.
++	savedState, stateErr := store.LoadState(record.URL, record.DestPath)
++	if stateErr != nil {
++		savedState = nil
++	}
++	cfg := buildResumeConfig(id, outputPath, record, savedState, settings)
++	if !replacementResumeAllowed(id, cfg.Artifact) {
++		return errReplacementNotAuthorized
++	}
++	if mgr.eventBus != nil {
++		cfg.ProgressCh = mgr.eventBus.InputCh
++	}
++	return addResumed(cfg, record.Filename)
++}
++
++// ResumeBatch resumes multiple paused downloads, acquiring and releasing the
++// common per-attempt authority independently for each ID.
++func (mgr *LifecycleManager) ResumeBatch(ids []string) []error {
++	errs := make([]error, len(ids))
++	if mgr.pool == nil {
++		for i := range errs {
++			errs[i] = types.ErrEngineNotInit
++		}
++		return errs
++	}
++
  	seen := make(map[string]struct{}, len(ids))
  	for i, id := range ids {
 -		if store.IsMoving(id) {
@@ -2678,11 +2903,7 @@
  			continue
  		}
  		seen[id] = struct{}{}
-+		errs[i] = mgr.resumeOne(id)
-+	}
-+	return errs
-+}
- 
+-
 -		if st := mgr.pool.GetStatus(id); st != nil {
 -			switch st.Status {
 -			case "pausing":
@@ -2691,26 +2912,33 @@
 -			case "downloading", "queued":
 -				errs[i] = types.ErrAlreadyActive
 -				continue
--			}
--		}
--
--		// Try hot path first
--		if cfg := mgr.pool.ExtractPausedConfig(id); cfg != nil {
--			hydrateConfigFromDisk(cfg)
--			cfg.IsResume = true
--			if !replacementResumeAllowed(id, cfg.Artifact) {
--				errs[i] = errReplacementNotAuthorized
--				continue
--			}
--
--			if mgr.eventBus != nil {
--				cfg.ProgressCh = mgr.eventBus.InputCh
++		errs[i] = mgr.resumeOne(id)
++	}
++	return errs
++}
++
 +// Cancel stops a download (both pool in-memory and DB) and emits a removal event.
 +// The event worker durably deletes only record metadata; files are never
 +// unlinked by record removal. Cancel reports success only after the lifecycle
 +// worker confirms durable retirement; bus unavailability, worker failures, and
 +// unsettled workers are explicitly unconfirmed.
 +func (mgr *LifecycleManager) Cancel(id string) error {
++	return mgr.cancelRecord(id, false, "")
++}
++
++// RetireRecordConditional retires only the selected record metadata after
++// atomically validating the daemon-owned incarnation binding under the same
++// per-ID authority guarding admission, resume, and retirement/ID reuse. It
++// never deletes completed, partial, backup, or recovery files. Any stale,
++// missing, legacy, or mismatched identity fails closed before mutation.
++func (mgr *LifecycleManager) RetireRecordConditional(id, incarnation string) error {
++	if incarnation == "" {
++		return store.ErrRecordIdentityMismatch
++	}
++	return mgr.cancelRecord(id, true, incarnation)
++}
++
++func (mgr *LifecycleManager) cancelRecord(id string, conditional bool, incarnation string) error {
 +	var unlock = mgr.lockDownload(id)
 +	released := false
 +	release := func() {
@@ -2721,6 +2949,12 @@
 +	}
 +	defer release()
 +
++	if conditional {
++		if err := store.ValidateRecordIncarnation(id, incarnation); err != nil {
++			return err
++		}
++	}
++
 +	if mgr.attemptPublicationPending(id) {
 +		// Do not hold the per-attempt authority across a blocking publish.
 +		// Wait outside the lock, then reacquire and re-check authority.
@@ -2728,10 +2962,13 @@
 +		if err := mgr.waitAttemptPublication(id, attemptRemovalConfirmTimeout); err != nil {
 +			return err
 +		}
-+		return mgr.Cancel(id)
++		return mgr.cancelRecord(id, conditional, incarnation)
 +	}
 +
 +	phase := mgr.attemptSnapshot(id)
++	if conditional && phase.phase != attemptPhaseNone {
++		return store.ErrRecordRetirementPending
++	}
 +	if phase.phase == attemptPhaseRemovalPending {
 +		state, err := store.AttemptIdentityState(id)
 +		if err != nil {
@@ -2741,6 +2978,24 @@
 +			detailPresent, detailErr := store.AttemptDetailExists(id)
 +			if detailErr != nil {
 +				return detailErr
+ 			}
+-		}
+-
+-		// Try hot path first
+-		if cfg := mgr.pool.ExtractPausedConfig(id); cfg != nil {
+-			hydrateConfigFromDisk(cfg)
+-			cfg.IsResume = true
+-			if !replacementResumeAllowed(id, cfg.Artifact) {
+-				errs[i] = errReplacementNotAuthorized
+-				continue
++			if detailPresent {
++				return types.ErrRemovalUnconfirmed
+ 			}
+-
+-			if mgr.eventBus != nil {
+-				cfg.ProgressCh = mgr.eventBus.InputCh
++			if err := store.ConfirmAttemptRetirement(id); err != nil {
++				return types.ErrRemovalUnconfirmed
  			}
 -
 -			accepted, resumeErr := mgr.pool.AddWithBeforeStart(*cfg, func() error {
@@ -2754,15 +3009,41 @@
 -			if resumeErr != nil {
 -				errs[i] = resumeErr
 -				continue
-+			if detailPresent {
-+				return types.ErrRemovalUnconfirmed
++			mgr.clearAttemptState(id)
++			return nil
++		}
++		event, found, err := mgr.removalEvent(id, types.CancelResult{})
++		if err != nil {
++			return err
++		}
++		if !found {
++			event = types.DownloadEvent{Type: types.EventRemoved, DownloadID: id}
++		}
++		release()
++		return mgr.publishAttemptRemoval(event)
++	}
++	if phase.phase == attemptPhaseRetiring {
++		if phase.cancelInProgress {
++			return types.ErrRemovalUnconfirmed
++		}
++		mgr.setAttemptCancelInProgress(id, true)
++		release()
++		var result types.CancelResult
++		if mgr.pool != nil {
++			result = mgr.pool.Cancel(id)
++		}
++		unlock = mgr.lockDownload(id)
++		released = false
++		if mgr.pool != nil && (result.StopUnconfirmed || mgr.pool.RemovalUnconfirmed(id)) {
++			if mgr.pool.RemovalUnconfirmed(id) {
++				mgr.setAttemptCancelInProgress(id, false)
++			} else {
++				mgr.clearAttemptState(id)
  			}
 -			if !accepted {
 -				errs[i] = types.ErrAlreadyActive
 -				continue
-+			if err := store.ConfirmAttemptRetirement(id); err != nil {
-+				return types.ErrRemovalUnconfirmed
- 			}
+-			}
 -			errs[i] = nil
 -			continue
 -		}
@@ -2800,53 +3081,18 @@
 -		if savedState == nil && entry == nil {
 -			errs[idx] = types.ErrNotFound
 -			continue
-+			mgr.clearAttemptState(id)
-+			return nil
- 		}
+-		}
 -
 -		if entry != nil && entry.Status == "completed" {
 -			errs[idx] = types.ErrCompleted
 -			continue
-+		event, found, err := mgr.removalEvent(id, types.CancelResult{})
-+		if err != nil {
-+			return err
-+		}
-+		if !found {
-+			event = types.DownloadEvent{Type: types.EventRemoved, DownloadID: id}
-+		}
-+		release()
-+		return mgr.publishAttemptRemoval(event)
-+	}
-+	if phase.phase == attemptPhaseRetiring {
-+		if phase.cancelInProgress {
-+			return types.ErrRemovalUnconfirmed
-+		}
-+		mgr.setAttemptCancelInProgress(id, true)
-+		release()
-+		var result types.CancelResult
-+		if mgr.pool != nil {
-+			result = mgr.pool.Cancel(id)
-+		}
-+		unlock = mgr.lockDownload(id)
-+		released = false
-+		if mgr.pool != nil && (result.StopUnconfirmed || mgr.pool.RemovalUnconfirmed(id)) {
-+			if mgr.pool.RemovalUnconfirmed(id) {
-+				mgr.setAttemptCancelInProgress(id, false)
-+			} else {
-+				mgr.clearAttemptState(id)
-+			}
-+			return types.ErrRemovalUnconfirmed
- 		}
+-		}
 -
 -		cfg := buildResumeConfig(id, outputPath, entry, savedState, settings)
 -		if !replacementResumeAllowed(id, cfg.Artifact) {
 -			errs[idx] = errReplacementNotAuthorized
 -			continue
-+		event, found, err := mgr.removalEvent(id, result)
-+		if err != nil {
-+			mgr.setAttemptCancelInProgress(id, false)
-+			return err
- 		}
+-		}
 -
 -		if mgr.eventBus != nil {
 -			cfg.ProgressCh = mgr.eventBus.InputCh
@@ -2858,6 +3104,13 @@
 -					utils.Debug("Lifecycle: Failed to publish resumed event for %s: %v", id, err)
 -				}
 -			}
++			return types.ErrRemovalUnconfirmed
++		}
++		event, found, err := mgr.removalEvent(id, result)
++		if err != nil {
++			mgr.setAttemptCancelInProgress(id, false)
++			return err
++		}
 +		if !found {
 +			mgr.clearAttemptState(id)
  			return nil
@@ -2869,13 +3122,10 @@
 -		if !accepted {
 -			errs[idx] = types.ErrAlreadyActive
 -			continue
- 		}
+-		}
 -		errs[idx] = nil
-+		mgr.setAttemptState(id, attemptLifecycleState{phase: attemptPhaseRemovalPending})
-+		release()
-+		return mgr.publishAttemptRemoval(event)
- 	}
- 
+-	}
+-
 -	return errs
 -}
 -
@@ -2884,7 +3134,12 @@
 -func (mgr *LifecycleManager) Cancel(id string) error {
 -	unlock := mgr.lockDownload(id)
 -	defer unlock()
--
++		}
++		mgr.setAttemptState(id, attemptLifecycleState{phase: attemptPhaseRemovalPending})
++		release()
++		return mgr.publishAttemptRemoval(event)
++	}
+ 
  	if store.IsMoving(id) {
  		return types.ErrMoving
  	}
@@ -2899,10 +3154,15 @@
 +			}
 +			time.Sleep(5 * time.Millisecond)
 +		}
-+		return mgr.Cancel(id)
++		return mgr.cancelRecord(id, conditional, incarnation)
 +	}
 +	if err := store.ValidateMasterListStrict(); err != nil {
 +		return err
++	}
++	if conditional {
++		if err := store.BeginConditionalAttemptRetirement(id, incarnation); err != nil {
++			return err
++		}
 +	}
  
  	// Decide cancellation under the per-ID replacement publication gate, then
@@ -2920,11 +3180,12 @@
 -	var filename, destPath string
 -	var completed bool
 -	var found bool
+-
+-	// Mechanical cancel via pool
 +	// Mark retiring authority before removing the scheduler slot.
 +	mgr.setAttemptState(id, attemptLifecycleState{phase: attemptPhaseRetiring, cancelInProgress: true})
 +	release()
- 
--	// Mechanical cancel via pool
++
 +	var result types.CancelResult
  	if mgr.pool != nil {
 -		result := mgr.pool.Cancel(id)
@@ -2934,8 +3195,7 @@
 -			destPath = result.DestPath
 -			completed = result.Completed
 -		}
-+		result = mgr.pool.Cancel(id)
- 	}
+-	}
 -
 -	// Supplement with DB info (covers DB-only / completed entries)
 -	if entry, err := store.GetDownload(id); err == nil && entry != nil {
@@ -2949,6 +3209,10 @@
 -		if entry.Status == "completed" {
 -			completed = true
 -		}
+-	}
+-
++		result = mgr.pool.Cancel(id)
++	}
 +	unlock = mgr.lockDownload(id)
 +	released = false
 +	if mgr.pool != nil && (result.StopUnconfirmed || mgr.pool.RemovalUnconfirmed(id)) {
@@ -2963,14 +3227,16 @@
 +	if err != nil {
 +		mgr.setAttemptCancelInProgress(id, false)
 +		return err
- 	}
--
++	}
  	if !found {
 -		// It's safe to treat a missing download as success during cancellation
 -		// because it may have been deleted in a prior session or removed
 -		// during a race condition (e.g. TUI refresh vs engine deletion).
 -		utils.Debug("Cancel: download %s not found in pool or DB, treating as success", id)
 +		mgr.clearAttemptState(id)
++		if conditional {
++			return types.ErrRemovalUnconfirmed
++		}
  		return nil
  	}
 -
@@ -2987,6 +3253,9 @@
 -	return nil
 +	mgr.setAttemptState(id, attemptLifecycleState{phase: attemptPhaseRemovalPending})
 +	release()
++	if conditional {
++		return mgr.publishAttemptRemoval(event, incarnation)
++	}
 +	return mgr.publishAttemptRemoval(event)
  }
  
@@ -3090,14 +3359,14 @@
 +	// done is closed only after post-outcome processing (including retry
 +	// decisions and event delivery) completes for this worker iteration.
  	done chan struct{}
- }
- 
++}
++
 +type cancelingDownload struct {
 +	ad     *activeDownload
 +	done   <-chan struct{}
 +	result types.CancelResult
-+}
-+
+ }
+ 
  // queuedTask wraps a download config with SQS-style visibility and retry state
  type queuedTask struct {
 -	cfg      types.DownloadRecord
@@ -3313,8 +3582,9 @@
 +	var queuedCfg queuedTask
  	if queuedExists {
 -		queuedCfg = qCfg.cfg
+-	}
 +		queuedCfg = *qTask
- 	}
++	}
 +
 +	result := types.CancelResult{Found: activeExists || queuedExists, WasQueued: queuedExists && !activeExists}
 +	var cs *cancelingDownload
@@ -3369,6 +3639,40 @@
 -
 -	if !activeExists && !queuedExists {
 -		return types.CancelResult{}
+-	}
+-
+-	result := types.CancelResult{Found: true, WasQueued: queuedExists && !activeExists}
+-
+-	if activeExists && ad != nil {
+-		result.Filename = ad.config.Filename
+-		result.DestPath = resolveDestPath(&ad.config)
+-		result.Completed = ad.config.ProgressState != nil && progress.CfgProgress(&ad.config).Done.Load()
+-
+-		// Cancel the context to stop workers
+-		if ad.cancel != nil {
+-			ad.cancel()
+-		}
+-
+-		// Best effort: wait for worker to exit so delete cleanup doesn't race with
+-		// downloader startup that can recreate the .surge file after removal.
+-		if ad.running.Load() {
+-			deadline := time.NewTimer(cancelStopWaitTimeout)
+-			select {
+-			case <-ad.done:
+-			case <-deadline.C:
+-			}
+-			deadline.Stop()
+-		}
+-
+-		// Mark as done to stop polling
+-		if ad.config.ProgressState != nil {
+-			progress.CfgProgress(&ad.config).Done.Store(true)
+-		}
+-	} else if queuedExists {
+-		result.Filename = queuedCfg.Filename
+-		result.DestPath = resolveDestPath(&queuedCfg)
+-	}
+-
 +	if !result.Found {
 +		return result
 +	}
@@ -3380,9 +3684,8 @@
 +		}
 +		result.StopUnconfirmed = true
 +		return result
- 	}
- 
--	result := types.CancelResult{Found: true, WasQueued: queuedExists && !activeExists}
++	}
++
 +	if cs.ad != nil && cs.ad.cancel != nil {
 +		cs.ad.cancel()
 +	}
@@ -3400,13 +3703,9 @@
 +	if !result.StopUnconfirmed && cs.ad != nil && cs.ad.config.ProgressState != nil {
 +		progress.CfgProgress(&cs.ad.config).Done.Store(true)
 +	}
-+	return result
+ 	return result
 +}
- 
--	if activeExists && ad != nil {
--		result.Filename = ad.config.Filename
--		result.DestPath = resolveDestPath(&ad.config)
--		result.Completed = ad.config.ProgressState != nil && progress.CfgProgress(&ad.config).Done.Load()
++
 +func (p *Scheduler) waitForCancelSettlement(done <-chan struct{}) bool {
 +	timer := time.NewTimer(cancelStopWaitTimeout)
 +	defer timer.Stop()
@@ -3417,11 +3716,7 @@
 +		return false
 +	}
 +}
- 
--		// Cancel the context to stop workers
--		if ad.cancel != nil {
--			ad.cancel()
--		}
++
 +// RemovalUnconfirmed reports whether a canceled active worker has not yet
 +// completed post-outcome settlement; removal must fail closed until it does.
 +func (p *Scheduler) RemovalUnconfirmed(downloadID string) bool {
@@ -3432,17 +3727,7 @@
 +	defer p.mu.RUnlock()
 +	return p.canceling[downloadID] != nil
 +}
- 
--		// Best effort: wait for worker to exit so delete cleanup doesn't race with
--		// downloader startup that can recreate the .surge file after removal.
--		if ad.running.Load() {
--			deadline := time.NewTimer(cancelStopWaitTimeout)
--			select {
--			case <-ad.done:
--			case <-deadline.C:
--			}
--			deadline.Stop()
--		}
++
 +// RemovalSettled reports whether scheduler ownership of id is fully settled:
 +// no active, queued, canceling/unconfirmed, or finalizing work remains.
 +func (p *Scheduler) RemovalSettled(downloadID string) bool {
@@ -3465,25 +3750,17 @@
 +	}
 +	return true
 +}
- 
--		// Mark as done to stop polling
--		if ad.config.ProgressState != nil {
--			progress.CfgProgress(&ad.config).Done.Store(true)
--		}
--	} else if queuedExists {
--		result.Filename = queuedCfg.Filename
--		result.DestPath = resolveDestPath(&queuedCfg)
++
 +// SetWorkerDoneHookForTest installs the single-entry post-download,
 +// pre-outcome test seam. Pass nil to clear it.
 +func (p *Scheduler) SetWorkerDoneHookForTest(hook func()) {
 +	if hook == nil {
 +		p.workerDoneGate.Store(nil)
 +		return
- 	}
++	}
 +	p.workerDoneGate.Store(&hook)
 +}
- 
--	return result
++
 +// SetRetryQueuedHookForTest installs a deterministic barrier immediately
 +// before a retry worker publishes EventQueued. Pass nil to clear it.
 +func (p *Scheduler) SetRetryQueuedHookForTest(hook func()) {
@@ -3636,9 +3913,10 @@
  			}
  			_, slotTaken := p.queued[localCfg.ID]
  			foreignActive := p.downloads[localCfg.ID] != nil
-+			cancelRequested = ad.cancelRequested.Load() || (p.canceling != nil && p.canceling[localCfg.ID] != nil)
- 
+-
 -			if shouldRetryFailedDownload(p.isShuttingDown, err, qt.retries) && !slotTaken && !foreignActive {
++			cancelRequested = ad.cancelRequested.Load() || (p.canceling != nil && p.canceling[localCfg.ID] != nil)
++
 +			if !cancelRequested && shouldRetryFailedDownload(p.isShuttingDown, err, qt.retries) && !slotTaken && !foreignActive {
  				qt.retries++
  				retryDelay := time.Second * time.Duration(qt.retries)
@@ -3714,12 +3992,13 @@
 +			if errEvent != nil && !ad.cancelRequested.Load() {
  				safeSendProgress(localCfg.ProgressCh, *errEvent, p.progressDone)
  			}
+-		}
+-		// If paused, we keep it in downloads map for potential resume
+-		p.wg.Done()
 +			p.settleActive(ad, localCfg.ID)
 +			p.wg.Done()
 +			continue
- 		}
--		// If paused, we keep it in downloads map for potential resume
--		p.wg.Done()
++		}
  	}
  }
  
@@ -3735,12 +4014,30 @@
  	Purge(id string) error
  
  	// StreamEvents returns a channel that receives real-time download types.
---- a/internal/service/local_service.go
-+++ b/internal/service/local_service.go
-@@ -30,6 +30,42 @@
- 	return 0
+@@ -66,6 +67,15 @@
+ 	ClearRateLimit(id string) error
  }
  
++// RecordRetirementService is implemented by backends that expose the
++// daemon-owned record incarnation binding and conditional record-only
++// retirement. Keep this optional so older or unsupported DownloadService
++// implementations fail closed instead of implying the guarantee.
++type RecordRetirementService interface {
++	LookupRecordIncarnation(id string) (string, error)
++	RetireRecordConditional(id, incarnation string) error
++}
++
+ // CategoryService is implemented by backends supporting durable assignments.
+ type CategoryService interface {
+ 	AssignCategory(id, category string, move bool) error
+--- a/internal/service/local_service.go
++++ b/internal/service/local_service.go
+@@ -28,6 +28,42 @@
+ 		return float64(entry.TotalSize) * 1000 / float64(entry.TimeTaken)
+ 	}
+ 	return 0
++}
++
 +func admissionManagedPointer(value bool) *bool {
 +	return &value
 +}
@@ -3775,12 +4072,41 @@
 +		return ErrDownloadListUnavailable
 +	}
 +	return &sanitizedDownloadListError{cause: cause}
+ }
+ 
+ type LocalDownloadService struct {
+@@ -320,43 +356,45 @@
+ 	return s.lifecycle.Cancel(id)
+ }
+ 
++// LookupRecordIncarnation returns the daemon-owned opaque binding for a
++// currently supported record. Unsupported/legacy/pending/retired identities
++// fail closed without mutating metadata or files.
++func (s *LocalDownloadService) LookupRecordIncarnation(id string) (string, error) {
++	if s.lifecycle == nil {
++		return "", types.ErrServiceUnavailable
++	}
++	return s.lifecycle.LookupRecordIncarnation(id)
 +}
 +
- type LocalDownloadService struct {
- 	lifecycle  *orchestrator.LifecycleManager
- 	settingsMu sync.Mutex
-@@ -326,37 +362,14 @@
++// RetireRecordConditional retires only the selected record metadata after
++// atomically verifying the incarnation binding under the per-attempt
++// authority. Payload files and backups are never removed.
++func (s *LocalDownloadService) RetireRecordConditional(id, incarnation string) error {
++	finish, changeErr := store.BeginDownloadChange(id)
++	if changeErr != nil {
++		return changeErr
++	}
++	defer finish()
++	if s.lifecycle == nil {
++		return types.ErrServiceUnavailable
++	}
++	return s.lifecycle.RetireRecordConditional(id, incarnation)
++}
++
+ func (s *LocalDownloadService) Purge(id string) error {
+ 	finish, changeErr := store.BeginDownloadChange(id)
+ 	if changeErr != nil {
  		return changeErr
  	}
  	defer finish()
@@ -3813,10 +4139,11 @@
 -		if len(errs) > 0 {
 -			return fmt.Errorf("failed to delete files: %s", strings.Join(errs, ", "))
 -		}
+-	}
+-	return nil
 +	if s.lifecycle == nil {
 +		return types.ErrServiceUnavailable
- 	}
--	return nil
++	}
 +	// Exact file ownership through an actual unlink cannot be proven safely
 +	// across replacement, path reuse, and alias races. Keep record removal
 +	// (/delete) intact, but fail closed before touching either metadata or
@@ -3825,7 +4152,7 @@
  }
  
  func (s *LocalDownloadService) GetStatus(id string) (*types.DownloadStatus, error) {
-@@ -367,6 +380,7 @@
+@@ -367,6 +405,7 @@
  		if status := s.lifecycle.GetScheduler().GetStatus(id); status != nil {
  			if entry, err := store.GetDownload(id); err == nil && entry != nil {
  				status.CategoryOverride = entry.CategoryOverride
@@ -3833,9 +4160,18 @@
  				if entry.Status == "completed" {
  					status.DestPath = entry.DestPath
  				}
-@@ -493,106 +507,118 @@
+@@ -492,119 +531,137 @@
+ }
  
  func (s *LocalDownloadService) List() ([]types.DownloadStatus, error) {
++	dbDownloads, incarnations, err := store.SnapshotDownloadsWithIncarnations()
++	if err != nil {
++		return nil, sanitizeDownloadListError(err)
++	}
++	persisted := make(map[string]types.DownloadRecord, len(dbDownloads))
++	for _, entry := range dbDownloads {
++		persisted[entry.ID] = entry
++	}
  	var statuses []types.DownloadStatus
 -	if s.lifecycle != nil && s.lifecycle.GetScheduler() != nil {
 -		activeConfigs := s.lifecycle.GetScheduler().GetAll()
@@ -3948,12 +4284,25 @@
  						}
  					}
  				}
++				if entry, ok := persisted[cfg.ID]; ok {
++					status.CategoryOverride = entry.CategoryOverride
++					status.AdmissionManaged = admissionManagedPointer(entry.AdmissionManaged)
++					if entry.Status == "completed" {
++						status.DestPath = entry.DestPath
++					}
++					// Expose the identity only when this live row's immutable
++					// fields match the same atomic record snapshot that produced
++					// the token; a stale/mixed row fails closed with no token.
++					if entry.URL == cfg.URL && entry.Filename == cfg.Filename && entry.DestPath == cfg.DestPath {
++						status.Incarnation = incarnations[cfg.ID]
++					}
++				}
 +				statuses = append(statuses, status)
  			}
 -			statuses = append(statuses, status)
- 		}
- 	}
- 	dbDownloads, err := store.ListAllDownloads()
+-		}
+-	}
+-	dbDownloads, err := store.ListAllDownloads()
 -	if err == nil {
 -		existingIDs := make(map[string]bool)
 -		for _, s := range statuses {
@@ -3962,7 +4311,21 @@
 -		for _, d := range dbDownloads {
 -			if existingIDs[d.ID] {
 -				continue
--			}
++		}
++	}
++	existingIDs := make(map[string]bool)
++	for _, s := range statuses {
++		existingIDs[s.ID] = true
++	}
++	for _, d := range dbDownloads {
++		if existingIDs[d.ID] {
++			continue
++		}
++		if d.Status == "completed" {
++			if info, err := os.Stat(d.DestPath); err == nil && info.Mode().IsRegular() {
++				d.TotalSize = info.Size()
++				d.Downloaded = info.Size()
+ 			}
 -			if d.Status == "completed" {
 -				if info, err := os.Stat(d.DestPath); err == nil && info.Mode().IsRegular() {
 -					d.TotalSize = info.Size()
@@ -3994,22 +4357,18 @@
 -				RateLimitSet:     d.RateLimitSet,
 -			})
 -		}
-+	if err != nil {
-+		return nil, sanitizeDownloadListError(err)
-+	}
-+	existingIDs := make(map[string]bool)
-+	for _, s := range statuses {
-+		existingIDs[s.ID] = true
-+	}
-+	for _, d := range dbDownloads {
-+		if existingIDs[d.ID] {
-+			continue
-+		}
-+		if d.Status == "completed" {
-+			if info, err := os.Stat(d.DestPath); err == nil && info.Mode().IsRegular() {
-+				d.TotalSize = info.Size()
-+				d.Downloaded = info.Size()
-+			}
+-	}
+-	persisted := make(map[string]types.DownloadRecord, len(dbDownloads))
+-	for _, entry := range dbDownloads {
+-		persisted[entry.ID] = entry
+-	}
+-	for i := range statuses {
+-		if entry, ok := persisted[statuses[i].ID]; ok {
+-			statuses[i].CategoryOverride = entry.CategoryOverride
+-			if entry.Status == "completed" {
+-				statuses[i].DestPath = entry.DestPath
+-			}
+-		}
 +		}
 +		var progress float64
 +		if d.TotalSize > 0 {
@@ -4025,6 +4384,7 @@
 +			CategoryOverride: d.CategoryOverride,
 +			AdmissionManaged: admissionManagedPointer(d.AdmissionManaged),
 +			SchedulerMember:  schedulerMember,
++			Incarnation:      incarnations[d.ID],
 +			ID:               d.ID,
 +			URL:              d.URL,
 +			Filename:         d.Filename,
@@ -4042,17 +4402,9 @@
 +			RateLimitSet:     d.RateLimitSet,
 +		})
  	}
- 	persisted := make(map[string]types.DownloadRecord, len(dbDownloads))
- 	for _, entry := range dbDownloads {
-@@ -601,6 +627,7 @@
+ 
  	for i := range statuses {
- 		if entry, ok := persisted[statuses[i].ID]; ok {
- 			statuses[i].CategoryOverride = entry.CategoryOverride
-+			statuses[i].AdmissionManaged = admissionManagedPointer(entry.AdmissionManaged)
- 			if entry.Status == "completed" {
- 				statuses[i].DestPath = entry.DestPath
- 			}
-@@ -700,6 +727,7 @@
+@@ -700,6 +757,7 @@
  		HookError:        hook.Error,
  		Processed:        hook.Processed,
  		CategoryOverride: entry.CategoryOverride,
@@ -4081,27 +4433,30 @@
  	err = svc.Purge(id)
 -	if err != nil {
 -		t.Errorf("Purge failed: %v", err)
-+	if !errors.Is(err, types.ErrFileDeleteUnsupported) {
-+		t.Errorf("Purge error = %v, want ErrFileDeleteUnsupported", err)
- 	}
- 
+-	}
+-
 -	// Check that the file was deleted
 -	if _, err := os.Stat(filepath.Join(tmpDir, "purge.txt")); !os.IsNotExist(err) {
 -		t.Errorf("file purge.txt was not deleted")
+-	}
+-	if _, err := os.Stat(filepath.Join(tmpDir, "purge.txt"+types.IncompleteSuffix)); !os.IsNotExist(err) {
+-		t.Errorf("file purge.txt.surge was not deleted")
++	if !errors.Is(err, types.ErrFileDeleteUnsupported) {
++		t.Errorf("Purge error = %v, want ErrFileDeleteUnsupported", err)
++	}
++
 +	if status, statusErr := svc.GetStatus(id); statusErr != nil || status == nil {
 +		t.Fatalf("failed Purge removed record: %+v %v", status, statusErr)
 +	}
 +	if _, readErr := os.Stat(filepath.Join(tmpDir, "purge.txt"+types.IncompleteSuffix)); readErr != nil {
 +		t.Errorf("failed Purge removed incomplete working file: %v", readErr)
- 	}
--	if _, err := os.Stat(filepath.Join(tmpDir, "purge.txt"+types.IncompleteSuffix)); !os.IsNotExist(err) {
--		t.Errorf("file purge.txt.surge was not deleted")
++	}
 +	if _, readErr := os.Stat(filepath.Join(tmpDir, "purge.txt")); !os.IsNotExist(readErr) {
 +		t.Errorf("failed Purge unexpectedly changed final destination: %v", readErr)
  	}
  }
  
-@@ -781,3 +785,108 @@
+@@ -781,3 +785,354 @@
  		t.Fatalf("moving status did not clear: %+v %v", status, err)
  	}
  }
@@ -4210,9 +4565,255 @@
 +		t.Fatalf("List error leaked a path: %q", err.Error())
 +	}
 +}
++
++func setupRecordRetirementService(t *testing.T) (*LocalDownloadService, string) {
++	t.Helper()
++	root := testutil.SetupStateDB(t)
++	bus := orchestrator.NewEventBus()
++	pool := scheduler.New(bus.InputCh, 1)
++	mgr := orchestrator.NewLifecycleManager(pool, bus, config.DefaultSettings())
++	core, _ := bus.SubscribeLifecycle()
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		mgr.StartEventWorker(core)
++	}()
++	t.Cleanup(func() {
++		mgr.Shutdown()
++		select {
++		case <-done:
++		case <-time.After(5 * time.Second):
++			t.Log("record retirement lifecycle worker did not stop before cleanup timeout")
++		}
++	})
++	return NewLocalDownloadService(mgr), root
++}
++
++func seedRecordRetirementServiceRecord(t *testing.T, root, id, name string) (string, []byte, []byte, []byte) {
++	t.Helper()
++	target := filepath.Join(root, name)
++	finalBytes := []byte("final payload for " + id)
++	partialBytes := []byte("partial payload for " + id)
++	backupBytes := []byte("backup payload for " + id)
++	for path, data := range map[string][]byte{
++		target:                          finalBytes,
++		target + types.IncompleteSuffix: partialBytes,
++		target + ".backup":              backupBytes,
++	} {
++		if err := os.WriteFile(path, data, 0o600); err != nil {
++			t.Fatalf("seed service retirement file %s: %v", path, err)
++		}
++	}
++	url := "https://example.invalid/" + id
++	record := types.DownloadRecord{
++		ID:         id,
++		URL:        url,
++		URLHash:    store.URLHash(url),
++		Filename:   name,
++		OutputPath: root,
++		DestPath:   target,
++		Status:     "paused",
++	}
++	if err := store.AddToMasterList(record); err != nil {
++		t.Fatalf("seed service retirement master: %v", err)
++	}
++	if err := store.SaveStateWithOptions(url, target, &record, store.SaveStateOptions{SkipFileHash: true}); err != nil {
++		t.Fatalf("seed service retirement detail: %v", err)
++	}
++	return target, finalBytes, partialBytes, backupBytes
++}
++
++func assertRecordRetirementServiceFiles(t *testing.T, target string, finalBytes, partialBytes, backupBytes []byte) {
++	t.Helper()
++	for path, want := range map[string][]byte{
++		target:                          finalBytes,
++		target + types.IncompleteSuffix: partialBytes,
++		target + ".backup":              backupBytes,
++	} {
++		got, err := os.ReadFile(path)
++		if err != nil || string(got) != string(want) {
++			t.Fatalf("record retirement changed payload %s: got %q err=%v want %q", path, got, err, want)
++		}
++	}
++}
++
++func TestLocalDownloadService_ConditionalRetirementPreservesFilesAndRejectsReplacement(t *testing.T) {
++	svc, root := setupRecordRetirementService(t)
++	snapshotToken := func(id string) string {
++		t.Helper()
++		rows, err := svc.List()
++		if err != nil {
++			t.Fatalf("List snapshot: %v", err)
++		}
++		for _, row := range rows {
++			if row.ID == id {
++				return row.Incarnation
++			}
++		}
++		t.Fatalf("List snapshot missing row %q", id)
++		return ""
++	}
++	const originalID = "service-retire-original"
++	originalTarget, originalFinal, originalPartial, originalBackup := seedRecordRetirementServiceRecord(t, root, originalID, "service-original.bin")
++	originalToken, err := svc.LookupRecordIncarnation(originalID)
++	if err != nil || originalToken == "" {
++		t.Fatalf("lookup original incarnation = %q, %v", originalToken, err)
++	}
++	if snapshot := snapshotToken(originalID); snapshot != originalToken {
++		t.Fatalf("List snapshot incarnation = %q, want %q from same-record snapshot", snapshot, originalToken)
++	}
++	if again, err := svc.LookupRecordIncarnation(originalID); err != nil || again != originalToken {
++		t.Fatalf("repeated lookup = %q, %v; want stable %q", again, err, originalToken)
++	}
++	if err := svc.RetireRecordConditional(originalID, "wrong-incarnation"); !errors.Is(err, store.ErrRecordIdentityMismatch) {
++		t.Fatalf("invalid token retirement = %v, want ErrRecordIdentityMismatch", err)
++	}
++	if record, err := store.GetDownloadStrict(originalID); err != nil || record == nil || record.Incarnation != originalToken {
++		t.Fatalf("invalid token changed original record: %#v %v", record, err)
++	}
++	if err := svc.RetireRecordConditional(originalID, originalToken); err != nil {
++		t.Fatalf("correct token retirement failed: %v", err)
++	}
++	if record, err := store.GetDownloadStrict(originalID); err != nil || record != nil {
++		t.Fatalf("retired original record survived: %#v %v", record, err)
++	}
++	if detail, err := store.AttemptDetailExists(originalID); err != nil || detail {
++		t.Fatalf("retired original detail survived: %v %v", detail, err)
++	}
++	assertRecordRetirementServiceFiles(t, originalTarget, originalFinal, originalPartial, originalBackup)
++	if _, err := svc.LookupRecordIncarnation(originalID); !errors.Is(err, store.ErrRecordRetired) {
++		t.Fatalf("retired lookup = %v, want ErrRecordRetired", err)
++	}
++
++	const replacementID = "service-retire-replacement"
++	replacementTarget, replacementFinal, replacementPartial, replacementBackup := seedRecordRetirementServiceRecord(t, root, replacementID, "service-replacement-original.bin")
++	oldToken, err := svc.LookupRecordIncarnation(replacementID)
++	if err != nil || oldToken == "" {
++		t.Fatalf("lookup replacement original token = %q, %v", oldToken, err)
++	}
++	if snapshot := snapshotToken(replacementID); snapshot != oldToken {
++		t.Fatalf("replacement original List snapshot = %q, want %q", snapshot, oldToken)
++	}
++	if err := store.DeleteState(replacementID); err != nil {
++		t.Fatalf("remove original before replacement: %v", err)
++	}
++	newTarget, newFinal, newPartial, newBackup := seedRecordRetirementServiceRecord(t, root, replacementID, "service-replacement-new.bin")
++	newToken, err := svc.LookupRecordIncarnation(replacementID)
++	if err != nil || newToken == "" || newToken == oldToken {
++		t.Fatalf("replacement token = %q, %v; want distinct from %q", newToken, err, oldToken)
++	}
++	if snapshot := snapshotToken(replacementID); snapshot != newToken || snapshot == oldToken {
++		t.Fatalf("replacement List snapshot = %q, want %q distinct from %q", snapshot, newToken, oldToken)
++	}
++	if err := svc.RetireRecordConditional(replacementID, oldToken); !errors.Is(err, store.ErrRecordIdentityMismatch) {
++		t.Fatalf("old token retirement of replacement = %v, want ErrRecordIdentityMismatch", err)
++	}
++	if record, err := store.GetDownloadStrict(replacementID); err != nil || record == nil || record.Incarnation != newToken || record.DestPath != newTarget {
++		t.Fatalf("old token changed replacement record: %#v %v", record, err)
++	}
++	if detail, err := store.AttemptDetailExists(replacementID); err != nil || !detail {
++		t.Fatalf("old token changed replacement detail: %v %v", detail, err)
++	}
++	assertRecordRetirementServiceFiles(t, replacementTarget, replacementFinal, replacementPartial, replacementBackup)
++	assertRecordRetirementServiceFiles(t, newTarget, newFinal, newPartial, newBackup)
++	if err := svc.RetireRecordConditional(replacementID, newToken); err != nil {
++		t.Fatalf("correct replacement token retirement failed: %v", err)
++	}
++	if record, err := store.GetDownloadStrict(replacementID); err != nil || record != nil {
++		t.Fatalf("retired replacement record survived: %#v %v", record, err)
++	}
++	assertRecordRetirementServiceFiles(t, replacementTarget, replacementFinal, replacementPartial, replacementBackup)
++	assertRecordRetirementServiceFiles(t, newTarget, newFinal, newPartial, newBackup)
++}
++
++func TestRemoteDownloadService_RecordRetirementFailClosed(t *testing.T) {
++	const recordID = "remote-retire-id"
++	const token = "remote-retire-token"
++	unsupportedGets, unsupportedPosts := 0, 0
++	unsupported := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if r.Header.Get("Authorization") != "Bearer "+token {
++			t.Errorf("unsupported lookup missing authorization")
++		}
++		switch r.URL.Path {
++		case "/download/incarnation":
++			unsupportedGets++
++			http.NotFound(w, r)
++		default:
++			unsupportedPosts++
++			http.Error(w, "unexpected endpoint", http.StatusTeapot)
++		}
++	}))
++	defer unsupported.Close()
++	remote, err := NewRemoteDownloadService(unsupported.URL, token, HTTPClientOptions{})
++	if err != nil {
++		t.Fatalf("NewRemoteDownloadService unsupported: %v", err)
++	}
++	if _, err := remote.LookupRecordIncarnation(recordID); err == nil {
++		t.Fatal("unsupported daemon lookup succeeded")
++	}
++	if unsupportedGets != 1 || unsupportedPosts != 0 {
++		t.Fatalf("unsupported daemon requests = GET %d POST %d; want one GET and no POST", unsupportedGets, unsupportedPosts)
++	}
++
++	var retireBodies []string
++	retirePosts := 0
++	working := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if r.Header.Get("Authorization") != "Bearer "+token {
++			t.Errorf("working lookup/retire missing authorization")
++		}
++		switch {
++		case r.Method == http.MethodGet && r.URL.Path == "/download/incarnation":
++			if r.URL.Query().Get("id") != recordID {
++				t.Errorf("lookup id = %q", r.URL.Query().Get("id"))
++			}
++			_, _ = w.Write([]byte(`{"id":"` + recordID + `","incarnation":"` + token + `"}`))
++		case r.Method == http.MethodPost && r.URL.Path == "/download/retire":
++			retirePosts++
++			if r.URL.Query().Get("id") != recordID {
++				t.Errorf("retire id = %q", r.URL.Query().Get("id"))
++			}
++			body, _ := io.ReadAll(r.Body)
++			retireBodies = append(retireBodies, string(body))
++			if retirePosts == 1 {
++				_, _ = w.Write([]byte(`{"status":"record_retired","id":"` + recordID + `"}`))
++				return
++			}
++			http.Error(w, "pending", http.StatusConflict)
++		default:
++			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
++			http.Error(w, "unexpected", http.StatusTeapot)
++		}
++	}))
++	defer working.Close()
++	remote, err = NewRemoteDownloadService(working.URL, token, HTTPClientOptions{})
++	if err != nil {
++		t.Fatalf("NewRemoteDownloadService working: %v", err)
++	}
++	gotToken, err := remote.LookupRecordIncarnation(recordID)
++	if err != nil || gotToken != token {
++		t.Fatalf("remote lookup = %q, %v; want %q", gotToken, err, token)
++	}
++	if err := remote.RetireRecordConditional(recordID, gotToken); err != nil {
++		t.Fatalf("remote conditional retirement failed: %v", err)
++	}
++	if err := remote.RetireRecordConditional(recordID, gotToken); err == nil {
++		t.Fatal("remote pending retirement reported success")
++	}
++	if retirePosts != 2 || len(retireBodies) != 2 || !strings.Contains(retireBodies[0], `"incarnation":"`+token+`"`) {
++		t.Fatalf("remote retire requests = posts %d bodies %v", retirePosts, retireBodies)
++	}
++
++	var local = &LocalDownloadService{}
++	if _, err := local.LookupRecordIncarnation(recordID); !errors.Is(err, types.ErrServiceUnavailable) {
++		t.Fatalf("unsupported local lookup = %v, want ErrServiceUnavailable", err)
++	}
++	if err := local.RetireRecordConditional(recordID, token); !errors.Is(err, types.ErrServiceUnavailable) {
++		t.Fatalf("unsupported local retire = %v, want ErrServiceUnavailable", err)
++	}
++}
 --- a/internal/service/remote_service.go
 +++ b/internal/service/remote_service.go
-@@ -317,7 +317,8 @@
+@@ -317,13 +317,67 @@
  	return nil
  }
  
@@ -4222,7 +4823,66 @@
  func (s *RemoteDownloadService) Purge(id string) error {
  	resp, err := s.doRequest("POST", "/purge?id="+url.QueryEscape(id), nil)
  	if err != nil {
---- a/internal/store/admission_commit.go
+ 		return err
+ 	}
+ 	defer func() { _, _ = io.Copy(io.Discard, resp.Body); _ = resp.Body.Close() }()
++	return nil
++}
++
++// LookupRecordIncarnation reads the daemon-owned opaque binding for a
++// supported record through the read-only authenticated route. Unsupported
++// servers, malformed replies, and mismatched ids fail closed.
++func (s *RemoteDownloadService) LookupRecordIncarnation(id string) (string, error) {
++	if id == "" {
++		return "", fmt.Errorf("missing id")
++	}
++	resp, err := s.doRequest(http.MethodGet, "/download/incarnation?id="+url.QueryEscape(id), nil)
++	if err != nil {
++		return "", err
++	}
++	defer func() { _, _ = io.Copy(io.Discard, resp.Body); _ = resp.Body.Close() }()
++	var body struct {
++		ID          string `json:"id"`
++		Incarnation string `json:"incarnation"`
++	}
++	if err := json.NewDecoder(io.LimitReader(resp.Body, 16*1024)).Decode(&body); err != nil {
++		return "", err
++	}
++	if body.ID != id || body.Incarnation == "" {
++		return "", fmt.Errorf("invalid record incarnation response")
++	}
++	return body.Incarnation, nil
++}
++
++// RetireRecordConditional requests record-only retirement bound to the
++// daemon-owned incarnation. The daemon must confirm the exact acknowledgment;
++// any unsupported route, mismatch, pending/unknown state, or malformed reply
++// fails closed and nothing is retried here.
++func (s *RemoteDownloadService) RetireRecordConditional(id, incarnation string) error {
++	if id == "" || incarnation == "" {
++		return fmt.Errorf("record identity is required")
++	}
++	resp, err := s.doRequest(http.MethodPost, "/download/retire?id="+url.QueryEscape(id), map[string]string{
++		"incarnation": incarnation,
++	})
++	if err != nil {
++		return err
++	}
++	defer func() { _, _ = io.Copy(io.Discard, resp.Body); _ = resp.Body.Close() }()
++	var ack struct {
++		Status string `json:"status"`
++		ID     string `json:"id"`
++	}
++	if err := json.NewDecoder(io.LimitReader(resp.Body, 16*1024)).Decode(&ack); err != nil {
++		return err
++	}
++	if ack.Status != "record_retired" || ack.ID != id {
++		return fmt.Errorf("record retirement was not confirmed")
++	}
+ 	return nil
+ }
+ 
+--- /dev/null
 +++ b/internal/store/admission_commit.go
 @@ -0,0 +1,600 @@
 +package store
@@ -4825,9 +5485,9 @@
 +func IsAdmissionOutcomeUnknown(err error) bool {
 +	return errors.Is(err, ErrAdmissionOutcomeUnknown)
 +}
---- a/internal/store/admission_commit_test.go
+--- /dev/null
 +++ b/internal/store/admission_commit_test.go
-@@ -0,0 +1,1961 @@
+@@ -0,0 +1,2449 @@
 +package store
 +
 +import (
@@ -6789,12 +7449,502 @@
 +		t.Fatalf("nodeadlock final record = %#v, %v; want managed paused", got, err)
 +	}
 +}
---- a/internal/store/attempt_identity.go
++
++func seedSurguiRetirementRecordForStoreTest(t *testing.T, root, id, name string) (string, []byte, []byte, []byte) {
++	t.Helper()
++	target := filepath.Join(root, name)
++	finalBytes := []byte("completed final bytes for " + id)
++	partialBytes := []byte("partial working bytes for " + id)
++	backupBytes := []byte("backup bytes for " + id)
++	for path, data := range map[string][]byte{
++		target:                          finalBytes,
++		target + types.IncompleteSuffix: partialBytes,
++		target + ".backup":              backupBytes,
++	} {
++		if err := os.WriteFile(path, data, 0o600); err != nil {
++			t.Fatalf("seed retirement file %s: %v", path, err)
++		}
++	}
++	url := "https://example.invalid/" + id
++	entry := types.DownloadRecord{
++		ID:         id,
++		URL:        url,
++		URLHash:    URLHash(url),
++		Filename:   name,
++		OutputPath: root,
++		DestPath:   target,
++		Status:     "paused",
++	}
++	if err := AddToMasterList(entry); err != nil {
++		t.Fatalf("seed retirement master record: %v", err)
++	}
++	if err := SaveStateWithOptions(url, target, &entry, SaveStateOptions{SkipFileHash: true}); err != nil {
++		t.Fatalf("seed retirement detail record: %v", err)
++	}
++	return target, finalBytes, partialBytes, backupBytes
++}
++
++func clearSurguiTestIncarnation(t *testing.T, id string) {
++	t.Helper()
++	masterMu.Lock()
++	defer masterMu.Unlock()
++	list, err := loadMasterListStrictUnlocked()
++	if err != nil {
++		t.Fatalf("load master list for legacy fixture: %v", err)
++	}
++	found := false
++	for index := range list.Downloads {
++		if list.Downloads[index].ID == id {
++			list.Downloads[index].Incarnation = ""
++			found = true
++		}
++	}
++	if !found {
++		t.Fatalf("legacy fixture record %q missing", id)
++	}
++	if err := saveMasterListLocked(list); err != nil {
++		t.Fatalf("save legacy fixture master list: %v", err)
++	}
++}
++
++func assertSurguiRetirementFilesUnchanged(t *testing.T, target string, finalBytes, partialBytes, backupBytes []byte) {
++	t.Helper()
++	for path, want := range map[string][]byte{
++		target:                          finalBytes,
++		target + types.IncompleteSuffix: partialBytes,
++		target + ".backup":              backupBytes,
++	} {
++		got, err := os.ReadFile(path)
++		if err != nil || !bytes.Equal(got, want) {
++			t.Fatalf("retirement changed payload file %s: got %q err=%v want %q", path, got, err, want)
++		}
++	}
++}
++
++func TestSurguiRecordIncarnationPersistenceAndRestart(t *testing.T) {
++	root := setupTestDB(t)
++	t.Cleanup(func() {
++		CloseDB()
++		_ = os.RemoveAll(root)
++	})
++	const id = "surgui-incarnation-restart"
++	target, finalBytes, partialBytes, backupBytes := seedSurguiRetirementRecordForStoreTest(t, root, id, "incarnation-restart.bin")
++	token, err := RecordIncarnation(id)
++	if err != nil || token == "" {
++		t.Fatalf("RecordIncarnation = %q, %v; want daemon-owned binding", token, err)
++	}
++	if err := AddToMasterList(types.DownloadRecord{
++		ID:          id,
++		URL:         "https://example.invalid/client-token",
++		Filename:    "incarnation-restart.bin",
++		DestPath:    target,
++		Status:      "paused",
++		Incarnation: "client-supplied-incarnation",
++	}); err != nil {
++		t.Fatalf("update record with caller incarnation: %v", err)
++	}
++	updated, err := GetDownloadStrict(id)
++	if err != nil || updated == nil || updated.Incarnation != token {
++		t.Fatalf("caller incarnation changed daemon binding: %#v, %v", updated, err)
++	}
++
++	CloseDB()
++	Configure(filepath.Join(root, "surge.db"))
++	restartedToken, err := RecordIncarnation(id)
++	if err != nil || restartedToken != token {
++		t.Fatalf("after restart RecordIncarnation = %q, %v; want preserved %q", restartedToken, err, token)
++	}
++	if records, incarnations, err := SnapshotDownloadsWithIncarnations(); err != nil {
++		t.Fatalf("snapshot records with incarnations: %v", err)
++	} else {
++		found := false
++		for _, record := range records {
++			if record.ID == id {
++				found = true
++			}
++		}
++		if !found || incarnations[id] != token {
++			t.Fatalf("snapshot = records found %v incarnation %q, want %q", found, incarnations[id], token)
++		}
++	}
++
++	wrongToken := token[:len(token)-1] + "0"
++	if wrongToken == token {
++		wrongToken = token[:len(token)-1] + "1"
++	}
++	if err := BeginConditionalAttemptRetirement(id, wrongToken); !errors.Is(err, ErrRecordIdentityMismatch) {
++		t.Fatalf("wrong-token begin = %v, want ErrRecordIdentityMismatch", err)
++	}
++	if record, err := GetDownloadStrict(id); err != nil || record == nil || record.Incarnation != token {
++		t.Fatalf("wrong token changed record: %#v %v", record, err)
++	}
++	if err := BeginConditionalAttemptRetirement(id, token); err != nil {
++		t.Fatalf("correct-token begin failed: %v", err)
++	}
++	if _, err := RecordIncarnation(id); !errors.Is(err, ErrRecordRetirementPending) {
++		t.Fatalf("pending lookup = %v, want ErrRecordRetirementPending", err)
++	}
++	if _, incarnations, err := SnapshotDownloadsWithIncarnations(); err != nil || incarnations[id] != "" {
++		t.Fatalf("pending snapshot identity = %q, %v; want omitted", incarnations[id], err)
++	}
++	if err := DeleteDownloadStateRecordConditional(id, wrongToken); !errors.Is(err, ErrRecordIdentityMismatch) {
++		t.Fatalf("wrong-token delete = %v, want ErrRecordIdentityMismatch", err)
++	}
++	if record, err := GetDownloadStrict(id); err != nil || record == nil {
++		t.Fatalf("wrong-token delete removed record: %#v %v", record, err)
++	}
++	if detail, err := AttemptDetailExists(id); err != nil || !detail {
++		t.Fatalf("wrong-token delete changed detail: %v %v", detail, err)
++	}
++	if err := DeleteDownloadStateRecordConditional(id, token); err != nil {
++		t.Fatalf("correct-token delete failed: %v", err)
++	}
++	if err := CompleteAttemptRetirement(id); err != nil {
++		t.Fatalf("complete retirement failed: %v", err)
++	}
++	if record, err := GetDownloadStrict(id); err != nil || record != nil {
++		t.Fatalf("retired record survived: %#v %v", record, err)
++	}
++	if detail, err := AttemptDetailExists(id); err != nil || detail {
++		t.Fatalf("retired detail survived: %v %v", detail, err)
++	}
++	assertSurguiRetirementFilesUnchanged(t, target, finalBytes, partialBytes, backupBytes)
++	if _, err := RecordIncarnation(id); !errors.Is(err, ErrRecordRetired) {
++		t.Fatalf("retired lookup = %v, want ErrRecordRetired", err)
++	}
++}
++
++func TestSurguiRecordRetirementConditionalPreservesFilesAndRejectsReplacement(t *testing.T) {
++	root := setupTestDB(t)
++	t.Cleanup(func() {
++		CloseDB()
++		_ = os.RemoveAll(root)
++	})
++	const id = "surgui-conditional-retirement"
++	oldTarget, oldFinal, oldPartial, oldBackup := seedSurguiRetirementRecordForStoreTest(t, root, id, "conditional-original.bin")
++	oldToken, err := RecordIncarnation(id)
++	if err != nil || oldToken == "" {
++		t.Fatalf("lookup original incarnation = %q, %v", oldToken, err)
++	}
++
++	if err := DeleteState(id); err != nil {
++		t.Fatalf("remove original for replacement fixture: %v", err)
++	}
++	newTarget, newFinal, newPartial, newBackup := seedSurguiRetirementRecordForStoreTest(t, root, id, "conditional-replacement.bin")
++	newToken, err := RecordIncarnation(id)
++	if err != nil || newToken == "" || newToken == oldToken {
++		t.Fatalf("replacement incarnation = %q, %v; original %q", newToken, err, oldToken)
++	}
++	if err := BeginConditionalAttemptRetirement(id, oldToken); !errors.Is(err, ErrRecordIdentityMismatch) {
++		t.Fatalf("old token begin on replacement = %v, want ErrRecordIdentityMismatch", err)
++	}
++	replacement, err := GetDownloadStrict(id)
++	if err != nil || replacement == nil || replacement.Incarnation != newToken || replacement.DestPath != newTarget {
++		t.Fatalf("old token changed replacement record: %#v %v", replacement, err)
++	}
++	if detail, err := AttemptDetailExists(id); err != nil || !detail {
++		t.Fatalf("old token changed replacement detail: %v %v", detail, err)
++	}
++	assertSurguiRetirementFilesUnchanged(t, oldTarget, oldFinal, oldPartial, oldBackup)
++	assertSurguiRetirementFilesUnchanged(t, newTarget, newFinal, newPartial, newBackup)
++
++	if err := BeginConditionalAttemptRetirement(id, newToken); err != nil {
++		t.Fatalf("replacement correct-token begin failed: %v", err)
++	}
++	if err := DeleteDownloadStateRecordConditional(id, newToken); err != nil {
++		t.Fatalf("replacement correct-token delete failed: %v", err)
++	}
++	if err := CompleteAttemptRetirement(id); err != nil {
++		t.Fatalf("replacement complete retirement failed: %v", err)
++	}
++	if record, err := GetDownloadStrict(id); err != nil || record != nil {
++		t.Fatalf("retired replacement record survived: %#v %v", record, err)
++	}
++	assertSurguiRetirementFilesUnchanged(t, oldTarget, oldFinal, oldPartial, oldBackup)
++	assertSurguiRetirementFilesUnchanged(t, newTarget, newFinal, newPartial, newBackup)
++
++	const legacyID = "surgui-legacy-identity"
++	legacyTarget, legacyFinal, legacyPartial, legacyBackup := seedSurguiRetirementRecordForStoreTest(t, root, legacyID, "legacy.bin")
++	clearSurguiTestIncarnation(t, legacyID)
++	if _, err := RecordIncarnation(legacyID); !errors.Is(err, ErrRecordIdentityUnsupported) {
++		t.Fatalf("legacy lookup = %v, want ErrRecordIdentityUnsupported", err)
++	}
++	if records, incarnations, err := SnapshotDownloadsWithIncarnations(); err != nil {
++		t.Fatalf("snapshot legacy rows: %v", err)
++	} else {
++		found := false
++		for _, record := range records {
++			if record.ID == legacyID {
++				found = true
++			}
++		}
++		if !found || incarnations[legacyID] != "" {
++			t.Fatalf("legacy snapshot = found %v incarnation %q, want omitted", found, incarnations[legacyID])
++		}
++	}
++	const probeToken = "00000000-0000-4000-8000-000000000000"
++	if err := BeginConditionalAttemptRetirement(legacyID, probeToken); !errors.Is(err, ErrRecordIdentityUnsupported) {
++		t.Fatalf("legacy conditional begin = %v, want ErrRecordIdentityUnsupported", err)
++	}
++	if state, err := AttemptIdentityState(legacyID); err != nil || state != "" {
++		t.Fatalf("legacy failed begin wrote retirement state: %q %v", state, err)
++	}
++	if record, err := GetDownloadStrict(legacyID); err != nil || record == nil || record.Incarnation != "" {
++		t.Fatalf("legacy failed begin changed record: %#v %v", record, err)
++	}
++	assertSurguiRetirementFilesUnchanged(t, legacyTarget, legacyFinal, legacyPartial, legacyBackup)
++}
++
++func TestSurguiRecordRetirementConditionalTOCTOU(t *testing.T) {
++	root := setupTestDB(t)
++	t.Cleanup(func() {
++		CloseDB()
++		_ = os.RemoveAll(root)
++	})
++	const id = "surgui-conditional-toctou"
++	oldTarget, oldFinal, oldPartial, oldBackup := seedSurguiRetirementRecordForStoreTest(t, root, id, "toctou-original.bin")
++	oldToken, err := RecordIncarnation(id)
++	if err != nil || oldToken == "" {
++		t.Fatalf("lookup original incarnation = %q, %v", oldToken, err)
++	}
++	if err := BeginConditionalAttemptRetirement(id, oldToken); err != nil {
++		t.Fatalf("begin conditional retirement: %v", err)
++	}
++	if err := DeleteState(id); err != nil {
++		t.Fatalf("replace record between decision and delete: %v", err)
++	}
++	newTarget, newFinal, newPartial, newBackup := seedSurguiRetirementRecordForStoreTest(t, root, id, "toctou-replacement.bin")
++	replacement, err := GetDownloadStrict(id)
++	if err != nil || replacement == nil || replacement.Incarnation == "" || replacement.Incarnation == oldToken {
++		t.Fatalf("replacement identity = %#v %v; want distinct from %q", replacement, err, oldToken)
++	}
++	if err := DeleteDownloadStateRecordConditional(id, oldToken); !errors.Is(err, ErrRecordIdentityMismatch) {
++		t.Fatalf("conditional delete after replacement = %v, want ErrRecordIdentityMismatch", err)
++	}
++	if current, err := GetDownloadStrict(id); err != nil || current == nil || current.Incarnation != replacement.Incarnation || current.DestPath != newTarget {
++		t.Fatalf("failed conditional delete changed replacement record: %#v %v", current, err)
++	}
++	if detail, err := AttemptDetailExists(id); err != nil || !detail {
++		t.Fatalf("failed conditional delete changed replacement detail: %v %v", detail, err)
++	}
++	assertSurguiRetirementFilesUnchanged(t, oldTarget, oldFinal, oldPartial, oldBackup)
++	assertSurguiRetirementFilesUnchanged(t, newTarget, newFinal, newPartial, newBackup)
++}
++
++func TestSurguiPendingRetirementRecoveryRejectsReplacementOnRestart(t *testing.T) {
++	root := setupTestDB(t)
++	t.Cleanup(func() {
++		CloseDB()
++		_ = os.RemoveAll(root)
++	})
++	const id = "surgui-recovery-stale-replacement"
++	oldTarget, oldFinal, oldPartial, oldBackup := seedSurguiRetirementRecordForStoreTest(t, root, id, "recovery-original.bin")
++	oldToken, err := RecordIncarnation(id)
++	if err != nil || oldToken == "" {
++		t.Fatalf("lookup original incarnation = %q, %v", oldToken, err)
++	}
++	if err := BeginConditionalAttemptRetirement(id, oldToken); err != nil {
++		t.Fatalf("begin conditional retirement: %v", err)
++	}
++	if err := DeleteState(id); err != nil {
++		t.Fatalf("replace original fixture metadata: %v", err)
++	}
++	newTarget, newFinal, newPartial, newBackup := seedSurguiRetirementRecordForStoreTest(t, root, id, "recovery-replacement.bin")
++	masterMu.RLock()
++	snapshot, err := loadMasterListStrictUnlocked()
++	masterMu.RUnlock()
++	if err != nil {
++		t.Fatalf("strict master snapshot after replacement: %v", err)
++	}
++	var newToken string
++	matches := 0
++	for _, record := range snapshot.Downloads {
++		if record.ID == id {
++			matches++
++			newToken = record.Incarnation
++		}
++	}
++	if matches != 1 || newToken == "" || newToken == oldToken {
++		t.Fatalf("replacement snapshot incarnation = %q (matches %d), %v; want one unique token distinct from %q", newToken, matches, err, oldToken)
++	}
++	if state, err := AttemptIdentityState(id); err != nil || state != AttemptRetirementPending {
++		t.Fatalf("replacement pending marker = %q, %v; want pending", state, err)
++	}
++
++	CloseDB()
++	Configure(filepath.Join(root, "surge.db"))
++	if err := RecoverAttemptRetirements(); !errors.Is(err, ErrRecordIdentityMismatch) {
++		t.Fatalf("stale conditional recovery = %v, want ErrRecordIdentityMismatch", err)
++	}
++	current, err := GetDownloadStrict(id)
++	if err != nil || current == nil || current.Incarnation != newToken || current.DestPath != newTarget || current.Filename != "recovery-replacement.bin" {
++		t.Fatalf("stale recovery changed replacement metadata: %#v %v", current, err)
++	}
++	if detail, err := AttemptDetailExists(id); err != nil || !detail {
++		t.Fatalf("stale recovery removed replacement detail: %v %v", detail, err)
++	}
++	assertSurguiRetirementFilesUnchanged(t, oldTarget, oldFinal, oldPartial, oldBackup)
++	assertSurguiRetirementFilesUnchanged(t, newTarget, newFinal, newPartial, newBackup)
++	if state, err := AttemptIdentityState(id); err != nil || state != AttemptRetirementPending {
++		t.Fatalf("stale recovery marker state = %q, %v; want pending", state, err)
++	}
++}
++
++func TestSurguiPendingRetirementRecoveryValidMatchAndLegacyUnconditional(t *testing.T) {
++	root := setupTestDB(t)
++	t.Cleanup(func() {
++		CloseDB()
++		_ = os.RemoveAll(root)
++	})
++	const conditionalID = "surgui-recovery-valid-conditional"
++	conditionalTarget, conditionalFinal, conditionalPartial, conditionalBackup := seedSurguiRetirementRecordForStoreTest(t, root, conditionalID, "recovery-valid-conditional.bin")
++	conditionalToken, err := RecordIncarnation(conditionalID)
++	if err != nil || conditionalToken == "" {
++		t.Fatalf("lookup conditional incarnation = %q, %v", conditionalToken, err)
++	}
++	if err := BeginConditionalAttemptRetirement(conditionalID, conditionalToken); err != nil {
++		t.Fatalf("begin conditional retirement: %v", err)
++	}
++
++	const legacyID = "surgui-recovery-legacy-unconditional"
++	legacyTarget, legacyFinal, legacyPartial, legacyBackup := seedSurguiRetirementRecordForStoreTest(t, root, legacyID, "recovery-legacy-unconditional.bin")
++	if err := BeginAttemptRetirement(legacyID); err != nil {
++		t.Fatalf("begin legacy unconditional retirement: %v", err)
++	}
++
++	const absentID = "surgui-recovery-absent-master"
++	absentTarget, absentFinal, absentPartial, absentBackup := seedSurguiRetirementRecordForStoreTest(t, root, absentID, "recovery-absent-master.bin")
++	absentToken, err := RecordIncarnation(absentID)
++	if err != nil || absentToken == "" {
++		t.Fatalf("lookup absent-master incarnation = %q, %v", absentToken, err)
++	}
++	if err := BeginConditionalAttemptRetirement(absentID, absentToken); err != nil {
++		t.Fatalf("begin absent-master conditional retirement: %v", err)
++	}
++	if err := DeleteState(absentID); err != nil {
++		t.Fatalf("remove already-retired metadata fixture: %v", err)
++	}
++
++	CloseDB()
++	Configure(filepath.Join(root, "surge.db"))
++	if err := RecoverAttemptRetirements(); err != nil {
++		t.Fatalf("pending retirement recovery: %v", err)
++	}
++	for _, id := range []string{conditionalID, legacyID, absentID} {
++		if record, err := GetDownloadStrict(id); err != nil || record != nil {
++			t.Fatalf("recovered record %q survived: %#v %v", id, record, err)
++		}
++		if detail, err := AttemptDetailExists(id); err != nil || detail {
++			t.Fatalf("recovered detail %q survived: %v %v", id, detail, err)
++		}
++		if state, err := AttemptIdentityState(id); err != nil || state != AttemptRetirementRetired {
++			t.Fatalf("recovered identity state %q = %q, %v; want retired", id, state, err)
++		}
++	}
++	assertSurguiRetirementFilesUnchanged(t, conditionalTarget, conditionalFinal, conditionalPartial, conditionalBackup)
++	assertSurguiRetirementFilesUnchanged(t, legacyTarget, legacyFinal, legacyPartial, legacyBackup)
++	assertSurguiRetirementFilesUnchanged(t, absentTarget, absentFinal, absentPartial, absentBackup)
++}
++
++func TestSurguiPendingRetirementRecoveryCorruptAndOrphanFailClosed(t *testing.T) {
++	t.Run("corrupt_conditional_marker", func(t *testing.T) {
++		root := setupTestDB(t)
++		t.Cleanup(func() {
++			CloseDB()
++			_ = os.RemoveAll(root)
++		})
++		const id = "surgui-recovery-corrupt-marker"
++		target, finalBytes, partialBytes, backupBytes := seedSurguiRetirementRecordForStoreTest(t, root, id, "recovery-corrupt-marker.bin")
++		token, err := RecordIncarnation(id)
++		if err != nil || token == "" {
++			t.Fatalf("lookup corrupt fixture incarnation = %q, %v", token, err)
++		}
++		if err := BeginConditionalAttemptRetirement(id, token); err != nil {
++			t.Fatalf("begin conditional retirement: %v", err)
++		}
++		masterMu.Lock()
++		registry, err := loadAttemptRegistryLocked()
++		if err != nil {
++			masterMu.Unlock()
++			t.Fatalf("load attempt registry: %v", err)
++		}
++		registry.PendingIncarnations[id] = "malformed"
++		err = saveAttemptRegistryLocked(registry)
++		masterMu.Unlock()
++		if err != nil {
++			t.Fatalf("write corrupt pending incarnation: %v", err)
++		}
++
++		CloseDB()
++		Configure(filepath.Join(root, "surge.db"))
++		if err := RecoverAttemptRetirements(); !errors.Is(err, ErrRecordIdentityUnsupported) {
++			t.Fatalf("corrupt conditional recovery = %v, want ErrRecordIdentityUnsupported", err)
++		}
++		if record, err := GetDownloadStrict(id); err != nil || record == nil || record.Incarnation != token {
++			t.Fatalf("corrupt recovery changed record: %#v %v", record, err)
++		}
++		if detail, err := AttemptDetailExists(id); err != nil || !detail {
++			t.Fatalf("corrupt recovery changed detail: %v %v", detail, err)
++		}
++		assertSurguiRetirementFilesUnchanged(t, target, finalBytes, partialBytes, backupBytes)
++	})
++
++	t.Run("orphan_detail_without_master", func(t *testing.T) {
++		root := setupTestDB(t)
++		t.Cleanup(func() {
++			CloseDB()
++			_ = os.RemoveAll(root)
++		})
++		const id = "surgui-recovery-orphan-detail"
++		target, finalBytes, partialBytes, backupBytes := seedSurguiRetirementRecordForStoreTest(t, root, id, "recovery-orphan-detail.bin")
++		token, err := RecordIncarnation(id)
++		if err != nil || token == "" {
++			t.Fatalf("lookup orphan fixture incarnation = %q, %v", token, err)
++		}
++		if err := BeginConditionalAttemptRetirement(id, token); err != nil {
++			t.Fatalf("begin conditional retirement: %v", err)
++		}
++		masterMu.Lock()
++		list, err := loadMasterListStrictUnlocked()
++		if err != nil {
++			masterMu.Unlock()
++			t.Fatalf("load master for orphan fixture: %v", err)
++		}
++		out := make([]types.DownloadRecord, 0, len(list.Downloads))
++		for _, record := range list.Downloads {
++			if record.ID != id {
++				out = append(out, record)
++			}
++		}
++		list.Downloads = out
++		err = saveMasterListLocked(list)
++		masterMu.Unlock()
++		if err != nil {
++			t.Fatalf("remove master record for orphan fixture: %v", err)
++		}
++
++		CloseDB()
++		Configure(filepath.Join(root, "surge.db"))
++		if err := RecoverAttemptRetirements(); err == nil {
++			t.Fatal("conditional recovery deleted unverifiable orphan detail")
++		}
++		if detail, err := AttemptDetailExists(id); err != nil || !detail {
++			t.Fatalf("orphan recovery removed detail: %v %v", detail, err)
++		}
++		if state, err := AttemptIdentityState(id); err != nil || state != AttemptRetirementPending {
++			t.Fatalf("orphan recovery marker state = %q, %v; want pending", state, err)
++		}
++		assertSurguiRetirementFilesUnchanged(t, target, finalBytes, partialBytes, backupBytes)
++	})
++}
+--- /dev/null
 +++ b/internal/store/attempt_identity.go
-@@ -0,0 +1,395 @@
+@@ -0,0 +1,713 @@
 +package store
 +
 +import (
++	"crypto/subtle"
++	"errors"
 +	"fmt"
 +	"os"
 +	"path/filepath"
@@ -6803,6 +7953,7 @@
 +
 +	"github.com/SurgeDM/Surge/internal/types"
 +	"github.com/SurgeDM/Surge/internal/utils"
++	"github.com/google/uuid"
 +)
 +
 +const (
@@ -6810,9 +7961,79 @@
 +	AttemptRetirementRetired = "retired"
 +)
 +
++const maxAttemptIncarnationBytes = 128
++
++var (
++	ErrRecordIdentityUnsupported = errors.New("record identity is unsupported")
++	ErrRecordIdentityMismatch    = errors.New("record identity does not match")
++	ErrRecordRetirementPending   = errors.New("record retirement is pending")
++	ErrRecordRetired             = errors.New("record is already retired")
++)
++
++func newAttemptIncarnation() string {
++	return uuid.NewString()
++}
++
++func validAttemptIncarnation(incarnation string) bool {
++	if incarnation == "" || len(incarnation) > maxAttemptIncarnationBytes {
++		return false
++	}
++	parsed, err := uuid.Parse(incarnation)
++	return err == nil && parsed.String() == incarnation
++}
++
++func findMasterRecordStrictLocked(list *types.MasterList, id string) (*types.DownloadRecord, error) {
++	var found *types.DownloadRecord
++	for index := range list.Downloads {
++		if list.Downloads[index].ID != id {
++			continue
++		}
++		if found != nil {
++			return nil, ErrRecordIdentityUnsupported
++		}
++		found = &list.Downloads[index]
++	}
++	return found, nil
++}
++
++func lookupRecordIncarnationLocked(id string) (string, error) {
++	if baseDir == "" {
++		return "", fmt.Errorf("state backend not configured")
++	}
++	registry, err := loadAttemptRegistryLocked()
++	if err != nil {
++		return "", err
++	}
++	switch registry.Attempts[id] {
++	case AttemptRetirementPending:
++		return "", ErrRecordRetirementPending
++	case AttemptRetirementRetired:
++		return "", ErrRecordRetired
++	case "":
++	default:
++		return "", fmt.Errorf("invalid attempt retirement state for %s", id)
++	}
++	list, err := loadMasterListStrictUnlocked()
++	if err != nil {
++		return "", err
++	}
++	record, err := findMasterRecordStrictLocked(list, id)
++	if err != nil {
++		return "", err
++	}
++	if record == nil {
++		return "", types.ErrNotFound
++	}
++	if !validAttemptIncarnation(record.Incarnation) {
++		return "", ErrRecordIdentityUnsupported
++	}
++	return record.Incarnation, nil
++}
++
 +type attemptRetirementRegistry struct {
-+	Version  int
-+	Attempts map[string]string
++	Version             int
++	Attempts            map[string]string
++	PendingIncarnations map[string]string
 +}
 +
 +func verifyAttemptID(id string) error {
@@ -6976,6 +8197,146 @@
 +	return false, nil
 +}
 +
++// RecordIncarnation returns the daemon-owned opaque identity for a currently
++// present, non-retiring record. Legacy rows without an identity, pending or
++// retired IDs, and corrupt/unreadable stores fail closed without mutation.
++func RecordIncarnation(id string) (string, error) {
++	if err := verifyAttemptID(id); err != nil {
++		return "", err
++	}
++	masterMu.RLock()
++	defer masterMu.RUnlock()
++	return lookupRecordIncarnationLocked(id)
++}
++
++// SnapshotDownloadsWithIncarnations returns one consistent read of the
++// persisted master records and their daemon-owned retirement identities under
++// masterMu. Only unique, currently present, non-pending/non-retired records
++// with a valid daemon incarnation receive an entry; legacy, malformed,
++// duplicate, retiring, or retired rows deliberately receive none so callers
++// fail closed for those rows without dropping the snapshot. Corrupt or
++// unsupported store/registry data fails the whole snapshot.
++func SnapshotDownloadsWithIncarnations() ([]types.DownloadRecord, map[string]string, error) {
++	masterMu.RLock()
++	defer masterMu.RUnlock()
++	if baseDir == "" {
++		return nil, nil, fmt.Errorf("state backend not configured")
++	}
++	registry, err := loadAttemptRegistryLocked()
++	if err != nil {
++		return nil, nil, err
++	}
++	list, err := loadMasterListStrictUnlocked()
++	if err != nil {
++		return nil, nil, err
++	}
++	counts := make(map[string]int, len(list.Downloads))
++	for _, record := range list.Downloads {
++		if record.ID != "" {
++			counts[record.ID]++
++		}
++	}
++	incarnations := make(map[string]string, len(list.Downloads))
++	for _, record := range list.Downloads {
++		if record.ID == "" || counts[record.ID] != 1 {
++			continue
++		}
++		if _, hasPending := registry.PendingIncarnations[record.ID]; hasPending {
++			continue
++		}
++		switch registry.Attempts[record.ID] {
++		case "":
++		case AttemptRetirementPending, AttemptRetirementRetired:
++			continue
++		default:
++			continue
++		}
++		if validAttemptIncarnation(record.Incarnation) {
++			incarnations[record.ID] = record.Incarnation
++		}
++	}
++	return list.Downloads, incarnations, nil
++}
++
++// ValidateRecordIncarnation verifies the supplied binding against the current
++// record under masterMu without mutating any state.
++func ValidateRecordIncarnation(id, incarnation string) error {
++	if err := verifyAttemptID(id); err != nil {
++		return err
++	}
++	if !validAttemptIncarnation(incarnation) {
++		return ErrRecordIdentityMismatch
++	}
++	masterMu.RLock()
++	defer masterMu.RUnlock()
++	current, err := lookupRecordIncarnationLocked(id)
++	if err != nil {
++		return err
++	}
++	if subtle.ConstantTimeCompare([]byte(current), []byte(incarnation)) != 1 {
++		return ErrRecordIdentityMismatch
++	}
++	return nil
++}
++
++// BeginConditionalAttemptRetirement atomically validates the caller's binding
++// against the current persisted record and durably records the pending
++// retirement marker under the same masterMu authority guarding record
++// mutations and ID reuse. Any mismatch, legacy/unknown identity, pending or
++// retired state fails closed before writing.
++func BeginConditionalAttemptRetirement(id, incarnation string) error {
++	if err := verifyAttemptID(id); err != nil {
++		return err
++	}
++	if !validAttemptIncarnation(incarnation) {
++		return ErrRecordIdentityMismatch
++	}
++	masterMu.Lock()
++	defer masterMu.Unlock()
++	if movingDownloads[id] {
++		return types.ErrMoving
++	}
++	if baseDir == "" {
++		return fmt.Errorf("state backend not configured")
++	}
++	registry, err := loadAttemptRegistryLocked()
++	if err != nil {
++		return err
++	}
++	switch registry.Attempts[id] {
++	case AttemptRetirementPending:
++		return ErrRecordRetirementPending
++	case AttemptRetirementRetired:
++		return ErrRecordRetired
++	case "":
++	default:
++		return fmt.Errorf("invalid attempt retirement state for %s", id)
++	}
++	list, err := loadMasterListStrictUnlocked()
++	if err != nil {
++		return err
++	}
++	record, err := findMasterRecordStrictLocked(list, id)
++	if err != nil {
++		return err
++	}
++	if record == nil {
++		return types.ErrNotFound
++	}
++	if !validAttemptIncarnation(record.Incarnation) {
++		return ErrRecordIdentityUnsupported
++	}
++	if subtle.ConstantTimeCompare([]byte(record.Incarnation), []byte(incarnation)) != 1 {
++		return ErrRecordIdentityMismatch
++	}
++	registry.Attempts[id] = AttemptRetirementPending
++	if registry.PendingIncarnations == nil {
++		registry.PendingIncarnations = make(map[string]string)
++	}
++	registry.PendingIncarnations[id] = incarnation
++	return saveAttemptRegistryLocked(registry)
++}
++
 +// BeginAttemptRetirement durably records that id is being retired before any
 +// record deletion happens. Repeated calls for a pending or retired id are
 +// idempotent so interrupted removals can be retried safely.
@@ -7000,32 +8361,7 @@
 +	return saveAttemptRegistryLocked(registry)
 +}
 +
-+// DeleteDownloadStateRecord removes only persisted record metadata for id. It
-+// never touches completed or incomplete/user files and leaves the durable
-+// retirement marker pending until CompleteAttemptRetirement succeeds.
-+func DeleteDownloadStateRecord(id string) error {
-+	if err := verifyAttemptID(id); err != nil {
-+		return err
-+	}
-+	masterMu.Lock()
-+	defer masterMu.Unlock()
-+	if movingDownloads[id] {
-+		return types.ErrMoving
-+	}
-+	if baseDir == "" {
-+		return fmt.Errorf("state backend not configured")
-+	}
-+	// Validate the master list with the strict non-destructive parser before
-+	// removing either detail or master bytes. Unsupported/corrupt versions fail
-+	// closed without mutating any persisted history.
-+	list, err := loadMasterListStrictUnlocked()
-+	if err != nil {
-+		return err
-+	}
-+	detailPath, err := getDetailPath(baseDir, id)
-+	if err != nil {
-+		return err
-+	}
++func deleteDownloadStateRecordLocked(id string, list *types.MasterList, detailPath string) error {
 +	if _, statErr := os.Lstat(detailPath); statErr == nil {
 +		if err := utils.RemoveFile(detailPath); err != nil && !os.IsNotExist(err) {
 +			return fmt.Errorf("failed to remove detail state: %w", err)
@@ -7056,6 +8392,94 @@
 +	// may have renamed the record-removed master before its directory sync
 +	// failed.
 +	return syncExistingParentDir(getMasterPath(), "failed to sync master directory")
++}
++
++// DeleteDownloadStateRecord removes only persisted record metadata for id. It
++// never touches completed or incomplete/user files and leaves the durable
++// retirement marker pending until CompleteAttemptRetirement succeeds.
++func DeleteDownloadStateRecord(id string) error {
++	if err := verifyAttemptID(id); err != nil {
++		return err
++	}
++	masterMu.Lock()
++	defer masterMu.Unlock()
++	if movingDownloads[id] {
++		return types.ErrMoving
++	}
++	if baseDir == "" {
++		return fmt.Errorf("state backend not configured")
++	}
++	// Validate the master list with the strict non-destructive parser before
++	// removing either detail or master bytes. Unsupported/corrupt versions fail
++	// closed without mutating any persisted history.
++	list, err := loadMasterListStrictUnlocked()
++	if err != nil {
++		return err
++	}
++	detailPath, err := getDetailPath(baseDir, id)
++	if err != nil {
++		return err
++	}
++	return deleteDownloadStateRecordLocked(id, list, detailPath)
++}
++
++// DeleteDownloadStateRecordConditional revalidates the selected record
++// incarnation under masterMu immediately before the first metadata mutation.
++// It removes only persisted record metadata and never touches files; a stale
++// or replaced record, missing record, legacy identity, or non-pending state
++// fails closed without deleting anything.
++func DeleteDownloadStateRecordConditional(id, incarnation string) error {
++	if err := verifyAttemptID(id); err != nil {
++		return err
++	}
++	if !validAttemptIncarnation(incarnation) {
++		return ErrRecordIdentityMismatch
++	}
++	masterMu.Lock()
++	defer masterMu.Unlock()
++	if movingDownloads[id] {
++		return types.ErrMoving
++	}
++	if baseDir == "" {
++		return fmt.Errorf("state backend not configured")
++	}
++	registry, err := loadAttemptRegistryLocked()
++	if err != nil {
++		return err
++	}
++	switch registry.Attempts[id] {
++	case AttemptRetirementPending:
++	case AttemptRetirementRetired:
++		return ErrRecordRetired
++	default:
++		return fmt.Errorf("attempt retirement was not started for %s", id)
++	}
++	if pendingIncarnation := registry.PendingIncarnations[id]; pendingIncarnation == "" ||
++		subtle.ConstantTimeCompare([]byte(pendingIncarnation), []byte(incarnation)) != 1 {
++		return ErrRecordIdentityMismatch
++	}
++	list, err := loadMasterListStrictUnlocked()
++	if err != nil {
++		return err
++	}
++	record, err := findMasterRecordStrictLocked(list, id)
++	if err != nil {
++		return err
++	}
++	if record == nil {
++		return types.ErrNotFound
++	}
++	if !validAttemptIncarnation(record.Incarnation) {
++		return ErrRecordIdentityUnsupported
++	}
++	if subtle.ConstantTimeCompare([]byte(record.Incarnation), []byte(incarnation)) != 1 {
++		return ErrRecordIdentityMismatch
++	}
++	detailPath, err := getDetailPath(baseDir, id)
++	if err != nil {
++		return err
++	}
++	return deleteDownloadStateRecordLocked(id, list, detailPath)
 +}
 +
 +// ConfirmAttemptRetirement verifies that id is already visibly recorded as
@@ -7103,6 +8527,7 @@
 +		return syncAttemptRegistryDirLocked(true)
 +	case AttemptRetirementPending:
 +		registry.Attempts[id] = AttemptRetirementRetired
++		delete(registry.PendingIncarnations, id)
 +		return saveAttemptRegistryLocked(registry)
 +	default:
 +		return fmt.Errorf("attempt retirement was not started for %s", id)
@@ -7113,6 +8538,16 @@
 +// restart. It is idempotent, requires the caller to hold state-store ownership,
 +// and fails closed on any read/write/durability error so a pending tombstone is
 +// never silently dropped or upgraded without a durable metadata delete.
++//
++// A pending marker carrying a conditional incarnation may delete metadata only
++// after validating that exact immutable incarnation against the current unique
++// master record under masterMu. Validation for every pending marker completes
++// before any metadata mutation, so a mismatch, corrupt/unsupported identity,
++// duplicate row, or unverifiable orphaned detail fails closed and preserves
++// the current record(s) and all files. Unconditional legacy pending markers
++// (without PendingIncarnations) retain their original record-only behavior.
++// An already-absent master is accepted/durable only when no conditional detail
++// remains to delete; ledger and parent-directory sync are still re-established.
 +func RecoverAttemptRetirements() error {
 +	masterMu.Lock()
 +	defer masterMu.Unlock()
@@ -7136,6 +8571,18 @@
 +			return fmt.Errorf("invalid attempt retirement state for %s", id)
 +		}
 +	}
++	// Reject corrupt or orphaned conditional bindings before touching metadata.
++	for id, incarnation := range registry.PendingIncarnations {
++		if err := verifyAttemptID(id); err != nil {
++			return err
++		}
++		if registry.Attempts[id] != AttemptRetirementPending {
++			return fmt.Errorf("conditional retirement marker is not pending for %s", id)
++		}
++		if !validAttemptIncarnation(incarnation) {
++			return ErrRecordIdentityUnsupported
++		}
++	}
 +	if len(pending) == 0 {
 +		// If a registry file is visible, a previous write (for example the
 +		// pending -> retired rename) may have completed without its parent
@@ -7148,48 +8595,67 @@
 +	if err != nil {
 +		return err
 +	}
-+	pendingSet := make(map[string]struct{}, len(pending))
++	type pendingRecovery struct {
++		id           string
++		detailPath   string
++		conditional  bool
++		masterAbsent bool
++	}
++	plans := make([]pendingRecovery, 0, len(pending))
 +	for _, id := range pending {
-+		pendingSet[id] = struct{}{}
 +		detailPath, err := getDetailPath(baseDir, id)
 +		if err != nil {
 +			return err
 +		}
-+		if _, statErr := os.Lstat(detailPath); statErr == nil {
-+			if err := utils.RemoveFile(detailPath); err != nil && !os.IsNotExist(err) {
-+				return fmt.Errorf("failed to remove pending detail state: %w", err)
++		incarnation, conditional := registry.PendingIncarnations[id]
++		plan := pendingRecovery{id: id, detailPath: detailPath, conditional: conditional}
++		if conditional {
++			record, err := findMasterRecordStrictLocked(list, id)
++			if err != nil {
++				return err
 +			}
-+		} else if !os.IsNotExist(statErr) {
-+			return fmt.Errorf("failed to inspect pending detail state: %w", statErr)
++			if record == nil {
++				if _, statErr := os.Lstat(detailPath); statErr == nil {
++					return fmt.Errorf("conditional retirement cannot verify orphaned detail for %s", id)
++				} else if !os.IsNotExist(statErr) {
++					return fmt.Errorf("failed to inspect pending detail state: %w", statErr)
++				}
++				plan.masterAbsent = true
++			} else {
++				if !validAttemptIncarnation(record.Incarnation) {
++					return ErrRecordIdentityUnsupported
++				}
++				if subtle.ConstantTimeCompare([]byte(record.Incarnation), []byte(incarnation)) != 1 {
++					return ErrRecordIdentityMismatch
++				}
++			}
 +		}
-+		if err := syncExistingParentDir(detailPath, "failed to sync pending detail directory"); err != nil {
-+			return err
-+		}
++		plans = append(plans, plan)
 +	}
 +
-+	out := make([]types.DownloadRecord, 0, len(list.Downloads))
-+	removedRecord := false
-+	for _, record := range list.Downloads {
-+		if _, pending := pendingSet[record.ID]; pending {
-+			removedRecord = true
++	for _, plan := range plans {
++		if plan.conditional && plan.masterAbsent {
++			if err := syncExistingParentDir(plan.detailPath, "failed to sync pending detail directory"); err != nil {
++				return err
++			}
++			if err := syncExistingParentDir(getMasterPath(), "failed to sync pending master directory"); err != nil {
++				return err
++			}
 +			continue
 +		}
-+		out = append(out, record)
-+	}
-+	if removedRecord {
-+		list.Downloads = out
-+		if err := saveMasterListLocked(list); err != nil {
++		if err := deleteDownloadStateRecordLocked(plan.id, list, plan.detailPath); err != nil {
 +			return err
 +		}
 +	}
 +	for _, id := range pending {
 +		registry.Attempts[id] = AttemptRetirementRetired
++		delete(registry.PendingIncarnations, id)
 +	}
 +	return saveAttemptRegistryLocked(registry)
 +}
 --- a/internal/store/db.go
 +++ b/internal/store/db.go
-@@ -10,13 +10,41 @@
+@@ -10,12 +10,40 @@
  )
  
  var (
@@ -7206,7 +8672,7 @@
 +	parentDirSyncMu   sync.Mutex
 +	parentDirSyncHook func(string, func(string) error) error
  )
- 
++
 +// SetParentDirSyncHookForTest installs a deterministic seam around parent
 +// directory syncs. The hook receives the target path and the real sync
 +// function so a test can inject a failure after rename and delegate retries to
@@ -7232,10 +8698,9 @@
 +	}
 +	return syncParentDir(path)
 +}
-+
+ 
  // Configure sets the base directory for the custom state backend.
  // It accepts a file path (e.g., legacy downloads.db) for backward compatibility,
- // avoiding a massive refactor of all startup paths that pass a database file path.
 @@ -101,7 +129,13 @@
  	if err := f.Close(); err != nil {
  		return err
@@ -7375,7 +8840,7 @@
  	notify := moveNotifier(onMoving)
  	defer notify(false)
  	masterMu.Lock()
-@@ -540,13 +648,20 @@
+@@ -540,13 +648,21 @@
  		entry.Mirrors = []string{}
  	}
  
@@ -7394,18 +8859,20 @@
  	for i, e := range list.Downloads {
  		if e.ID == entry.ID {
 +			entry.AdmissionManaged = e.AdmissionManaged
++			entry.Incarnation = e.Incarnation
  			if entry.Artifact == (types.ArtifactPolicy{}) {
  				entry.Artifact = e.Artifact
  			}
-@@ -566,6 +681,7 @@
+@@ -566,6 +682,8 @@
  						return moveErr
  					}
  					list, i = fresh, index
 +					entry.AdmissionManaged = list.Downloads[i].AdmissionManaged
++					entry.Incarnation = list.Downloads[i].Incarnation
  					if moveErr != nil {
  						entry.CategoryMoveError = moveErr.Error()
  					} else {
-@@ -575,6 +691,9 @@
+@@ -575,6 +693,9 @@
  						entry.CategoryMoveError = ""
  						list.Downloads[i] = entry
  						if err := saveMasterListLocked(list); err != nil {
@@ -7415,10 +8882,20 @@
  							_ = os.Remove(target)
  							return err
  						}
-@@ -604,6 +723,60 @@
- 	return loadMasterListWithUnsupportedVersionCleanupUnlocked(false)
- }
+@@ -591,6 +712,7 @@
+ 		}
+ 	}
+ 	if !found {
++		entry.Incarnation = newAttemptIncarnation()
+ 		list.Downloads = append(list.Downloads, entry)
+ 	}
+ 	return saveMasterListLocked(list)
+@@ -602,6 +724,60 @@
  
+ func loadMasterListReadOnlyUnlocked() (*types.MasterList, error) {
+ 	return loadMasterListWithUnsupportedVersionCleanupUnlocked(false)
++}
++
 +// loadMasterListStrictUnlocked decodes the master list without modifying or
 +// deleting it. Unsupported or corrupt versions fail closed so callers never
 +// mutate detail/history state based on an unrecognized format.
@@ -7471,12 +8948,10 @@
 +		}
 +	}
 +	return nil, nil
-+}
-+
+ }
+ 
  func loadMasterListWithUnsupportedVersionCleanupUnlocked(cleanupUnsupported bool) (*types.MasterList, error) {
- 	if baseDir == "" {
- 		return &types.MasterList{Downloads: []types.DownloadRecord{}}, nil
-@@ -936,13 +1109,92 @@
+@@ -936,13 +1112,92 @@
  	return saveMasterListLocked(list)
  }
  
@@ -7563,15 +9038,16 @@
  	masterMu.Lock()
  	defer masterMu.Unlock()
 -	list, err := loadMasterListUnlocked()
+-	if err != nil {
 +	list, err := loadMasterListStrictUnlocked()
- 	if err != nil {
++	if err != nil {
 +		return 0, deferStartupCleanup(err)
 +	}
 +	if err := startupCleanupAdmissionGuardLocked(list); err != nil {
  		return 0, err
  	}
  	count := 0
-@@ -959,13 +1211,24 @@
+@@ -959,13 +1214,24 @@
  }
  
  // ValidateIntegrity checks that paused .surge files still exist and haven't been tampered with.
@@ -7590,15 +9066,16 @@
  	masterMu.Lock()
  	defer masterMu.Unlock()
 -	list, err := loadMasterListUnlocked()
+-	if err != nil {
 +	list, err := loadMasterListStrictUnlocked()
- 	if err != nil {
++	if err != nil {
 +		return 0, deferStartupCleanup(err)
 +	}
 +	if err := startupCleanupAdmissionGuardLocked(list); err != nil {
  		return 0, err
  	}
  	detailPaths := make([]string, len(list.Downloads))
-@@ -977,8 +1240,7 @@
+@@ -977,8 +1243,7 @@
  	}
  
  	removed := 0
@@ -7608,7 +9085,7 @@
  
  	var out []types.DownloadRecord
  
-@@ -989,20 +1251,16 @@
+@@ -989,20 +1254,16 @@
  			continue
  		}
  
@@ -7632,7 +9109,7 @@
  				removed++
  				continue
  			}
-@@ -1018,10 +1276,11 @@
+@@ -1018,10 +1279,11 @@
  					return removed, fmt.Errorf("failed to verify hash for %s: %w", surgePath, err)
  				}
  				if !matches {
@@ -7648,7 +9125,7 @@
  					removed++
  					continue
  				}
-@@ -1037,30 +1296,9 @@
+@@ -1037,30 +1299,9 @@
  			return removed, err
  		}
  	}
@@ -7682,20 +9159,20 @@
  		}
  	}
  
-@@ -1090,6 +1328,12 @@
+@@ -1089,6 +1330,12 @@
+ 	}
  	return fmt.Errorf("%w: %s", types.ErrNotFound, id)
  }
- 
++
 +// ErrMetadataWriteUnconfirmed reports that a metadata write may have landed
 +// (for example, its rename succeeded but the parent-directory sync failed).
 +// Callers preserve both copied files instead of deleting a possibly referenced
 +// target.
 +var ErrMetadataWriteUnconfirmed = errors.New("metadata write could not be confirmed; source and target copies retained")
-+
+ 
  // CategoryMoveCleanupError reports a committed move whose original copy
  // could not be removed.
- type CategoryMoveCleanupError struct{ err error }
-@@ -1146,6 +1390,9 @@
+@@ -1146,6 +1393,9 @@
  		entry.CategoryAssigned = true
  		entry.CategoryOverride = &category
  		if err := saveMasterListLocked(list); err != nil {
@@ -7751,7 +9228,7 @@
  	}
  }
  
---- a/internal/store/sync_dir_unix.go
+--- /dev/null
 +++ b/internal/store/sync_dir_unix.go
 @@ -0,0 +1,32 @@
 +//go:build !windows
@@ -7786,7 +9263,7 @@
 +	}
 +	return nil
 +}
---- a/internal/store/sync_dir_windows.go
+--- /dev/null
 +++ b/internal/store/sync_dir_windows.go
 @@ -0,0 +1,46 @@
 +//go:build windows
@@ -7904,10 +9381,12 @@
  	}
  
  	// Emit any config warnings from startup into the activity log
-@@ -638,6 +625,39 @@
- 	return tea.Batch(cmds...)
- }
+@@ -636,6 +623,39 @@
+ 	}
  
+ 	return tea.Batch(cmds...)
++}
++
 +func (m RootModel) startupResumeIDs() []string {
 +	var resumeIDs []string
 +	for _, d := range m.downloads {
@@ -7939,11 +9418,9 @@
 +		}
 +		return tea.Batch(batch...)()
 +	}
-+}
-+
+ }
+ 
  // FindDownloadByID finds a download by its ID
- func (m *RootModel) FindDownloadByID(id string) *DownloadModel {
- 	for _, d := range m.downloads {
 @@ -872,8 +892,9 @@
  	return time.Since(m.lastResizeTime) < 200*time.Millisecond
  }
@@ -7965,23 +9442,14 @@
  	switch s.Status {
  	case "completed":
  		dm.done = true
-@@ -909,18 +930,17 @@
+@@ -909,35 +930,72 @@
  		dm.pausing = true
  		dm.started = true
  	case "paused":
--		if autoResume {
--			dm.resuming = true
--			dm.paused = true // Will update when resume event received
--		} else {
--			dm.paused = true
--		}
 +		dm.paused = true
- 		dm.started = true
- 	case "queued":
--		// Always resume queued items
--		dm.resuming = true
--		dm.paused = true // Will update when resume event received
- 		dm.started = false
++		dm.started = true
++	case "queued":
++		dm.started = false
 +		dm.schedulerMembershipUnknown = s.SchedulerMember == nil
 +		if s.SchedulerMember != nil && !*s.SchedulerMember {
 +			// Persisted-only queued records are held for manual resume rather
@@ -7989,13 +9457,26 @@
 +			// live queued display here but blocks manual toggle as unconfirmed.
 +			dm.paused = true
 +		}
- 	case "downloading":
- 		dm.started = true
- 	}
-@@ -941,3 +961,41 @@
- 
- 	return dm
- }
++	case "downloading":
++		dm.started = true
++	}
++
++	if s.TotalSize > 0 {
++		dm.progress.SetPercent(s.Progress / 100.0)
++	}
++	if s.Status == "completed" && s.AvgSpeed > 0 {
++		dm.Speed = s.AvgSpeed
++	} else if s.Status == "downloading" && transferui.FiniteRate(s.Speed) {
++		dm.Speed = s.Speed
++	}
++	if s.Status == "completed" && s.TimeTaken > 0 {
++		dm.Elapsed = time.Duration(s.TimeTaken) * time.Millisecond
++	}
++	dm.RateLimit = s.RateLimit
++	dm.RateLimitSet = s.RateLimitSet
++
++	return dm
++}
 +
 +// downloadModelFromStatus maps persisted startup status and separates automatic
 +// startup selection from interactive paused/resuming state.
@@ -8003,14 +9484,18 @@
 +	dm := downloadModelFromLiveStatus(s)
 +	switch s.Status {
 +	case "paused":
-+		if autoResume {
+ 		if autoResume {
 +			dm.startupResume = true
-+			dm.resuming = true
-+			dm.paused = true // Will update when resume event received
-+		} else {
-+			dm.paused = true
-+		}
-+	case "queued":
+ 			dm.resuming = true
+ 			dm.paused = true // Will update when resume event received
+ 		} else {
+ 			dm.paused = true
+ 		}
+-		dm.started = true
+ 	case "queued":
+-		// Always resume queued items
+-		dm.resuming = true
+-		dm.paused = true // Will update when resume event received
 +		if s.SchedulerMember != nil && *s.SchedulerMember {
 +			// Already resident in the running scheduler: never auto-resume,
 +			// and keep live queued state so manual toggle pauses it.
@@ -8030,11 +9515,29 @@
 +			dm.resuming = false
 +			dm.paused = true
 +		}
-+		dm.started = false
+ 		dm.started = false
+-	case "downloading":
+-		dm.started = true
+-	}
+-
+-	if s.TotalSize > 0 {
+-		dm.progress.SetPercent(s.Progress / 100.0)
+-	}
+-	if s.Status == "completed" && s.AvgSpeed > 0 {
+-		dm.Speed = s.AvgSpeed
+-	} else if s.Status == "downloading" && transferui.FiniteRate(s.Speed) {
+-		dm.Speed = s.Speed
+-	}
+-	if s.Status == "completed" && s.TimeTaken > 0 {
+-		dm.Elapsed = time.Duration(s.TimeTaken) * time.Millisecond
+-	}
+-	dm.RateLimit = s.RateLimit
+-	dm.RateLimitSet = s.RateLimitSet
+-
 +	}
-+	return dm
-+}
---- a/internal/tui/startup_selection_test.go
+ 	return dm
+ }
+--- /dev/null
 +++ b/internal/tui/startup_selection_test.go
 @@ -0,0 +1,1449 @@
 +package tui
@@ -9605,15 +11108,21 @@
  	DestPath         string         `json:"dest_path,omitempty"`
 --- a/internal/types/models.go
 +++ b/internal/types/models.go
-@@ -40,6 +40,7 @@
+@@ -40,6 +40,13 @@
  	PendingCategoryMove string         `json:"pending_category_move,omitempty"`
  	CategoryAssigned    bool           `json:"category_assigned,omitempty"`
  	CategoryOverride    *string        `json:"category_override,omitempty"`
 +	AdmissionManaged    bool           `json:"-"`
++	// Incarnation is a daemon-owned opaque random identity generated when this
++	// record is first inserted into the master list. It is never accepted from
++	// clients and is absent on legacy rows. Raw record JSON never serializes it;
++	// only the explicit authoritative row snapshot exposes it for a currently
++	// supported record so a client can bind retirement to the rendered row.
++	Incarnation string `json:"-"`
  	// Identity & Core Info
  	ID         string `json:"id"`
  	URLHash    string `json:"url_hash"`
-@@ -109,33 +110,80 @@
+@@ -109,33 +116,86 @@
  	Moving           bool           `json:"moving,omitempty"`
  	FileMissing      bool           `json:"file_missing,omitempty"`
  	CategoryOverride *string        `json:"category_override,omitempty"`
@@ -9642,24 +11151,30 @@
 +	// contained this record. A nil pointer means the source did not report
 +	// membership (for example an older or mixed-version remote daemon) and must
 +	// not be treated as either scheduler-resident or persisted-only.
-+	SchedulerMember *bool   `json:"scheduler_member,omitempty"`
-+	ID              string  `json:"id"`
-+	URL             string  `json:"url"`
-+	Filename        string  `json:"filename"`
-+	DestPath        string  `json:"dest_path,omitempty"`
-+	TotalSize       int64   `json:"total_size"`
-+	Downloaded      int64   `json:"downloaded"`
-+	Progress        float64 `json:"progress"`
-+	Speed           float64 `json:"speed"`
-+	Status          string  `json:"status"`
-+	Error           string  `json:"error,omitempty"`
-+	ETA             int64   `json:"eta"`
-+	Connections     int     `json:"connections"`
-+	AddedAt         int64   `json:"added_at"`
-+	TimeTaken       int64   `json:"time_taken"`
-+	AvgSpeed        float64 `json:"avg_speed"`
-+	RateLimit       int64   `json:"rate_limit,omitempty"`
-+	RateLimitSet    bool    `json:"rate_limit_set,omitempty"`
++	SchedulerMember *bool `json:"scheduler_member,omitempty"`
++	// Incarnation is the daemon-owned opaque identity captured from the same
++	// atomic persisted-record snapshot that rendered this row. It is omitted
++	// for legacy/unsupported, pending/retired, duplicate, or unavailable rows.
++	// Clients relay it only into a conditional retirement request and never
++	// synthesize one.
++	Incarnation  string  `json:"incarnation,omitempty"`
++	ID           string  `json:"id"`
++	URL          string  `json:"url"`
++	Filename     string  `json:"filename"`
++	DestPath     string  `json:"dest_path,omitempty"`
++	TotalSize    int64   `json:"total_size"`
++	Downloaded   int64   `json:"downloaded"`
++	Progress     float64 `json:"progress"`
++	Speed        float64 `json:"speed"`
++	Status       string  `json:"status"`
++	Error        string  `json:"error,omitempty"`
++	ETA          int64   `json:"eta"`
++	Connections  int     `json:"connections"`
++	AddedAt      int64   `json:"added_at"`
++	TimeTaken    int64   `json:"time_taken"`
++	AvgSpeed     float64 `json:"avg_speed"`
++	RateLimit    int64   `json:"rate_limit,omitempty"`
++	RateLimitSet bool    `json:"rate_limit_set,omitempty"`
 +}
 +
 +// ShouldAutoResumeAtStartup reports whether automatic startup selection may

@@ -39,6 +39,12 @@ const COLLISION_RECOVERY_STATUS: &str = "recovery_record_present";
 /// `validCollisionRecoveryJobID` contract.
 const MAX_COLLISION_RECOVERY_ID_BYTES: usize = 512;
 
+/// Upper bound for untrusted record incarnation/retirement reply bodies.
+const MAX_RECORD_RETIREMENT_BODY_BYTES: u64 = 16 * 1024;
+
+/// Canonical daemon-owned record incarnation token length (lowercase UUID).
+const RECORD_INCARNATION_BYTES: usize = 36;
+
 /// Upper bound for an untrusted `/collision-recovery` JSON body. The daemon's
 /// response is a tiny flat object; a narrow cap keeps hostile responses from
 /// forcing a large allocation.
@@ -130,6 +136,10 @@ pub struct Download {
     pub file_missing: bool,
     #[serde(default)]
     pub phase: Option<String>,
+    /// Daemon-owned immutable identity from this same `/list` row snapshot.
+    /// Absent on legacy rows and older daemons; never synthesized by a client.
+    #[serde(default)]
+    pub incarnation: Option<String>,
     #[serde(default)]
     pub category_override: Option<String>,
     #[serde(default)]
@@ -232,6 +242,24 @@ pub enum ConnectError {
     /// could not be confirmed. The daemon consumes the decision on receipt, so
     /// the caller must not retry it.
     CollisionUnconfirmed,
+    /// The daemon does not expose the conditional record-retirement contract
+    /// (older/remote daemon or unsupported route). Nothing was removed and no
+    /// legacy `/delete` fallback was attempted.
+    RetireUnsupported,
+    /// The selected row has no supported daemon-issued immutable identity
+    /// (legacy record). Nothing was removed and no fallback was attempted.
+    RetireLegacy,
+    /// The captured identity no longer matches the current daemon record
+    /// (row replaced, already retired, or no longer present). Nothing was
+    /// retargeted or removed by this request.
+    RetireStale,
+    /// The request or daemon row carried a malformed identity/token; nothing
+    /// was sent or removed.
+    RetireMalformed,
+    /// Conditional record retirement may have reached the daemon but its
+    /// durable settlement could not be confirmed. It may settle later or after
+    /// a daemon restart, so the caller must not retry automatically.
+    RetireUnconfirmed,
 }
 
 impl fmt::Debug for ConnectError {
@@ -252,6 +280,11 @@ impl fmt::Debug for ConnectError {
             Self::BulkUnconfirmed => write!(f, "BulkUnconfirmed"),
             Self::CollisionApprovalUnsupported => write!(f, "CollisionApprovalUnsupported"),
             Self::CollisionUnconfirmed => write!(f, "CollisionUnconfirmed"),
+            Self::RetireUnsupported => write!(f, "RetireUnsupported"),
+            Self::RetireLegacy => write!(f, "RetireLegacy"),
+            Self::RetireStale => write!(f, "RetireStale"),
+            Self::RetireMalformed => write!(f, "RetireMalformed"),
+            Self::RetireUnconfirmed => write!(f, "RetireUnconfirmed"),
         }
     }
 }
@@ -279,53 +312,64 @@ impl fmt::Display for ConnectError {
             Self::CollisionUnconfirmed => {
                 write!(f, "collision decision could not be confirmed")
             }
+            Self::RetireUnsupported => {
+                write!(f, "record retirement is not supported by this daemon")
+            }
+            Self::RetireLegacy => {
+                write!(f, "selected record has no supported daemon-issued identity")
+            }
+            Self::RetireStale => {
+                write!(f, "selected record no longer matches the captured identity")
+            }
+            Self::RetireMalformed => write!(f, "record identity is malformed"),
+            Self::RetireUnconfirmed => {
+                write!(
+                    f,
+                    "record retirement could not be confirmed; it may settle later or after restart"
+                )
+            }
         }
     }
 }
 
 impl std::error::Error for ConnectError {}
 
-/// Released Surge v0.13.0 control actions (`cmd/http_api.go`).
+/// Single-step queue control actions (`cmd/http_api.go`).
 ///
-/// Each action maps to one authenticated `POST` route. `RemoveRecord` uses
-/// the distinct `/delete` route (drop the queue record only); the separate
-/// `/purge` route that also removes the payload from disk is intentionally
-/// never reachable through this type. v0.13.0 acknowledges pause/resume as
-/// `pause_requested`/`resume_requested` (v0.12.2 used `paused`/`resumed`);
-/// `/delete` still acknowledges `deleted`.
+/// `Pause` and `Resume` map to one authenticated `POST` route. Record
+/// retirement is deliberately a distinct conditional operation
+/// ([`SurgeClient::retire_record_only`]) that carries the immutable incarnation
+/// captured from the authoritative row snapshot. The released ID-only
+/// `/delete` route is preserved on the daemon for older clients but is never
+/// used by this client, and the payload-deleting `/purge` route is never
+/// reachable through this type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ControlAction {
     Pause,
     Resume,
-    RemoveRecord,
 }
 
 impl ControlAction {
-    /// Exact origin-form path for the released control route.
+    /// Exact origin-form path for a released single-step control route.
     fn route(self) -> &'static str {
         match self {
             Self::Pause => "/pause",
             Self::Resume => "/resume",
-            Self::RemoveRecord => "/delete",
         }
     }
 
-    /// Canonical acknowledgment `status` the daemon echoes for this action.
-    ///
-    /// Released Surge v0.13.0 `cmd/http_api.go`: `pause_requested`,
-    /// `resume_requested`, `deleted`. The v0.12.2 `paused`/`resumed` strings
-    /// remain accepted via [`Self::is_acknowledged`] for backward
-    /// compatibility; `/delete` never had a legacy alias.
+    /// Canonical acknowledgment `status` the daemon echoes for a single-step
+    /// control action. v0.12.2 `paused`/`resumed` strings remain accepted via
+    /// [`Self::is_acknowledged`] for backward compatibility.
     fn acknowledged_status(self) -> &'static str {
         match self {
             Self::Pause => "pause_requested",
             Self::Resume => "resume_requested",
-            Self::RemoveRecord => "deleted",
         }
     }
 
     /// True for the canonical v0.13.0 acknowledgment plus the legacy v0.12.2
-    /// `paused`/`resumed` strings (pause/resume only).
+    /// `paused`/`resumed` strings.
     fn is_acknowledged(self, status: &str) -> bool {
         if status == self.acknowledged_status() {
             return true;
@@ -333,7 +377,6 @@ impl ControlAction {
         match self {
             Self::Pause => status == "paused",
             Self::Resume => status == "resumed",
-            Self::RemoveRecord => false,
         }
     }
 }
@@ -551,6 +594,61 @@ impl std::error::Error for AdmissionLookupError {}
 struct AdmissionLookupResponse {
     id: String,
     state: String,
+}
+
+#[derive(Serialize)]
+struct RecordRetireRequest<'a> {
+    incarnation: &'a str,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecordRetireResponse {
+    status: String,
+    id: String,
+}
+
+pub(crate) fn valid_record_incarnation(value: &str) -> bool {
+    value.len() == RECORD_INCARNATION_BYTES
+        && value.bytes().enumerate().all(|(index, byte)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                byte == b'-'
+            } else {
+                byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
+            }
+        })
+}
+
+/// Classify only the patched daemon's fixed record-retirement error messages.
+/// Raw response text is never returned or displayed; unrecognized failures are
+/// conservative because a POST may already have reached the daemon.
+fn classify_record_retire_failure(status: StatusCode, body: &str) -> ConnectError {
+    match status {
+        StatusCode::BAD_REQUEST => ConnectError::RetireMalformed,
+        StatusCode::NOT_FOUND => {
+            if body.contains("Download not found") {
+                ConnectError::RetireStale
+            } else {
+                ConnectError::RetireUnsupported
+            }
+        }
+        StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED => {
+            ConnectError::RetireUnsupported
+        }
+        StatusCode::SERVICE_UNAVAILABLE => ConnectError::RetireUnsupported,
+        StatusCode::CONFLICT => {
+            if body.contains("Record identity is unsupported") {
+                ConnectError::RetireLegacy
+            } else if body.contains("Record identity does not match")
+                || body.contains("Record is already retired")
+            {
+                ConnectError::RetireStale
+            } else {
+                ConnectError::RetireUnconfirmed
+            }
+        }
+        _ => ConnectError::RetireUnconfirmed,
+    }
 }
 
 pub(crate) fn valid_canonical_admission_id(id: &str) -> bool {
@@ -1751,15 +1849,79 @@ impl SurgeClient {
         Ok(response)
     }
 
-    /// Apply a released control action to one queue record.
+    /// Retire only the selected record metadata using the exact immutable
+    /// incarnation captured from the authoritative row snapshot.
     ///
-    /// The `id` is preserved verbatim as the URL query value via
-    /// `query_pairs_mut` (never path interpolation or normalization), and an
-    /// empty `id` is rejected locally without sending a request. The retained
-    /// client already disables redirects and bounds the round trip. The bearer
-    /// token travels in the `Authorization` header only, the response body is
-    /// bounded before the acknowledgment is verified, and the request URL,
-    /// token, id and body never appear in an error.
+    /// This never performs a fresh incarnation lookup and never falls back to
+    /// the ID-only `/delete` or payload-deleting `/purge` routes. The daemon
+    /// validates the supplied token against the current record under its
+    /// per-record authority. A definitive rejection is classified without
+    /// exposing raw response text; any uncertain transport/timeout/5xx/ack
+    /// failure is [`ConnectError::RetireUnconfirmed`] and is never retried.
+    pub async fn retire_record_only(
+        &self,
+        id: &str,
+        incarnation: &str,
+    ) -> Result<(), ConnectError> {
+        if id.is_empty() || !valid_record_incarnation(incarnation) {
+            return Err(ConnectError::RetireMalformed);
+        }
+        let body = serde_json::to_vec(&RecordRetireRequest { incarnation })
+            .map_err(|_| ConnectError::RetireMalformed)?;
+        let mut retire_url =
+            Url::parse(&self.base_url).map_err(|_| ConnectError::InvalidResponse)?;
+        retire_url.set_path("/download/retire");
+        retire_url.query_pairs_mut().append_pair("id", id);
+        let response = match self
+            .client
+            .post(retire_url)
+            .bearer_auth(&self.token)
+            .header(CONTENT_TYPE, "application/json")
+            .body(body)
+            .send()
+            .await
+        {
+            Ok(response) => response,
+            Err(_) => return Err(ConnectError::RetireUnconfirmed),
+        };
+        let status = response.status();
+        if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+            return Err(ConnectError::Unauthorized);
+        }
+        if status == StatusCode::OK {
+            let response_body =
+                read_bounded_body_with_limit(response, MAX_RECORD_RETIREMENT_BODY_BYTES).await;
+            let bytes = match response_body {
+                Ok(bytes) => bytes,
+                Err(_) => return Err(ConnectError::RetireUnconfirmed),
+            };
+            let ack: RecordRetireResponse = match serde_json::from_slice(&bytes) {
+                Ok(ack) => ack,
+                Err(_) => return Err(ConnectError::RetireUnconfirmed),
+            };
+            if ack.status != "record_retired" || ack.id != id {
+                return Err(ConnectError::RetireUnconfirmed);
+            }
+            return Ok(());
+        }
+        let error_body_response =
+            read_bounded_body_with_limit(response, MAX_RECORD_RETIREMENT_BODY_BYTES).await;
+        let error_body = error_body_response.unwrap_or_default();
+        let fixed = String::from_utf8_lossy(&error_body);
+        Err(classify_record_retire_failure(status, &fixed))
+    }
+
+    /// Apply a single-step control action to one queue record.
+    ///
+    /// Pause and resume use their existing single POST routes. The `id` is
+    /// preserved verbatim as the URL query value via `query_pairs_mut` (never
+    /// path interpolation or normalization), and an empty `id` is rejected
+    /// locally without sending a request. The retained client already disables
+    /// redirects and bounds each round trip. The bearer token travels in the
+    /// `Authorization` header only, and no request URL, token, id, or body is
+    /// ever included in an error. Record retirement is a separate conditional
+    /// request via [`Self::retire_record_only`]; there is no ID-only remove
+    /// action or legacy `/delete` fallback in this type.
     pub async fn control_download(
         &self,
         action: ControlAction,
@@ -1768,8 +1930,9 @@ impl SurgeClient {
         if id.is_empty() {
             return Err(ConnectError::InvalidResponse);
         }
+        let route = action.route();
         let mut url = Url::parse(&self.base_url).map_err(|_| ConnectError::InvalidResponse)?;
-        url.set_path(action.route());
+        url.set_path(route);
         url.query_pairs_mut().append_pair("id", id);
         let response = self
             .client

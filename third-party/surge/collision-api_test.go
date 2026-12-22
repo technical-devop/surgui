@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -6322,4 +6323,307 @@ func TestSurguiAttemptStartupIntegrityRetainsRemovedWorkingFileBesideActive(t *t
 			t.Fatalf("Resume after master write failure admitted task: %+v", status)
 		}
 	})
+}
+
+func seedSurguiHTTPRetirementRecord(t *testing.T, root, id, filename string) (string, []byte, []byte, []byte) {
+	t.Helper()
+	target := filepath.Join(root, filename)
+	finalBytes := []byte("http conditional retirement final " + id)
+	partialBytes := []byte("http conditional retirement partial " + id)
+	backupBytes := []byte("http conditional retirement backup " + id)
+	for path, data := range map[string][]byte{
+		target:                          finalBytes,
+		target + types.IncompleteSuffix: partialBytes,
+		target + ".backup":              backupBytes,
+	} {
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatalf("seed http retirement file %s: %v", path, err)
+		}
+	}
+	url := "https://example.invalid/" + id
+	record := types.DownloadRecord{
+		ID:         id,
+		URL:        url,
+		URLHash:    store.URLHash(url),
+		Filename:   filename,
+		OutputPath: root,
+		DestPath:   target,
+		Status:     "paused",
+	}
+	if err := store.AddToMasterList(record); err != nil {
+		t.Fatalf("seed http retirement master: %v", err)
+	}
+	if err := store.SaveStateWithOptions(url, target, &record, store.SaveStateOptions{SkipFileHash: true}); err != nil {
+		t.Fatalf("seed http retirement detail: %v", err)
+	}
+	return target, finalBytes, partialBytes, backupBytes
+}
+
+func assertSurguiHTTPRetirementFiles(t *testing.T, target string, finalBytes, partialBytes, backupBytes []byte) {
+	t.Helper()
+	for path, want := range map[string][]byte{
+		target:                          finalBytes,
+		target + types.IncompleteSuffix: partialBytes,
+		target + ".backup":              backupBytes,
+	} {
+		got, err := os.ReadFile(path)
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("http retirement changed file %s: got %q err=%v want %q", path, got, err, want)
+		}
+	}
+}
+
+func TestSurguiRecordRetirementHTTPConditionalPreservesFilesAndRejectsReplacement(t *testing.T) {
+	const authToken = "surgui-test-token-conditional-retire-0123456789abcdef"
+	root := t.TempDir()
+	setup := setupSurguiCollisionAPI(t, root)
+	handler := corsMiddleware(authMiddleware(authToken, limitAPIRequestBody(setup.mux)))
+	request := func(method, target, token, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		r := httptest.NewRequest(method, target, strings.NewReader(body))
+		if body != "" {
+			r.Header.Set("Content-Type", "application/json")
+		}
+		if token != "" {
+			r.Header.Set("Authorization", "Bearer "+token)
+		}
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		return w
+	}
+	lookup := func(id string) (int, string, string) {
+		t.Helper()
+		w := request(http.MethodGet, "/download/incarnation?id="+url.QueryEscape(id), authToken, "")
+		if got := w.Header().Get("Cache-Control"); got != "no-store" {
+			t.Fatalf("lookup Cache-Control = %q, want no-store", got)
+		}
+		var payload struct {
+			ID          string `json:"id"`
+			Incarnation string `json:"incarnation"`
+		}
+		if w.Code == http.StatusOK {
+			if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil {
+				t.Fatalf("decode lookup response: %v", err)
+			}
+			if payload.ID != id || payload.Incarnation == "" {
+				t.Fatalf("lookup payload = %#v, want id %q with non-empty incarnation", payload, id)
+			}
+		}
+		return w.Code, payload.Incarnation, w.Body.String()
+	}
+	listRow := func(id string) (types.DownloadStatus, string) {
+		t.Helper()
+		w := request(http.MethodGet, "/list", authToken, "")
+		if got := w.Header().Get("Cache-Control"); got != "no-store" {
+			t.Fatalf("list Cache-Control = %q, want no-store", got)
+		}
+		if w.Code != http.StatusOK {
+			t.Fatalf("GET /list = %d, want 200: %s", w.Code, w.Body.String())
+		}
+		var rows []types.DownloadStatus
+		if err := json.Unmarshal(w.Body.Bytes(), &rows); err != nil {
+			t.Fatalf("decode /list snapshot: %v", err)
+		}
+		for _, row := range rows {
+			if row.ID == id {
+				return row, w.Body.String()
+			}
+		}
+		t.Fatalf("GET /list snapshot missing row %q: %s", id, w.Body.String())
+		return types.DownloadStatus{}, w.Body.String()
+	}
+	retire := func(id, incarnation string) *httptest.ResponseRecorder {
+		t.Helper()
+		body, err := json.Marshal(map[string]string{"incarnation": incarnation})
+		if err != nil {
+			t.Fatalf("marshal retire body: %v", err)
+		}
+		w := request(http.MethodPost, "/download/retire?id="+url.QueryEscape(id), authToken, string(body))
+		if got := w.Header().Get("Cache-Control"); got != "no-store" {
+			t.Fatalf("retire Cache-Control = %q, want no-store", got)
+		}
+		return w
+	}
+
+	if w := request(http.MethodGet, "/download/incarnation?id=unauthorized-id", "", ""); w.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthorized lookup = %d, want 401", w.Code)
+	}
+	if w := request(http.MethodPost, "/download/incarnation?id=unauthorized-id", authToken, ""); w.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("wrong-method lookup = %d, want 405", w.Code)
+	}
+	if w := request(http.MethodGet, "/download/incarnation?id=", authToken, ""); w.Code != http.StatusBadRequest {
+		t.Fatalf("empty lookup id = %d, want 400", w.Code)
+	}
+	if w := request(http.MethodGet, "/download/incarnation?id=x&id=y", authToken, ""); w.Code != http.StatusBadRequest {
+		t.Fatalf("duplicate lookup id = %d, want 400", w.Code)
+	}
+
+	const originalID = "surgui-http-retire-original"
+	originalTarget, originalFinal, originalPartial, originalBackup := seedSurguiHTTPRetirementRecord(t, root, originalID, "http-original.bin")
+	originalRow, snapshotBody := listRow(originalID)
+	originalToken := originalRow.Incarnation
+	if originalToken == "" {
+		t.Fatalf("original /list snapshot omitted incarnation: %s", snapshotBody)
+	}
+	code, lookupToken, lookupBody := lookup(originalID)
+	if code != http.StatusOK || lookupToken != originalToken {
+		t.Fatalf("original lookup = %d %q (want snapshot token), body=%q lookup=%q", code, lookupToken, snapshotBody, lookupBody)
+	}
+	if w := retire(originalID, "wrong-incarnation"); w.Code != http.StatusConflict {
+		t.Fatalf("invalid token retire = %d %s, want 409", w.Code, w.Body.String())
+	}
+	if record, err := store.GetDownloadStrict(originalID); err != nil || record == nil || record.Incarnation != originalToken {
+		t.Fatalf("invalid token changed original record: %#v %v", record, err)
+	}
+	if detail, err := store.AttemptDetailExists(originalID); err != nil || !detail {
+		t.Fatalf("invalid token changed original detail: %v %v", detail, err)
+	}
+	assertSurguiHTTPRetirementFiles(t, originalTarget, originalFinal, originalPartial, originalBackup)
+
+	if w := retire(originalID, originalToken); w.Code != http.StatusOK {
+		t.Fatalf("correct token retire = %d %s, want 200", w.Code, w.Body.String())
+	} else {
+		var ack struct {
+			Status string `json:"status"`
+			ID     string `json:"id"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &ack); err != nil || ack.Status != "record_retired" || ack.ID != originalID {
+			t.Fatalf("retire acknowledgment = %s (err=%v)", w.Body.String(), err)
+		}
+	}
+	if record, err := store.GetDownloadStrict(originalID); err != nil || record != nil {
+		t.Fatalf("retired original record survived: %#v %v", record, err)
+	}
+	if detail, err := store.AttemptDetailExists(originalID); err != nil || detail {
+		t.Fatalf("retired original detail survived: %v %v", detail, err)
+	}
+	assertSurguiHTTPRetirementFiles(t, originalTarget, originalFinal, originalPartial, originalBackup)
+	if code, _, body := lookup(originalID); code != http.StatusConflict || !strings.Contains(strings.ToLower(body), "retired") {
+		t.Fatalf("retired lookup = %d %q, want 409 retired", code, body)
+	}
+
+	const replacementID = "surgui-http-retire-replacement"
+	oldTarget, oldFinal, oldPartial, oldBackup := seedSurguiHTTPRetirementRecord(t, root, replacementID, "http-replacement-old.bin")
+	oldRow, oldSnapshotBody := listRow(replacementID)
+	oldToken := oldRow.Incarnation
+	if oldToken == "" {
+		t.Fatalf("replacement old /list snapshot missing token: %s", oldSnapshotBody)
+	}
+	if err := store.DeleteState(replacementID); err != nil {
+		t.Fatalf("remove old replacement fixture: %v", err)
+	}
+	newTarget, newFinal, newPartial, newBackup := seedSurguiHTTPRetirementRecord(t, root, replacementID, "http-replacement-new.bin")
+	newRow, newSnapshotBody := listRow(replacementID)
+	newToken := newRow.Incarnation
+	if newToken == "" || newToken == oldToken || newRow.Filename != "http-replacement-new.bin" {
+		t.Fatalf("replacement /list snapshot = %#v, want distinct token from %q; body=%s", newRow, oldToken, newSnapshotBody)
+	}
+	if w := retire(replacementID, oldToken); w.Code != http.StatusConflict {
+		t.Fatalf("old snapshot token retire of replacement = %d %s, want 409", w.Code, w.Body.String())
+	}
+	if record, err := store.GetDownloadStrict(replacementID); err != nil || record == nil || record.Incarnation != newToken || record.DestPath != newTarget || record.Filename != "http-replacement-new.bin" {
+		t.Fatalf("old snapshot token changed replacement record: %#v %v", record, err)
+	}
+	if detail, err := store.AttemptDetailExists(replacementID); err != nil || !detail {
+		t.Fatalf("old snapshot token changed replacement detail: %v %v", detail, err)
+	}
+	assertSurguiHTTPRetirementFiles(t, oldTarget, oldFinal, oldPartial, oldBackup)
+	assertSurguiHTTPRetirementFiles(t, newTarget, newFinal, newPartial, newBackup)
+	if w := retire(replacementID, newToken); w.Code != http.StatusOK {
+		t.Fatalf("new token retire = %d %s, want 200", w.Code, w.Body.String())
+	}
+	if record, err := store.GetDownloadStrict(replacementID); err != nil || record != nil {
+		t.Fatalf("retired replacement record survived: %#v %v", record, err)
+	}
+	assertSurguiHTTPRetirementFiles(t, oldTarget, oldFinal, oldPartial, oldBackup)
+	assertSurguiHTTPRetirementFiles(t, newTarget, newFinal, newPartial, newBackup)
+}
+
+func TestSurguiRecordRetirementHTTPUnsupportedPendingAndMissingFailClosed(t *testing.T) {
+	unsupportedMux := http.NewServeMux()
+	registerHTTPRoutes(unsupportedMux, 0, "", &httpAPITestService{})
+	for _, request := range []*http.Request{
+		httptest.NewRequest(http.MethodGet, "/download/incarnation?id=record-id", nil),
+		httptest.NewRequest(http.MethodPost, "/download/retire?id=record-id", strings.NewReader(`{"incarnation":"token"}`)),
+	} {
+		recorder := httptest.NewRecorder()
+		unsupportedMux.ServeHTTP(recorder, request)
+		if recorder.Code != http.StatusNotImplemented {
+			t.Fatalf("unsupported service %s %s = %d %s, want 501", request.Method, request.URL.Path, recorder.Code, recorder.Body.String())
+		}
+	}
+
+	const authToken = "surgui-test-token-conditional-retire-pending-0123456789abcdef"
+	root := t.TempDir()
+	setup := setupSurguiCollisionAPI(t, root)
+	handler := corsMiddleware(authMiddleware(authToken, limitAPIRequestBody(setup.mux)))
+	request := func(method, target, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		r := httptest.NewRequest(method, target, strings.NewReader(body))
+		if body != "" {
+			r.Header.Set("Content-Type", "application/json")
+		}
+		r.Header.Set("Authorization", "Bearer "+authToken)
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		return w
+	}
+
+	const missingID = "surgui-http-retire-missing"
+	if w := request(http.MethodGet, "/download/incarnation?id="+url.QueryEscape(missingID), ""); w.Code != http.StatusNotFound {
+		t.Fatalf("missing lookup = %d %s, want 404", w.Code, w.Body.String())
+	}
+	if w := request(http.MethodPost, "/download/retire?id="+url.QueryEscape(missingID), `{"incarnation":"00000000-0000-4000-8000-000000000000"}`); w.Code != http.StatusNotFound {
+		t.Fatalf("missing retire = %d %s, want 404", w.Code, w.Body.String())
+	}
+
+	const pendingID = "surgui-http-retire-pending"
+	pendingTarget, pendingFinal, pendingPartial, pendingBackup := seedSurguiHTTPRetirementRecord(t, root, pendingID, "http-pending.bin")
+	lookupRecorder := request(http.MethodGet, "/download/incarnation?id="+url.QueryEscape(pendingID), "")
+	if lookupRecorder.Code != http.StatusOK {
+		t.Fatalf("pending fixture lookup = %d %s", lookupRecorder.Code, lookupRecorder.Body.String())
+	}
+	var lookupPayload struct {
+		Incarnation string `json:"incarnation"`
+	}
+	if err := json.Unmarshal(lookupRecorder.Body.Bytes(), &lookupPayload); err != nil || lookupPayload.Incarnation == "" {
+		t.Fatalf("decode pending fixture lookup: %v %s", err, lookupRecorder.Body.String())
+	}
+	if err := store.BeginAttemptRetirement(pendingID); err != nil {
+		t.Fatalf("seed pending retirement marker: %v", err)
+	}
+	if w := request(http.MethodGet, "/download/incarnation?id="+url.QueryEscape(pendingID), ""); w.Code != http.StatusConflict || !strings.Contains(strings.ToLower(w.Body.String()), "pending") {
+		t.Fatalf("pending lookup = %d %s, want 409 pending", w.Code, w.Body.String())
+	}
+	listRecorder := request(http.MethodGet, "/list", "")
+	if listRecorder.Code != http.StatusOK {
+		t.Fatalf("pending GET /list = %d %s", listRecorder.Code, listRecorder.Body.String())
+	}
+	var pendingRows []types.DownloadStatus
+	if err := json.Unmarshal(listRecorder.Body.Bytes(), &pendingRows); err != nil {
+		t.Fatalf("decode pending /list snapshot: %v %s", err, listRecorder.Body.String())
+	}
+	foundPending := false
+	for _, row := range pendingRows {
+		if row.ID != pendingID {
+			continue
+		}
+		foundPending = true
+		if row.Incarnation != "" {
+			t.Fatalf("pending /list snapshot exposed incarnation for retiring row: %q", row.Incarnation)
+		}
+	}
+	if !foundPending {
+		t.Fatalf("pending /list snapshot omitted row: %s", listRecorder.Body.String())
+	}
+	if w := request(http.MethodPost, "/download/retire?id="+url.QueryEscape(pendingID), `{"incarnation":"`+lookupPayload.Incarnation+`"}`); w.Code != http.StatusConflict || !strings.Contains(strings.ToLower(w.Body.String()), "pending") {
+		t.Fatalf("pending retire = %d %s, want 409 pending", w.Code, w.Body.String())
+	}
+	if record, err := store.GetDownloadStrict(pendingID); err != nil || record == nil {
+		t.Fatalf("pending failure changed record: %#v %v", record, err)
+	}
+	if detail, err := store.AttemptDetailExists(pendingID); err != nil || !detail {
+		t.Fatalf("pending failure changed detail: %v %v", detail, err)
+	}
+	assertSurguiHTTPRetirementFiles(t, pendingTarget, pendingFinal, pendingPartial, pendingBackup)
 }
