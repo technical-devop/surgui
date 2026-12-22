@@ -728,9 +728,21 @@ function boundedGeometryNumber(value, min, max) {
 }
 
 async function recordControlInViewport(page, locator, checkId) {
-  // Scroll the real control into view first, then require its full box
-  // (left/right/top/bottom) inside the actual viewport on both axes.
-  await locator.scrollIntoViewIfNeeded();
+  // Center the real control in its nearest scrollable viewport before
+  // measuring; Playwright's scrollIntoViewIfNeeded can leave an edge just
+  // outside the viewport (e.g. bottom 801 in an 800px viewport). Then
+  // require its full box (left/right/top/bottom) inside the actual
+  // viewport on both axes.
+  await locator.evaluate((el) => {
+    el.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
+  });
+  // Let the instant scroll settle over two frames before measuring.
+  await page.evaluate(
+    () =>
+      new Promise((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      ),
+  );
   const metrics = await locator.evaluate((el) => {
     const rect = el.getBoundingClientRect();
     return {
