@@ -258,6 +258,7 @@ let consoleErrorCount = 0;
 let pageErrorCount = 0;
 let currentStep = "startup";
 let currentViewport = "none";
+let lastControlGeometry = null;
 
 class ProofFailure extends Error {
   constructor(checkId, message) {
@@ -720,6 +721,12 @@ async function rowSpeedLabel(page, name) {
   }, name);
 }
 
+function boundedGeometryNumber(value, min, max) {
+  const number =
+    typeof value === "number" && Number.isFinite(value) ? value : 0;
+  return Math.round(Math.min(max, Math.max(min, number)));
+}
+
 async function recordControlInViewport(page, locator, checkId) {
   // Scroll the real control into view first, then require its full box
   // (left/right/top/bottom) inside the actual viewport on both axes.
@@ -735,12 +742,37 @@ async function recordControlInViewport(page, locator, checkId) {
       height: rect.height,
       scrollWidth: el.scrollWidth,
       clientWidth: el.clientWidth,
+      animationRunning:
+        typeof document.getAnimations === "function" &&
+        document
+          .getAnimations()
+          .some((animation) => animation.playState === "running"),
     };
   });
   const viewport = await page.evaluate(() => ({
     width: window.innerWidth,
     height: window.innerHeight,
   }));
+  // Retain only this most recent call's bounded numeric geometry for
+  // diagnostics, assigned before recordCheck so a failed check still
+  // exports it. No element text, ids, or selectors are retained.
+  lastControlGeometry = {
+    viewportWidth: boundedGeometryNumber(viewport.width, 0, 100000),
+    viewportHeight: boundedGeometryNumber(viewport.height, 0, 100000),
+    left: boundedGeometryNumber(metrics.left, -100000, 100000),
+    right: boundedGeometryNumber(metrics.right, -100000, 100000),
+    top: boundedGeometryNumber(metrics.top, -100000, 100000),
+    bottom: boundedGeometryNumber(metrics.bottom, -100000, 100000),
+    width: boundedGeometryNumber(metrics.width, 0, 100000),
+    height: boundedGeometryNumber(metrics.height, 0, 100000),
+    clientWidth: boundedGeometryNumber(metrics.clientWidth, 0, 100000),
+    scrollWidth: boundedGeometryNumber(metrics.scrollWidth, 0, 100000),
+    animationRunning: boundedGeometryNumber(
+      metrics.animationRunning ? 1 : 0,
+      0,
+      1,
+    ),
+  };
   recordCheck(
     checkId,
     metrics.width > 0 &&
@@ -2428,6 +2460,7 @@ function writeDiagnostics(failure) {
     step: currentStep,
     viewport: currentViewport,
     failedCheck: failure?.checkId ?? "unknown",
+    controlGeometry: lastControlGeometry,
     checksPassed: checks.filter((c) => c.pass).length,
     checksFailed: checks.filter((c) => !c.pass).map((c) => c.id),
     overflowPxByState: overflowByState,
@@ -2450,6 +2483,7 @@ function writeDiagnostics(failure) {
         step: "redacted",
         viewport: currentViewport,
         failedCheck: "redacted:synthetic-value",
+        controlGeometry: null,
         checksPassed: 0,
         checksFailed: [],
         overflowPxByState: {},
