@@ -482,6 +482,9 @@ const SELECTED_RETIRE_UNCONFIRMED_NOTICE =
   "Selected record removal could not be confirmed. One or more requests may have completed, so some selected records may already have been removed. Nothing was retried automatically; check the queue before taking further action.";
 const MAX_SELECTED_RETIRE_TARGETS = 100;
 const MAX_SELECTED_RETIRE_ID_LENGTH = 1024;
+const MAX_OUTSTANDING_RETIRE_IPC = 8;
+const RETIRE_IPC_CAPACITY_MESSAGE =
+  "This request was not sent: too many earlier record removal requests are still awaiting confirmation. Earlier requests may still complete, and nothing was retried automatically; check the queue before taking further action.";
 
 interface CapturedSelectedRetireTarget {
   readonly id: string;
@@ -1144,6 +1147,7 @@ export class NativeQueueController {
    * error can never clear or duplicate that persistent notice.
    */
   private retirePending = new Map<number, { epoch: number; recorded: boolean }>();
+  private retireIpcOutstanding = 0;
   private activeSelectedRetire: ActiveSelectedRetire | null = null;
   private hashIntentWarningSeq = 0;
   /**
@@ -2017,6 +2021,50 @@ export class NativeQueueController {
     this.emit();
   }
 
+  private retireIpcSlotAvailable(): boolean {
+    return this.retireIpcOutstanding < MAX_OUTSTANDING_RETIRE_IPC;
+  }
+
+  private failRetireIpcCapacity(): false {
+    this.state.error = RETIRE_IPC_CAPACITY_MESSAGE;
+    this.emit();
+    return false;
+  }
+
+  private reserveRetireIpcSlot(): (() => void) | null {
+    if (!this.retireIpcSlotAvailable()) return null;
+    this.retireIpcOutstanding += 1;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.retireIpcOutstanding -= 1;
+    };
+  }
+
+  private startRetireSnapshotIpc(args: {
+    snapshotEpoch: number;
+    id: string;
+    incarnation: string;
+  }):
+    | { ok: true; pending: Promise<unknown> }
+    | { ok: false; capacity: true }
+    | { ok: false; capacity: false; error: unknown } {
+    const release = this.reserveRetireIpcSlot();
+    if (release === null) return { ok: false, capacity: true };
+    let pending: Promise<unknown>;
+    try {
+      pending = Promise.resolve(
+        this.invoke("retire_from_queue_snapshot", args),
+      );
+    } catch (error) {
+      release();
+      return { ok: false, capacity: false, error };
+    }
+    void pending.then(release, release);
+    return { ok: true, pending };
+  }
+
   private releaseActiveSelectedRetire(active: ActiveSelectedRetire | null): void {
     if (active === null) return;
     active.targets = null;
@@ -2036,18 +2084,6 @@ export class NativeQueueController {
     ) {
       this.state.error = SELECTED_RETIRE_UNCONFIRMED_NOTICE;
     }
-  }
-
-  private selectedRetireAutoRefreshAllowed(): boolean {
-    // The shared refresh clears state.error on entry and success. Defer this
-    // automatic reconciliation when an unrelated error is present instead of
-    // clearing it or trying to restore it after synchronous observers or a
-    // reconnect could have replaced it. The dedicated selected notice and
-    // per-item results remain intact for a later explicit refresh.
-    return (
-      this.state.error === null ||
-      this.state.error === SELECTED_RETIRE_UNCONFIRMED_NOTICE
-    );
   }
 
   private markSelectedRetirePreviousConnection(): void {
@@ -3819,11 +3855,7 @@ export class NativeQueueController {
     } catch (err) {
       if (epoch !== this.epoch || this.disposed) return { ok: true, code: null };
       if (seq !== this.refreshSeq) return { ok: true, code: null };
-      // Entry cleared the prior error. If a newer unrelated error arrived while
-      // the read was held, keep it instead of overwriting it.
-      if (this.state.error === null) {
-        this.state.error = mapToSafeMessage(err, REFRESH_FALLBACK) ?? REFRESH_FALLBACK;
-      }
+      this.state.error = mapToSafeMessage(err, REFRESH_FALLBACK) ?? REFRESH_FALLBACK;
       this.state.refreshing = false;
       this.emit();
       return { ok: false, code: extractCodeText(err) };
@@ -3843,11 +3875,7 @@ export class NativeQueueController {
     } catch (err) {
       if (epoch !== this.epoch || this.disposed) return { ok: true, code: null };
       if (seq !== this.refreshSeq) return { ok: true, code: null };
-      // Entry cleared the prior error. If a newer unrelated error arrived while
-      // the read was held, keep it instead of overwriting it.
-      if (this.state.error === null) {
-        this.state.error = mapToSafeMessage(err, REFRESH_FALLBACK) ?? REFRESH_FALLBACK;
-      }
+      this.state.error = mapToSafeMessage(err, REFRESH_FALLBACK) ?? REFRESH_FALLBACK;
       this.state.refreshing = false;
       this.emit();
       return { ok: false, code: extractCodeText(err) };
@@ -3907,9 +3935,7 @@ export class NativeQueueController {
     for (const [id, appliedSeq] of this.progressSeqById) {
       if (appliedSeq <= this.snapshotCursor) this.progressSeqById.delete(id);
     }
-    // Entry already cleared any older error. Leave the field alone on success:
-    // if an unrelated error arrived while this read was held, it is newer and
-    // must not be erased by this action-triggered reconciliation.
+    this.state.error = null;
     this.state.refreshing = false;
     this.emit();
     // A completion observed in this authoritative read is the only point where
@@ -4168,6 +4194,7 @@ export class NativeQueueController {
     ) {
       return false;
     }
+    if (!this.retireIpcSlotAvailable()) return this.failRetireIpcCapacity();
 
     // Reserve the shared exclusion before reading or iterating any
     // caller-controlled target property. A hostile getter can synchronously
@@ -4183,13 +4210,13 @@ export class NativeQueueController {
     this.controlEpoch = epoch;
     this.activeSelectedRetire = active;
     let op: SelectedRetireState | null = null;
-    let acknowledgedAny = false;
     try {
       const captured = this.captureSelectedRetireTargets(targets, this.state.items, epoch);
       if (captured === null) return false;
       if (!this.selectedRetireReservationValid(active, epoch, snapshotEpoch)) return false;
       if (!this.selectedRetireTargetsCurrent(captured, epoch, 0)) return false;
       if (!this.selectedRetireReservationValid(active, epoch, snapshotEpoch)) return false;
+      if (!this.retireIpcSlotAvailable()) return this.failRetireIpcCapacity();
 
       const results: SelectedRetireResult[] = captured.map((_, index) => ({
         index,
@@ -4202,6 +4229,11 @@ export class NativeQueueController {
       this.state.selectedRetire = operation;
       for (let index = 0; index < captured.length; index += 1) {
         if (!this.selectedRetireFence(active, index)) break;
+        if (!this.retireIpcSlotAvailable()) {
+          this.state.error = RETIRE_IPC_CAPACITY_MESSAGE;
+          this.emit();
+          break;
+        }
         const result = results[index];
         const target = captured[index];
         result.status = "requesting";
@@ -4220,11 +4252,27 @@ export class NativeQueueController {
         }
         let raw: unknown;
         try {
-          raw = await this.invoke("retire_from_queue_snapshot", {
+          const started = this.startRetireSnapshotIpc({
             snapshotEpoch,
             id: target.id,
             incarnation: target.incarnation,
           });
+          if (!started.ok) {
+            if (started.capacity) {
+              if (
+                !this.disposed &&
+                this.epoch === epoch &&
+                this.activeSelectedRetire === active
+              ) {
+                result.status = "not-attempted";
+                this.state.error = RETIRE_IPC_CAPACITY_MESSAGE;
+                this.emit();
+              }
+              break;
+            }
+            throw started.error;
+          }
+          raw = await started.pending;
         } catch {
           if (this.disposed || this.epoch !== epoch || this.activeSelectedRetire !== active) {
             return false;
@@ -4272,36 +4320,7 @@ export class NativeQueueController {
           break;
         }
         result.status = "acknowledged";
-        acknowledgedAny = true;
         this.emit();
-      }
-      if (
-        acknowledgedAny &&
-        !this.disposed &&
-        this.epoch === epoch &&
-        this.state.phase === "connected" &&
-        this.activeSelectedRetire === active &&
-        this.selectedRetireAutoRefreshAllowed()
-      ) {
-        const priorRefresh =
-          this.refreshPromise !== null && this.refreshEpoch === epoch
-            ? this.refreshPromise
-            : null;
-        if (priorRefresh !== null) {
-          await priorRefresh.then(
-            () => {},
-            () => {},
-          );
-        }
-        if (
-          !this.disposed &&
-          this.epoch === epoch &&
-          this.state.phase === "connected" &&
-          this.activeSelectedRetire === active &&
-          this.selectedRetireAutoRefreshAllowed()
-        ) {
-          await this.startRefresh();
-        }
       }
       return (
         !this.disposed &&
@@ -4382,6 +4401,9 @@ export class NativeQueueController {
     if (currentToken !== incarnation) {
       return failLocal(RECORD_RETIRE_STALE_MESSAGE);
     }
+    if (!this.retireIpcSlotAvailable()) {
+      return failLocal(RETIRE_IPC_CAPACITY_MESSAGE);
+    }
 
     const opId = ++this.retireSeq;
     this.retirePending.set(opId, { epoch, recorded: false });
@@ -4390,11 +4412,20 @@ export class NativeQueueController {
     this.emit();
     try {
       if (this.disposed || epoch !== this.epoch) return false;
-      const raw = await this.invoke("retire_from_queue_snapshot", {
+      const started = this.startRetireSnapshotIpc({
         snapshotEpoch,
         id,
         incarnation,
       });
+      if (!started.ok) {
+        if (started.capacity) {
+          this.state.error = RETIRE_IPC_CAPACITY_MESSAGE;
+          this.emit();
+          return false;
+        }
+        throw started.error;
+      }
+      const raw = await started.pending;
       if (this.disposed || epoch !== this.epoch) return false;
       if (raw === null || typeof raw !== "object") {
         this.state.error = RECORD_RETIRE_UNCONFIRMED_MESSAGE;

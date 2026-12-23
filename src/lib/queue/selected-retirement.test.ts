@@ -1172,10 +1172,10 @@ describe("selected retirement safety contracts", () => {
         ).length;
 
         assert.equal(await c.retireSelected(targets), false, label);
-        assert.ok(
-          h.calls.filter((call) => call.command === "list_downloads_snapshot").length >
-            listBefore,
-          `${label} acknowledged prefix should reconcile`,
+        assert.equal(
+          h.calls.filter((call) => call.command === "list_downloads_snapshot").length,
+          listBefore,
+          `${label} selected retirement must not trigger a list refresh`,
         );
         assert.deepEqual(h.retireCalls.map((call) => call.args.id), ["rec-a", "rec-b"], label);
         assert.deepEqual(
@@ -1197,6 +1197,11 @@ describe("selected retirement safety contracts", () => {
         assert.ok(!(c.state.error ?? "").includes(rawSecret), label);
 
         await c.refresh();
+        assert.equal(
+          h.calls.filter((call) => call.command === "list_downloads_snapshot").length,
+          listBefore + 1,
+          `${label} explicit manual refresh must perform one list read`,
+        );
         assert.equal(c.state.selectedRetire?.notice, notice, `${label} notice must survive refresh`);
         assert.deepEqual(
           c.state.selectedRetire?.results.map((result) => result.status),
@@ -1275,10 +1280,10 @@ describe("selected retirement safety contracts", () => {
     }
   });
 
-  it("preserves an unrelated error arriving while action-triggered refresh is held", { timeout: 5_000 }, async () => {
-    const heldSnapshot = deferred();
+  it("overlaps a held manual refresh without selected action starting or waiting on another read", { timeout: 5_000 }, async () => {
+    let held = null;
+    let holdNext = false;
     let listCalls = 0;
-    let held = false;
     const current = rows.map((item) => ({ ...item }));
     const calls = [];
     const retireCalls = [];
@@ -1288,7 +1293,10 @@ describe("selected retirement safety contracts", () => {
       if (command === "disconnect_surge") return;
       if (command === "list_downloads_snapshot") {
         listCalls += 1;
-        if (held) return heldSnapshot.promise;
+        if (holdNext) {
+          holdNext = false;
+          return held.promise;
+        }
         return {
           epoch: BACKEND_EPOCH,
           streamSeq: 0,
@@ -1302,41 +1310,81 @@ describe("selected retirement safety contracts", () => {
       return null;
     };
     const c = new NativeQueueController(invoke, () => {}, 60_000);
-    let task = null;
     const snapshot = () => ({
       epoch: BACKEND_EPOCH,
       streamSeq: 0,
       items: current.map((item) => ({ ...item })),
     });
+    let refreshTask = null;
+    let task = null;
     try {
       await c.connect(TEST_ENDPOINT, TEST_TOKEN);
       await c.refresh();
-      held = true;
       const listBefore = listCalls;
       const targets = captureTargets(rows, rows.slice(0, 2), c.connectionEpoch());
+
+      held = deferred();
+      holdNext = true;
+      refreshTask = c.refresh();
+      await flush();
+      assert.equal(listCalls, listBefore + 1, "manual refresh starts one held list read");
+      assert.equal(c.state.refreshing, true);
+
       task = c.retireSelected(targets);
       await flush();
-      assert.equal(listCalls, listBefore + 1, "acknowledged retirement starts one reconciliation refresh");
-      assert.equal(c.state.refreshing, true);
-      c.state.error = "Unrelated error while refresh held";
-      heldSnapshot.resolve(snapshot());
-      assert.equal(await task, true);
+      assert.equal(
+        await bounded(task, "selected action overlapping held manual refresh"),
+        true,
+        "selected retirement must not wait on an unrelated held refresh",
+      );
       task = null;
-      assert.equal(c.state.error, "Unrelated error while refresh held");
-      assert.equal(c.state.refreshing, false);
+      assert.equal(listCalls, listBefore + 1, "selected retirement must not start another read");
+      assert.equal(c.state.refreshing, true, "held manual refresh remains in flight");
       assert.deepEqual(
         c.state.selectedRetire?.results.map((result) => result.status),
         ["acknowledged", "acknowledged"],
       );
       assert.deepEqual(retireCalls.map((call) => call.args.id), ["rec-a", "rec-b"]);
+
+      c.state.error = "Unrelated error while refresh held";
+      held.resolve(snapshot());
+      await bounded(refreshTask, "held successful manual refresh");
+      refreshTask = null;
+      assert.equal(
+        c.state.error,
+        null,
+        "restored baseline refresh success clears the error field",
+      );
+      assert.equal(c.state.refreshing, false);
+      assert.equal(listCalls, listBefore + 1);
+
+      held = deferred();
+      holdNext = true;
+      refreshTask = c.refresh();
+      await flush();
+      c.state.error = "Unrelated error while refresh held";
+      held.reject(new Error("boom"));
+      await bounded(refreshTask, "held failed manual refresh");
+      refreshTask = null;
+      assert.equal(
+        c.state.error,
+        "Refresh failed. Check the connection and retry.",
+        "restored baseline refresh failure maps its own safe error",
+      );
+      assert.equal(c.state.refreshing, false);
+      assert.equal(listCalls, listBefore + 2);
       assert.equal(c.state.items.length, 3);
       assertNoDeleteDispatches(calls);
     } finally {
-      held = false;
-      heldSnapshot.resolve(snapshot());
+      if (held) held.resolve(snapshot());
+      if (refreshTask) {
+        try {
+          await bounded(refreshTask, "manual refresh cleanup");
+        } catch {}
+      }
       if (task) {
         try {
-          await task;
+          await bounded(task, "selected retirement cleanup");
         } catch {}
       }
       c.dispose();
@@ -1770,4 +1818,178 @@ describe("shared retirement cap regression", () => {
       }
     },
   );
+
+  it("frees a retire IPC slot on synchronous invoke throw or promise rejection", async () => {
+    for (const mode of ["sync-throw", "reject"]) {
+      let special = true;
+      const pending = [];
+      const retireCalls = [];
+      const invoke = (command, args) => {
+        if (command === "connect_surge") {
+          return Promise.resolve(rows.map((item) => ({ ...item })));
+        }
+        if (command === "disconnect_surge") return Promise.resolve();
+        if (command === "list_downloads_snapshot") {
+          return Promise.resolve({
+            epoch: BACKEND_EPOCH,
+            streamSeq: 0,
+            items: rows.map((item) => ({ ...item })),
+          });
+        }
+        if (command === "retire_from_queue_snapshot") {
+          retireCalls.push({ args: { ...args } });
+          if (special) {
+            special = false;
+            if (mode === "sync-throw") throw new Error("secret-sync");
+            return Promise.reject(new Error("secret-reject"));
+          }
+          const slot = deferred();
+          pending.push(slot);
+          return slot.promise;
+        }
+        return Promise.resolve(null);
+      };
+      const c = new NativeQueueController(invoke, () => {}, 60_000);
+      const tasks = [];
+      try {
+        await c.connect(TEST_ENDPOINT, TEST_TOKEN);
+        await c.refresh();
+        assert.equal(
+          await c.retireRecord("rec-a", TOKEN_A, c.connectionEpoch()),
+          false,
+          mode,
+        );
+        for (let index = 0; index < 8; index += 1) {
+          await c.connect(TEST_ENDPOINT, TEST_TOKEN);
+          if (c.state.selectedRetire) assert.equal(c.dismissSelectedRetire(), true);
+          await c.refresh();
+          const key = c.connectionEpoch();
+          tasks.push(c.retireSelected(captureTargets(rows, [rows[0]], key)));
+          await flush();
+        }
+        assert.equal(pending.length, 8, `${mode} must free its slot`);
+        assert.equal(retireCalls.length, 9, `${mode} must not retry the failed request`);
+        await c.connect(TEST_ENDPOINT, TEST_TOKEN);
+        if (c.state.selectedRetire) assert.equal(c.dismissSelectedRetire(), true);
+        await c.refresh();
+        assert.equal(
+          await bounded(
+            c.retireRecord("rec-a", TOKEN_A, c.connectionEpoch()),
+            `${mode} saturated cap`,
+          ),
+          false,
+        );
+        assert.equal(pending.length, 8);
+        assert.equal(retireCalls.length, 9);
+      } finally {
+        c.dispose();
+        for (const slot of pending) slot.resolve(ack("rec-a"));
+        await Promise.allSettled(tasks.map((task) => bounded(task, `${mode} cleanup`, 750)));
+      }
+    }
+  });
+
+  it("keeps slots held across reconnect and notice dismissal and rejects both actions pre-dispatch", async () => {
+    const pending = [];
+    const h = fixture(rows, (args) => {
+      const slot = deferred();
+      pending.push(slot);
+      return slot.promise;
+    });
+    const c = h.controller;
+    const tasks = [];
+    const listCount = () =>
+      h.calls.filter((call) => call.command === "list_downloads_snapshot").length;
+    try {
+      await c.connect(TEST_ENDPOINT, TEST_TOKEN);
+      await c.refresh();
+      for (let index = 0; index < 8; index += 1) {
+        await c.connect(TEST_ENDPOINT, TEST_TOKEN);
+        if (c.state.selectedRetire) assert.equal(c.dismissSelectedRetire(), true);
+        await c.refresh();
+        const key = c.connectionEpoch();
+        tasks.push(c.retireSelected(captureTargets(rows, [rows[0]], key)));
+        await flush();
+      }
+      assert.equal(pending.length, 8);
+      await c.connect(TEST_ENDPOINT, TEST_TOKEN);
+      assert.equal(c.state.selectedRetire?.previousConnection, true);
+      assert.equal(c.dismissSelectedRetire(), true);
+      assert.equal(c.state.selectedRetire, null);
+      await c.refresh();
+      const key = c.connectionEpoch();
+      const callsBefore = h.retireCalls.length;
+      const listsBefore = listCount();
+
+      assert.equal(await bounded(c.retireRecord("rec-a", TOKEN_A, key), "single cap"), false);
+      assert.equal(
+        await bounded(c.retireSelected(captureTargets(rows, [rows[0]], key)), "selected cap"),
+        false,
+      );
+      assert.equal(h.retireCalls.length, callsBefore, "both actions must fail before dispatch");
+      assert.equal(pending.length, 8);
+      assert.equal(c.state.selectedRetire, null);
+      assert.equal(listCount(), listsBefore, "capacity failure must not refresh");
+      const message = c.state.error;
+      assert.equal(typeof message, "string");
+      assert.match(message, /this request was not sent/i);
+      assert.match(message, /nothing was retried automatically/i);
+      assert.doesNotMatch(message, /nothing was removed|untouched|whole selection|entire selection/i);
+      for (const secret of [TOKEN_A, "rec-a", TEST_ENDPOINT, TEST_TOKEN]) {
+        assert.ok(!message.includes(secret), `capacity message leaked ${secret}`);
+      }
+      assertSanitizedSelectedRetire(c.state.selectedRetire, c.state.error);
+    } finally {
+      c.dispose();
+      for (const slot of pending) slot.resolve(ack("rec-a"));
+      await Promise.allSettled(tasks.map((task) => bounded(task, "held slot cleanup", 750)));
+    }
+  });
+
+  it("rechecks capacity after a reentrant observer while preserving an acknowledged prefix", async () => {
+    let c = null;
+    let injected = false;
+    const h = fixture(
+      rows,
+      (args) => ack(args.id),
+      (state) => {
+        if (!injected && state.selectedRetire?.results[1]?.status === "requesting") {
+          injected = true;
+          c.retireIpcOutstanding = 8;
+        }
+      },
+    );
+    c = h.controller;
+    try {
+      await c.connect(TEST_ENDPOINT, TEST_TOKEN);
+      await c.refresh();
+      const listsBefore = h.calls.filter(
+        (call) => call.command === "list_downloads_snapshot",
+      ).length;
+      const targets = captureTargets(rows, rows.slice(0, 2), c.connectionEpoch());
+      assert.equal(
+        await bounded(c.retireSelected(targets), "reentrant capacity recheck"),
+        false,
+      );
+      assert.equal(injected, true);
+      assert.deepEqual(h.retireCalls.map((call) => call.args.id), ["rec-a"]);
+      assert.deepEqual(
+        c.state.selectedRetire?.results.map((result) => result.status),
+        ["acknowledged", "not-attempted"],
+      );
+      assert.equal(c.state.selectedRetire?.notice, undefined);
+      assert.match(c.state.error ?? "", /this request was not sent/i);
+      assert.match(c.state.error ?? "", /nothing was retried automatically/i);
+      assert.doesNotMatch(c.state.error ?? "", /nothing was removed|untouched|whole selection|entire selection/i);
+      assert.equal(
+        h.calls.filter((call) => call.command === "list_downloads_snapshot").length,
+        listsBefore,
+        "capacity failure after a prefix acknowledgment must not refresh",
+      );
+      assertSanitizedSelectedRetire(c.state.selectedRetire, c.state.error);
+      assertNoDeleteDispatches(h.calls);
+    } finally {
+      c.dispose();
+    }
+  });
 });
