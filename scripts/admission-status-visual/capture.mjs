@@ -28,6 +28,20 @@
 //                      still stays separate (never restored or resent);
 //                      focus falls back to the Add input (#add-url)
 //
+// CI-only test-first tracer (fresh desktop page, run before existing
+// scenarios; no screenshot):
+//   selected-removal     connected eligible fixture with two distinct rows
+//                        carrying valid daemon incarnations; both real row
+//                        checkboxes selected, both checked + "2 selected" +
+//                        selected Pause enabled as positive setup controls,
+//                        zero retire/delete/remove/purge IPC, then the
+//                        selected-record Remove action must be enabled.
+//                        On the current baseline the real Remove control is
+//                        still disabled, so this fails deterministically at
+//                        selected-removal.desktop.remove-enabled. Once the
+//                        product control is enabled, the existing admission,
+//                        queue-pause, and retirement scenarios run unchanged.
+//
 // Independent queue scenario (fresh page per viewport, same real App):
 //   queue-normal     mock snapshot armed, real Refresh clicked; the two
 //                    synthetic queue rows are visible, none selected
@@ -181,6 +195,8 @@ const CHOSEN_QUEUE_RESULT_NAME = CHOSEN_QUEUE_ROW
 const OTHER_QUEUE_NAME = OTHER_QUEUE_ROW?.name ?? "";
 
 const RETIRE = SAMPLE.retire ?? {};
+const RECORD_INCARNATION_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const RETIRE_REPLACEMENT_NAME = RETIRE.replacementName ?? "";
 const RETIRE_REPLACEMENT_INCARNATION = RETIRE.replacementIncarnation ?? "";
 const RETIRE_MALFORMED_INCARNATION = RETIRE.malformedIncarnation ?? "";
@@ -1168,6 +1184,140 @@ async function runViewport(browser, viewport) {
     // No failure screenshot is written: the rendered page may contain
     // forbidden synthetic tokens/ids. Bounded sanitized diagnostics.json
     // (written by main) is the only failure record.
+    throw failure;
+  } finally {
+    // Best-effort: settle any held mock IPC so no promise outlives the page.
+    await page
+      .evaluate(() => {
+        window.__VISUAL_PROOF__?.control.settleAllHeld();
+      })
+      .catch(() => {});
+    await context.close();
+  }
+}
+
+// Independent selected-record removal test-first tracer: one fresh desktop
+// page/context, synthetic IPC fixture only, no screenshot (this scenario is
+// expected to fail on the disabled baseline control). Real Refresh loads the
+// eligible two-row fixture; real checkbox clicks create the selection, the
+// selected Pause control is the live positive setup control, and the final
+// named assertion requires the selected-record Remove action to be enabled.
+async function runSelectedRemovalTracer(browser, viewport) {
+  currentViewport = viewport.id;
+  const context = await browser.newContext({
+    viewport: { width: viewport.width, height: viewport.height },
+    isMobile: viewport.isMobile,
+    hasTouch: viewport.hasTouch,
+  });
+  await context.route("**/*", (route) => {
+    const url = new URL(route.request().url());
+    if (url.hostname === HOST || url.hostname === "localhost") {
+      void route.continue();
+    } else {
+      externalBlocked += 1;
+      void route.abort();
+    }
+  });
+  const page = await context.newPage();
+  page.on("console", (msg) => {
+    if (msg.type() === "error") consoleErrorCount += 1;
+  });
+  page.on("pageerror", () => {
+    pageErrorCount += 1;
+  });
+
+  const chosenCheckbox = page.getByRole("checkbox", {
+    name: `Select ${CHOSEN_QUEUE_ROW?.name ?? ""} for bulk action`,
+  });
+  const otherCheckbox = page.getByRole("checkbox", {
+    name: `Select ${OTHER_QUEUE_ROW?.name ?? ""} for bulk action`,
+  });
+  const selectedPauseButton = page.getByRole("button", {
+    name: /^Pause 2 visible selected downloads$/,
+  });
+  const selectedRemoveButton = page
+    .getByRole("group", { name: "Apply to the selected downloads", exact: true })
+    .getByRole("button", { name: /^Remove 2 selected downloads(?: |$)/ });
+
+  try {
+    currentStep = "selected-removal";
+    await page.goto(PROOF_URL, { waitUntil: "domcontentloaded" });
+    await waitFor(async () => {
+      const badge = await page.locator(".conn-badge").textContent().catch(() => "");
+      return badge?.includes("Connected") ? badge : null;
+    }, "selected-removal-connected-badge");
+    await waitFor(async () => {
+      const help = await page.locator("#hash-batch-help").textContent().catch(() => "");
+      return help?.includes("Default for future batches: off.") ? help : null;
+    }, "selected-removal-hash-default-loaded");
+    const chosenId = CHOSEN_QUEUE_ROW?.id ?? "";
+    const otherId = OTHER_QUEUE_ROW?.id ?? "";
+    const chosenIncarnation = CHOSEN_QUEUE_ROW?.incarnation ?? "";
+    const otherIncarnation = OTHER_QUEUE_ROW?.incarnation ?? "";
+    recordCheck(
+      `selected-removal.${viewport.id}.fixture-two-eligible-records`,
+      QUEUE_ROWS.length === 2 &&
+        chosenId.length > 0 &&
+        otherId.length > 0 &&
+        chosenId !== otherId &&
+        RECORD_INCARNATION_RE.test(chosenIncarnation) &&
+        RECORD_INCARNATION_RE.test(otherIncarnation) &&
+        chosenIncarnation !== otherIncarnation,
+    );
+    // Arm the eligible two-row fixture with valid incarnations, then bring it
+    // into the real UI through Refresh.
+    await page.evaluate(() => window.__VISUAL_PROOF__.control.enableRetireScenario());
+    await page.getByRole("button", { name: "Refresh", exact: true }).click();
+    await waitFor(
+      async () =>
+        (await chosenCheckbox.count()) === 1 && (await otherCheckbox.count()) === 1
+          ? true
+          : null,
+      "selected-removal-two-fixture-rows",
+    );
+    const beforeSelection = await snapshotProof(page);
+    await chosenCheckbox.check();
+    await otherCheckbox.check();
+    await waitForText(page, "2 selected", "selected-removal-two-selected");
+    recordCheck(
+      `selected-removal.${viewport.id}.both-checked-count`,
+      (await chosenCheckbox.isChecked()) &&
+        (await otherCheckbox.isChecked()) &&
+        ((await page.locator(".select-count").textContent().catch(() => "")) ?? "").trim() ===
+          "2 selected",
+    );
+    recordCheck(
+      `selected-removal.${viewport.id}.pause-enabled-control`,
+      await selectedPauseButton.isEnabled(),
+    );
+    await waitFor(
+      async () => ((await selectedRemoveButton.count()) === 1 ? true : null),
+      "selected-removal-remove-control-visible",
+    );
+    recordCheck(
+      `selected-removal.${viewport.id}.remove-visible`,
+      await selectedRemoveButton.isVisible(),
+    );
+    const afterSelection = await snapshotProof(page);
+    recordCheck(
+      `selected-removal.${viewport.id}.no-retire-delete-purge`,
+      afterSelection.calls.filter((call) =>
+        /retire|delete|remove|purge/.test(call.command),
+      ).length === 0 &&
+        commandDeltaCount(
+          beforeSelection.calls,
+          afterSelection.calls,
+          (command) => /retire|delete|remove|purge/.test(command),
+        ) === 0,
+    );
+    recordCheck(
+      `selected-removal.${viewport.id}.remove-enabled`,
+      await selectedRemoveButton.isEnabled(),
+    );
+  } catch (failure) {
+    // No failure screenshot is written: this unimplemented scenario keeps
+    // existing no-screenshot privacy; the outer handler writes only the
+    // bounded sanitized diagnostics.json and manifest.json failure records.
     throw failure;
   } finally {
     // Best-effort: settle any held mock IPC so no promise outlives the page.
@@ -2523,6 +2673,10 @@ async function main() {
     for (const viewport of VIEWPORTS) {
       currentViewport = viewport.id;
       currentStep = "initial";
+      if (viewport.id === "desktop") {
+        currentStep = "selected-removal";
+        await runSelectedRemovalTracer(browser, viewport);
+      }
       await runViewport(browser, viewport);
       currentStep = "queue-normal";
       await runQueueViewport(browser, viewport);
