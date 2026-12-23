@@ -10,7 +10,7 @@ import {
 const TEST_ENDPOINT = "http://127.0.0.1:9";
 const TEST_TOKEN = "test-only-token-retire-001";
 const BACKEND_EPOCH = 73;
-const TOKEN_A = "11111111-1111-4111-8111-111111111111";
+const TOKEN_A = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const TOKEN_B = "22222222-2222-4222-8222-222222222222";
 const TOKEN_C = "33333333-3333-4333-8333-333333333333";
 
@@ -463,6 +463,7 @@ describe("selected retirement controller contracts", () => {
           connectionKey: key,
         })),
       ];
+      assert.notEqual(TOKEN_A.toUpperCase(), TOKEN_A);
       for (const input of badInputs) {
         assert.equal(await c.retireSelected(input), false);
       }
@@ -1640,6 +1641,132 @@ describe("selected retirement bounded bulk regression", () => {
       } finally {
         c.dispose();
         mock.timers.reset();
+      }
+    },
+  );
+});
+
+describe("shared retirement cap regression", () => {
+  it(
+    "shares one unresolved retirement cap between single and selected requests across reconnects",
+    { timeout: 5_000 },
+    async () => {
+      const pending = [];
+      const h = fixture(rows, (args) => {
+        const slot = deferred();
+        pending.push({ slot, args: { ...args } });
+        return slot.promise;
+      });
+      const c = h.controller;
+      const tasks = [];
+      const listCount = () =>
+        h.calls.filter((call) => call.command === "list_downloads_snapshot").length;
+      try {
+        for (let index = 0; index < 8; index += 1) {
+          await c.connect(TEST_ENDPOINT, TEST_TOKEN);
+          const key = c.connectionEpoch();
+          assert.equal(key, index + 1);
+          if (c.state.selectedRetire) {
+            assert.equal(c.state.selectedRetire.previousConnection, true);
+            assert.equal(c.dismissSelectedRetire(), true);
+          }
+          await c.refresh();
+          const task =
+            index % 2 === 0
+              ? c.retireRecord("rec-a", TOKEN_A, key)
+              : c.retireSelected(captureTargets(rows, [rows[0]], key));
+          tasks.push(task);
+          await flush();
+          assert.equal(h.retireCalls.length, index + 1);
+          assert.equal(h.retireCalls[index].generation, key);
+          assert.deepEqual(h.retireCalls[index].args, {
+            snapshotEpoch: BACKEND_EPOCH,
+            id: "rec-a",
+            incarnation: TOKEN_A,
+          });
+          assert.equal(pending.length, index + 1);
+          if (index % 2 === 0) {
+            assert.equal(c.state.controllingId, "rec-a");
+          } else {
+            assert.equal(c.state.selectedRetire?.running, true);
+            assert.deepEqual(
+              c.state.selectedRetire?.results.map((result) => result.status),
+              ["requesting"],
+            );
+          }
+        }
+
+        await c.connect(TEST_ENDPOINT, TEST_TOKEN);
+        assert.equal(c.state.selectedRetire?.previousConnection, true);
+        assert.equal(c.dismissSelectedRetire(), true);
+        await c.refresh();
+        const ninthKey = c.connectionEpoch();
+        assert.equal(ninthKey, 9);
+
+        const ninthSingle = c.retireRecord("rec-a", TOKEN_A, ninthKey);
+        tasks.push(ninthSingle);
+        await flush();
+        assert.equal(h.retireCalls.length, 8, "ninth single must fail closed before IPC");
+        assert.equal(pending.length, 8);
+        assert.equal(await bounded(ninthSingle, "ninth single"), false);
+
+        const ninthSelected = c.retireSelected(captureTargets(rows, [rows[0]], ninthKey));
+        tasks.push(ninthSelected);
+        await flush();
+        assert.equal(h.retireCalls.length, 8, "ninth selected must fail closed before IPC");
+        assert.equal(pending.length, 8);
+        assert.equal(await bounded(ninthSelected, "ninth selected"), false);
+        assertNoDeleteDispatches(h.calls);
+
+        const listsBeforeOldOutcome = listCount();
+        const errorBeforeOldOutcome = c.state.error;
+        pending[0].slot.resolve(ack("rec-a"));
+        assert.equal(await bounded(tasks[0], "stale old single"), false);
+        await flush();
+        assert.equal(h.retireCalls.length, 8, "stale outcome must not retry");
+        assert.equal(pending.length, 8, "stale outcome must not dispatch");
+        assert.equal(listCount(), listsBeforeOldOutcome, "stale outcome must not refresh");
+        assert.equal(c.connectionEpoch(), ninthKey, "stale outcome must not change connection");
+        assert.equal(c.state.error, errorBeforeOldOutcome, "stale outcome must not mutate error");
+
+        const refill = c.retireSelected(captureTargets(rows, [rows[1]], ninthKey));
+        tasks.push(refill);
+        await flush();
+        assert.equal(h.retireCalls.length, 9, "fresh explicit action takes exactly one freed slot");
+        assert.equal(h.retireCalls[8].generation, ninthKey);
+        assert.deepEqual(h.retireCalls[8].args, {
+          snapshotEpoch: BACKEND_EPOCH,
+          id: "rec-b",
+          incarnation: TOKEN_B,
+        });
+        assert.equal(pending.length, 9);
+        assert.equal(c.state.selectedRetire?.running, true);
+
+        const blockedSingle = c.retireRecord("rec-b", TOKEN_B, ninthKey);
+        tasks.push(blockedSingle);
+        await flush();
+        assert.equal(h.retireCalls.length, 9, "reoccupied cap blocks another explicit single");
+        assert.equal(pending.length, 9);
+        assert.equal(await bounded(blockedSingle, "blocked single"), false);
+        assertNoDeleteDispatches(h.calls);
+
+        c.dispose();
+        assert.equal(c.state.selectedRetire, null);
+        const retireCallsAtDispose = h.retireCalls.length;
+        const listCallsAtDispose = listCount();
+        for (const entry of pending) entry.slot.resolve(ack(entry.args.id));
+        const settled = await Promise.all(
+          tasks.map((task) => bounded(task, "cap teardown", 750)),
+        );
+        assert.ok(settled.every((value) => value === false));
+        await flush();
+        assert.equal(h.retireCalls.length, retireCallsAtDispose);
+        assert.equal(listCount(), listCallsAtDispose);
+        assertNoDeleteDispatches(h.calls);
+      } finally {
+        c.dispose();
+        for (const entry of pending) entry.slot.resolve(ack(entry.args.id));
+        await Promise.allSettled(tasks.map((task) => bounded(task, "cap cleanup", 750)));
       }
     },
   );
