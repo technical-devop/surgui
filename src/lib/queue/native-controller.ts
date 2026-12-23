@@ -1147,6 +1147,7 @@ export class NativeQueueController {
    * error can never clear or duplicate that persistent notice.
    */
   private retirePending = new Map<number, { epoch: number; recorded: boolean }>();
+  private retireDispatchStarted = new WeakSet<object>();
   private retireIpcOutstanding = 0;
   private activeSelectedRetire: ActiveSelectedRetire | null = null;
   private hashIntentWarningSeq = 0;
@@ -1938,6 +1939,7 @@ export class NativeQueueController {
   private noteRetireUncertainties(): void {
     for (const pending of this.retirePending.values()) {
       if (pending.epoch === this.epoch || pending.recorded) continue;
+      if (!this.retireDispatchStarted.has(pending)) continue;
       pending.recorded = true;
       this.recordBulkUncertainty("retireRecord", false);
     }
@@ -2042,11 +2044,14 @@ export class NativeQueueController {
     };
   }
 
-  private startRetireSnapshotIpc(args: {
-    snapshotEpoch: number;
-    id: string;
-    incarnation: string;
-  }):
+  private startRetireSnapshotIpc(
+    args: {
+      snapshotEpoch: number;
+      id: string;
+      incarnation: string;
+    },
+    dispatchMarker?: object,
+  ):
     | { ok: true; pending: Promise<unknown> }
     | { ok: false; capacity: true }
     | { ok: false; capacity: false; error: unknown } {
@@ -2054,6 +2059,9 @@ export class NativeQueueController {
     if (release === null) return { ok: false, capacity: true };
     let pending: Promise<unknown>;
     try {
+      if (dispatchMarker !== undefined) {
+        this.retireDispatchStarted.add(dispatchMarker);
+      }
       pending = Promise.resolve(
         this.invoke("retire_from_queue_snapshot", args),
       );
@@ -2094,7 +2102,11 @@ export class NativeQueueController {
     op.running = false;
     let unconfirmed = op.notice === SELECTED_RETIRE_UNCONFIRMED_NOTICE;
     for (const result of op.results) {
-      if (result.status === "requesting") result.status = "unconfirmed";
+      if (result.status === "requesting") {
+        result.status = this.retireDispatchStarted.has(result)
+          ? "unconfirmed"
+          : "not-attempted";
+      }
       if (result.status === "unconfirmed") unconfirmed = true;
     }
     if (unconfirmed) this.setSelectedRetireUnconfirmedNotice(op);
@@ -4252,11 +4264,14 @@ export class NativeQueueController {
         }
         let raw: unknown;
         try {
-          const started = this.startRetireSnapshotIpc({
-            snapshotEpoch,
-            id: target.id,
-            incarnation: target.incarnation,
-          });
+          const started = this.startRetireSnapshotIpc(
+            {
+              snapshotEpoch,
+              id: target.id,
+              incarnation: target.incarnation,
+            },
+            result,
+          );
           if (!started.ok) {
             if (started.capacity) {
               if (
@@ -4406,17 +4421,21 @@ export class NativeQueueController {
     }
 
     const opId = ++this.retireSeq;
-    this.retirePending.set(opId, { epoch, recorded: false });
+    const pendingOp = { epoch, recorded: false };
+    this.retirePending.set(opId, pendingOp);
     this.controlEpoch = epoch;
     this.state.controllingId = id;
     this.emit();
     try {
       if (this.disposed || epoch !== this.epoch) return false;
-      const started = this.startRetireSnapshotIpc({
-        snapshotEpoch,
-        id,
-        incarnation,
-      });
+      const started = this.startRetireSnapshotIpc(
+        {
+          snapshotEpoch,
+          id,
+          incarnation,
+        },
+        pendingOp,
+      );
       if (!started.ok) {
         if (started.capacity) {
           this.state.error = RETIRE_IPC_CAPACITY_MESSAGE;

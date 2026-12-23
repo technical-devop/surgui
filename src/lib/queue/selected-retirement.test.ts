@@ -613,8 +613,9 @@ describe("selected retirement controller contracts", () => {
       assert.equal(c.state.selectedRetire?.previousConnection, true);
       assert.deepEqual(
         c.state.selectedRetire?.results.map((result) => result.status),
-        ["unconfirmed", "not-attempted"],
+        ["not-attempted", "not-attempted"],
       );
+      assert.equal(c.state.selectedRetire?.notice, undefined);
       assertNoDeleteDispatches(h.calls);
     } finally {
       if (reconnectTask !== null) {
