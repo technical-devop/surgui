@@ -29,6 +29,7 @@ import {
 } from "./progress.ts";
 import { sanitizeDownloadHashes, type DownloadHash } from "./hashes.ts";
 import { reliableSelectedGeneration, safeSelectedName, validRecordIncarnation, type SelectedPauseTarget } from "./selected-pause.ts";
+import type { SelectedRemovalTarget } from "./selected-removal.ts";
 
 export type NativePhase = "offline" | "connecting" | "connected" | "error";
 
@@ -171,6 +172,26 @@ export function projectBatchRecovery(recovery: BatchRecovery): {
   };
 }
 
+export type SelectedRetireStatus =
+  | "requesting"
+  | "acknowledged"
+  | "unconfirmed"
+  | "not-attempted";
+
+export interface SelectedRetireResult {
+  /** Zero-based request index; never a daemon identifier or record token. */
+  index: number;
+  status: SelectedRetireStatus;
+}
+
+export interface SelectedRetireState {
+  running: boolean;
+  previousConnection?: boolean;
+  results: SelectedRetireResult[];
+  /** Fixed sanitized uncertainty notice; never carries server or user data. */
+  notice?: string;
+}
+
 export interface NativeState {
   phase: NativePhase;
   /**
@@ -188,6 +209,8 @@ export interface NativeState {
   controllingId?: string | null;
   selectedPauseAvailable?: boolean;
   selectedPause?: { running: boolean; previousConnection?: boolean; results: Array<{ id: string; addedAt: number; name: string; status: "acknowledged" | "unconfirmed" | "not-attempted" }> } | null;
+  /** Sanitized selected record-only retirement projection; never holds ids, tokens, names or errors. */
+  selectedRetire?: SelectedRetireState | null;
   adding?: boolean;
   addOutcome?: AddOutcome | null;
   /** Pending destination collision prompt; null when nothing is waiting. */
@@ -455,6 +478,23 @@ const RECORD_RETIRE_CONNECTION_CHANGED_MESSAGE =
 const RECORD_RETIRE_UNCONFIRMED_MESSAGE =
   "Record removal could not be confirmed. The daemon may finish it later or after a restart; nothing was retried automatically.";
 const RECORD_RETIRE_FALLBACK = "Could not remove the record. Nothing was removed; check the connection and try again.";
+const SELECTED_RETIRE_UNCONFIRMED_NOTICE =
+  "Selected record removal could not be confirmed. One or more requests may have completed, so some selected records may already have been removed. Nothing was retried automatically; check the queue before taking further action.";
+const MAX_SELECTED_RETIRE_TARGETS = 100;
+const MAX_SELECTED_RETIRE_ID_LENGTH = 1024;
+
+interface CapturedSelectedRetireTarget {
+  readonly id: string;
+  readonly incarnation: string;
+  readonly connectionKey: number;
+}
+
+interface ActiveSelectedRetire {
+  epoch: number;
+  snapshotEpoch: number;
+  op: SelectedRetireState | null;
+  targets: ReadonlyArray<CapturedSelectedRetireTarget> | null;
+}
 
 function mapToSafeMessage(err: unknown, fallback: string): string | null {
   const text = extractCodeText(err).toLowerCase();
@@ -1017,6 +1057,7 @@ export class NativeQueueController {
     controllingId: null,
     selectedPauseAvailable: false,
     selectedPause: null,
+    selectedRetire: null,
     adding: false,
     addOutcome: null,
     collision: null,
@@ -1103,6 +1144,7 @@ export class NativeQueueController {
    * error can never clear or duplicate that persistent notice.
    */
   private retirePending = new Map<number, { epoch: number; recorded: boolean }>();
+  private activeSelectedRetire: ActiveSelectedRetire | null = null;
   private hashIntentWarningSeq = 0;
   /**
    * Connection epoch that produced the currently displayed bulk summary. Used
@@ -1777,6 +1819,23 @@ export class NativeQueueController {
     context.recoveryRecorded = true;
   }
 
+  private projectSelectedRetire(): SelectedRetireState | null {
+    const op = this.state.selectedRetire;
+    if (op === null || op === undefined) return null;
+    const projected: SelectedRetireState = {
+      running: op.running === true,
+      ...(op.previousConnection === true ? { previousConnection: true } : {}),
+      results: op.results.map((result) => ({
+        index: result.index,
+        status: result.status,
+      })),
+    };
+    if (op.notice === SELECTED_RETIRE_UNCONFIRMED_NOTICE) {
+      projected.notice = SELECTED_RETIRE_UNCONFIRMED_NOTICE;
+    }
+    return projected;
+  }
+
   private emit(): void {
     if (this.disposed) return;
     // Project the real connection epoch into public state so direct
@@ -1793,6 +1852,7 @@ export class NativeQueueController {
       controllingId: this.state.controllingId,
       selectedPauseAvailable: this.state.selectedPauseAvailable ?? false,
       selectedPause: this.state.selectedPause ? { ...this.state.selectedPause, results: this.state.selectedPause.results.map(r => ({ ...r })) } : null,
+      selectedRetire: this.projectSelectedRetire(),
       adding: this.state.adding ?? false,
       addOutcome: this.state.addOutcome ?? null,
       collision: this.state.collision ? { ...this.state.collision } : null,
@@ -1957,6 +2017,73 @@ export class NativeQueueController {
     this.emit();
   }
 
+  private releaseActiveSelectedRetire(active: ActiveSelectedRetire | null): void {
+    if (active === null) return;
+    active.targets = null;
+    active.op = null;
+    if (this.activeSelectedRetire === active) this.activeSelectedRetire = null;
+  }
+
+  private setSelectedRetireUnconfirmedNotice(op: SelectedRetireState): void {
+    op.notice = SELECTED_RETIRE_UNCONFIRMED_NOTICE;
+    // Keep the legacy error channel informative only when it is empty or
+    // already this action's fixed notice. An unrelated user/controller error
+    // is left intact and the dedicated selected notice still carries the
+    // unconfirmed outcome.
+    if (
+      this.state.error === null ||
+      this.state.error === SELECTED_RETIRE_UNCONFIRMED_NOTICE
+    ) {
+      this.state.error = SELECTED_RETIRE_UNCONFIRMED_NOTICE;
+    }
+  }
+
+  private selectedRetireAutoRefreshAllowed(): boolean {
+    // The shared refresh clears state.error on entry and success. Defer this
+    // automatic reconciliation when an unrelated error is present instead of
+    // clearing it or trying to restore it after synchronous observers or a
+    // reconnect could have replaced it. The dedicated selected notice and
+    // per-item results remain intact for a later explicit refresh.
+    return (
+      this.state.error === null ||
+      this.state.error === SELECTED_RETIRE_UNCONFIRMED_NOTICE
+    );
+  }
+
+  private markSelectedRetirePreviousConnection(): void {
+    this.releaseActiveSelectedRetire(this.activeSelectedRetire);
+    const op = this.state.selectedRetire;
+    if (op === null || op === undefined) return;
+    op.previousConnection = true;
+    op.running = false;
+    let unconfirmed = op.notice === SELECTED_RETIRE_UNCONFIRMED_NOTICE;
+    for (const result of op.results) {
+      if (result.status === "requesting") result.status = "unconfirmed";
+      if (result.status === "unconfirmed") unconfirmed = true;
+    }
+    if (unconfirmed) this.setSelectedRetireUnconfirmedNotice(op);
+  }
+
+  private clearSelectedRetireOnDispose(): void {
+    this.releaseActiveSelectedRetire(this.activeSelectedRetire);
+    this.state.selectedRetire = null;
+  }
+
+  private selectedRetireOutcomeUnresolved(op: SelectedRetireState): boolean {
+    if (op.running || op.previousConnection === true) return true;
+    return op.results.some((result) => result.status !== "acknowledged");
+  }
+
+  dismissSelectedRetire(): boolean {
+    if (this.disposed) return false;
+    const op = this.state.selectedRetire;
+    if (op === null || op === undefined || op.running) return false;
+    if (this.activeSelectedRetire !== null && this.activeSelectedRetire.op === op) return false;
+    this.state.selectedRetire = null;
+    this.emit();
+    return true;
+  }
+
   private resetBulkState(): void {
     this.backendSnapshotEpoch = null;
     this.state.selectedPauseAvailable = false;
@@ -1965,11 +2092,13 @@ export class NativeQueueController {
     }
     if (this.disposed) {
       this.retirePending.clear();
+      this.clearSelectedRetireOnDispose();
       this.state.bulkUncertainties = [];
       this.state.bulkUncertaintyOverflow = 0;
     } else {
       this.noteBulkUncertainty();
       this.noteRetireUncertainties();
+      this.markSelectedRetirePreviousConnection();
     }
     this.bulkEpoch = null;
     this.bulkSeq += 1;
@@ -3690,7 +3819,11 @@ export class NativeQueueController {
     } catch (err) {
       if (epoch !== this.epoch || this.disposed) return { ok: true, code: null };
       if (seq !== this.refreshSeq) return { ok: true, code: null };
-      this.state.error = mapToSafeMessage(err, REFRESH_FALLBACK) ?? REFRESH_FALLBACK;
+      // Entry cleared the prior error. If a newer unrelated error arrived while
+      // the read was held, keep it instead of overwriting it.
+      if (this.state.error === null) {
+        this.state.error = mapToSafeMessage(err, REFRESH_FALLBACK) ?? REFRESH_FALLBACK;
+      }
       this.state.refreshing = false;
       this.emit();
       return { ok: false, code: extractCodeText(err) };
@@ -3710,7 +3843,11 @@ export class NativeQueueController {
     } catch (err) {
       if (epoch !== this.epoch || this.disposed) return { ok: true, code: null };
       if (seq !== this.refreshSeq) return { ok: true, code: null };
-      this.state.error = mapToSafeMessage(err, REFRESH_FALLBACK) ?? REFRESH_FALLBACK;
+      // Entry cleared the prior error. If a newer unrelated error arrived while
+      // the read was held, keep it instead of overwriting it.
+      if (this.state.error === null) {
+        this.state.error = mapToSafeMessage(err, REFRESH_FALLBACK) ?? REFRESH_FALLBACK;
+      }
       this.state.refreshing = false;
       this.emit();
       return { ok: false, code: extractCodeText(err) };
@@ -3770,7 +3907,9 @@ export class NativeQueueController {
     for (const [id, appliedSeq] of this.progressSeqById) {
       if (appliedSeq <= this.snapshotCursor) this.progressSeqById.delete(id);
     }
-    this.state.error = null;
+    // Entry already cleared any older error. Leave the field alone on success:
+    // if an unrelated error arrived while this read was held, it is newer and
+    // must not be erased by this action-triggered reconciliation.
     this.state.refreshing = false;
     this.emit();
     // A completion observed in this authoritative read is the only point where
@@ -3880,6 +4019,308 @@ export class NativeQueueController {
           this.state.controllingId = null;
           this.emit();
         }
+      }
+    }
+  }
+
+  private captureSelectedRetireTargets(
+    raw: unknown,
+    items: readonly QueueItem[],
+    epoch: number,
+  ): ReadonlyArray<CapturedSelectedRetireTarget> | null {
+    try {
+      if (!Array.isArray(raw)) return null;
+      const length = raw.length;
+      if (length === 0 || length > MAX_SELECTED_RETIRE_TARGETS) return null;
+      const seen = new Set<string>();
+      const captured: CapturedSelectedRetireTarget[] = [];
+      for (let index = 0; index < length; index += 1) {
+        let id: unknown;
+        let incarnation: unknown;
+        let connectionKey: unknown;
+        try {
+          const entry: unknown = raw[index];
+          if (entry === null || typeof entry !== "object" || Array.isArray(entry)) return null;
+          const target = entry as Record<string, unknown>;
+          id = target.id;
+          incarnation = target.incarnation;
+          connectionKey = target.connectionKey;
+        } catch {
+          return null;
+        }
+        if (
+          typeof id !== "string" ||
+          id.length === 0 ||
+          id.length > MAX_SELECTED_RETIRE_ID_LENGTH ||
+          seen.has(id)
+        ) {
+          return null;
+        }
+        if (!validRecordIncarnation(incarnation)) return null;
+        if (
+          typeof connectionKey !== "number" ||
+          !Number.isSafeInteger(connectionKey) ||
+          connectionKey <= 0 ||
+          connectionKey >= Number.MAX_SAFE_INTEGER ||
+          connectionKey !== epoch
+        ) {
+          return null;
+        }
+        let matching: QueueItem | null = null;
+        let count = 0;
+        for (const row of items) {
+          if (row.id !== id) continue;
+          count += 1;
+          if (count === 1) matching = row;
+          else break;
+        }
+        if (count !== 1 || matching === null) return null;
+        const rowIncarnation: unknown = matching.incarnation;
+        if (!validRecordIncarnation(rowIncarnation) || rowIncarnation !== incarnation) return null;
+        seen.add(id);
+        captured.push(Object.freeze({ id, incarnation, connectionKey }));
+      }
+      return captured;
+    } catch {
+      return null;
+    }
+  }
+
+  private selectedRetireTargetsCurrent(
+    targets: ReadonlyArray<CapturedSelectedRetireTarget>,
+    epoch: number,
+    fromIndex: number,
+  ): boolean {
+    if (fromIndex < 0 || fromIndex > targets.length) return false;
+    for (let index = fromIndex; index < targets.length; index += 1) {
+      const target = targets[index];
+      if (target.connectionKey !== epoch) return false;
+      let matching: QueueItem | null = null;
+      let count = 0;
+      for (const row of this.state.items) {
+        if (row.id !== target.id) continue;
+        count += 1;
+        if (count === 1) matching = row;
+        else break;
+      }
+      if (count !== 1 || matching === null) return false;
+      const currentToken: unknown = matching.incarnation;
+      if (!validRecordIncarnation(currentToken) || currentToken !== target.incarnation) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private selectedRetireReservationValid(
+    active: ActiveSelectedRetire,
+    epoch: number,
+    snapshotEpoch: number,
+  ): boolean {
+    return (
+      !this.disposed &&
+      this.epoch === epoch &&
+      this.activeSelectedRetire === active &&
+      this.controlEpoch === epoch &&
+      this.state.phase === "connected" &&
+      this.backendSnapshotEpoch === snapshotEpoch
+    );
+  }
+
+  private selectedRetireFence(active: ActiveSelectedRetire, remainingFrom: number): boolean {
+    if (this.disposed || this.epoch !== active.epoch) return false;
+    if (this.activeSelectedRetire !== active) return false;
+    if (this.state.phase !== "connected") return false;
+    if (this.backendSnapshotEpoch !== active.snapshotEpoch) return false;
+    if (this.controlEpoch !== active.epoch) return false;
+    const targets = active.targets;
+    if (targets === null) return false;
+    if (remainingFrom < 0 || remainingFrom >= targets.length) return false;
+    return this.selectedRetireTargetsCurrent(targets, active.epoch, remainingFrom);
+  }
+
+  /**
+   * Retire each captured selected record sequentially through the distinct
+   * conditional snapshot route. Every target is validated and copied before
+   * any request; per-item projected state carries only request index and
+   * status. A connection change preserves a bounded previous-connection result
+   * and late replies never mutate or retarget the replacement connection.
+   * Exclusion stays held while an IPC promise is pending and is never released
+   * on a timeout, which could permit overlapping mutation. Ordinary Rust HTTP
+   * calls have a timeout, but a stuck IPC promise that never settles remains a
+   * limitation until an explicit connection change or dispose.
+   */
+  async retireSelected(targets: ReadonlyArray<SelectedRemovalTarget>): Promise<boolean> {
+    if (this.disposed) return false;
+    if (this.state.phase !== "connected") return false;
+    const epoch = this.epoch;
+    if (this.controlEpoch === epoch || this.bulkEpoch === epoch) return false;
+    if (this.activeSelectedRetire !== null) return false;
+    const prior = this.state.selectedRetire;
+    if (prior !== null && prior !== undefined && this.selectedRetireOutcomeUnresolved(prior)) {
+      return false;
+    }
+    const snapshotEpoch = this.backendSnapshotEpoch;
+    if (
+      typeof snapshotEpoch !== "number" ||
+      !Number.isSafeInteger(snapshotEpoch) ||
+      snapshotEpoch < 0
+    ) {
+      return false;
+    }
+
+    // Reserve the shared exclusion before reading or iterating any
+    // caller-controlled target property. A hostile getter can synchronously
+    // invoke another controller action; that action must observe this
+    // reservation and fail closed rather than overlap with or be overwritten
+    // by this invocation.
+    const active: ActiveSelectedRetire = {
+      epoch,
+      snapshotEpoch,
+      op: null,
+      targets: null,
+    };
+    this.controlEpoch = epoch;
+    this.activeSelectedRetire = active;
+    let op: SelectedRetireState | null = null;
+    let acknowledgedAny = false;
+    try {
+      const captured = this.captureSelectedRetireTargets(targets, this.state.items, epoch);
+      if (captured === null) return false;
+      if (!this.selectedRetireReservationValid(active, epoch, snapshotEpoch)) return false;
+      if (!this.selectedRetireTargetsCurrent(captured, epoch, 0)) return false;
+      if (!this.selectedRetireReservationValid(active, epoch, snapshotEpoch)) return false;
+
+      const results: SelectedRetireResult[] = captured.map((_, index) => ({
+        index,
+        status: "not-attempted",
+      }));
+      const operation: SelectedRetireState = { running: true, results };
+      op = operation;
+      active.op = operation;
+      active.targets = captured;
+      this.state.selectedRetire = operation;
+      for (let index = 0; index < captured.length; index += 1) {
+        if (!this.selectedRetireFence(active, index)) break;
+        const result = results[index];
+        const target = captured[index];
+        result.status = "requesting";
+        this.emit();
+        if (!this.selectedRetireFence(active, index)) {
+          if (
+            result.status === "requesting" &&
+            !this.disposed &&
+            this.epoch === epoch &&
+            this.activeSelectedRetire === active
+          ) {
+            result.status = "not-attempted";
+            this.emit();
+          }
+          break;
+        }
+        let raw: unknown;
+        try {
+          raw = await this.invoke("retire_from_queue_snapshot", {
+            snapshotEpoch,
+            id: target.id,
+            incarnation: target.incarnation,
+          });
+        } catch {
+          if (this.disposed || this.epoch !== epoch || this.activeSelectedRetire !== active) {
+            return false;
+          }
+          result.status = "unconfirmed";
+          this.setSelectedRetireUnconfirmedNotice(operation);
+          this.emit();
+          break;
+        }
+        if (this.disposed || this.epoch !== epoch || this.activeSelectedRetire !== active) {
+          return false;
+        }
+        let acknowledged: unknown;
+        let action: unknown;
+        let ackId: unknown;
+        let exactAck = false;
+        try {
+          const ack = raw as Record<string, unknown> | null;
+          if (ack !== null && typeof ack === "object" && !Array.isArray(ack)) {
+            acknowledged = ack.acknowledged;
+            action = ack.action;
+            ackId = ack.id;
+            exactAck =
+              acknowledged === true &&
+              action === "retireRecord" &&
+              ackId === target.id;
+          }
+        } catch {
+          exactAck = false;
+        }
+        if (
+          this.disposed ||
+          this.epoch !== epoch ||
+          this.activeSelectedRetire !== active ||
+          active.op !== operation ||
+          this.state.selectedRetire !== operation ||
+          this.controlEpoch !== epoch
+        ) {
+          return false;
+        }
+        if (!exactAck) {
+          result.status = "unconfirmed";
+          this.setSelectedRetireUnconfirmedNotice(operation);
+          this.emit();
+          break;
+        }
+        result.status = "acknowledged";
+        acknowledgedAny = true;
+        this.emit();
+      }
+      if (
+        acknowledgedAny &&
+        !this.disposed &&
+        this.epoch === epoch &&
+        this.state.phase === "connected" &&
+        this.activeSelectedRetire === active &&
+        this.selectedRetireAutoRefreshAllowed()
+      ) {
+        const priorRefresh =
+          this.refreshPromise !== null && this.refreshEpoch === epoch
+            ? this.refreshPromise
+            : null;
+        if (priorRefresh !== null) {
+          await priorRefresh.then(
+            () => {},
+            () => {},
+          );
+        }
+        if (
+          !this.disposed &&
+          this.epoch === epoch &&
+          this.state.phase === "connected" &&
+          this.activeSelectedRetire === active &&
+          this.selectedRetireAutoRefreshAllowed()
+        ) {
+          await this.startRefresh();
+        }
+      }
+      return (
+        !this.disposed &&
+        this.epoch === epoch &&
+        this.activeSelectedRetire === active &&
+        results.every((result) => result.status === "acknowledged")
+      );
+    } finally {
+      this.releaseActiveSelectedRetire(active);
+      if (this.controlEpoch === epoch) this.controlEpoch = null;
+      if (
+        op !== null &&
+        !this.disposed &&
+        this.epoch === epoch &&
+        this.state.selectedRetire === op &&
+        op.running
+      ) {
+        op.running = false;
+        this.emit();
       }
     }
   }
