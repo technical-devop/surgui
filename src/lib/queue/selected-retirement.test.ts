@@ -1993,3 +1993,263 @@ describe("shared retirement cap regression", () => {
     }
   });
 });
+
+describe("selected retirement pre-dispatch interleaving regressions", () => {
+  // Synthetic regression fixtures: the one-shot synchronous observer reconnect
+  // and the reconnect triggered synchronously inside a fake invoke are
+  // deliberate test interleavings; this does not claim the real app currently
+  // triggers them.
+
+  it("treats a selected pre-dispatch observer reconnect as not attempted without uncertainty notice", { timeout: 5_000 }, async () => {
+    let c = null;
+    let reconnectTask = null;
+    let reconnectArmed = false;
+    const h = fixture(
+      rows,
+      (args) => {
+        assert.fail("retire IPC must not be invoked after selected pre-dispatch reconnect");
+      },
+      (state) => {
+        // Fake one-shot synchronous observer reconnect during the requesting emit.
+        if (
+          reconnectArmed &&
+          reconnectTask === null &&
+          state.selectedRetire?.results[0]?.status === "requesting"
+        ) {
+          reconnectTask = c.connect(TEST_ENDPOINT, TEST_TOKEN).then(() => c.refresh());
+        }
+      },
+    );
+    c = h.controller;
+    let task = null;
+    try {
+      await c.connect(TEST_ENDPOINT, TEST_TOKEN);
+      await c.refresh();
+      const targets = captureTargets(rows, rows.slice(0, 2), c.connectionEpoch());
+      reconnectArmed = true;
+      task = c.retireSelected(targets);
+      assert.equal(await bounded(task, "selected pre-dispatch observer reconnect"), false);
+      task = null;
+      reconnectArmed = false;
+      if (reconnectTask !== null) {
+        await bounded(reconnectTask, "selected pre-dispatch observer reconnect completion");
+      }
+      assert.equal(h.retireCalls.length, 0, "unsent selected request must issue zero retire IPC");
+      assert.equal(c.state.phase, "connected");
+      assert.equal(c.state.selectedRetire?.previousConnection, true);
+      assert.deepEqual(
+        c.state.selectedRetire?.results.map((result) => result.status),
+        ["not-attempted", "not-attempted"],
+      );
+      assert.equal(c.state.selectedRetire?.notice, undefined);
+      assert.doesNotMatch(
+        JSON.stringify({
+          selectedRetire: c.state.selectedRetire ?? null,
+          error: c.state.error,
+        }),
+        /unconfirmed|could not be confirmed|may have completed|may have been sent/i,
+      );
+      assertNoDeleteDispatches(h.calls);
+    } finally {
+      reconnectArmed = false;
+      if (reconnectTask !== null) {
+        try {
+          await bounded(reconnectTask, "selected observer reconnect cleanup", 750);
+        } catch {}
+      }
+      if (task !== null) {
+        try {
+          await bounded(task, "selected observer task cleanup", 750);
+        } catch {}
+      }
+      c.dispose();
+    }
+  });
+
+  it("treats a single pre-dispatch observer reconnect as unsent without retirement uncertainty notice", { timeout: 5_000 }, async () => {
+    let c = null;
+    let reconnectTask = null;
+    let reconnectArmed = false;
+    const h = fixture(
+      rows,
+      (args) => {
+        assert.fail("retire IPC must not be invoked after single pre-dispatch reconnect");
+      },
+      (state) => {
+        // Fake one-shot synchronous observer reconnect during the controlling emit.
+        if (reconnectArmed && reconnectTask === null && state.controllingId === "rec-a") {
+          reconnectTask = c.connect(TEST_ENDPOINT, TEST_TOKEN).then(() => c.refresh());
+        }
+      },
+    );
+    c = h.controller;
+    let task = null;
+    try {
+      await c.connect(TEST_ENDPOINT, TEST_TOKEN);
+      await c.refresh();
+      const key = c.connectionEpoch();
+      reconnectArmed = true;
+      task = c.retireRecord("rec-a", TOKEN_A, key);
+      assert.equal(await bounded(task, "single pre-dispatch observer reconnect"), false);
+      task = null;
+      reconnectArmed = false;
+      if (reconnectTask !== null) {
+        await bounded(reconnectTask, "single pre-dispatch observer reconnect completion");
+      }
+      assert.equal(h.retireCalls.length, 0, "unsent single request must issue zero retire IPC");
+      assert.equal(c.state.phase, "connected");
+      assert.deepEqual(
+        (c.state.bulkUncertainties ?? []).filter((notice) => notice.action === "retireRecord"),
+        [],
+        "unsent single retireRecord must not record previous-connection uncertainty",
+      );
+      assert.doesNotMatch(
+        JSON.stringify({
+          bulkUncertainties: c.state.bulkUncertainties ?? [],
+          error: c.state.error,
+        }),
+        /record-only removal|could not be confirmed|may have completed|may have been sent/i,
+      );
+      assertNoDeleteDispatches(h.calls);
+    } finally {
+      reconnectArmed = false;
+      if (reconnectTask !== null) {
+        try {
+          await bounded(reconnectTask, "single observer reconnect cleanup", 750);
+        } catch {}
+      }
+      if (task !== null) {
+        try {
+          await bounded(task, "single observer task cleanup", 750);
+        } catch {}
+      }
+      c.dispose();
+    }
+  });
+
+  it("treats selected retirement as unconfirmed when reconnect happens synchronously inside an invoked IPC and never retries the tail", { timeout: 5_000 }, async () => {
+    let c = null;
+    let reconnectTask = null;
+    let reconnectArmed = false;
+    const pending = deferred();
+    const h = fixture(rows, (args) => {
+      // Fake synchronous invoke interleaving: reconnect only after the first
+      // retire IPC has actually been invoked.
+      if (reconnectArmed && reconnectTask === null) {
+        reconnectTask = c.connect(TEST_ENDPOINT, TEST_TOKEN).then(() => c.refresh());
+      }
+      return args.id === "rec-a" ? pending.promise : ack(args.id);
+    });
+    c = h.controller;
+    let task = null;
+    try {
+      await c.connect(TEST_ENDPOINT, TEST_TOKEN);
+      await c.refresh();
+      const targets = captureTargets(rows, rows.slice(0, 2), c.connectionEpoch());
+      reconnectArmed = true;
+      task = c.retireSelected(targets);
+      assert.equal(h.retireCalls.length, 1, "first retire IPC must be invoked before reconnect");
+      assert.deepEqual(h.retireCalls.map((call) => call.args.id), ["rec-a"]);
+      reconnectArmed = false;
+      assert.ok(reconnectTask !== null, "fake invoke must trigger the one-shot reconnect");
+      await bounded(reconnectTask, "selected in-invoke reconnect completion");
+      assert.equal(c.state.selectedRetire?.previousConnection, true);
+      assert.deepEqual(
+        c.state.selectedRetire?.results.map((result) => result.status),
+        ["unconfirmed", "not-attempted"],
+      );
+      assert.equal(typeof c.state.selectedRetire?.notice, "string");
+      assert.match(
+        c.state.selectedRetire.notice,
+        /selected record removal could not be confirmed/i,
+      );
+      assert.match(c.state.selectedRetire.notice, /may have completed/i);
+      pending.resolve(ack("rec-a"));
+      assert.equal(await bounded(task, "selected invoked IPC settlement"), false);
+      task = null;
+      await flush();
+      assert.equal(h.retireCalls.length, 1, "must not retry or send the unattempted tail");
+      assert.deepEqual(h.retireCalls.map((call) => call.args.id), ["rec-a"]);
+      assert.deepEqual(
+        c.state.selectedRetire?.results.map((result) => result.status),
+        ["unconfirmed", "not-attempted"],
+      );
+      assertNoDeleteDispatches(h.calls);
+    } finally {
+      reconnectArmed = false;
+      pending.resolve(ack("rec-a"));
+      if (reconnectTask !== null) {
+        try {
+          await bounded(reconnectTask, "selected invoke reconnect cleanup", 750);
+        } catch {}
+      }
+      if (task !== null) {
+        try {
+          await bounded(task, "selected invoke task cleanup", 750);
+        } catch {}
+      }
+      c.dispose();
+    }
+  });
+
+  it("treats single retirement as unconfirmed when reconnect happens synchronously inside an invoked IPC without retrying", { timeout: 5_000 }, async () => {
+    let c = null;
+    let reconnectTask = null;
+    let reconnectArmed = false;
+    const pending = deferred();
+    const h = fixture(rows, (args) => {
+      // Fake synchronous invoke interleaving: reconnect only after the retire
+      // IPC has actually been invoked.
+      if (reconnectArmed && reconnectTask === null) {
+        reconnectTask = c.connect(TEST_ENDPOINT, TEST_TOKEN).then(() => c.refresh());
+      }
+      return pending.promise;
+    });
+    c = h.controller;
+    let task = null;
+    try {
+      await c.connect(TEST_ENDPOINT, TEST_TOKEN);
+      await c.refresh();
+      const key = c.connectionEpoch();
+      reconnectArmed = true;
+      task = c.retireRecord("rec-a", TOKEN_A, key);
+      assert.equal(h.retireCalls.length, 1, "retire IPC must be invoked before reconnect");
+      assert.deepEqual(h.retireCalls.map((call) => call.args.id), ["rec-a"]);
+      reconnectArmed = false;
+      assert.ok(reconnectTask !== null, "fake invoke must trigger the one-shot reconnect");
+      await bounded(reconnectTask, "single in-invoke reconnect completion");
+      const retirementNotices = (c.state.bulkUncertainties ?? []).filter(
+        (notice) => notice.action === "retireRecord",
+      );
+      assert.equal(retirementNotices.length, 1);
+      assert.match(retirementNotices[0].message, /may have been sent and may have completed/i);
+      pending.resolve(ack("rec-a"));
+      assert.equal(await bounded(task, "single invoked IPC settlement"), false);
+      task = null;
+      await flush();
+      assert.equal(h.retireCalls.length, 1, "must not retry the invoked single request");
+      assert.deepEqual(h.retireCalls.map((call) => call.args.id), ["rec-a"]);
+      assert.equal(
+        (c.state.bulkUncertainties ?? []).filter(
+          (notice) => notice.action === "retireRecord",
+        ).length,
+        1,
+      );
+      assertNoDeleteDispatches(h.calls);
+    } finally {
+      reconnectArmed = false;
+      pending.resolve(ack("rec-a"));
+      if (reconnectTask !== null) {
+        try {
+          await bounded(reconnectTask, "single invoke reconnect cleanup", 750);
+        } catch {}
+      }
+      if (task !== null) {
+        try {
+          await bounded(task, "single invoke task cleanup", 750);
+        } catch {}
+      }
+      c.dispose();
+    }
+  });
+});
