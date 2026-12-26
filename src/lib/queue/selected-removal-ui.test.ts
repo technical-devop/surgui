@@ -119,4 +119,45 @@ describe("selected removal UI wiring", () => {
     assert.ok(queueSrc.includes("aria-label={`Remove ${checkedCount} selected downloads`}"));
     assert.ok(queueSrc.includes("selectedRemoveDisabled"));
   });
+
+  it("does not recapture a later incarnation for a row that was already checked", () => {
+    const checkBody = section(queueSrc, "function toggleCheck(id: string, next: boolean)", "function toggleSelectAll(next: boolean)");
+    const checkInspectedAt = checkBody.indexOf("checkedGenerations.has(id)");
+    const checkGenerationAt = checkBody.indexOf("toggleSelectedGeneration(checkedGenerations, row, next)");
+    const checkGuardAt = checkBody.indexOf("if (next && alreadyChecked) return;");
+    const checkRemovalAt = checkBody.indexOf("toggleSelectedRemoval(checkedRemovals, row, next, removalKey)");
+    assert.ok(checkInspectedAt !== -1 && checkInspectedAt < checkGenerationAt, "toggleCheck must inspect checkedGenerations before the Pause toggle");
+    assert.ok(checkGuardAt !== -1 && checkGenerationAt < checkGuardAt && checkGuardAt < checkRemovalAt, "a redundant check must skip removal capture after preserving the Pause toggle");
+    assert.ok(!checkBody.includes("checkedRemovals.has(id)"), "guard must not key on a removal entry existing — a missing entry is the late-capture case");
+
+    const selectAllBody = section(queueSrc, "function toggleSelectAll(next: boolean)", "function pendingSelectedRemovalIsCurrent");
+    const selectAllInspectedAt = selectAllBody.indexOf("checkedGenerations.has(row.id)");
+    const selectAllGenerationAt = selectAllBody.indexOf("toggleSelectedGeneration(updatedGenerations, row, next)");
+    const selectAllGuardAt = selectAllBody.indexOf("if (next && alreadyChecked) continue;");
+    const selectAllRemovalAt = selectAllBody.indexOf("toggleSelectedRemoval(updatedRemovals, row, next, removalKey)");
+    assert.ok(selectAllInspectedAt !== -1 && selectAllInspectedAt < selectAllGenerationAt, "toggleSelectAll must inspect checkedGenerations before each toggle");
+    assert.ok(selectAllGuardAt !== -1 && selectAllGenerationAt < selectAllGuardAt && selectAllGuardAt < selectAllRemovalAt, "already-checked rows must skip removal capture on select-all");
+    assert.equal(selectAllBody.split("toggleSelectedRemoval(").length - 1, 1, "select-all must have a single guarded removal toggle for newly checked rows and next=false clearing");
+    assert.ok(selectAllBody.includes("toggleSelectedRemoval(updatedRemovals, row, next, removalKey)"));
+    assert.ok(!selectAllBody.includes("checkedRemovals.has(row.id)"), "guard must not key on a removal entry existing — a missing entry is the late-capture case");
+    assert.ok(!selectAllBody.includes("updatedRemovals.has(row.id)"), "guard must key on checkedGenerations membership, not removal-entry presence");
+  });
+
+  it("restores focus to Remove, else enabled Select all, else enabled search", () => {
+    const focusBody = section(queueSrc, "function focusRemoveSelectedButton()", "function openSelectedRemoval()");
+    assert.ok(focusBody.includes('document.getElementById("queue-remove-selected")'));
+    assert.ok(focusBody.includes("trigger !== null && !trigger.disabled"));
+    assert.ok(focusBody.includes("selectAll !== null && !selectAll.disabled"));
+    assert.ok(!focusBody.includes("selectAllEl?.focus()"), "a disabled Select all must not receive focus");
+    assert.ok(focusBody.includes('document.getElementById("queue-search")'));
+    assert.ok(focusBody.includes("search !== null && !search.disabled"));
+    const removeFocusAt = focusBody.indexOf("trigger.focus()");
+    const selectAllFocusAt = focusBody.indexOf("selectAll.focus()");
+    const searchFocusAt = focusBody.indexOf("search.focus()");
+    assert.ok(removeFocusAt !== -1 && removeFocusAt < selectAllFocusAt && selectAllFocusAt < searchFocusAt, "focus order must be Remove, then enabled Select all, then enabled search");
+    const cancelBody = section(queueSrc, "function cancelSelectedRemoval()", "function handleWindowKeydown");
+    assert.ok(cancelBody.includes("focusRemoveSelectedButton()"), "cancel must restore focus through the guarded fallback");
+    const invalidationBody = section(queueSrc, "// Pending selected removal confirmation", "// Pending two-click removal");
+    assert.ok(invalidationBody.includes("focusRemoveSelectedButton()"), "invalidation must restore focus through the guarded fallback");
+  });
 });

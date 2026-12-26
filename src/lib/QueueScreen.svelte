@@ -390,7 +390,11 @@
   function toggleCheck(id: string, next: boolean) {
     const row = rows.find(row => row.id === id);
     if (!row) return;
+    const alreadyChecked = checkedGenerations.has(id);
     checkedGenerations = toggleSelectedGeneration(checkedGenerations, row, next);
+    // No-recapture: a redundant check must not capture a later snapshot's
+    // incarnation for a row checked while its identity was missing/invalid.
+    if (next && alreadyChecked) return;
     const removalKey = typeof connectionKey === "number" ? connectionKey : 0;
     checkedRemovals = toggleSelectedRemoval(checkedRemovals, row, next, removalKey);
   }
@@ -400,7 +404,9 @@
     let updatedRemovals = checkedRemovals;
     const removalKey = typeof connectionKey === "number" ? connectionKey : 0;
     for (const row of filtered) {
+      const alreadyChecked = checkedGenerations.has(row.id) || updatedGenerations.has(row.id);
       updatedGenerations = toggleSelectedGeneration(updatedGenerations, row, next);
+      if (next && alreadyChecked) continue;
       updatedRemovals = toggleSelectedRemoval(updatedRemovals, row, next, removalKey);
     }
     checkedGenerations = updatedGenerations;
@@ -419,8 +425,16 @@
       const trigger = document.getElementById("queue-remove-selected") as HTMLButtonElement | null;
       if (trigger !== null && !trigger.disabled) {
         trigger.focus();
-      } else {
-        selectAllEl?.focus();
+        return;
+      }
+      const selectAll = selectAllEl;
+      if (selectAll !== null && !selectAll.disabled) {
+        selectAll.focus();
+        return;
+      }
+      const search = document.getElementById("queue-search") as HTMLInputElement | null;
+      if (search !== null && !search.disabled) {
+        search.focus();
       }
     });
   }
