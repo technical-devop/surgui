@@ -1,6 +1,7 @@
 <script lang="ts">
   import { filterQueue, formatEta, formatSizePair, formatSpeed, groupByStatus, isAllVisibleChecked, isSomeVisibleChecked, lifecycleLabel, lifecycleSuffix, progressRatio, visibleCheckedIds } from "./queue/queue";
   import { captureVisibleSelection, pruneSelectedGenerations, queueRowInspectLabel, toggleSelectedGeneration, validRecordIncarnation, visibleRequestOrdinals, type SelectedPauseTarget } from "./queue/selected-pause";
+  import { captureSelectedRemovalTargets, toggleSelectedRemoval, type SelectedRemovalTarget } from "./queue/selected-removal";
   import type { BulkAction, BulkSummary, BulkUncertainty, HashIntentWarning, QueueItem, RecordRetireTarget, StatusFilter } from "./queue/types";
   import { STATUS_ORDER } from "./queue/types";
   import { findDownloadHash, hashCopyValue, hashDisplayForRow, isHashComplete } from "./queue/hashes";
@@ -14,7 +15,10 @@
     controllingId = null,
     selectedPauseAvailable = false,
     selectedPause = null,
+    selectedRetire = null,
     onPauseSelected = undefined,
+    onRetireSelected = undefined,
+    onDismissSelectedRetire = undefined,
     onControl = undefined,
     onRetireRecord = undefined,
     isManaged = false,
@@ -45,7 +49,10 @@
     controllingId?: string | null;
     selectedPauseAvailable?: boolean;
     selectedPause?: { running: boolean; previousConnection?: boolean; results: Array<{ id: string; addedAt: number; name: string; status: "acknowledged" | "unconfirmed" | "not-attempted" }> } | null;
+    selectedRetire?: { running: boolean; previousConnection?: boolean; notice?: string; results: Array<{ index: number; status: "requesting" | "acknowledged" | "unconfirmed" | "not-attempted" }> } | null;
     onPauseSelected?: (targets: SelectedPauseTarget[]) => void;
+    onRetireSelected?: (targets: ReadonlyArray<SelectedRemovalTarget>) => void;
+    onDismissSelectedRetire?: () => void;
     onControl?: (action: "pause" | "resume", id: string) => void;
     onRetireRecord?: (target: RecordRetireTarget) => void;
     isManaged?: boolean;
@@ -115,6 +122,49 @@
     return validRecordIncarnation(value) ? value : null;
   }
 
+  function validSelectedRemovalConnectionKey(value: unknown): value is number {
+    return (
+      typeof value === "number" &&
+      Number.isSafeInteger(value) &&
+      value > 0 &&
+      value < Number.MAX_SAFE_INTEGER
+    );
+  }
+
+  function pruneCheckedRemovals(
+    checked: Map<string, SelectedRemovalTarget>,
+    liveRows: readonly QueueItem[],
+  ): Map<string, SelectedRemovalTarget> {
+    const liveIds = new Set(liveRows.map((row) => row.id));
+    return new Map([...checked].filter(([id]) => liveIds.has(id)));
+  }
+
+  function selectedRemovalTargetsStillCurrent(
+    targets: ReadonlyArray<SelectedRemovalTarget>,
+    connection: number,
+    currentRows: readonly QueueItem[],
+  ): boolean {
+    if (!validSelectedRemovalConnectionKey(connection)) return false;
+    const checked = new Map<string, SelectedRemovalTarget>();
+    for (const target of targets) checked.set(target.id, target);
+    const current = captureSelectedRemovalTargets(checked, currentRows, connection);
+    if (current.length !== targets.length) return false;
+    return current.every((target, index) => {
+      const expected = targets[index];
+      return (
+        expected !== undefined &&
+        target.id === expected.id &&
+        target.incarnation === expected.incarnation &&
+        target.connectionKey === expected.connectionKey
+      );
+    });
+  }
+
+  interface PendingSelectedRemoval {
+    targets: ReadonlyArray<SelectedRemovalTarget>;
+    connectionKey: number;
+  }
+
   function unresolvedActionLabel(action: BulkUncertainty["action"]): string {
     if (action === "pauseAll") return "Pause all";
     if (action === "resumeAll") return "Resume all";
@@ -133,6 +183,11 @@
   // pane = inspection. Visible scope only; hidden ids survive filtering but
   // are counted separately and never touched by select-all.
   let checkedGenerations = $state<Map<string, number>>(new Map());
+  // Selected removal identity is captured separately from Pause's addedAt
+  // generation. Entries are immutable copies made only at checkbox/check-all
+  // time; later snapshots never refresh them.
+  let checkedRemovals = $state<Map<string, SelectedRemovalTarget>>(new Map());
+  let pendingSelectedRemoval = $state.raw<PendingSelectedRemoval | null>(null);
   const checked = $derived(new Set(checkedGenerations.keys()));
   let selectAllEl = $state<HTMLInputElement | null>(null);
 
@@ -154,8 +209,11 @@
       // Never rewrite selectedIncarnation for the same selected ID: a
       // same-ID replacement must remain stale rather than silently retarget.
       // Prune checked ids for records that no longer exist. Hidden-by-filter
-      // ids survive (explicit scope); removed ids never do.
+      // ids survive (explicit scope); removed ids never do. Removal identity
+      // entries keep their captured values when the same id is still present,
+      // so a same-ID replacement stays stale rather than being refreshed.
       checkedGenerations = pruneSelectedGenerations(checkedGenerations, next);
+      checkedRemovals = pruneCheckedRemovals(checkedRemovals, next);
     });
   });
 
@@ -168,6 +226,30 @@
     const _key = connectionKey ?? mode;
     untrack(() => {
       checkedGenerations = new Map();
+      checkedRemovals = new Map();
+    });
+  });
+
+  // Pending selected removal confirmation is bound to the frozen targets and
+  // connection generation captured when Remove was pressed. Filter and
+  // checkbox changes do not touch it; connection changes, removal, duplicate
+  // IDs, or same-ID incarnation replacement fail closed without IPC.
+  $effect(() => {
+    const pending = pendingSelectedRemoval;
+    const _mode = mode;
+    const _connection = connectionKey;
+    const _rows = rows;
+    if (pending === null) return;
+    untrack(() => {
+      if (
+        _mode !== "native" ||
+        !validSelectedRemovalConnectionKey(_connection) ||
+        _connection !== pending.connectionKey ||
+        !selectedRemovalTargetsStillCurrent(pending.targets, pending.connectionKey, _rows)
+      ) {
+        pendingSelectedRemoval = null;
+        focusRemoveSelectedButton();
+      }
     });
   });
 
@@ -226,7 +308,12 @@
   const bulkBusy = $derived(bulkAction !== null);
   // One shared exclusion for row and bulk actions: exactly one action from
   // either surface may be in flight at a time.
-  const controlsBusy = $derived((controllingId !== null && controllingId !== undefined) || bulkBusy || (selectedPause?.running ?? false));
+  const controlsBusy = $derived(
+    (controllingId !== null && controllingId !== undefined) ||
+      bulkBusy ||
+      (selectedPause?.running ?? false) ||
+      (selectedRetire?.running ?? false),
+  );
 
   // Multi-select derivations: visible-row scope only, honest count, no guess.
   const visibleIds = $derived(filtered.map((r) => r.id));
@@ -237,6 +324,61 @@
   const allVisibleChecked = $derived(isAllVisibleChecked(checked, visibleIds));
   const someVisibleChecked = $derived(isSomeVisibleChecked(checked, visibleIds));
   const hiddenCheckedCount = $derived(checked.size - checkedCount);
+  const selectedRemovalConnectionKey = $derived(
+    validSelectedRemovalConnectionKey(connectionKey) ? connectionKey : null,
+  );
+  const checkedRemovalTargets = $derived(
+    selectedRemovalConnectionKey === null
+      ? []
+      : captureSelectedRemovalTargets(checkedRemovals, filtered, selectedRemovalConnectionKey),
+  );
+  const selectedRemovalPartial = $derived(
+    checkedCount > 0 && checkedRemovalTargets.length !== checkedCount,
+  );
+  const selectedRetireRunning = $derived(selectedRetire?.running === true);
+  const selectedRetireUnresolved = $derived(
+    selectedRetire != null &&
+      (selectedRetire.running ||
+        selectedRetire.previousConnection === true ||
+        selectedRetire.results.some((result) => result.status !== "acknowledged")),
+  );
+  const selectedRemoveDisabledReason = $derived.by(() => {
+    if (mode !== "native") {
+      return "Selected Remove is available only on a connected native daemon queue.";
+    }
+    if (onRetireSelected === undefined) {
+      return "Selected Remove is unavailable because the daemon action is not connected.";
+    }
+    if (pendingSelectedRemoval !== null) {
+      return "Confirm or cancel the current selected removal request before choosing another.";
+    }
+    if (selectedRetireRunning) {
+      return "Selected removal is already in progress. Wait for it to settle.";
+    }
+    if (selectedRetireUnresolved) {
+      return "Dismiss the previous selected removal result before starting another; it may have already happened and is not retried automatically.";
+    }
+    if (controlsBusy) {
+      return "Another queue action is in progress. Wait for it to settle before removing selected records.";
+    }
+    if (selectedRemovalConnectionKey === null) {
+      return "Selected Remove needs a current queue snapshot with a connection epoch.";
+    }
+    if (checkedCount === 0) {
+      return "Select at least one visible row to enable Remove.";
+    }
+    if (checkedCount > 100) {
+      return "Selected Remove applies to up to 100 visible selected records at a time.";
+    }
+    if (selectedRemovalPartial) {
+      return "Selected Remove requires a complete supported immutable record identity for every visible selected row. Nothing was removed.";
+    }
+    return null;
+  });
+  const selectedRemoveDisabled = $derived(selectedRemoveDisabledReason !== null);
+  const pendingSelectedRemovalValid = $derived(
+    pendingSelectedRemoval !== null && pendingSelectedRemovalIsCurrent(pendingSelectedRemoval),
+  );
 
   // Indeterminate select-all: some but not all visible rows checked.
   $effect(() => {
@@ -247,13 +389,114 @@
 
   function toggleCheck(id: string, next: boolean) {
     const row = rows.find(row => row.id === id);
-    if (row) checkedGenerations = toggleSelectedGeneration(checkedGenerations, row, next);
+    if (!row) return;
+    checkedGenerations = toggleSelectedGeneration(checkedGenerations, row, next);
+    const removalKey = typeof connectionKey === "number" ? connectionKey : 0;
+    checkedRemovals = toggleSelectedRemoval(checkedRemovals, row, next, removalKey);
   }
 
   function toggleSelectAll(next: boolean) {
-    let updated = checkedGenerations;
-    for (const row of filtered) updated = toggleSelectedGeneration(updated, row, next);
-    checkedGenerations = updated;
+    let updatedGenerations = checkedGenerations;
+    let updatedRemovals = checkedRemovals;
+    const removalKey = typeof connectionKey === "number" ? connectionKey : 0;
+    for (const row of filtered) {
+      updatedGenerations = toggleSelectedGeneration(updatedGenerations, row, next);
+      updatedRemovals = toggleSelectedRemoval(updatedRemovals, row, next, removalKey);
+    }
+    checkedGenerations = updatedGenerations;
+    checkedRemovals = updatedRemovals;
+  }
+
+  function pendingSelectedRemovalIsCurrent(pending: PendingSelectedRemoval): boolean {
+    if (mode !== "native") return false;
+    const key = connectionKey;
+    if (!validSelectedRemovalConnectionKey(key) || key !== pending.connectionKey) return false;
+    return selectedRemovalTargetsStillCurrent(pending.targets, pending.connectionKey, rows);
+  }
+
+  function focusRemoveSelectedButton() {
+    queueMicrotask(() => {
+      const trigger = document.getElementById("queue-remove-selected") as HTMLButtonElement | null;
+      if (trigger !== null && !trigger.disabled) {
+        trigger.focus();
+      } else {
+        selectAllEl?.focus();
+      }
+    });
+  }
+
+  function openSelectedRemoval() {
+    const key = connectionKey;
+    if (
+      mode !== "native" ||
+      selectedRemoveDisabled ||
+      onRetireSelected === undefined ||
+      !validSelectedRemovalConnectionKey(key) ||
+      checkedRemovalTargets.length === 0 ||
+      checkedRemovalTargets.length !== checkedCount
+    ) return;
+    const frozenTargets = Object.freeze(
+      checkedRemovalTargets.map((target) => Object.freeze({ ...target })),
+    );
+    pendingSelectedRemoval = { targets: frozenTargets, connectionKey: key };
+    queueMicrotask(() => document.getElementById("queue-selected-remove-confirm")?.focus());
+  }
+
+  function cancelSelectedRemoval() {
+    if (pendingSelectedRemoval === null) return;
+    pendingSelectedRemoval = null;
+    focusRemoveSelectedButton();
+  }
+
+  function handleWindowKeydown(event: KeyboardEvent) {
+    if (event.key !== "Escape" || pendingSelectedRemoval === null) return;
+    event.preventDefault();
+    cancelSelectedRemoval();
+  }
+
+  function confirmSelectedRemoval() {
+    const pending = pendingSelectedRemoval;
+    if (
+      pending === null ||
+      controlsBusy ||
+      selectedRetireUnresolved ||
+      onRetireSelected === undefined
+    ) return;
+    if (!pendingSelectedRemovalIsCurrent(pending)) {
+      pendingSelectedRemoval = null;
+      focusRemoveSelectedButton();
+      return;
+    }
+    pendingSelectedRemoval = null;
+    onRetireSelected(pending.targets);
+    queueMicrotask(() => {
+      const results = document.getElementById("queue-selected-retire-results");
+      if (results !== null) results.focus();
+      else focusRemoveSelectedButton();
+    });
+  }
+
+  function dismissSelectedRetireResults() {
+    if (
+      selectedRetire == null ||
+      selectedRetire.running ||
+      onDismissSelectedRetire === undefined
+    ) return;
+    onDismissSelectedRetire();
+    focusRemoveSelectedButton();
+  }
+
+  function selectedRetireStatusLabel(
+    status: "requesting" | "acknowledged" | "unconfirmed" | "not-attempted",
+  ): string {
+    if (status === "requesting") return "Requesting…";
+    if (status === "acknowledged") {
+      return "REQUESTED — acknowledgement only, not confirmation the record was removed";
+    }
+    if (status === "unconfirmed") {
+      return "Unconfirmed — may already have happened; do not retry automatically";
+    }
+    return "Not attempted — no request was sent for this captured record";
   }
 
   function setStatus(id: string, status: QueueItem["status"]) {
@@ -269,6 +512,7 @@
     // ids that still exist survive; only truly removed ids drop, keeping
     // hiddenCheckedCount honest with no stale counts.
     checkedGenerations = pruneSelectedGenerations(checkedGenerations, rows);
+    checkedRemovals = pruneCheckedRemovals(checkedRemovals, rows);
     if (selectedId === id) {
       selectedId = rows.length > 0 ? rows[0].id : null;
       selectedIncarnation = rowIncarnation(rows[0]);
@@ -313,6 +557,8 @@
     return f === "all" ? rows.length : groups[f].length;
   }
 </script>
+
+<svelte:window onkeydown={handleWindowKeydown} />
 
 <div class="workbench">
   {#if mode === "sample"}
@@ -414,17 +660,54 @@
       </button>
       <button
         type="button"
+        id="queue-remove-selected"
         class="btn btn-select btn-danger"
-        disabled={true}
-        title="Bulk actions unavailable — backend not implemented"
-        aria-label={`Remove ${checkedCount} selected downloads (unavailable — backend not implemented)`}
-        aria-describedby="select-actions-unavailable"
+        disabled={selectedRemoveDisabled}
+        title={selectedRemoveDisabledReason ?? undefined}
+        aria-label={`Remove ${checkedCount} selected downloads`}
+        aria-busy={selectedRetireRunning ? "true" : undefined}
+        aria-describedby="selected-remove-help"
+        onclick={openSelectedRemoval}
       >
-        Remove
+        {selectedRetireRunning ? "Requesting…" : "Remove"}
       </button>
     </div>
     <p class="select-note" id="selected-pause-help" role="note">Pause requests apply to rows visible and selected when Pause was pressed, up to 100 at a time. Rows hidden at that moment are untouched; later filter changes do not alter the batch. Acknowledged means requested, not necessarily paused. A matching creation time cannot guarantee identity: the daemon uses the ID and a record can change after the check. {mode === "native" && !selectedPauseAvailable ? "Selected Pause requires a current queue snapshot with a connection epoch." : ""} {selectionHasUnknownGeneration ? "Selected Pause requires a reliable creation time for every visible selection." : ""}</p>
-    <p class="select-note" id="select-actions-unavailable" role="note">Selected Stop and Remove are unavailable.</p>
+    <p class="select-note" id="selected-remove-help" role="note">Remove retires up to 100 visible selected queue records at a time; downloaded files are kept. Hidden-by-filter checked rows stay selected but are excluded. {selectedRemoveDisabledReason ?? ""}</p>
+    <p class="select-note" id="select-actions-unavailable" role="note">Selected Stop is unavailable.</p>
+    {#if pendingSelectedRemoval}
+      {@const pendingRemoval = pendingSelectedRemoval}
+      <div
+        class="remove-confirm selected-remove-confirm"
+        role="group"
+        aria-label={`Confirm removal of ${pendingRemoval.targets.length} captured queue ${pendingRemoval.targets.length === 1 ? "record" : "records"}`}
+        aria-describedby="selected-remove-confirm-help"
+      >
+        <p class="remove-explain" id="selected-remove-confirm-help">
+          Remove {pendingRemoval.targets.length} selected {pendingRemoval.targets.length === 1 ? "queue record" : "queue records"}? This retires only those captured queue records; downloaded files are kept. The daemon may settle asynchronously, and nothing is retried automatically.
+        </p>
+        <div class="remove-confirm-actions">
+          <button
+            type="button"
+            id="queue-selected-remove-confirm"
+            class="btn btn-danger"
+            disabled={controlsBusy || !pendingSelectedRemovalValid || selectedRetireUnresolved || onRetireSelected === undefined}
+            aria-busy={selectedRetireRunning ? "true" : undefined}
+            onclick={confirmSelectedRemoval}
+          >
+            {selectedRetireRunning ? "Requesting…" : `Confirm remove ${pendingRemoval.targets.length}`}
+          </button>
+          <button
+            type="button"
+            id="queue-selected-remove-cancel"
+            class="btn"
+            onclick={cancelSelectedRemoval}
+          >
+            Cancel
+          </button>
+        </div>
+      </div>
+    {/if}
     {#if selectedPause}
       <div class="select-note" role="status" aria-live="polite">
         {selectedPause.running ? "Sending requests for rows visible and selected when Pause was pressed." : selectedPause.previousConnection ? "Previous connection pause request results for rows visible and selected when Pause was pressed:" : "Pause request results for rows visible and selected when Pause was pressed:"}
@@ -435,8 +718,46 @@
         </ol>
       </div>
     {/if}
+    {#if selectedRetire}
+      <div class="select-note selected-retire-results">
+        <div
+          id="queue-selected-retire-results"
+          role="status"
+          aria-live="polite"
+          tabindex="-1"
+        >
+          <p class="selected-retire-heading">
+            {#if selectedRetire.running}
+              Sending removal requests for {selectedRetire.results.length} captured {selectedRetire.results.length === 1 ? "record" : "records"}. Results belong to that confirmed request, not the current checkbox selection.
+            {:else if selectedRetire.previousConnection}
+              Previous connection selected removal results for {selectedRetire.results.length} captured {selectedRetire.results.length === 1 ? "record" : "records"}. They belong to that earlier confirmed request, not the current checkbox selection.
+            {:else}
+              Selected removal results for {selectedRetire.results.length} captured {selectedRetire.results.length === 1 ? "record" : "records"}. They belong to that confirmed request, not the current checkbox selection.
+            {/if}
+          </p>
+          <ol class="selected-results" aria-label="Selected removal requests by ordinal">
+            {#each selectedRetire.results as result (result.index)}
+              <li>Request {result.index + 1} — {selectedRetireStatusLabel(result.status)}</li>
+            {/each}
+          </ol>
+          {#if selectedRetire.notice}
+            <p class="selected-retire-notice" role="note">{selectedRetire.notice}</p>
+          {/if}
+        </div>
+        {#if !selectedRetire.running && onDismissSelectedRetire}
+          <button
+            type="button"
+            class="btn"
+            aria-label="Dismiss selected removal results"
+            onclick={dismissSelectedRetireResults}
+          >
+            Dismiss
+          </button>
+        {/if}
+      </div>
+    {/if}
     {#if hiddenCheckedCount > 0}
-      <p class="select-note" role="note">{hiddenCheckedCount} selected {hiddenCheckedCount === 1 ? "row is" : "rows are"} hidden by the current filter. Select-all applies to visible rows only. Pause uses visibility when pressed.</p>
+      <p class="select-note" role="note">{hiddenCheckedCount} selected {hiddenCheckedCount === 1 ? "row is" : "rows are"} hidden by the current filter and stay selected. Select-all applies to visible rows only. Pause and selected Remove use visibility when pressed and leave hidden selections untouched.</p>
     {/if}
   </section>
 
@@ -1254,6 +1575,31 @@
     list-style: none;
     padding: 0;
     margin: var(--space-xs) 0 0;
+  }
+
+  .selected-retire-results {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    gap: var(--space-xs);
+    min-width: 0;
+  }
+
+  .selected-retire-results > [role="status"] {
+    flex: 1 1 100%;
+    min-width: 0;
+  }
+
+  .selected-retire-heading,
+  .selected-retire-notice {
+    margin: 0;
+    overflow-wrap: anywhere;
+    min-width: 0;
+  }
+
+  .selected-retire-notice {
+    margin-top: var(--space-2xs);
+    color: var(--color-ink);
   }
 
   /* ---- Bulk actions (daemon-wide, not filtered) ---- */

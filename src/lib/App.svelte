@@ -3,6 +3,7 @@
   import CollisionDialog from "./CollisionDialog.svelte";
   import { SAMPLE_ITEMS } from "./sampleData";
   import type { BulkAction, QueueItem, RecordRetireTarget } from "./queue/types";
+  import type { SelectedRemovalTarget } from "./queue/selected-removal";
   import { NativeQueueController } from "./queue/native-controller";
   import { projectBatchRecovery } from "./queue/native-controller";
   import type { BatchRecoveryView, CollisionAction, NativeState } from "./queue/native-controller";
@@ -1049,6 +1050,20 @@
     void controller?.retireRecord(target.id, target.incarnation, target.connectionKey);
   }
 
+  function handleNativeRetireSelected(targets: ReadonlyArray<SelectedRemovalTarget>) {
+    // Native connected only: relay the exact frozen targets handed off by the
+    // selected-removal confirmation. The controller rechecks the current
+    // epoch and snapshot; no list refresh or automatic retry is triggered.
+    if (!isTauri || !isConnected || !controller) return;
+    void controller.retireSelected(targets);
+  }
+
+  function handleDismissSelectedRetire() {
+    // Explicit dismissal only; the controller keeps unresolved outcomes until then.
+    if (!isTauri || !controller) return;
+    controller.dismissSelectedRetire();
+  }
+
   function handleBulkControl(action: BulkAction) {
     // Applies to the daemon's whole queue, not the rows currently shown.
     if (!isTauri) return;
@@ -1631,7 +1646,10 @@
       controllingId={snapshot.controllingId ?? null}
       selectedPauseAvailable={snapshot.selectedPauseAvailable ?? false}
       selectedPause={snapshot.selectedPause ?? null}
+      selectedRetire={snapshot.selectedRetire ?? null}
       onPauseSelected={(targets) => { void controller?.pauseSelected(targets); }}
+      onRetireSelected={handleNativeRetireSelected}
+      onDismissSelectedRetire={handleDismissSelectedRetire}
       onControl={handleNativeControl}
       onRetireRecord={handleNativeRetire}
       isManaged={isManaged}

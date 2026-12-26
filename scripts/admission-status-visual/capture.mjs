@@ -42,6 +42,16 @@
 //                        product control is enabled, the existing admission,
 //                        queue-pause, and retirement scenarios run unchanged.
 //
+// Independent selection-time identity regression (fresh desktop page, after
+// the initial selected-removal tracer, no screenshot): malformed chosen row
+// selected with Remove disabled, then supported snapshot refresh must keep
+// the already-checked row's absent captured identity. The current draft is
+// expected to fail the real Select-all checkbox with the fixed sanitized
+// check selected-removal.desktop.no-late-incarnation by silently acquiring a
+// later incarnation for that already-checked row. Only after that check
+// passes, an explicit uncheck/recheck of the chosen row is the positive
+// control proving removal becomes enabled on the supported snapshot.
+//
 // Independent queue scenario (fresh page per viewport, same real App):
 //   queue-normal     mock snapshot armed, real Refresh clicked; the two
 //                    synthetic queue rows are visible, none selected
@@ -1318,6 +1328,203 @@ async function runSelectedRemovalTracer(browser, viewport) {
     // No failure screenshot is written: this unimplemented scenario keeps
     // existing no-screenshot privacy; the outer handler writes only the
     // bounded sanitized diagnostics.json and manifest.json failure records.
+    throw failure;
+  } finally {
+    // Best-effort: settle any held mock IPC so no promise outlives the page.
+    await page
+      .evaluate(() => {
+        window.__VISUAL_PROOF__?.control.settleAllHeld();
+      })
+      .catch(() => {});
+    await context.close();
+  }
+}
+
+// Independent selection-time identity regression: fresh desktop page/context,
+// synthetic IPC fixture only, no screenshot. Real Refresh renders the
+// malformed chosen identity first; after selecting that real checkbox, a real
+// Refresh renders the supported identity, and the real Select-all checkbox
+// adds only the other visible row. Select-all must not acquire a later
+// incarnation for the already-checked malformed row.
+async function runSelectedRemovalIdentityTracer(browser, viewport) {
+  currentViewport = viewport.id;
+  const context = await browser.newContext({
+    viewport: { width: viewport.width, height: viewport.height },
+    isMobile: viewport.isMobile,
+    hasTouch: viewport.hasTouch,
+  });
+  await context.route("**/*", (route) => {
+    const url = new URL(route.request().url());
+    if (url.hostname === HOST || url.hostname === "localhost") {
+      void route.continue();
+    } else {
+      externalBlocked += 1;
+      void route.abort();
+    }
+  });
+  const page = await context.newPage();
+  page.on("console", (msg) => {
+    if (msg.type() === "error") consoleErrorCount += 1;
+  });
+  page.on("pageerror", () => {
+    pageErrorCount += 1;
+  });
+
+  const chosenName = CHOSEN_QUEUE_ROW?.name ?? "";
+  const otherName = OTHER_QUEUE_ROW?.name ?? "";
+  const chosenCheckbox = page.getByRole("checkbox", {
+    name: `Select ${chosenName} for bulk action`,
+  });
+  const otherCheckbox = page.getByRole("checkbox", {
+    name: `Select ${otherName} for bulk action`,
+  });
+  const selectAllCheckbox = page.locator("#queue-select-all");
+  const refreshButton = page.getByRole("button", { name: "Refresh", exact: true });
+  const selectedRemoveGroup = page.getByRole("group", {
+    name: "Apply to the selected downloads",
+    exact: true,
+  });
+  const removeButtonFor = (count) =>
+    selectedRemoveGroup.getByRole("button", {
+      name: new RegExp(`^Remove ${count} selected downloads(?: |$)`),
+    });
+  const selectedCountText = async () =>
+    ((await page.locator(".select-count").textContent().catch(() => "")) ?? "").trim();
+  const waitSelectedCount = (count, label) =>
+    waitFor(
+      async () => ((await selectedCountText()) === `${count} selected` ? true : null),
+      label,
+    );
+  const hasNoMutationIpc = (calls) =>
+    calls.filter((call) => /retire|delete|remove|purge/.test(call.command)).length === 0;
+
+  try {
+    currentStep = "selected-removal-identity";
+    await page.goto(PROOF_URL, { waitUntil: "domcontentloaded" });
+    await waitFor(async () => {
+      const badge = await page.locator(".conn-badge").textContent().catch(() => "");
+      return badge?.includes("Connected") ? badge : null;
+    }, "selected-removal-identity-connected-badge");
+    await waitFor(async () => {
+      const help = await page.locator("#hash-batch-help").textContent().catch(() => "");
+      return help?.includes("Default for future batches: off.") ? help : null;
+    }, "selected-removal-identity-hash-default-loaded");
+    recordCheck(
+      `selected-removal.${viewport.id}.fixture-distinct-identity-speeds`,
+      QUEUE_ROWS.length === 2 &&
+        CHOSEN_SPEED_LABEL.length > 0 &&
+        MALFORMED_SPEED_LABEL.length > 0 &&
+        CHOSEN_SPEED_LABEL !== MALFORMED_SPEED_LABEL,
+    );
+
+    const beforeSetup = await snapshotProof(page);
+    await page.evaluate(() => window.__VISUAL_PROOF__.control.enableRetireScenario());
+    await page.evaluate(() => window.__VISUAL_PROOF__.control.setChosenRetireIdentity("malformed"));
+    await refreshButton.click();
+    await waitFor(async () => {
+      const rendered = await rowSpeedLabel(page, chosenName);
+      return rendered === MALFORMED_SPEED_LABEL && rendered !== CHOSEN_SPEED_LABEL
+        ? true
+        : null;
+    }, "selected-removal-malformed-rendered");
+    recordCheck(
+      `selected-removal.${viewport.id}.malformed-snapshot-rendered`,
+      (await rowSpeedLabel(page, chosenName)) === MALFORMED_SPEED_LABEL,
+    );
+    await waitFor(
+      async () => ((await chosenCheckbox.count()) === 1 ? true : null),
+      "selected-removal-malformed-chosen-visible",
+    );
+    await chosenCheckbox.check();
+    await waitSelectedCount(1, "selected-removal-malformed-one-selected");
+    await waitFor(async () => {
+      const button = removeButtonFor(1);
+      return (await chosenCheckbox.isChecked()) &&
+        !(await otherCheckbox.isChecked()) &&
+        (await button.count()) === 1 &&
+        (await button.isDisabled())
+        ? true
+        : null;
+    }, "selected-removal-malformed-remove-disabled");
+    recordCheck(
+      `selected-removal.${viewport.id}.malformed-remove-disabled`,
+      (await chosenCheckbox.isChecked()) &&
+        !(await otherCheckbox.isChecked()) &&
+        (await removeButtonFor(1).count()) === 1 &&
+        (await removeButtonFor(1).isDisabled()),
+    );
+
+    await page.evaluate(() => window.__VISUAL_PROOF__.control.resetRetireRows());
+    await refreshButton.click();
+    await waitFor(async () => {
+      const rendered = await rowSpeedLabel(page, chosenName);
+      return rendered === CHOSEN_SPEED_LABEL && rendered !== MALFORMED_SPEED_LABEL
+        ? true
+        : null;
+    }, "selected-removal-supported-rendered");
+    recordCheck(
+      `selected-removal.${viewport.id}.supported-snapshot-rendered`,
+      (await rowSpeedLabel(page, chosenName)) === CHOSEN_SPEED_LABEL &&
+        CHOSEN_SPEED_LABEL !== MALFORMED_SPEED_LABEL,
+    );
+    recordCheck(
+      `selected-removal.${viewport.id}.chosen-remained-checked`,
+      (await chosenCheckbox.isChecked()) && !(await otherCheckbox.isChecked()),
+    );
+    await waitSelectedCount(1, "selected-removal-supported-one-selected");
+
+    await selectAllCheckbox.check();
+    await waitSelectedCount(2, "selected-removal-two-selected");
+    await waitFor(
+      async () => ((await removeButtonFor(2).count()) === 1 ? true : null),
+      "selected-removal-two-remove-visible",
+    );
+    recordCheck(
+      `selected-removal.${viewport.id}.select-all-adds-other-row`,
+      (await chosenCheckbox.isChecked()) &&
+        (await otherCheckbox.isChecked()) &&
+        (await selectedCountText()) === "2 selected",
+    );
+    const afterSelectAll = await snapshotProof(page);
+    recordCheck(
+      `selected-removal.${viewport.id}.select-all-no-retire-delete-purge`,
+      hasNoMutationIpc(afterSelectAll.calls) &&
+        commandDeltaCount(
+          beforeSetup.calls,
+          afterSelectAll.calls,
+          (command) => /retire|delete|remove|purge/.test(command),
+        ) === 0,
+    );
+    recordCheck(
+      `selected-removal.${viewport.id}.no-late-incarnation`,
+      (await removeButtonFor(2).count()) === 1 &&
+        (await removeButtonFor(2).isDisabled()),
+    );
+
+    // Positive control only after the immutable-identity regression passes:
+    // explicit uncheck/recheck of the chosen row on the supported snapshot
+    // enables removal for both visible rows, still with zero mutation IPC.
+    await chosenCheckbox.uncheck();
+    await waitSelectedCount(1, "selected-removal-unchecked-chosen");
+    await chosenCheckbox.check();
+    await waitSelectedCount(2, "selected-removal-rechecked-chosen");
+    await waitFor(async () => {
+      const button = removeButtonFor(2);
+      return (await button.count()) === 1 && !(await button.isDisabled()) ? true : null;
+    }, "selected-removal-recheck-enables-remove");
+    const afterRecheck = await snapshotProof(page);
+    recordCheck(
+      `selected-removal.${viewport.id}.uncheck-recheck-enables-remove`,
+      (await chosenCheckbox.isChecked()) &&
+        (await otherCheckbox.isChecked()) &&
+        (await removeButtonFor(2).count()) === 1 &&
+        !(await removeButtonFor(2).isDisabled()) &&
+        hasNoMutationIpc(afterRecheck.calls),
+    );
+  } catch (failure) {
+    // No failure screenshot is written: the rendered page may contain
+    // forbidden synthetic tokens/ids. Bounded sanitized diagnostics.json
+    // (written by main) is the only failure record.
     throw failure;
   } finally {
     // Best-effort: settle any held mock IPC so no promise outlives the page.
@@ -2676,6 +2883,8 @@ async function main() {
       if (viewport.id === "desktop") {
         currentStep = "selected-removal";
         await runSelectedRemovalTracer(browser, viewport);
+        currentStep = "selected-removal-identity";
+        await runSelectedRemovalIdentityTracer(browser, viewport);
       }
       await runViewport(browser, viewport);
       currentStep = "queue-normal";
