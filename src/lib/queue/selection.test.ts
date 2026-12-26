@@ -265,14 +265,14 @@ describe("QueueScreen source guards: selected pause", () => {
     assert.ok(queueSrc.includes("{checkedCount} selected"), "missing honest selected count");
     assert.ok(queueSrc.includes("Pause ${checkedCount} visible selected downloads"));
     assert.ok(queueSrc.includes("Stop ${checkedCount} selected downloads (unavailable"), "Stop button missing");
-    assert.ok(queueSrc.includes("Remove ${checkedCount} selected downloads (unavailable"), "Remove button missing");
+    assert.ok(queueSrc.includes("aria-label={`Remove ${checkedCount} selected downloads`}"), "Remove button missing");
   });
 
-  it("gates Pause while Stop and Remove remain disabled", () => {
+  it("gates Pause and selected Remove while Stop remains disabled", () => {
     const selectBar = selectBarSection(queueSrc);
     assert.ok(!selectBar.includes("bulk-bar"), "extraction must not leak into the daemon-wide bulk bar");
     const disabledButtons = selectBar.match(/disabled=\{true\}/g) ?? [];
-    assert.ok(disabledButtons.length >= 2, "Stop and Remove remain disabled");
+    assert.ok(disabledButtons.length >= 1, "Stop remains disabled");
     // Each labeled control must be independently disabled: co-locate
     // disabled={true} with its own unavailable aria-label inside one
     // <button> opening tag, scoped to the select-bar extraction only.
@@ -294,11 +294,12 @@ describe("QueueScreen source guards: selected pause", () => {
     );
     assert.ok(stopButton, "Stop selected button must be individually disabled={true} with unavailable label");
     const removeButton = selectBar.match(
-      /<button[^>]*disabled=\{true\}[^>]*Remove \$\{checkedCount\} selected downloads \(unavailable/,
+      /<button[^>]*disabled=\{selectedRemoveDisabled\}[^>]*aria-label=\{`Remove \$\{checkedCount\} selected downloads`\}/,
     );
-    assert.ok(removeButton, "Remove selected button must be individually disabled={true} with unavailable label");
-    assert.ok(selectBar.includes("Selected Stop and Remove are unavailable"), "missing unavailable wording");
-    assert.ok(selectBar.includes('aria-describedby="select-actions-unavailable"'), "buttons must reference the reason");
+    assert.ok(removeButton, "Remove selected button must use enabled eligibility gating, not permanent disabled");
+    assert.ok(selectBar.includes("onclick={openSelectedRemoval}"), "Remove must open the explicit confirmation");
+    assert.ok(selectBar.includes("Selected Stop is unavailable"), "missing unavailable wording");
+    assert.ok(selectBar.includes('aria-describedby="select-actions-unavailable"'), "Stop button must reference the reason");
     assert.ok(selectBar.includes('id="select-actions-unavailable"'), "reason note must have a stable id");
   });
 
