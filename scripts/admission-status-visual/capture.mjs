@@ -1240,7 +1240,9 @@ async function runSelectedRemovalTracer(browser, viewport) {
   const selectedRemoveButton = page
     .getByRole("group", { name: "Apply to the selected downloads", exact: true })
     .getByRole("button", { name: /^Remove 2 selected downloads(?: |$)/ });
-  const cancelRemoveButton = page.getByRole("button", { name: /^Cancel$/i });
+  const cancelRemoveButton = page
+    .locator(".selected-remove-confirm")
+    .getByRole("button", { name: /^Cancel$/i });
 
   try {
     currentStep = "selected-removal";
@@ -1327,9 +1329,10 @@ async function runSelectedRemovalTracer(browser, viewport) {
 
     // Confirm: click the real selected Remove button and verify the visible
     // explicit confirmation says downloaded files are kept and names count
-    // 2. The confirmation region is read when present (same .remove-confirm
-    // markup as the single-row retire flow); otherwise the visible page
-    // text is the confirmation surface. No DOM state is faked.
+    // 2. The confirmation text is read strictly from the
+    // .selected-remove-confirm region; the permanent selected-remove help
+    // outside that region is never used as confirmation text. No DOM state
+    // is faked.
     currentStep = "selected-remove-confirm";
     const beforeRemove = await snapshotProof(page);
     await selectedRemoveButton.click();
@@ -1338,11 +1341,11 @@ async function runSelectedRemovalTracer(browser, viewport) {
       "selected-remove-confirm-cancel-visible",
     );
     const selectedRemoveConfirmText = async () => {
-      const region = page.locator(".remove-confirm");
+      const region = page.locator(".selected-remove-confirm");
       if ((await region.count()) === 1) {
         return ((await region.textContent().catch(() => "")) ?? "");
       }
-      return pageText(page);
+      return "";
     };
     await waitFor(async () => {
       const text = await selectedRemoveConfirmText();
@@ -1363,19 +1366,23 @@ async function runSelectedRemovalTracer(browser, viewport) {
     );
     await captureState(page, viewport, "selected-remove-confirm");
 
-    // Cancel: click the actual Cancel button; the confirmation must be
-    // gone and no retire/delete/purge call may have been sent.
+    // Cancel: click the actual Cancel button; the .selected-remove-confirm
+    // region and its Cancel button must be gone (the permanent
+    // selected-remove help outside the region may still say downloaded
+    // files are kept and is not asserted absent) and no
+    // retire/delete/purge call may have been sent.
     await cancelRemoveButton.click();
     await waitFor(async () => {
       if ((await cancelRemoveButton.count()) !== 0) return null;
-      const text = await selectedRemoveConfirmText();
-      return /downloaded files?[^.]*kept/i.test(text) ? null : true;
+      return (await page.locator(".selected-remove-confirm").count()) === 0
+        ? true
+        : null;
     }, "selected-remove-confirm-cancelled");
     const afterCancel = await snapshotProof(page);
     recordCheck(
       `selected-remove-confirm.${viewport.id}.cancelled-confirmation-gone`,
       (await cancelRemoveButton.count()) === 0 &&
-        (await page.locator(".remove-confirm").count()) === 0,
+        (await page.locator(".selected-remove-confirm").count()) === 0,
     );
     recordCheck(
       `selected-remove-confirm.${viewport.id}.cancelled-no-retire-delete-purge`,
