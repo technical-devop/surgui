@@ -64,98 +64,6 @@ UPSTREAM_LICENSE_NAME="LICENSE"
 COLLISION_TEST="$REPO_ROOT/third-party/surge/collision-naming_test.go"
 COLLISION_API_TEST="$REPO_ROOT/third-party/surge/collision-api_test.go"
 STATE_LOCK_TEST="$REPO_ROOT/third-party/surge/state_lock_test.go"
-COLLISION_CHECKED_IN_SOURCES=(
-  "$COLLISION_TEST"
-  "$COLLISION_API_TEST"
-  "$STATE_LOCK_TEST"
-  "$REPO_ROOT/third-party/surge/windows-startup-diagnostic_test.go"
-)
-# Fixed compile-time literal allowlist of public repository/upstream Go source
-# basenames for CI-only collision compile diagnostics. Any other compiler path
-# basename is reported as OTHER so arbitrary basenames cannot leak.
-COLLISION_DIAG_ALLOWED_BASENAMES=(
-  "collision-naming_test.go"
-  "collision-api_test.go"
-  "events.go"
-  "manager.go"
-  "pause_resume.go"
-  "attempt_lifecycle.go"
-  "attempt_identity.go"
-  "scheduler.go"
-  "db.go"
-  "state.go"
-  "models.go"
-  "errors.go"
-  "event_bus.go"
-  "artifact.go"
-  "cmd_test.go"
-  "collision_prompt.go"
-  "duplicate.go"
-  "fetch_session.go"
-  "file_utils.go"
-  "filename_test.go"
-  "http_api.go"
-  "interface.go"
-  "local_service.go"
-  "local_service_test.go"
-  "manager_test.go"
-  "removal_publication_test.go"
-  "replacement_recovery.go"
-  "replacement_recovery_open_unix.go"
-  "replacement_recovery_open_windows.go"
-  "replacement_recovery_perms_unix.go"
-  "replacement_recovery_perms_windows.go"
-  "replacement_working_open_unix.go"
-  "replacement_working_open_windows.go"
-  "restart_handoff_unix.go"
-  "restart_handoff_windows.go"
-  "resume_concurrency_test.go"
-  "resume_publication_test.go"
-  "rm.go"
-  "root.go"
-  "root_downloads.go"
-  "root_http_server.go"
-  "root_startup.go"
-  "server.go"
-  "settings.go"
-  "shutdown.go"
-  "state_lock_test.go"
-  "state_ownership.go"
-  "state_store_lock.go"
-  "state_store_lock_unix.go"
-  "state_store_lock_windows.go"
-  "state_test.go"
-  "sync_dir_unix.go"
-  "sync_dir_windows.go"
-  "windows-startup-diagnostic_test.go"
-)
-# CI-only compile diagnostics opt-in: requires BOTH the explicit workflow flag
-# SURGUI_CI_COLLISION_COMPILE_DIAGNOSTIC=1 (set solely by the Linux workflow
-# build step) AND GITHUB_ACTIONS=true (set by the runner). Otherwise all
-# diagnostics are skipped and the normal fail-closed gates are unchanged.
-COLLISION_COMPILE_DIAGNOSTIC_ENABLED=false
-if [ "${GITHUB_ACTIONS:-}" = "true" ] && [ "${SURGUI_CI_COLLISION_COMPILE_DIAGNOSTIC:-}" = "1" ]; then
-  COLLISION_COMPILE_DIAGNOSTIC_ENABLED=true
-fi
-# CI-only collision failed-test diagnostics opt-in: requires BOTH the explicit
-# workflow flag SURGUI_CI_COLLISION_FAILED_TEST_DIAGNOSTIC=1 AND
-# GITHUB_ACTIONS=true. Otherwise failed-test names are not emitted.
-COLLISION_FAILED_TEST_DIAGNOSTIC_ENABLED=false
-if [ "${GITHUB_ACTIONS:-}" = "true" ] && [ "${SURGUI_CI_COLLISION_FAILED_TEST_DIAGNOSTIC:-}" = "1" ]; then
-  COLLISION_FAILED_TEST_DIAGNOSTIC_ENABLED=true
-fi
-ADMISSION_COMMIT_FAILED_TEST_DIAGNOSTIC_ENABLED=false
-if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
-  ADMISSION_COMMIT_FAILED_TEST_DIAGNOSTIC_ENABLED=true
-fi
-# CI-only startup TUI location diagnostics opt-in: requires GITHUB_ACTIONS=true
-# (set by the runner). Without it no SURGUI_TUI_LINE record is emitted and the
-# normal fail-closed gates are unchanged. Records are bounded numeric locations
-# only: no raw source, paths, messages, or identifiers are ever printed.
-STARTUP_TUI_LINE_DIAGNOSTIC_ENABLED=false
-if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
-  STARTUP_TUI_LINE_DIAGNOSTIC_ENABLED=true
-fi
 # Exactly six no-child in-process state-lock tests. The subprocess fixture is
 # retained in state_lock_test.go but is not invoked in production build gates
 # because whole process-tree/parent-child teardown cannot be guaranteed on
@@ -625,323 +533,6 @@ run_clean_bounded_test() {
     return 1
   fi
   return "$test_status"
-}
-
-emit_collision_compile_diagnostic() {
-  if [ "$COLLISION_COMPILE_DIAGNOSTIC_ENABLED" != "true" ]; then
-    return 0
-  fi
-  local label="$1"
-  local log_path="$2"
-  local total=0 emitted=0 suppressed=0 max_errors=64
-  local c_undefined=0 c_type=0 c_cannot_use=0 c_missing_import=0 c_syntax=0 c_other=0
-  local cat base safe_base allowed_base lnum cnum ident candidate file
-  while IFS=$'\t' read -r cat base lnum cnum ident; do
-    case "$cat" in
-      undefined|type|cannot_use|missing_import|syntax|other) ;;
-      *) continue ;;
-    esac
-    if [ "${#base}" -gt 64 ] || [[ ! "$base" =~ ^[A-Za-z0-9_-][A-Za-z0-9._-]*\.go$ ]]; then
-      continue
-    fi
-    if [[ ! "$lnum" =~ ^[1-9][0-9]{0,5}$ ]] || [[ ! "$cnum" =~ ^[1-9][0-9]{0,5}$ ]]; then
-      continue
-    fi
-    safe_base="OTHER"
-    for allowed_base in "${COLLISION_DIAG_ALLOWED_BASENAMES[@]}"; do
-      if [ "$base" = "$allowed_base" ]; then
-        safe_base="$allowed_base"
-        break
-      fi
-    done
-    total=$((total + 1))
-    case "$cat" in
-      undefined) c_undefined=$((c_undefined + 1)) ;;
-      type) c_type=$((c_type + 1)) ;;
-      cannot_use) c_cannot_use=$((c_cannot_use + 1)) ;;
-      missing_import) c_missing_import=$((c_missing_import + 1)) ;;
-      syntax) c_syntax=$((c_syntax + 1)) ;;
-      other) c_other=$((c_other + 1)) ;;
-    esac
-    candidate="$ident"
-    ident="NONE"
-    if [ "$cat" = "undefined" ] || [ "$cat" = "type" ]; then
-      if [ -n "$candidate" ] && [ "$candidate" != "-" ] && [ "${#candidate}" -le 64 ] && [[ "$candidate" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
-        for file in "${COLLISION_CHECKED_IN_SOURCES[@]}"; do
-          if [ -f "$file" ] && LC_ALL=C grep -Fqw -- "$candidate" "$file" 2>/dev/null; then
-            ident="$candidate"
-            break
-          fi
-        done
-      fi
-    fi
-    if [ "$emitted" -lt "$max_errors" ]; then
-      printf 'SURGUI_COLLISION_COMPILE_DIAG label=%s category=%s basename=%s line=%s column=%s identifier=%s\n' \
-        "$label" "$cat" "$safe_base" "$lnum" "$cnum" "$ident"
-      emitted=$((emitted + 1))
-    fi
-  done < <(
-    LC_ALL=C awk '
-      function valid_base(s) {
-        return length(s) <= 64 && s ~ /^[A-Za-z0-9_-][A-Za-z0-9._-]*\.go$/
-      }
-      function valid_ident(s) {
-        return length(s) <= 64 && s ~ /^[A-Za-z_][A-Za-z0-9_]*$/
-      }
-      {
-        line = $0
-        sub(/\r$/, "", line)
-        if (line ~ /^vet: /) line = substr(line, 6)
-        if (line !~ /^[^:]+:[0-9]+:[0-9]+: /) next
-        p1 = index(line, ":")
-        if (p1 <= 1) next
-        path = substr(line, 1, p1 - 1)
-        rest = substr(line, p1 + 1)
-        p2 = index(rest, ":")
-        if (p2 <= 1) next
-        lnum = substr(rest, 1, p2 - 1)
-        rest = substr(rest, p2 + 1)
-        p3 = index(rest, ":")
-        if (p3 <= 1) next
-        cnum = substr(rest, 1, p3 - 1)
-        msg = substr(rest, p3 + 1)
-        if (substr(msg, 1, 1) == " ") msg = substr(msg, 2)
-        if (length(lnum) > 6 || lnum !~ /^[1-9][0-9]*$/) next
-        if (length(cnum) > 6 || cnum !~ /^[1-9][0-9]*$/) next
-        n = split(path, parts, "/")
-        base = parts[n]
-        if (!valid_base(base)) next
-        cat = "other"
-        ident = ""
-        if (msg ~ /^undefined: /) {
-          cat = "undefined"
-          tok = substr(msg, 12)
-          sub(/[ \t].*$/, "", tok)
-          if (valid_ident(tok)) ident = tok
-        } else if (msg ~ /^[A-Za-z_][A-Za-z0-9_]* is not a type/) {
-          cat = "type"
-          tok = msg
-          sub(/ .*$/, "", tok)
-          if (valid_ident(tok)) ident = tok
-        } else if (msg ~ /^unknown type [A-Za-z_]/) {
-          cat = "type"
-          tok = substr(msg, 14)
-          sub(/[^A-Za-z0-9_].*$/, "", tok)
-          if (valid_ident(tok)) ident = tok
-        } else if (msg ~ /^cannot use /) {
-          cat = "cannot_use"
-        } else if (msg ~ /imported and not used/ || msg ~ /no required module provides package/ || msg ~ /missing import/ || msg ~ /cannot find package/ || msg ~ /could not import/ || msg ~ /is not in std/) {
-          cat = "missing_import"
-        } else if (msg ~ /syntax error/ || msg ~ /^expected / || msg ~ /^unexpected /) {
-          cat = "syntax"
-        }
-        printf "%s\t%s\t%s\t%s\t%s\n", cat, base, lnum, cnum, (ident == "" ? "-" : ident)
-      }
-    ' "$log_path"
-  )
-  suppressed=$((total - emitted))
-  printf 'SURGUI_COLLISION_COMPILE_DIAG_SUMMARY label=%s errors_total=%d errors_emitted=%d errors_suppressed=%d count_undefined=%d count_type=%d count_cannot_use=%d count_missing_import=%d count_syntax=%d count_other=%d\n' \
-    "$label" "$total" "$emitted" "$suppressed" "$c_undefined" "$c_type" "$c_cannot_use" "$c_missing_import" "$c_syntax" "$c_other"
-}
-emit_collision_compile_diagnostic_before_run() {
-  if [ "$COLLISION_COMPILE_DIAGNOSTIC_ENABLED" != "true" ]; then
-    return 0
-  fi
-  local label="$1" status="$2" log_path="$3"
-  if [ "$status" -eq 0 ] || [ -n "$BOUNDED_PROCESS_ERROR" ] || [ ! -f "$log_path" ]; then
-    return 0
-  fi
-  if LC_ALL=C grep -Fq '=== RUN   ' "$log_path" 2>/dev/null; then
-    return 0
-  fi
-  emit_collision_compile_diagnostic "$label" "$log_path"
-}
-emit_collision_failed_test_names() {
-  if [ "$COLLISION_FAILED_TEST_DIAGNOSTIC_ENABLED" != "true" ]; then
-    return 0
-  fi
-  local suite="$1"
-  local log_path="$2"
-  shift 2
-  local name failed_count=0
-  if [ -f "$log_path" ]; then
-    for name in "$@"; do
-      if LC_ALL=C grep -Eq -- "^--- FAIL: ${name} \\(" "$log_path" 2>/dev/null; then
-        printf 'SURGUI_FAILED_TEST platform=linux suite=%s name=%s\n' "$suite" "$name"
-        failed_count=$((failed_count + 1))
-      fi
-    done
-  fi
-  printf 'SURGUI_FAILED_TEST_SUMMARY platform=linux suite=%s count=%d\n' "$suite" "$failed_count"
-  # These are output-record locations only, not asserted failure locations;
-  # matched records may include non-failure logs.
-  local line_prefix=""
-  case "$suite" in
-    collision_naming) line_prefix='collision-naming_test.go:' ;;
-    collision_api) line_prefix='collision-api_test.go:' ;;
-  esac
-  if [ -n "$line_prefix" ] && [ -f "$log_path" ]; then
-    LC_ALL=C awk -v suite="$suite" -v line_prefix="$line_prefix" '
-      BEGIN { count = 0; emitted = 0 }
-      {
-        line = $0
-        sub(/\r$/, "", line)
-        sub(/^[[:space:]]*/, "", line)
-        if (substr(line, 1, length(line_prefix)) != line_prefix) next
-        rest = substr(line, length(line_prefix) + 1)
-        if (rest !~ /^[0-9]+:/) next
-        sub(/:.*/, "", rest)
-        if (length(rest) < 1 || length(rest) > 6) next
-        if (rest in seen) next
-        seen[rest] = 1
-        count++
-        if (emitted < 100) {
-          printf "SURGUI_TEST_LINE platform=linux suite=%s line=%s\n", suite, rest
-          emitted++
-        }
-      }
-      END {
-        printf "SURGUI_TEST_LINE_SUMMARY platform=linux suite=%s count=%d\n", suite, count
-      }
-    ' "$log_path" 2>/dev/null
-  else
-    printf 'SURGUI_TEST_LINE_SUMMARY platform=linux suite=%s count=0\n' "$suite"
-  fi
-}
-emit_admission_commit_failed_test_diagnostic() {
-  if [ "$ADMISSION_COMMIT_FAILED_TEST_DIAGNOSTIC_ENABLED" != "true" ]; then
-    return 0
-  fi
-  local log_path="$1"
-  local name failed_count=0 line_count=0 emitted_lines=0
-  local compile_failed=false line_number
-  if [ ! -f "$log_path" ] || ! LC_ALL=C grep -Eq -- '^=== RUN   ' "$log_path" 2>/dev/null; then
-    compile_failed=true
-  fi
-  if [ "$compile_failed" = "false" ]; then
-    for name in "${ADMISSION_COMMIT_TEST_NAMES[@]}"; do
-      if LC_ALL=C grep -Eq -- "^--- FAIL: ${name} \\(" "$log_path" 2>/dev/null; then
-        printf 'SURGUI_STORE_FAIL platform=linux name=%s\n' "$name"
-        failed_count=$((failed_count + 1))
-      fi
-    done
-  fi
-  printf 'SURGUI_STORE_FAIL_SUMMARY platform=linux count=%d\n' "$failed_count"
-  if [ "$compile_failed" = "false" ] && [ -f "$ADMISSION_COMMIT_TEST_GO" ] && [ "$ADMISSION_COMMIT_TEST_GO" != "$log_path" ]; then
-    while IFS= read -r line_number; do
-      case "$line_number" in
-        ''|*[!0-9]*|0*) continue ;;
-      esac
-      if [ "${#line_number}" -gt 6 ]; then
-        continue
-      fi
-      if [ "$emitted_lines" -lt 100 ]; then
-        printf 'SURGUI_STORE_LINE platform=linux line=%s\n' "$line_number"
-        emitted_lines=$((emitted_lines + 1))
-      fi
-      line_count=$((line_count + 1))
-    done < <(
-      LC_ALL=C awk '
-        BEGIN { line_prefix = "admission_commit_test.go:"; allowed_count = 0 }
-        FNR == NR {
-          if ($0 ~ /\.(Fatalf|Fatal|Errorf|Error|Logf|Log)\(/) {
-            if (FNR >= 1 && FNR <= 999999) {
-              allowed[FNR] = 1
-              order[++allowed_count] = FNR
-            }
-          }
-          next
-        }
-        {
-          line = $0
-          sub(/\r$/, "", line)
-          sub(/^[[:space:]]*/, "", line)
-          if (substr(line, 1, length(line_prefix)) != line_prefix) next
-          rest = substr(line, length(line_prefix) + 1)
-          if (rest !~ /^[0-9]+:/) next
-          sub(/:.*/, "", rest)
-          if (length(rest) < 1 || length(rest) > 6) next
-          if (substr(rest, 1, 1) == "0") next
-          if (rest in allowed) seen[rest] = 1
-        }
-        END {
-          for (i = 1; i <= allowed_count; i++) {
-            n = order[i]
-            canonical = sprintf("%d", n)
-            if (canonical in seen) print canonical
-          }
-        }
-      ' "$ADMISSION_COMMIT_TEST_GO" "$log_path" 2>/dev/null
-    )
-  fi
-  printf 'SURGUI_STORE_LINE_SUMMARY platform=linux count=%d\n' "$line_count"
-}
-# Bounded CI-only startup TUI diagnostic: on a nonzero native exit of the
-# startup TUI selection test run, report only numeric source locations from
-# the fixed file internal/tui/startup_selection_test.go. The allowlist is
-# built independently from that exact source file (lines carrying a
-# .Fatal/.Fatalf/.Error/.Errorf marker, or a test-helper caller site:
-# newTUIStartupMembershipFixture( / enqueueTUIStartupMembership( / waitStarted( /
-# shutdownTUIStartupManagerBounded( / setupTestEnv( - these helpers call
-# t.Helper, so failure records attribute to the caller). Only the intersection
-# with anchored numeric locations found in the captured startup TUI output is
-# emitted, unique and sorted, at most 100 records, plus one fixed summary.
-# No raw source, path, message, or identifier is ever printed; compile
-# failures and empty/missing captures emit only the fixed count=0 summary.
-emit_startup_tui_line_diagnostic() {
-  if [ "$STARTUP_TUI_LINE_DIAGNOSTIC_ENABLED" != "true" ]; then
-    return 0
-  fi
-  local log_path="$1"
-  local line_count=0 emitted_lines=0
-  if [ -f "$STARTUP_TUI_TEST_GO" ] && [ -f "$log_path" ] && LC_ALL=C grep -Fq '=== RUN   ' "$log_path" 2>/dev/null; then
-    while IFS= read -r line_number; do
-      case "$line_number" in
-        ''|*[!0-9]*|0*) continue ;;
-      esac
-      if [ "${#line_number}" -gt 6 ]; then
-        continue
-      fi
-      if [ "$emitted_lines" -lt 100 ]; then
-        printf 'SURGUI_TUI_LINE platform=linux line=%s\n' "$line_number"
-        emitted_lines=$((emitted_lines + 1))
-      fi
-      line_count=$((line_count + 1))
-    done < <(
-      LC_ALL=C awk '
-        BEGIN { line_prefix = "startup_selection_test.go:"; allowed_count = 0 }
-        FNR == NR {
-          if ($0 ~ /\.(Fatal|Fatalf|Error|Errorf)/ || $0 ~ /newTUIStartupMembershipFixture\(/ || $0 ~ /enqueueTUIStartupMembership\(/ || $0 ~ /waitStarted\(/ || $0 ~ /shutdownTUIStartupManagerBounded\(/ || $0 ~ /setupTestEnv\(/) {
-            if (FNR >= 1 && FNR <= 999999) {
-              allowed[FNR] = 1
-              order[++allowed_count] = FNR
-            }
-          }
-          next
-        }
-        {
-          line = $0
-          sub(/\r$/, "", line)
-          sub(/^[[:space:]]*/, "", line)
-          if (substr(line, 1, length(line_prefix)) != line_prefix) next
-          rest = substr(line, length(line_prefix) + 1)
-          if (rest !~ /^[0-9]+:/) next
-          sub(/:.*/, "", rest)
-          if (length(rest) < 1 || length(rest) > 6) next
-          if (substr(rest, 1, 1) == "0") next
-          if (rest in allowed) seen[rest] = 1
-        }
-        END {
-          for (i = 1; i <= allowed_count; i++) {
-            n = order[i]
-            canonical = sprintf("%d", n)
-            if (canonical in seen) print canonical
-          }
-        }
-      ' "$STARTUP_TUI_TEST_GO" "$log_path" 2>/dev/null
-    )
-  fi
-  printf 'SURGUI_TUI_LINE_SUMMARY platform=linux count=%d\n' "$line_count"
 }
 
 echo "Downloading pinned Surge source archive (in-repo staging only)..."
@@ -1545,7 +1136,6 @@ done
 echo "Running collision naming regression tests (fail closed, clean env, bounded log)..."
 COLLISION_TEST_STATUS=0
 run_clean_bounded_test "$COLLISION_TEST_LOG" go test -p 1 ./internal/orchestrator -run "^(${COLLISION_RUN_PATTERN})$" -count=1 -v || COLLISION_TEST_STATUS=$?
-emit_collision_compile_diagnostic_before_run collision_naming "$COLLISION_TEST_STATUS" "$COLLISION_TEST_LOG"
 for name in "${COLLISION_TEST_NAMES[@]}"; do
   if ! grep -Fq "=== RUN   ${name}" "$COLLISION_TEST_LOG"; then
     echo "ERROR: go test did not run expected collision naming test: $name (zero-match guard)." >&2
@@ -1553,7 +1143,6 @@ for name in "${COLLISION_TEST_NAMES[@]}"; do
   fi
 done
 if [ "$COLLISION_TEST_STATUS" -ne 0 ]; then
-  emit_collision_failed_test_names collision_naming "$COLLISION_TEST_LOG" "${COLLISION_TEST_NAMES[@]}"
   echo "ERROR: collision naming go test failed with exit code ${COLLISION_TEST_STATUS}." >&2
   exit 1
 fi
@@ -1599,7 +1188,6 @@ done
 echo "Running collision API regression tests (fail closed, clean env, bounded log)..."
 COLLISION_API_TEST_STATUS=0
 run_clean_bounded_test "$COLLISION_API_TEST_LOG" go test -p 1 ./cmd -run "^(${COLLISION_API_RUN_PATTERN})$" -count=1 -v || COLLISION_API_TEST_STATUS=$?
-emit_collision_compile_diagnostic_before_run collision_api "$COLLISION_API_TEST_STATUS" "$COLLISION_API_TEST_LOG"
 for name in "${COLLISION_API_TEST_NAMES[@]}"; do
   if ! grep -Fq "=== RUN   ${name}" "$COLLISION_API_TEST_LOG"; then
     echo "ERROR: go test did not run expected collision API test: $name (zero-match guard)." >&2
@@ -1607,7 +1195,6 @@ for name in "${COLLISION_API_TEST_NAMES[@]}"; do
   fi
 done
 if [ "$COLLISION_API_TEST_STATUS" -ne 0 ]; then
-  emit_collision_failed_test_names collision_api "$COLLISION_API_TEST_LOG" "${COLLISION_API_TEST_NAMES[@]}"
   echo "ERROR: collision API go test failed with exit code ${COLLISION_API_TEST_STATUS}." >&2
   exit 1
 fi
@@ -1637,9 +1224,6 @@ for name in "${ADMISSION_COMMIT_TEST_NAMES[@]}"; do
 done
 ADMISSION_COMMIT_TEST_STATUS=0
 run_clean_bounded_test "$ADMISSION_COMMIT_TEST_LOG" go test -p 1 ./internal/store -run "^(${ADMISSION_COMMIT_RUN_PATTERN})$" -count=1 -v || ADMISSION_COMMIT_TEST_STATUS=$?
-if [ "$ADMISSION_COMMIT_TEST_STATUS" -ne 0 ]; then
-  emit_admission_commit_failed_test_diagnostic "$ADMISSION_COMMIT_TEST_LOG"
-fi
 if grep -Eq -- '^[[:space:]]*--- SKIP:' "$ADMISSION_COMMIT_TEST_LOG" 2>/dev/null; then
   echo "ERROR: admission commit store test reported an explicit capability skip (including unavailable Windows symlink privilege); no-skip gate fails closed." >&2
   exit 1
@@ -1752,51 +1336,6 @@ if [ "$STARTUP_SERVICE_TEST_STATUS" -ne 0 ]; then
   exit 1
 fi
 
-# Emit only source-allowlisted assertion locations; never reproduce captured text.
-# Use the existing CI location-diagnostic flag, and additionally check the runner.
-# A compile failure, panic, missing input, or no matching location has one fixed
-# no-location record. The source allowlist is built independently of the log.
-emit_admission_http_line_diagnostic() {
-  [ "${GITHUB_ACTIONS:-}" = "true" ] && [ "$STARTUP_TUI_LINE_DIAGNOSTIC_ENABLED" = "true" ] || return 0
-  local source_path="$1" log_path="$2" result
-  if [ -f "$source_path" ] && [ -f "$log_path" ] && result="$(LC_ALL=C awk '
-    FILENAME == ARGV[1] {
-      source_lines = FNR
-      if ($0 ~ /(^|[^[:alnum:]_])t[.](Fatal|Fatalf|Error|Errorf)[[:space:]]*\(/ ||
-          $0 ~ /(^|[^[:alnum:]_])(request|checkState)[[:space:]]*\(/)
-        allowed[FNR] = 1
-      next
-    }
-    /^=== RUN   / { ran = 1 }
-    /^[[:space:]]*panic:/ { panicked = 1 }
-    {
-      text = $0
-      while (match(text, /(^|[[:space:]\/\\])admission_http_test[.]go:[0-9]+:/)) {
-        location = substr(text, RSTART, RLENGTH)
-        sub(/^.*[.]go:/, "", location)
-        sub(/:$/, "", location)
-        if (length(location) <= 6 && (location + 0) in allowed)
-          found[location + 0] = 1
-        text = substr(text, RSTART + RLENGTH)
-      }
-    }
-    END {
-      count = 0
-      if (ran && !panicked)
-        for (i = 1; i <= source_lines && count < 100; i++)
-          if (i in found) {
-            printf "SURGUI_ADMISSION_HTTP_LINE line=%d\n", i
-            count++
-          }
-      if (!count) print "SURGUI_ADMISSION_HTTP_NO_LOCATION"
-    }
-  ' "$source_path" "$log_path" 2>/dev/null)" && [ -n "$result" ]; then
-    printf '%s\n' "$result"
-  else
-    printf 'SURGUI_ADMISSION_HTTP_NO_LOCATION\n'
-  fi
-}
-
 echo "Running admission-managed startup selection tests (cmd, bounded, fail closed)..."
 STARTUP_CMD_RUN_PATTERN=""
 for name in "${STARTUP_CMD_TEST_NAMES[@]}"; do
@@ -1816,9 +1355,6 @@ for name in "${STARTUP_CMD_TEST_NAMES[@]}"; do
 done
 STARTUP_CMD_TEST_STATUS=0
 run_clean_bounded_test "$STARTUP_CMD_TEST_LOG" go test -p 1 ./cmd -run "^(${STARTUP_CMD_RUN_PATTERN})$" -count=1 -v || STARTUP_CMD_TEST_STATUS=$?
-if [ "$STARTUP_CMD_TEST_STATUS" -ne 0 ]; then
-  emit_admission_http_line_diagnostic "$SRC_DIR/cmd/admission_http_test.go" "$STARTUP_CMD_TEST_LOG"
-fi
 if grep -Eq -- '^[[:space:]]*--- SKIP:' "$STARTUP_CMD_TEST_LOG" 2>/dev/null; then
   echo "ERROR: startup cmd test reported an explicit skip; no-skip gate fails closed." >&2
   exit 1
@@ -1853,9 +1389,6 @@ for name in "${STARTUP_TUI_TEST_NAMES[@]}"; do
 done
 STARTUP_TUI_TEST_STATUS=0
 run_clean_bounded_test "$STARTUP_TUI_TEST_LOG" go test -p 1 ./internal/tui -run "^(${STARTUP_TUI_RUN_PATTERN})$" -count=1 -v || STARTUP_TUI_TEST_STATUS=$?
-if [ "$STARTUP_TUI_TEST_STATUS" -ne 0 ]; then
-  emit_startup_tui_line_diagnostic "$STARTUP_TUI_TEST_LOG"
-fi
 if grep -Eq -- '^[[:space:]]*--- SKIP:' "$STARTUP_TUI_TEST_LOG" 2>/dev/null; then
   echo "ERROR: startup TUI test reported an explicit skip; no-skip gate fails closed." >&2
   exit 1
