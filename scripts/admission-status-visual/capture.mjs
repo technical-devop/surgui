@@ -1196,12 +1196,14 @@ async function runViewport(browser, viewport) {
   }
 }
 
-// Independent selected-record removal test-first tracer: one fresh desktop
-// page/context, synthetic IPC fixture only, no screenshot (this scenario is
-// expected to fail on the disabled baseline control). Real Refresh loads the
-// eligible two-row fixture; real checkbox clicks create the selection, the
-// selected Pause control is the live positive setup control, and the final
-// named assertion requires the selected-record Remove action to be enabled.
+// Independent selected-record removal tracer: one fresh page/context per
+// viewport, synthetic IPC fixture only. Real Refresh loads the eligible
+// two-row fixture; real checkbox clicks create the selection, the selected
+// Pause control is the live positive setup control, and the selected-record
+// Remove action must be enabled. Captures selected-remove-ready and
+// selected-remove-confirm (each guarded by the synthetic-secret absence
+// check immediately before captureState), then cancels the real
+// confirmation and asserts it is gone with zero retire/delete/purge calls.
 async function runSelectedRemovalTracer(browser, viewport) {
   currentViewport = viewport.id;
   const context = await browser.newContext({
@@ -1238,6 +1240,7 @@ async function runSelectedRemovalTracer(browser, viewport) {
   const selectedRemoveButton = page
     .getByRole("group", { name: "Apply to the selected downloads", exact: true })
     .getByRole("button", { name: /^Remove 2 selected downloads(?: |$)/ });
+  const cancelRemoveButton = page.getByRole("button", { name: /^Cancel$/i });
 
   try {
     currentStep = "selected-removal";
@@ -1314,10 +1317,82 @@ async function runSelectedRemovalTracer(browser, viewport) {
       `selected-removal.${viewport.id}.remove-enabled`,
       await selectedRemoveButton.isEnabled(),
     );
+    // Ready screenshot: the synthetic-secret absence check runs immediately
+    // before captureState, never after.
+    await assertRetireSecretsAbsent(
+      page,
+      `selected-remove-ready.${viewport.id}.no-synthetic-secrets`,
+    );
+    await captureState(page, viewport, "selected-remove-ready");
+
+    // Confirm: click the real selected Remove button and verify the visible
+    // explicit confirmation says downloaded files are kept and names count
+    // 2. The confirmation region is read when present (same .remove-confirm
+    // markup as the single-row retire flow); otherwise the visible page
+    // text is the confirmation surface. No DOM state is faked.
+    currentStep = "selected-remove-confirm";
+    const beforeRemove = await snapshotProof(page);
+    await selectedRemoveButton.click();
+    await waitFor(
+      async () => ((await cancelRemoveButton.count()) === 1 ? true : null),
+      "selected-remove-confirm-cancel-visible",
+    );
+    const selectedRemoveConfirmText = async () => {
+      const region = page.locator(".remove-confirm");
+      if ((await region.count()) === 1) {
+        return ((await region.textContent().catch(() => "")) ?? "");
+      }
+      return pageText(page);
+    };
+    await waitFor(async () => {
+      const text = await selectedRemoveConfirmText();
+      return /downloaded files?[^.]*kept/i.test(text) && /\b2\b/.test(text) ? text : null;
+    }, "selected-remove-confirm-files-kept-count-2");
+    const confirmText = await selectedRemoveConfirmText();
+    recordCheck(
+      `selected-remove-confirm.${viewport.id}.downloaded-files-kept-count-2`,
+      /downloaded files?[^.]*kept/i.test(confirmText) &&
+        /\b2\b/.test(confirmText) &&
+        (await cancelRemoveButton.count()) === 1 &&
+        (await cancelRemoveButton.isVisible()) &&
+        !(await cancelRemoveButton.isDisabled()),
+    );
+    await assertRetireSecretsAbsent(
+      page,
+      `selected-remove-confirm.${viewport.id}.no-synthetic-secrets`,
+    );
+    await captureState(page, viewport, "selected-remove-confirm");
+
+    // Cancel: click the actual Cancel button; the confirmation must be
+    // gone and no retire/delete/purge call may have been sent.
+    await cancelRemoveButton.click();
+    await waitFor(async () => {
+      if ((await cancelRemoveButton.count()) !== 0) return null;
+      const text = await selectedRemoveConfirmText();
+      return /downloaded files?[^.]*kept/i.test(text) ? null : true;
+    }, "selected-remove-confirm-cancelled");
+    const afterCancel = await snapshotProof(page);
+    recordCheck(
+      `selected-remove-confirm.${viewport.id}.cancelled-confirmation-gone`,
+      (await cancelRemoveButton.count()) === 0 &&
+        (await page.locator(".remove-confirm").count()) === 0,
+    );
+    recordCheck(
+      `selected-remove-confirm.${viewport.id}.cancelled-no-retire-delete-purge`,
+      afterCancel.calls.filter((call) =>
+        /retire|delete|remove|purge/.test(call.command),
+      ).length === 0 &&
+        commandDeltaCount(
+          beforeRemove.calls,
+          afterCancel.calls,
+          (command) => /retire|delete|remove|purge/.test(command),
+        ) === 0,
+    );
   } catch (failure) {
-    // No failure screenshot is written: this unimplemented scenario keeps
-    // existing no-screenshot privacy; the outer handler writes only the
-    // bounded sanitized diagnostics.json and manifest.json failure records.
+    // No failure screenshot is written: the ready/confirm captures above
+    // run only after their synthetic-secret absence checks pass, and the
+    // outer handler writes only the bounded sanitized diagnostics.json
+    // and manifest.json failure records.
     throw failure;
   } finally {
     // Best-effort: settle any held mock IPC so no promise outlives the page.
@@ -2673,10 +2748,8 @@ async function main() {
     for (const viewport of VIEWPORTS) {
       currentViewport = viewport.id;
       currentStep = "initial";
-      if (viewport.id === "desktop") {
-        currentStep = "selected-removal";
-        await runSelectedRemovalTracer(browser, viewport);
-      }
+      currentStep = "selected-removal";
+      await runSelectedRemovalTracer(browser, viewport);
       await runViewport(browser, viewport);
       currentStep = "queue-normal";
       await runQueueViewport(browser, viewport);
