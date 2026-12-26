@@ -42,6 +42,23 @@
 //                        product control is enabled, the existing admission,
 //                        queue-pause, and retirement scenarios run unchanged.
 //
+// Independent selected-removal outcome scenario (fresh page per sub-run
+// and viewport, same real App; the ready/confirm tracer above is unchanged):
+//   selected-remove-requesting
+//                        real Confirm with held retire IPC; exactly one
+//                        chosen retire IPC and "Request 1 — Requesting…"
+//   selected-remove-unconfirmed
+//                        held request released as ambiguous; ordinal 1
+//                        Unconfirmed, ordinal 2 Not attempted, exact one
+//                        retire IPC and no automatic retry/other/delete/purge
+//   selected-remove-requested
+//                        fresh page, 2 valid ACKs; both ordinals REQUESTED,
+//                        exactly chosen+other retire IPCs, no delete/purge
+//   selected-remove-previous-connection
+//                        retire held across real Disconnect + Start bundled
+//                        daemon; previous-connection results are visible
+//                        before the late ACK release, with no new retire IPC
+//
 // Independent queue scenario (fresh page per viewport, same real App):
 //   queue-normal     mock snapshot armed, real Refresh clicked; the two
 //                    synthetic queue rows are visible, none selected
@@ -230,6 +247,17 @@ const RETIRE_RECONNECT_NOTICE =
 const RETIRE_RECONNECT_DISMISS_LABEL = "Dismiss record removal warning";
 const REMOVE_UNAVAILABLE_LABEL_SUFFIX =
   "(unavailable — no matching supported record identity)";
+// Selected-removal outcome copy (QueueScreen selectedRetireStatusLabel +
+// controller SELECTED_RETIRE_UNCONFIRMED_NOTICE); asserted verbatim.
+const SELECTED_REMOVE_REQUESTING_LABEL = "Requesting…";
+const SELECTED_REMOVE_UNCONFIRMED_LABEL =
+  "Unconfirmed — may already have happened; do not retry automatically";
+const SELECTED_REMOVE_NOT_ATTEMPTED_LABEL =
+  "Not attempted — no request was sent for this captured record";
+const SELECTED_REMOVE_REQUESTED_LABEL =
+  "REQUESTED — acknowledgement only, not confirmation the record was removed";
+const SELECTED_REMOVE_UNCONFIRMED_NOTICE =
+  "Selected record removal could not be confirmed. One or more requests may have completed, so some selected records may already have been removed. Nothing was retried automatically; check the queue before taking further action.";
 
 // Every synthetic value that must never enter manifest/diagnostics text.
 // Incarnation values are synthetic daemon tokens, not secrets in production,
@@ -1409,6 +1437,442 @@ async function runSelectedRemovalTracer(browser, viewport) {
       })
       .catch(() => {});
     await context.close();
+  }
+}
+
+// Independent selected-removal outcome scenario: fresh pages (own mock
+// state) per sub-run and viewport, same real App/QueueScreen/controller and
+// the fixture's existing selected mode only. Every visible state is reached
+// by clicking real Refresh/checkboxes/Remove/Confirm/Disconnect/Start
+// buttons; control only arms the fixture for the next real click
+// (enableSelectedRetireScenario / holdNextRetire / releaseHeldRetire /
+// setSelectedRetireOutcomes). No DOM state is faked and the
+// ready/confirm tracer above is unchanged.
+async function runSelectedRemovalOutcomes(browser, viewport) {
+  currentViewport = viewport.id;
+
+  const openFreshSelectedPage = async () => {
+    const context = await browser.newContext({
+      viewport: { width: viewport.width, height: viewport.height },
+      isMobile: viewport.isMobile,
+      hasTouch: viewport.hasTouch,
+    });
+    await context.route("**/*", (route) => {
+      const url = new URL(route.request().url());
+      if (url.hostname === HOST || url.hostname === "localhost") {
+        void route.continue();
+      } else {
+        externalBlocked += 1;
+        void route.abort();
+      }
+    });
+    const page = await context.newPage();
+    page.on("console", (msg) => {
+      if (msg.type() === "error") consoleErrorCount += 1;
+    });
+    page.on("pageerror", () => {
+      pageErrorCount += 1;
+    });
+    const loc = {
+      chosenCheckbox: page.getByRole("checkbox", {
+        name: `Select ${CHOSEN_QUEUE_ROW?.name ?? ""} for bulk action`,
+      }),
+      otherCheckbox: page.getByRole("checkbox", {
+        name: `Select ${OTHER_QUEUE_ROW?.name ?? ""} for bulk action`,
+      }),
+      selectedRemoveButton: page
+        .getByRole("group", { name: "Apply to the selected downloads", exact: true })
+        .getByRole("button", { name: /^Remove 2 selected downloads(?: |$)/ }),
+      selectedConfirmButton: page
+        .locator(".selected-remove-confirm")
+        .getByRole("button", { name: /^Confirm remove 2$/ }),
+      selectedCancelButton: page
+        .locator(".selected-remove-confirm")
+        .getByRole("button", { name: /^Cancel$/i }),
+    };
+    return { context, page, loc };
+  };
+
+  const settleAndClose = async (page, context) => {
+    await page
+      .evaluate(() => {
+        window.__VISUAL_PROOF__?.control.settleAllHeld();
+      })
+      .catch(() => {});
+    await context.close().catch(() => {});
+  };
+
+  const selectedResultsText = (page) =>
+    page.evaluate(
+      () => document.querySelector(".selected-retire-results")?.textContent ?? "",
+    );
+
+  const waitSelectedResults = (page, snippets, label) =>
+    waitFor(async () => {
+      const text = await selectedResultsText(page);
+      return snippets.every((snippet) => text.includes(snippet)) ? text : null;
+    }, label);
+
+  const waitHeldRetires = (page, count, label) =>
+    waitFor(async () => {
+      const held = await proofRetire(page);
+      return held && held.heldRetires === count ? held : null;
+    }, label);
+
+  const onlyChosenRetireOnce = (calls) => {
+    const labels = retireLabelCounts(calls);
+    return (
+      retireInvocationCount(calls) === 1 &&
+      labels.chosen === 1 &&
+      labels.other === 0 &&
+      labels["stale-token"] === 0 &&
+      labels["stale-epoch"] === 0 &&
+      labels.unsupported === 0 &&
+      labels.malformed === 0 &&
+      labels.missing === 0 &&
+      labels.unknown === 0
+    );
+  };
+
+  const waitOneChosenRetire = (page, label) =>
+    waitFor(async () => {
+      const snap = await snapshotProof(page);
+      return onlyChosenRetireOnce(snap.calls) ? snap : null;
+    }, label);
+
+  const noDeletePurge = (calls) =>
+    calls.filter((call) => /delete|purge/.test(call.command)).length === 0;
+
+  const gotoConnectedSelected = async (page, label) => {
+    await page.goto(PROOF_URL, { waitUntil: "domcontentloaded" });
+    await waitFor(async () => {
+      const badge = await page.locator(".conn-badge").textContent().catch(() => "");
+      return badge?.includes("Connected") ? badge : null;
+    }, `${label}-connected-badge`);
+    await waitFor(async () => {
+      const help = await page.locator("#hash-batch-help").textContent().catch(() => "");
+      return help?.includes("Default for future batches: off.") ? help : null;
+    }, `${label}-hash-default-loaded`);
+  };
+
+  const setupTwoSelected = async (page, loc, label) => {
+    await page.evaluate(() => window.__VISUAL_PROOF__.control.enableSelectedRetireScenario());
+    await page.getByRole("button", { name: "Refresh", exact: true }).click();
+    await waitFor(
+      async () =>
+        (await loc.chosenCheckbox.count()) === 1 && (await loc.otherCheckbox.count()) === 1
+          ? true
+          : null,
+      `${label}-two-rows`,
+    );
+    await loc.chosenCheckbox.check();
+    await loc.otherCheckbox.check();
+    await waitForText(page, "2 selected", `${label}-two-selected`);
+    await waitFor(
+      async () => ((await loc.selectedRemoveButton.count()) === 1 ? true : null),
+      `${label}-remove-visible`,
+    );
+    recordCheck(
+      `${label}.${viewport.id}.setup-two-selected-remove-enabled`,
+      (await loc.chosenCheckbox.isChecked()) &&
+        (await loc.otherCheckbox.isChecked()) &&
+        (await loc.selectedRemoveButton.isEnabled()),
+    );
+  };
+
+  const openSelectedConfirm = async (page, loc, label) => {
+    await loc.selectedRemoveButton.click();
+    await waitFor(
+      async () => ((await loc.selectedCancelButton.count()) === 1 ? true : null),
+      `${label}-confirm-cancel-visible`,
+    );
+    await waitFor(
+      async () => ((await loc.selectedConfirmButton.count()) === 1 ? true : null),
+      `${label}-confirm-visible`,
+    );
+  };
+
+  // Requesting -> unconfirmed (one fresh page): hold the first selected
+  // retire IPC, capture while held, then release it as ambiguous and
+  // capture the ordinal Unconfirmed / Not attempted result.
+  {
+    const { context, page, loc } = await openFreshSelectedPage();
+    try {
+      currentStep = "selected-remove-requesting";
+      await gotoConnectedSelected(page, "selected-remove-requesting");
+      await setupTwoSelected(page, loc, "selected-remove-requesting");
+      const before = await snapshotProof(page);
+      await openSelectedConfirm(page, loc, "selected-remove-requesting");
+      await page.evaluate(() => window.__VISUAL_PROOF__.control.holdNextRetire());
+      await loc.selectedConfirmButton.click();
+      await waitOneChosenRetire(page, "selected-remove-requesting-one-chosen-ipc");
+      await waitHeldRetires(page, 1, "selected-remove-requesting-held");
+      await waitSelectedResults(
+        page,
+        [
+          "Sending removal requests for 2 captured records.",
+          `Request 1 — ${SELECTED_REMOVE_REQUESTING_LABEL}`,
+          `Request 2 — ${SELECTED_REMOVE_NOT_ATTEMPTED_LABEL}`,
+        ],
+        "selected-remove-requesting-status",
+      );
+      const heldSnap = await snapshotProof(page);
+      recordCheck(
+        `selected-remove-requesting.${viewport.id}.exactly-one-chosen-retire`,
+        onlyChosenRetireOnce(heldSnap.calls),
+      );
+      recordCheck(
+        `selected-remove-requesting.${viewport.id}.no-other-delete-purge-retry`,
+        noDeletePurge(heldSnap.calls) &&
+          commandDeltaCount(
+            before.calls,
+            heldSnap.calls,
+            (command) =>
+              /delete|purge|retry|recover/.test(command) ||
+              command === "control_download" ||
+              command === "bulk_control" ||
+              command === "pause_from_queue_snapshot" ||
+              /^add_/.test(command),
+          ) === 0,
+      );
+      await assertRetireSecretsAbsent(
+        page,
+        `selected-remove-requesting.${viewport.id}.no-synthetic-secrets`,
+      );
+      await captureState(page, viewport, "selected-remove-requesting");
+
+      currentStep = "selected-remove-unconfirmed";
+      await page.evaluate(() =>
+        window.__VISUAL_PROOF__.control.releaseHeldRetire("ambiguous"),
+      );
+      await waitHeldRetires(page, 0, "selected-remove-unconfirmed-released");
+      await waitSelectedResults(
+        page,
+        [
+          "Selected removal results for 2 captured records.",
+          `Request 1 — ${SELECTED_REMOVE_UNCONFIRMED_LABEL}`,
+          `Request 2 — ${SELECTED_REMOVE_NOT_ATTEMPTED_LABEL}`,
+          SELECTED_REMOVE_UNCONFIRMED_NOTICE,
+        ],
+        "selected-remove-unconfirmed-status",
+      );
+      const after = await snapshotProof(page);
+      recordCheck(
+        `selected-remove-unconfirmed.${viewport.id}.exactly-one-retire`,
+        onlyChosenRetireOnce(after.calls),
+      );
+      recordCheck(
+        `selected-remove-unconfirmed.${viewport.id}.no-retry-other-delete-purge`,
+        noDeletePurge(after.calls) &&
+          commandDeltaCount(
+            heldSnap.calls,
+            after.calls,
+            (command) =>
+              /retire|delete|purge|retry|recover/.test(command) ||
+              command === "control_download" ||
+              command === "bulk_control" ||
+              command === "pause_from_queue_snapshot" ||
+              /^add_/.test(command),
+          ) === 0,
+      );
+      await assertRetireSecretsAbsent(
+        page,
+        `selected-remove-unconfirmed.${viewport.id}.no-synthetic-secrets`,
+      );
+      await captureState(page, viewport, "selected-remove-unconfirmed");
+    } finally {
+      await settleAndClose(page, context);
+    }
+  }
+
+  // Requested (fresh page): two valid selected ACKs; both ordinals read
+  // REQUESTED and exactly the chosen+other retire IPCs were sent.
+  {
+    const { context, page, loc } = await openFreshSelectedPage();
+    try {
+      currentStep = "selected-remove-requested";
+      await gotoConnectedSelected(page, "selected-remove-requested");
+      await setupTwoSelected(page, loc, "selected-remove-requested");
+      await page.evaluate(() =>
+        window.__VISUAL_PROOF__.control.setSelectedRetireOutcomes(["ack", "ack"]),
+      );
+      const before = await snapshotProof(page);
+      await openSelectedConfirm(page, loc, "selected-remove-requested");
+      await loc.selectedConfirmButton.click();
+      await waitSelectedResults(
+        page,
+        [
+          "Selected removal results for 2 captured records.",
+          `Request 1 — ${SELECTED_REMOVE_REQUESTED_LABEL}`,
+          `Request 2 — ${SELECTED_REMOVE_REQUESTED_LABEL}`,
+        ],
+        "selected-remove-requested-status",
+      );
+      await waitFor(async () => {
+        const snap = await snapshotProof(page);
+        const labels = retireLabelCounts(snap.calls);
+        return retireInvocationCount(snap.calls) === 2 &&
+          labels.chosen === 1 &&
+          labels.other === 1 &&
+          labels["stale-token"] === 0 &&
+          labels["stale-epoch"] === 0 &&
+          labels.unsupported === 0 &&
+          labels.malformed === 0 &&
+          labels.missing === 0 &&
+          labels.unknown === 0
+          ? snap
+          : null;
+      }, "selected-remove-requested-two-acks-ipc");
+      const after = await snapshotProof(page);
+      const labels = retireLabelCounts(after.calls);
+      recordCheck(
+        `selected-remove-requested.${viewport.id}.exactly-two-chosen-other-retire`,
+        retireInvocationCount(after.calls) === 2 &&
+          labels.chosen === 1 &&
+          labels.other === 1 &&
+          labels["stale-token"] === 0 &&
+          labels["stale-epoch"] === 0 &&
+          labels.unsupported === 0 &&
+          labels.malformed === 0 &&
+          labels.missing === 0 &&
+          labels.unknown === 0,
+      );
+      recordCheck(
+        `selected-remove-requested.${viewport.id}.no-delete-purge-retry`,
+        noDeletePurge(after.calls) &&
+          commandDeltaCount(
+            before.calls,
+            after.calls,
+            (command) =>
+              /delete|purge|retry|recover/.test(command) ||
+              command === "control_download" ||
+              command === "bulk_control" ||
+              command === "pause_from_queue_snapshot" ||
+              /^add_/.test(command),
+          ) === 0,
+      );
+      await assertRetireSecretsAbsent(
+        page,
+        `selected-remove-requested.${viewport.id}.no-synthetic-secrets`,
+      );
+      await captureState(page, viewport, "selected-remove-requested");
+    } finally {
+      await settleAndClose(page, context);
+    }
+  }
+
+  // Previous connection (fresh page): copy the single-retire reconnect
+  // flow with no new fixture API — hold the first selected retire, real
+  // Disconnect + Start bundled daemon, capture the previous-connection
+  // results while the IPC is still held, then release the late ACK and
+  // assert no new retire IPC before bounded cleanup in finally.
+  {
+    const { context, page, loc } = await openFreshSelectedPage();
+    try {
+      currentStep = "selected-remove-previous-connection";
+      await gotoConnectedSelected(page, "selected-remove-previous-connection");
+      await setupTwoSelected(page, loc, "selected-remove-previous-connection");
+      const before = await snapshotProof(page);
+      await openSelectedConfirm(page, loc, "selected-remove-previous-connection");
+      await page.evaluate(() => window.__VISUAL_PROOF__.control.holdNextRetire());
+      await loc.selectedConfirmButton.click();
+      await waitOneChosenRetire(
+        page,
+        "selected-remove-previous-connection-one-chosen-ipc",
+      );
+      await waitHeldRetires(page, 1, "selected-remove-previous-connection-held");
+      await waitSelectedResults(
+        page,
+        [
+          "Sending removal requests for 2 captured records.",
+          `Request 1 — ${SELECTED_REMOVE_REQUESTING_LABEL}`,
+          `Request 2 — ${SELECTED_REMOVE_NOT_ATTEMPTED_LABEL}`,
+        ],
+        "selected-remove-previous-connection-requesting",
+      );
+      const heldSnap = await snapshotProof(page);
+      recordCheck(
+        `selected-remove-previous-connection.${viewport.id}.held-exactly-one-chosen-retire`,
+        onlyChosenRetireOnce(heldSnap.calls) &&
+          noDeletePurge(heldSnap.calls) &&
+          commandDeltaCount(
+            before.calls,
+            heldSnap.calls,
+            (command) =>
+              /delete|purge|retry|recover/.test(command) ||
+              command === "control_download" ||
+              command === "bulk_control" ||
+              command === "pause_from_queue_snapshot" ||
+              /^add_/.test(command),
+          ) === 0,
+      );
+
+      await page.getByRole("button", { name: "Disconnect", exact: true }).click();
+      await waitFor(async () => {
+        const badge = await page.locator(".conn-badge").textContent().catch(() => "");
+        return badge?.includes("Offline") ? badge : null;
+      }, "selected-remove-previous-connection-offline");
+      await waitHeldRetires(page, 1, "selected-remove-previous-connection-held-offline");
+      await page.getByRole("button", { name: "Start bundled daemon", exact: true }).click();
+      await waitFor(async () => {
+        const badge = await page.locator(".conn-badge").textContent().catch(() => "");
+        return badge?.includes("Connected") ? badge : null;
+      }, "selected-remove-previous-connection-connected");
+      await waitFor(
+        async () => ((await loc.chosenCheckbox.count()) === 1 ? true : null),
+        "selected-remove-previous-connection-rows-returned",
+      );
+      await waitSelectedResults(
+        page,
+        [
+          "Previous connection selected removal results for 2 captured records.",
+          `Request 1 — ${SELECTED_REMOVE_UNCONFIRMED_LABEL}`,
+          `Request 2 — ${SELECTED_REMOVE_NOT_ATTEMPTED_LABEL}`,
+          SELECTED_REMOVE_UNCONFIRMED_NOTICE,
+        ],
+        "selected-remove-previous-connection-status",
+      );
+      await waitHeldRetires(page, 1, "selected-remove-previous-connection-held-before-capture");
+      const afterReconnect = await snapshotProof(page);
+      recordCheck(
+        `selected-remove-previous-connection.${viewport.id}.no-retry-on-reconnect`,
+        onlyChosenRetireOnce(afterReconnect.calls) &&
+          noDeletePurge(afterReconnect.calls) &&
+          commandDeltaCount(
+            heldSnap.calls,
+            afterReconnect.calls,
+            (command) =>
+              /retire|delete|purge|retry|recover/.test(command) ||
+              command === "control_download" ||
+              command === "bulk_control" ||
+              command === "pause_from_queue_snapshot" ||
+              /^add_/.test(command),
+          ) === 0,
+      );
+      await assertRetireSecretsAbsent(
+        page,
+        `selected-remove-previous-connection.${viewport.id}.no-synthetic-secrets`,
+      );
+      await captureState(page, viewport, "selected-remove-previous-connection");
+
+      await page.evaluate(() =>
+        window.__VISUAL_PROOF__.control.releaseHeldRetire("ack"),
+      );
+      await waitHeldRetires(page, 0, "selected-remove-previous-connection-late-released");
+      const lateSnap = await snapshotProof(page);
+      recordCheck(
+        `selected-remove-previous-connection.${viewport.id}.late-release-no-new-retire`,
+        onlyChosenRetireOnce(lateSnap.calls) &&
+          noDeletePurge(lateSnap.calls) &&
+          commandDeltaCount(
+            afterReconnect.calls,
+            lateSnap.calls,
+            (command) => /retire|delete|purge|retry|recover/.test(command),
+          ) === 0,
+      );
+    } finally {
+      await settleAndClose(page, context);
+    }
   }
 }
 
@@ -2757,6 +3221,8 @@ async function main() {
       currentStep = "initial";
       currentStep = "selected-removal";
       await runSelectedRemovalTracer(browser, viewport);
+      currentStep = "selected-remove-requesting";
+      await runSelectedRemovalOutcomes(browser, viewport);
       await runViewport(browser, viewport);
       currentStep = "queue-normal";
       await runQueueViewport(browser, viewport);
