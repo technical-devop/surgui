@@ -657,7 +657,7 @@
         disabled={mode !== "native" || controlsBusy || !selectedPauseAvailable || onPauseSelected === undefined || checkedCount === 0 || checkedCount > 100 || selectionHasUnknownGeneration}
         aria-label={`Pause ${checkedCount} visible selected downloads`}
         aria-busy={selectedPause?.running ? "true" : undefined}
-        aria-describedby="selected-pause-help"
+        aria-describedby="selected-actions-help selected-pause-help"
         onclick={() => onPauseSelected?.(checkedVisibleTargets.map(target => ({ ...target })))}
       >
         {selectedPause?.running ? "Requesting…" : "Pause"}
@@ -680,15 +680,19 @@
         title={selectedRemoveDisabledReason ?? undefined}
         aria-label={`Remove ${checkedCount} selected downloads`}
         aria-busy={selectedRetireRunning ? "true" : undefined}
-        aria-describedby="selected-remove-help"
+        aria-describedby="selected-actions-help selected-remove-help"
         onclick={openSelectedRemoval}
       >
         {selectedRetireRunning ? "Requesting…" : "Remove"}
       </button>
     </div>
-    <p class="select-note" id="selected-pause-help" role="note">Pause requests apply to rows visible and selected when Pause was pressed, up to 100 at a time. Rows hidden at that moment are untouched; later filter changes do not alter the batch. Acknowledged means requested, not necessarily paused. A matching creation time cannot guarantee identity: the daemon uses the ID and a record can change after the check. {mode === "native" && !selectedPauseAvailable ? "Selected Pause requires a current queue snapshot with a connection epoch." : ""} {selectionHasUnknownGeneration ? "Selected Pause requires a reliable creation time for every visible selection." : ""}</p>
-    <p class="select-note" id="selected-remove-help" role="note">Remove retires up to 100 visible selected queue records at a time; downloaded files are kept. Hidden-by-filter checked rows stay selected but are excluded. {selectedRemoveDisabledReason ?? ""}</p>
-    <p class="select-note" id="select-actions-unavailable" role="note">Selected Stop is unavailable.</p>
+    <p class="select-note" id="selected-actions-help">Visible selections only. Remove keeps files.</p>
+    <details class="select-details">
+      <summary>Action details</summary>
+      <p class="select-note" id="selected-pause-help" role="note">Acknowledged means Pause was requested, not necessarily paused. Pause uses the ID, not an immutable identity. Visible selections only, up to 100 at a time; hidden selections are excluded.{mode === "native" && !selectedPauseAvailable ? " Selected Pause requires a current queue snapshot with a connection epoch." : ""} {selectionHasUnknownGeneration ? "Selected Pause requires a reliable creation time for every visible selection." : ""}</p>
+      <p class="select-note" id="selected-remove-help" role="note">Remove is record-only and keeps downloaded files. Visible selections only, up to 100 at a time; hidden selections are excluded. {selectedRemoveDisabledReason ?? ""}</p>
+      <p class="select-note" id="select-actions-unavailable" role="note">Selected Stop is unavailable.</p>
+    </details>
     {#if pendingSelectedRemoval}
       {@const pendingRemoval = pendingSelectedRemoval}
       <div
@@ -784,7 +788,7 @@
           disabled={controlsBusy || onBulkControl === undefined}
           aria-busy={bulkAction === "pauseAll" ? "true" : undefined}
           aria-label="Pause all downloads on the daemon"
-          aria-describedby="bulk-actions-help"
+          aria-describedby="bulk-actions-help bulk-actions-details-help"
           onclick={() => {
             if (controlsBusy || onBulkControl === undefined) return;
             onBulkControl("pauseAll");
@@ -798,7 +802,7 @@
           disabled={controlsBusy || onBulkControl === undefined}
           aria-busy={bulkAction === "resumeAll" ? "true" : undefined}
           aria-label="Resume all paused downloads on the daemon"
-          aria-describedby="bulk-actions-help"
+          aria-describedby="bulk-actions-help bulk-actions-details-help"
           onclick={() => {
             if (controlsBusy || onBulkControl === undefined) return;
             onBulkControl("resumeAll");
@@ -807,13 +811,16 @@
           {bulkAction === "resumeAll" ? "Resuming all…" : "Resume all"}
         </button>
       </div>
-      <p class="bulk-hint" id="bulk-actions-help">
-        Applies to every download on the daemon, not just the filtered rows. Pause targets
-        everything except completed, paused, and error rows (queued and unknown included); Resume
-        targets every paused row, including individually paused ones. Surge acknowledges the
-        request; row changes are applied asynchronously and the queue keeps refreshing
-        periodically.
-      </p>
+      <p class="bulk-hint" id="bulk-actions-help">Entire queue, not just filtered rows.</p>
+      <details class="bulk-details bulk-action-details">
+        <summary>Queue action details</summary>
+        <p class="bulk-hint" id="bulk-actions-details-help">
+          Pause targets everything except completed, paused, and error rows (queued and unknown included); Resume
+          targets every paused row, including individually paused ones. Surge acknowledges the
+          request; row changes are applied asynchronously and the queue keeps refreshing
+          periodically.
+        </p>
+      </details>
       {#if bulkSummary}
         <p class="bulk-feedback" role="status" aria-live="polite">{bulkSummary.message}</p>
         {#if bulkSummary.status === "done" && (bulkSummary.failed ?? 0) > 0}
@@ -1583,6 +1590,46 @@
     color: var(--color-neutral);
     overflow-wrap: anywhere;
     min-width: 0;
+  }
+  .select-details {
+    flex: 1 1 100%;
+    min-width: 0;
+    font-family: var(--font-mono);
+    font-size: var(--text-xs);
+    color: var(--color-neutral);
+  }
+  .select-details summary {
+    cursor: pointer;
+    color: var(--color-ink);
+    min-height: var(--control-h);
+    display: flex;
+    align-items: center;
+  }
+  /* display:flex on summary suppresses the native disclosure marker, so
+     these two new disclosures draw their own triangle. Scoped to the new
+     bulk help details only; the existing bulk failure details are unchanged.
+     Native <details>/<summary> keyboard and focus behavior is untouched. */
+  .select-details summary::before,
+  .bulk-action-details summary::before {
+    content: "";
+    flex: 0 0 auto;
+    width: 0;
+    height: 0;
+    margin-inline-end: var(--space-2xs);
+    border-top: 0.3rem solid transparent;
+    border-bottom: 0.3rem solid transparent;
+    border-left: 0.45rem solid currentColor;
+    border-right: 0 solid transparent;
+  }
+  .select-details[open] summary::before,
+  .bulk-action-details[open] summary::before {
+    border-top: 0.45rem solid currentColor;
+    border-bottom: 0 solid transparent;
+    border-left: 0.3rem solid transparent;
+    border-right: 0.3rem solid transparent;
+  }
+  .select-details .select-note {
+    margin-top: var(--space-2xs);
   }
 
   .selected-results {
