@@ -258,6 +258,19 @@ const SELECTED_REMOVE_REQUESTED_LABEL =
   "REQUESTED — acknowledgement only, not confirmation the record was removed";
 const SELECTED_REMOVE_UNCONFIRMED_NOTICE =
   "Selected record removal could not be confirmed. One or more requests may have completed, so some selected records may already have been removed. Nothing was retried automatically; check the queue before taking further action.";
+// Compact queue-guidance copy (QueueScreen .select-details /
+// .bulk-action-details): the short lines stay always visible outside the
+// closed native disclosures; the long caveat paragraphs live inside them.
+// Asserted verbatim by id/visibility below; never written to outputs.
+const QUEUE_GUIDANCE_SELECT_SHORT = "Visible selections only. Remove keeps files.";
+const QUEUE_GUIDANCE_BULK_SHORT = "Entire queue, not just filtered rows.";
+const QUEUE_GUIDANCE_SELECT_PAUSE_SNIPPET =
+  "Acknowledged means Pause was requested, not necessarily paused.";
+const QUEUE_GUIDANCE_SELECT_REMOVE_SNIPPET =
+  "Remove is record-only and keeps downloaded files.";
+const QUEUE_GUIDANCE_SELECT_STOP_SNIPPET = "Selected Stop is unavailable.";
+const QUEUE_GUIDANCE_BULK_SNIPPET =
+  "Pause targets everything except completed, paused, and error rows";
 
 // Every synthetic value that must never enter manifest/diagnostics text.
 // Incarnation values are synthetic daemon tokens, not secrets in production,
@@ -1228,10 +1241,18 @@ async function runViewport(browser, viewport) {
 // viewport, synthetic IPC fixture only. Real Refresh loads the eligible
 // two-row fixture; real checkbox clicks create the selection, the selected
 // Pause control is the live positive setup control, and the selected-record
-// Remove action must be enabled. Captures selected-remove-ready and
-// selected-remove-confirm (each guarded by the synthetic-secret absence
-// check immediately before captureState), then cancels the real
-// confirmation and asserts it is gone with zero retire/delete/purge calls.
+// Remove action must be enabled. Before selection it also captures
+// queue-guidance-compact (both native guidance disclosures closed, short
+// lines visible, long caveats hidden); after selected-remove-ready and
+// before confirmation it keyboard-opens the selected guidance details,
+// clicks open the bulk guidance details, captures queue-guidance-expanded,
+// then closes both with real controls. On phone390 it additionally sweeps
+// horizontal overflow at 320/375/414/768px via setViewportSize +
+// measureOverflow, restoring the original viewport afterwards. Captures
+// selected-remove-ready and selected-remove-confirm (each guarded by the
+// synthetic-secret absence check immediately before captureState), then
+// cancels the real confirmation and asserts it is gone with zero
+// retire/delete/purge calls.
 async function runSelectedRemovalTracer(browser, viewport) {
   currentViewport = viewport.id;
   const context = await browser.newContext({
@@ -1271,6 +1292,52 @@ async function runSelectedRemovalTracer(browser, viewport) {
   const cancelRemoveButton = page
     .locator(".selected-remove-confirm")
     .getByRole("button", { name: /^Cancel$/i });
+  // Native guidance disclosures (real <details>/<summary> in QueueScreen).
+  // Locators only observe/click/focus/press; open state is read from the
+  // rendered element, never set from this script.
+  const selectDetails = page.locator(".select-details");
+  const selectSummary = page.locator(".select-details > summary");
+  const bulkDetails = page.locator(".bulk-action-details");
+  const bulkSummary = page.locator(".bulk-action-details > summary");
+  const selectedActionsHelp = page.locator("#selected-actions-help");
+  const bulkActionsHelp = page.locator("#bulk-actions-help");
+  const selectedPauseHelp = page.locator("#selected-pause-help");
+  const selectedRemoveHelp = page.locator("#selected-remove-help");
+  const selectActionsUnavailable = page.locator("#select-actions-unavailable");
+  const bulkActionsDetailsHelp = page.locator("#bulk-actions-details-help");
+  const isDetailsOpen = (selector) =>
+    page.evaluate((sel) => {
+      const el = document.querySelector(sel);
+      return el instanceof HTMLDetailsElement ? el.open : false;
+    }, selector);
+  const waitDetailsOpen = (selector, open, label) =>
+    waitFor(async () => ((await isDetailsOpen(selector)) === open ? true : null), label);
+  const settleViewportFrames = () =>
+    page.evaluate(
+      () =>
+        new Promise((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+        ),
+    );
+  // Phone-only horizontal-overflow sweep at real resized viewports. Uses
+  // the existing measureOverflow (records overflow.<viewport>.<state>)
+  // and always restores the page's original viewport afterwards, even
+  // when a measurement fails the proof — the outer finally then closes
+  // the context. No screenshot is taken at a swept width.
+  const measureGuidanceOverflowWidths = async (statePrefix) => {
+    if (viewport.id !== "phone390") return;
+    const original = { width: viewport.width, height: viewport.height };
+    try {
+      for (const width of [320, 375, 414, 768]) {
+        await page.setViewportSize({ width, height: original.height });
+        await settleViewportFrames();
+        await measureOverflow(page, viewport.id, `${statePrefix}-${width}`);
+      }
+    } finally {
+      await page.setViewportSize(original).catch(() => {});
+      await settleViewportFrames().catch(() => {});
+    }
+  };
 
   try {
     currentStep = "selected-removal";
@@ -1309,6 +1376,67 @@ async function runSelectedRemovalTracer(browser, viewport) {
       "selected-removal-two-fixture-rows",
     );
     const beforeSelection = await snapshotProof(page);
+    // Compact guidance (before any checkbox selection): connected fixture
+    // rows are rendered, both native disclosures must be closed, both
+    // short lines visible, and every long caveat paragraph hidden (both
+    // by Playwright visibility and by absence from visible innerText).
+    currentStep = "queue-guidance-compact";
+    await waitFor(
+      async () =>
+        (await selectDetails.count()) === 1 &&
+        (await bulkDetails.count()) === 1 &&
+        (await selectSummary.count()) === 1 &&
+        (await bulkSummary.count()) === 1
+          ? true
+          : null,
+      "queue-guidance-compact-details-present",
+    );
+    recordCheck(
+      `queue-guidance-compact.${viewport.id}.select-details-closed`,
+      !(await isDetailsOpen(".select-details")),
+    );
+    recordCheck(
+      `queue-guidance-compact.${viewport.id}.bulk-details-closed`,
+      !(await isDetailsOpen(".bulk-action-details")),
+    );
+    recordCheck(
+      `queue-guidance-compact.${viewport.id}.summaries-visible`,
+      (await selectSummary.isVisible()) &&
+        (((await selectSummary.textContent().catch(() => "")) ?? "").trim() ===
+          "Action details") &&
+        (await bulkSummary.isVisible()) &&
+        (((await bulkSummary.textContent().catch(() => "")) ?? "").trim() ===
+          "Queue action details"),
+    );
+    recordCheck(
+      `queue-guidance-compact.${viewport.id}.short-lines-visible`,
+      (await selectedActionsHelp.isVisible()) &&
+        (((await selectedActionsHelp.textContent().catch(() => "")) ?? "").trim() ===
+          QUEUE_GUIDANCE_SELECT_SHORT) &&
+        (await bulkActionsHelp.isVisible()) &&
+        (((await bulkActionsHelp.textContent().catch(() => "")) ?? "").trim() ===
+          QUEUE_GUIDANCE_BULK_SHORT),
+    );
+    const compactText = await pageText(page);
+    recordCheck(
+      `queue-guidance-compact.${viewport.id}.long-paragraphs-hidden`,
+      !(await selectedPauseHelp.isVisible()) &&
+        !(await selectedRemoveHelp.isVisible()) &&
+        !(await selectActionsUnavailable.isVisible()) &&
+        !(await bulkActionsDetailsHelp.isVisible()) &&
+        !compactText.includes(QUEUE_GUIDANCE_SELECT_PAUSE_SNIPPET) &&
+        !compactText.includes(QUEUE_GUIDANCE_SELECT_REMOVE_SNIPPET) &&
+        !compactText.includes(QUEUE_GUIDANCE_BULK_SNIPPET),
+    );
+    await assertRetireSecretsAbsent(
+      page,
+      `queue-guidance-compact.${viewport.id}.no-synthetic-secrets`,
+    );
+    await captureState(page, viewport, "queue-guidance-compact");
+    // Phone390 only: horizontal overflow at 320/375/414/768px in this
+    // compact state, via real page.setViewportSize + measureOverflow;
+    // the helper restores the original viewport before selection below.
+    await measureGuidanceOverflowWidths("queue-guidance-compact");
     await chosenCheckbox.check();
     await otherCheckbox.check();
     await waitForText(page, "2 selected", "selected-removal-two-selected");
@@ -1354,6 +1482,100 @@ async function runSelectedRemovalTracer(browser, viewport) {
       `selected-remove-ready.${viewport.id}.no-synthetic-secrets`,
     );
     await captureState(page, viewport, "selected-remove-ready");
+
+    // Expanded guidance (after ready capture, before confirmation): focus
+    // the selected Action details summary and toggle it with a real Enter
+    // key press, then click the bulk Queue action details summary. Both
+    // must open with their caveat paragraphs visible. Toggling is local
+    // UI only — no retire/delete/remove/purge IPC may be sent. Both
+    // disclosures are then closed again with real controls before the
+    // existing confirmation flow, which is otherwise unchanged.
+    currentStep = "queue-guidance-expanded";
+    const beforeGuidanceToggle = await snapshotProof(page);
+    await selectSummary.focus();
+    await selectSummary.press("Enter");
+    await waitDetailsOpen(
+      ".select-details",
+      true,
+      "queue-guidance-expanded-select-open",
+    );
+    const selectExpandedText = await pageText(page);
+    recordCheck(
+      `queue-guidance-expanded.${viewport.id}.select-open-caveats-visible`,
+      (await isDetailsOpen(".select-details")) &&
+        (await selectedPauseHelp.isVisible()) &&
+        (((await selectedPauseHelp.textContent().catch(() => "")) ?? "").includes(
+          QUEUE_GUIDANCE_SELECT_PAUSE_SNIPPET,
+        )) &&
+        (await selectedRemoveHelp.isVisible()) &&
+        (((await selectedRemoveHelp.textContent().catch(() => "")) ?? "").includes(
+          QUEUE_GUIDANCE_SELECT_REMOVE_SNIPPET,
+        )) &&
+        (await selectActionsUnavailable.isVisible()) &&
+        (((await selectActionsUnavailable.textContent().catch(() => "")) ??
+          "").includes(QUEUE_GUIDANCE_SELECT_STOP_SNIPPET)) &&
+        selectExpandedText.includes(QUEUE_GUIDANCE_SELECT_PAUSE_SNIPPET) &&
+        selectExpandedText.includes(QUEUE_GUIDANCE_SELECT_REMOVE_SNIPPET),
+    );
+    await bulkSummary.click();
+    await waitDetailsOpen(
+      ".bulk-action-details",
+      true,
+      "queue-guidance-expanded-bulk-open",
+    );
+    const bulkExpandedText = await pageText(page);
+    recordCheck(
+      `queue-guidance-expanded.${viewport.id}.bulk-open-caveats-visible`,
+      (await isDetailsOpen(".select-details")) &&
+        (await isDetailsOpen(".bulk-action-details")) &&
+        (await bulkActionsDetailsHelp.isVisible()) &&
+        (((await bulkActionsDetailsHelp.textContent().catch(() => "")) ?? "").includes(
+          QUEUE_GUIDANCE_BULK_SNIPPET,
+        )) &&
+        bulkExpandedText.includes(QUEUE_GUIDANCE_BULK_SNIPPET),
+    );
+    await assertRetireSecretsAbsent(
+      page,
+      `queue-guidance-expanded.${viewport.id}.no-synthetic-secrets`,
+    );
+    await captureState(page, viewport, "queue-guidance-expanded");
+    // Phone390 only: horizontal overflow at 320/375/414/768px while both
+    // disclosures are expanded; restores the original viewport before the
+    // close assertions and the remaining confirmation/cancel flow.
+    await measureGuidanceOverflowWidths("queue-guidance-expanded");
+    await selectSummary.focus();
+    await selectSummary.press("Enter");
+    await waitDetailsOpen(
+      ".select-details",
+      false,
+      "queue-guidance-expanded-select-closed",
+    );
+    await bulkSummary.click();
+    await waitDetailsOpen(
+      ".bulk-action-details",
+      false,
+      "queue-guidance-expanded-bulk-closed",
+    );
+    recordCheck(
+      `queue-guidance-expanded.${viewport.id}.closed-after-expanded`,
+      !(await isDetailsOpen(".select-details")) &&
+        !(await isDetailsOpen(".bulk-action-details")) &&
+        !(await selectedPauseHelp.isVisible()) &&
+        !(await selectedRemoveHelp.isVisible()) &&
+        !(await bulkActionsDetailsHelp.isVisible()),
+    );
+    const afterGuidanceToggle = await snapshotProof(page);
+    recordCheck(
+      `queue-guidance-expanded.${viewport.id}.toggle-no-retire-delete-purge`,
+      afterGuidanceToggle.calls.filter((call) =>
+        /retire|delete|remove|purge/.test(call.command),
+      ).length === 0 &&
+        commandDeltaCount(
+          beforeGuidanceToggle.calls,
+          afterGuidanceToggle.calls,
+          (command) => /retire|delete|remove|purge/.test(command),
+        ) === 0,
+    );
 
     // Confirm: click the real selected Remove button and verify the visible
     // explicit confirmation says downloaded files are kept and names count
