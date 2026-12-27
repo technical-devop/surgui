@@ -2286,7 +2286,10 @@ async function runQueueViewport(browser, viewport) {
     );
     recordCheck(
       `queue-result.${viewport.id}.acknowledged-not-terminal`,
-      resultText.includes("Acknowledged means requested, not necessarily paused.") &&
+      (((await page.locator("#selected-pause-help").textContent().catch(() => "")) ?? "").includes(
+        "Acknowledged means Pause was requested, not necessarily paused.",
+      )) &&
+        resultText.includes(`Request 1 — ${CHOSEN_QUEUE_RESULT_NAME} — Pause requested`) &&
         !resultText.includes(`${CHOSEN_QUEUE_RESULT_NAME} — Paused`),
     );
     recordCheck(
