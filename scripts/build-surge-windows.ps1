@@ -1,4 +1,4 @@
-# Build pinned Surge v0.13.0 for Windows x64 with the loopback-only bind patch,
+# Build pinned Surge v0.13.1 for Windows x64 with the loopback-only bind patch,
 # then stage it as a Tauri resource.
 #
 # Groundwork only: fetch + verify + patch + compile + bundle. No runtime
@@ -17,14 +17,36 @@
 #   (exit 0, nothing applied). The no-diff-git gate below fails the build if
 #   that header ever reappears.
 # - Post-apply content assertions verify the managed section is really
-#   present (TLS-only, env-configured, no token persistence) and the managed
-#   tests are present; then the relevant Go tests run. Any failure aborts.
+#   present (TLS-only, env-configured, no token persistence), the state-lock
+#   patch is present (advisory/cooperating patched daemons only), and the
+#   managed/lock tests are present; then the relevant Go tests run. Any
+#   failure aborts. The Windows state-lock gate is split into a separate
+#   compile step (`go test -c` to a private staged executable) and direct
+#   execution of that test binary for exactly the five selected no-child
+#   in-process tests (exclusive/independent stores and restart-retry
+#   contention/timeout/non-contention/env-flag). Both compile and test start
+#   with a cleared child environment and explicit minimal allowlist (isolated
+#   state/HOME/XDG/temp/cache, no inherited CI secrets); raw output is never
+#   emitted or uploaded. The direct test-binary process has a wall-clock
+#   deadline, kill/wait of the actual Process handle before reporting, and
+#   strictly capped in-memory output that is parsed but never logged. It
+#   requires exact RUN/PASS and rejects SKIP. Compile may spawn tools, so it
+#   relies on the existing per-job Actions timeout as its outer fallback; the
+#   compile process-tree teardown is NOT independently verified here. It
+#   never runs the canonical junction test or the real-process fixture, and
+#   emits per-platform markers: Windows in-process only; real cross-process
+#   ownership and actual TUI restart are UNVERIFIED, not a full safety pass.
 # - A separate Windows startup diagnostic test runs after those tests. It is
 #   nonfatal evidence only: stdout/stderr are discarded without buffering and
 #   one allowlisted startup CI_DIAG marker plus one allowlisted preflight
 #   CI_DIAG marker are read from small bounded marker files (go_unknown /
-#   go_preflight_unknown on failure/timeout). Requires PowerShell 7 for Kill(true),
-#   and that PS7 requirement applies only while the diagnostic is enabled.
+#   go_preflight_unknown on failure/timeout). PowerShell 7 is required for
+#   bounded process-tree Kill(true) cleanup of the direct test-binary handle
+#   used by the state-lock gate and by this diagnostic when enabled. The
+#   state-lock compile step's process-tree teardown is NOT independently
+#   verified; the existing per-job Actions timeout is its outer fallback. The
+#   state-lock test process itself is killed/waited via its actual Process
+#   handle before any result is reported.
 #   The diagnostic is opt-in gated: it runs only when BOTH
 #   SURGUI_CI_STARTUP_DIAGNOSTIC=1 and GITHUB_ACTIONS=true are set (set by the
 #   GitHub workflow build step) and is intended for a GitHub-hosted workflow.
@@ -51,13 +73,11 @@ $ErrorActionPreference = 'Stop'
 # build keeps its original, probe-free behavior.
 $DiagnosticEnabled = ([string]$env:SURGUI_CI_STARTUP_DIAGNOSTIC -ceq '1') -and ([string]$env:GITHUB_ACTIONS -ceq 'true')
 
-# PowerShell 7 is required only when the diagnostic actually runs:
-# process-tree termination uses Kill($true), which is unavailable on Windows
-# PowerShell 5. The guard is conditional on $DiagnosticEnabled, so a
-# diagnostic-disabled build never depends on it. Fail closed with a static
-# message before any staging state is created.
-if ($DiagnosticEnabled -and $PSVersionTable.PSVersion.Major -lt 7) {
-  throw 'This script requires PowerShell 7 (pwsh) when the CI startup diagnostic is enabled. Refusing to build.'
+# PowerShell 7 is required for bounded process-tree cleanup (Kill($true)):
+# the state-lock gate always uses it, and the startup diagnostic uses it when
+# enabled. Fail closed with a static message before any staging state exists.
+if ($PSVersionTable.PSVersion.Major -lt 7) {
+  throw 'This script requires PowerShell 7 (pwsh) for bounded process-tree cleanup. Refusing to build.'
 }
 
 $Version = (Get-Content "$PSScriptRoot\..\third-party\surge\SURGE_VERSION" -Raw).Trim()
@@ -67,7 +87,288 @@ $CodeloadUrl = "https://codeload.github.com/SurgeDM/Surge/tar.gz/refs/tags/$Vers
 $RepoRoot = (Resolve-Path "$PSScriptRoot\..").Path
 $Stage = Join-Path $RepoRoot '.surge-stage'
 $Patch = Join-Path $RepoRoot 'third-party\surge\surge-bind-loopback.patch'
+$CollisionPatch = Join-Path $RepoRoot 'third-party\surge\surge-collision-naming.patch'
+$ReplacePatch = Join-Path $RepoRoot 'third-party\surge\surge-collision-replace.patch'
+$PromptPatch = Join-Path $RepoRoot 'third-party\surge\surge-collision-prompt.patch'
+$StateLockPatch = Join-Path $RepoRoot 'third-party\surge\surge-state-lock.patch'
+$AttemptPatch = Join-Path $RepoRoot 'third-party\surge\surge-attempt-lifecycle.patch'
 $DiagnosticTest = Join-Path $RepoRoot 'third-party\surge\windows-startup-diagnostic_test.go'
+$CollisionTest = Join-Path $RepoRoot 'third-party\surge\collision-naming_test.go'
+$CollisionAPITest = Join-Path $RepoRoot 'third-party\surge\collision-api_test.go'
+$StateLockTest = Join-Path $RepoRoot 'third-party\surge\state_lock_test.go'
+# Exactly the five in-process state-lock tests whose bodies spawn no child
+# processes. The canonical junction test and real-process fixture are
+# deliberately not run by the Windows build gate.
+$StateLockTestNames = @(
+  'TestSurguiStateLockExclusiveAndIndependentStore',
+  'TestSurguiStateLockRestartRetryContentionThenAcquire',
+  'TestSurguiStateLockRestartRetryTimeout',
+  'TestSurguiStateLockRestartRetryFailsClosedOnNonContention',
+  'TestSurguiStateLockRestartRetryEnvFlag'
+)
+$SchedulerTestNames = @(
+  'TestUniqueFilePath_Preservation'
+)
+$CollisionAPITestNames = @(
+  'TestSurguiAdmissionErrorCorrelation',
+  'TestSurguiAdmissionRealLifecycleCorrelation',
+  'TestSurguiAdmissionBatchNoFabricatedHistory',
+  'TestSurguiAdmissionBatchStopsAfterAmbiguousItem',
+  'TestSurguiAdmissionMixedBatchRealLifecycle',
+  'TestSurguiAdmissionBatchPriorResultsPrivacy',
+  'TestSurguiCollisionAskRealDestination',
+  'TestSurguiCollisionAskDoesNotOverwriteLateDestination',
+  'TestSurguiCollisionAskResolvesCategoryDestination',
+  'TestSurguiCollisionAskCompletedHistoryStillQueues',
+  'TestSurguiCollisionCompletedHistoryDownloadAnyway',
+  'TestSurguiCollisionCompletedHistoryReplace',
+  'TestSurguiCollisionCompletedHistoryCancel',
+  'TestSurguiCollisionStalePersistedDownloadingRowDownloadAnyway',
+  'TestSurguiCollisionActiveDuplicateBlocked',
+  'TestSurguiCollisionLegacyDuplicateWarningStillRejects',
+  'TestSurguiCollisionAskExtensionApprovalStillRejects',
+  'TestSurguiCollisionExpiredPendingDecisionActivelyRemoved',
+  'TestSurguiCollisionDecisionStoreRejectsPutAfterShutdown',
+  'TestSurguiCollisionDecisionStoreConcurrentShutdownAndPut',
+  'TestSurguiCollisionDecisionCancelIsSingleUse',
+  'TestSurguiCollisionDecisionExtensionTimeoutPreservedInScope',
+  'TestSurguiCollisionDecisionDownloadAnywayExtensionTimeout',
+  'TestSurguiCollisionDecisionReplaceExtensionTimeout',
+  'TestSurguiCollisionDecisionDownloadAnywayCreatesNumberedFile',
+  'TestSurguiCollisionDecisionDownloadAnywayStillNumbersIfOriginalDisappears',
+  'TestSurguiCollisionDecisionDownloadAnywayDoesNotOverwriteLateNumberedDestination',
+  'TestSurguiCollisionDecisionReplaceKeepsOriginalBackup',
+  'TestSurguiCollisionReplaceRejectsTargetChangedAfterPrompt',
+  'TestSurguiCollisionReplaceStopsIfTargetChangesDuringTransfer',
+  'TestSurguiCollisionReplacementTargetSnapshotRejectsSymlinkAndWorkingOnly',
+  'TestSurguiCollisionDecisionRejectsMalformedRequestWithoutConsumingToken',
+  'TestSurguiCollisionDecisionRejectsUnknownActionWithoutConsumingToken',
+  'TestSurguiCollisionDecisionRejectsWrongMethodWithoutConsumingToken',
+  'TestSurguiCollisionDecisionRejectsOversizeBodyWithoutConsumingToken',
+  'TestSurguiCollisionRecoveryLookupRejectsUnauthorized',
+  'TestSurguiCollisionRecoveryLookupRejectsWrongMethod',
+  'TestSurguiCollisionRecoveryLookupReturnsBasenamesOnly',
+  'TestSurguiCollisionRecoveryLookupMissingOrTamperedIsGeneric',
+  'TestSurguiCollisionRecoveryLookupAfterRestart',
+  'TestSurguiCollisionDecisionReplayActiveDuplicateBlocked',
+  'TestSurguiAttemptSameURLUniqueIDsAndSafeRemoval',
+  'TestSurguiAttemptEnqueueIntentFailureAPIRedaction',
+  'TestSurguiAttemptRetirementFenceAndNewerArtifactProtection',
+  'TestSurguiAttemptLegacyRestartAndSafeRemoval',
+  'TestSurguiAttemptDefaultFinalizationRejectsLateDestinationAndRetainsFiles',
+  'TestSurguiAttemptPurgeFailsClosedWithoutDeleting',
+  'TestSurguiAttemptRecordRemovalHelpRetainsIncompleteFile',
+  'TestSurguiAttemptStartupIntegrityRetainsRemovedWorkingFileBesideActive',
+  'TestSurguiAttemptStartupIntegrityDefersManagedCleanup',
+  'TestSurguiRecordRetirementHTTPConditionalPreservesFilesAndRejectsReplacement',
+  'TestSurguiRecordRetirementHTTPUnsupportedPendingAndMissingFailClosed'
+)
+$CollisionTestName = 'TestCollisionNamingBrowserSuffixPreservesExistingFile'
+$ReplacementTestName = 'TestCollisionNamingReplacePolicyPreservesOriginalAsBackup'
+$CollisionTestNames = @(
+  $CollisionTestName,
+  $ReplacementTestName,
+  'TestCollisionAskInferredFilenameWhenProbeFails',
+  'TestCollisionAskLenientContentDispositionFilenameNoOverwrite',
+  'TestCollisionAskConcurrentSameURLAdmissionBlocked',
+  'TestCollisionReplaceSkipsPreexistingBackupNames',
+  'TestCollisionReplaceRejectsNonRegularFiles',
+  'TestCollisionReplaceRetainsBackupAndWorkingOnPublishFailure',
+  'TestCollisionReplaceDoesNotClobberRacingDestination',
+  'TestCollisionReplaceFailsClosedWhenNoReplaceUnsupported',
+  'TestCollisionReplaceFailsClosedWhenDestinationChangedBeforeBackupMove',
+  'TestCollisionReplacePolicyRejectedWithoutMutation',
+  'TestCollisionReplaceReplayWithoutAuthorizationFailsClosed',
+  'TestCollisionReplaceIntegrityFailureBeforeBackup',
+  'TestCollisionReplaceAuthorizedRejectsSymlinkTarget',
+  'TestCollisionReplaceDuplicateCompletionClaimsAuthorizationOnce',
+  'TestCollisionReplaceResumeRequiresLiveAuthorization',
+  'TestCollisionReplaceConcurrentBindClaimsOnce',
+  'TestCollisionReplaceCancelRevokesAuthorizationOnce',
+  'TestCollisionReplaceCancellationCannotReturnBeforePublication',
+  'TestCollisionReplaceCancelDuringPublicationPersistenceWindow',
+  'TestCollisionReplaceCancelBeforeCompletionDoesNotResurrectRecord',
+  'TestCollisionReplaceLateEventErrorAfterRemovalDoesNotResurrectRecord',
+  'TestCollisionReplaceTerminalPersistenceFailureRetainsPublishedTarget',
+  'TestCollisionReplaceRemovalEventRevokesAuthorizationOnce',
+  'TestCollisionReplaceIntegrityFailureRevokesAuthorizationOnce',
+  'TestCollisionReplacePauseDoesNotRevokeAuthorization',
+  'TestCollisionReplaceEnqueueCleanupFailureIsStable',
+  'TestCollisionReplaceErrorEventStaysGeneric',
+  'TestCollisionReplaceSchedulerHashMismatchRevokesAuthorization',
+  'TestCollisionReplaceFailsClosedWhenWorkingBytesChangeBeforeLifecycleRename',
+  'TestCollisionReplaceStableWorkingBytesMatchingDigestPublishes',
+  'TestCollisionReplaceWorkingDigestRecheckPublishesMatchingBytes',
+  'TestCollisionReplaceWorkingDigestRecheckPreservesNoDigestBehavior',
+  'TestCollisionReplaceWorkingDigestRecheckFailsClosedOnMismatchWithoutReplay',
+  'TestCollisionReplaceWorkingDigestRecheckFailsClosedOnOpenError',
+  'TestCollisionReplaceWorkingDigestRecheckFailsClosedOnReadError',
+  'TestCollisionReplaceWorkingDigestRecheckFailsClosedOnPathChange',
+  'TestCollisionReplaceWorkingDigestRecheckDoesNotBlockOnSubstitutedSpecialFile',
+  'TestCollisionReplaceWorkingDigestRecheckHonorsCancellation',
+  'TestCollisionReplaceCancelDuringSlowWorkingHashIsBounded',
+  'TestCollisionReplaceSparseErrorEventPreservesMarker',
+  'TestCollisionReplaceSparseErrorEventPreservesDigestIntent',
+  'TestCollisionReplaceSparseErrorEventSavedSnapshotPreservesDigestIntent',
+  'TestCollisionReplaceEventErrorSerializedWithCancel',
+  'TestCollisionReplaceCancelWinsEventErrorPublicationGate',
+  'TestCollisionReplaceRecoveryManifestPersistsExactMapping',
+  'TestCollisionReplaceRecoveryFailsClosedOnPreexistingCandidateOrManifest',
+  'TestCollisionReplaceRecoveryManifestWriteFailurePreservesFiles',
+  'TestCollisionReplaceRecoveryPostBackupPublishFailureRequiresRecovery',
+  'TestCollisionReplaceRecoveryManifestLookupRejectsTampering',
+  'TestCollisionReplaceRecoverySurvivesChildProcessCrash',
+  'TestCollisionReplaceRecoveryCrashChildHelper',
+  'TestCollisionReplaceRecoveryPartialManifestWriteFailsClosed',
+  'TestCollisionReplaceRecoveryManifestSyncFailureFailsClosed',
+  'TestCollisionReplaceRecoveryManifestCloseFailureFailsClosed',
+  'TestCollisionReplaceRecoveryRestrictiveUmaskFailsClosed',
+  'TestCollisionReplaceRecoveryManifestHasNoSensitiveData',
+  'TestCollisionReplaceRecoveryWindowsPrivacyIsDataMinimization',
+  'TestCollisionReplaceRecoveryRejectsInvalidPathsBeforeMove',
+  'TestCollisionReplaceRecoveryManifestReopenFailurePreservesFiles',
+  'TestCollisionReplaceRecoveryStatusReportsExistenceOnly',
+  'TestCollisionReplaceRecoveryMappingIndependentLifecycle',
+  'TestCollisionReplaceRecoveryLookupAnchoredAcrossCategoryMove',
+  'TestCollisionReplaceRecoveryMappingCommitFailurePreservesFiles',
+  'TestCollisionReplaceRecoveryMappingFailureRetainsSubstitutedMarker',
+  'TestCollisionReplaceRecoveryManifestReadDoesNotBlockOnSubstitutedSpecialFile',
+  'TestCollisionReplacementCancelUnderEventBackpressureMakesProgress',
+  'TestCollisionEnqueueUnderEventBackpressureMakesProgress',
+  'TestCollisionMixedPolicyConcurrentSameURLAdmissionBlocked',
+  'TestCollisionAskFinalizingSameURLAdmissionBlocked',
+  'TestSurguiAttemptActiveCancelSettlesAndSuppressesRetry',
+  'TestSurguiAttemptRemovalRetainsFilesAndRetriesFailedDelete',
+  'TestSurguiAttemptResumeDeleteSerialized',
+  'TestSurguiAttemptEnqueueIDRecheckUnderAuthority',
+  'TestSurguiAttemptStaleAdmissionStateFencesEnqueueID',
+  'TestSurguiAttemptPostReservationUnavailableRetainsSubstitutedReservation',
+  'TestSurguiAttemptAdmissionStateCheckPreservesInjectedSentinel',
+  'TestSurguiAttemptAdmissionStateCheckErrorSanitized',
+  'TestSurguiAttemptEnqueueIntentFailureAbortsBeforeMetadata',
+  'TestSurguiAttemptCommitUncertainPreservesState',
+  'TestSurguiAttemptUnsupportedMasterPreservesHistoryAndRejectsAdmission',
+  'TestSurguiAttemptRemovalUnconfirmedWhenBusUnavailable',
+  'TestSurguiAttemptPendingTombstoneRestartRecovery',
+  'TestSurguiAttemptStaleRemovalRejectedAcrossRestart',
+  'TestSurguiAttemptRetryPublishHeldCancelWaitsForSettlement',
+  'TestSurguiAttemptDurabilityReplayRequiresDirectorySync',
+  'TestSurguiAttemptDetailOnlyRemovalRetiresMetadata',
+  'TestSurguiAttemptQueuedCancelSettlesWithoutWorker',
+  'TestSurguiAttemptHeldRetryQueuedPauseCancel',
+  'TestSurguiAttemptEventOrderingTerminalAware',
+  'TestSurguiAttemptRetiredShortcutRequiresDurableDirectorySync',
+  'TestSurguiAttemptMetadataWriteUncertainPreservesBothCopies',
+  'TestSurguiAttemptEventOrderingFastCompletionAndPauseCancel',
+  'TestSurguiAttemptResumeRejectsUnreadableOrCorruptDetail',
+  'TestSurguiAttemptHeldQueuedPublicationCancelRetainsFiles',
+  'TestSurguiAttemptResumeAdmissionGuardMarked',
+  'TestSurguiAttemptResumeAdmissionGuardUnmarked',
+  'TestSurguiAttemptResumeBatchAdmissionGuard',
+  'TestSurguiAttemptConditionalRetirementTOCTOURetainsReplacement'
+)
+$AttemptAPITestNames = @(
+  'TestSurguiAttemptSameURLUniqueIDsAndSafeRemoval',
+  'TestSurguiAttemptEnqueueIntentFailureAPIRedaction',
+  'TestSurguiAttemptRetirementFenceAndNewerArtifactProtection',
+  'TestSurguiAttemptLegacyRestartAndSafeRemoval',
+  'TestSurguiAttemptDefaultFinalizationRejectsLateDestinationAndRetainsFiles',
+  'TestSurguiAttemptPurgeFailsClosedWithoutDeleting',
+  'TestSurguiAttemptRecordRemovalHelpRetainsIncompleteFile',
+  'TestSurguiAttemptStartupIntegrityRetainsRemovedWorkingFileBesideActive',
+  'TestSurguiAttemptStartupIntegrityDefersManagedCleanup',
+  'TestSurguiRecordRetirementHTTPConditionalPreservesFilesAndRejectsReplacement',
+  'TestSurguiRecordRetirementHTTPUnsupportedPendingAndMissingFailClosed'
+)
+$AttemptOrchTestNames = @(
+  'TestSurguiAttemptActiveCancelSettlesAndSuppressesRetry',
+  'TestSurguiAttemptRemovalRetainsFilesAndRetriesFailedDelete',
+  'TestSurguiAttemptResumeDeleteSerialized',
+  'TestSurguiAttemptEnqueueIDRecheckUnderAuthority',
+  'TestSurguiAttemptStaleAdmissionStateFencesEnqueueID',
+  'TestSurguiAttemptPostReservationUnavailableRetainsSubstitutedReservation',
+  'TestSurguiAttemptAdmissionStateCheckPreservesInjectedSentinel',
+  'TestSurguiAttemptAdmissionStateCheckErrorSanitized',
+  'TestSurguiAttemptEnqueueIntentFailureAbortsBeforeMetadata',
+  'TestSurguiAttemptCommitUncertainPreservesState',
+  'TestSurguiAttemptUnsupportedMasterPreservesHistoryAndRejectsAdmission',
+  'TestSurguiAttemptRemovalUnconfirmedWhenBusUnavailable',
+  'TestSurguiAttemptPendingTombstoneRestartRecovery',
+  'TestSurguiAttemptStaleRemovalRejectedAcrossRestart',
+  'TestSurguiAttemptRetryPublishHeldCancelWaitsForSettlement',
+  'TestSurguiAttemptDurabilityReplayRequiresDirectorySync',
+  'TestSurguiAttemptDetailOnlyRemovalRetiresMetadata',
+  'TestSurguiAttemptQueuedCancelSettlesWithoutWorker',
+  'TestSurguiAttemptHeldRetryQueuedPauseCancel',
+  'TestSurguiAttemptEventOrderingTerminalAware',
+  'TestSurguiAttemptRetiredShortcutRequiresDurableDirectorySync',
+  'TestSurguiAttemptMetadataWriteUncertainPreservesBothCopies',
+  'TestSurguiAttemptEventOrderingFastCompletionAndPauseCancel',
+  'TestSurguiAttemptResumeRejectsUnreadableOrCorruptDetail',
+  'TestSurguiAttemptHeldQueuedPublicationCancelRetainsFiles',
+  'TestSurguiAttemptResumeAdmissionGuardMarked',
+  'TestSurguiAttemptResumeAdmissionGuardUnmarked',
+  'TestSurguiAttemptResumeBatchAdmissionGuard',
+  'TestSurguiAttemptConditionalRetirementTOCTOURetainsReplacement'
+)
+$AdmissionCommitTestNames = @(
+  'TestAdmissionRecoverySnapshotCases',
+  'TestAdmissionRecoverySnapshotSyncFailureAndLock',
+  'TestAdmissionCommitDurableBeginCommit',
+  'TestAdmissionCommitInjectedPreRenameErrorPreservesOldState',
+  'TestAdmissionCommitInjectedPostRenameSyncUncertainty',
+  'TestAdmissionStateConfirmsRegistryDirectorySync',
+  'TestAdmissionCommitRejectsSymlinkAndSpecialRegistryPaths',
+  'TestAdmissionCommitRejectsCorruptOrUnsupportedRegistry',
+  'TestAdmissionCommitPreservesUnrelatedEntriesLegacyAndFiles',
+  'TestAdmissionManagedRecordSurvivesReopenNormalizationSaveStateAndUpdates',
+  'TestAdmissionManagedPreservedBySparseUpsertsAndCategoryMove',
+  'TestAdmissionManagedLegacyGobRecordDefaultsFalse',
+  'TestStartupCleanupAdmissionGuardDefersMixedRows',
+  'TestStartupCleanupCommittedAndLegacyControls',
+  'TestStartupCleanupStrictUnsupportedMasterPreserved',
+  'TestStartupCleanupAdmissionGuardBoundedNoDeadlock',
+  'TestSurguiRecordIncarnationPersistenceAndRestart',
+  'TestSurguiRecordRetirementConditionalPreservesFilesAndRejectsReplacement',
+  'TestSurguiRecordRetirementConditionalTOCTOU',
+  'TestSurguiPendingRetirementRecoveryRejectsReplacementOnRestart',
+  'TestSurguiPendingRetirementRecoveryValidMatchAndLegacyUnconditional',
+  'TestSurguiPendingRetirementRecoveryCorruptAndOrphanFailClosed'
+)
+$StartupCmdTestNames = @(
+  'TestAdmissionHTTPRouter',
+  'TestStartupSelection_AdmissionManagedQueuedPolicy',
+  'TestStartupSelection_ExplicitManualResumeIgnoresSetting',
+  'TestStartupSelection_AmbiguousEnqueuePostRenameSyncRecoversCommitted',
+  'TestStartupSelection_RemoteMixedVersionMissingProvenanceConnects'
+)
+$StartupTuiTestNames = @(
+  'TestTUIStartupSelection_QueuedProvenanceAndSetting',
+  'TestTUIStartupSelection_HeldQueuedManualToggle',
+  'TestTUIStartupSelection_LocalServiceProvenance',
+  'TestTUIStartupSelection_RemoteServiceProvenance',
+  'TestTUIStartupSelection_ResyncLiveMappingAndToggle',
+  'TestTUIStartupSelection_RealServiceSchedulerMembership',
+  'TestTUIStartupSelection_UnknownMembershipNoControl',
+  'TestTUIStartupSelection_RealLocalServiceUnknownMembership',
+  'TestTUIStartupSelection_RealLocalServiceStoreFailureResync',
+  'TestTUIStartupSelection_OldRemoteUnknownMembershipNoControl'
+)
+$StartupTuiMandatorySubtests = @(
+  'TestTUIStartupSelection_UnknownMembershipNoControl/managed_setting_on',
+  'TestTUIStartupSelection_UnknownMembershipNoControl/managed_setting_off',
+  'TestTUIStartupSelection_UnknownMembershipNoControl/legacy_setting_on',
+  'TestTUIStartupSelection_UnknownMembershipNoControl/legacy_setting_off',
+  'TestTUIStartupSelection_UnknownMembershipNoControl/resync_setting_on',
+  'TestTUIStartupSelection_UnknownMembershipNoControl/resync_setting_off'
+)
+$StartupServiceTestNames = @(
+  'TestLocalDownloadService_ListMembershipWithoutScheduler',
+  'TestLocalDownloadService_ListStoreFailurePreservesErrorIdentity',
+  'TestLocalDownloadService_ListStoreFailureRedactsPath',
+  'TestLocalDownloadService_ConditionalRetirementPreservesFilesAndRejectsReplacement',
+  'TestRemoteDownloadService_RecordRetirementFailClosed'
+)
 $Out = Join-Path $RepoRoot 'src-tauri\resources\surge-x86_64-pc-windows-msvc.exe'
 $CommittedLicense = Join-Path $RepoRoot 'src-tauri\resources\Surge-LICENSE'
 
@@ -116,11 +417,28 @@ if (-not $RunDir.StartsWith($StagePrefix, [System.StringComparison]::OrdinalIgno
 $Archive = Join-Path $RunDir "surge-$Version.tar.gz"
 $SrcParent = Join-Path $RunDir 'src'
 $SrcDir = Join-Path $SrcParent ('Surge-' + $Version.TrimStart('v'))
+$CollisionTestDest = Join-Path $SrcDir 'internal\orchestrator\collision-naming_test.go'
+$CollisionAPITestDest = Join-Path $SrcDir 'cmd\collision-api_test.go'
+$StateLockTestDest = Join-Path $SrcDir 'cmd\state_lock_test.go'
 $SandboxTmp = Join-Path $RunDir 'sandbox-tmp'
 $GoTmp = Join-Path $RunDir 'gotmp'
 $GoCache = Join-Path $RunDir 'gocache'
 $GoModCache = Join-Path $RunDir 'gomodcache'
 $GoPathDir = Join-Path $RunDir 'gopath'
+$RunUserHome = Join-Path $RunDir 'user-home'
+$RunXdgConfig = Join-Path $RunUserHome 'xdg-config'
+$RunXdgState = Join-Path $RunUserHome 'xdg-state'
+$RunXdgData = Join-Path $RunUserHome 'xdg-data'
+$RunXdgCache = Join-Path $RunUserHome 'xdg-cache'
+$RunXdgRuntime = Join-Path $RunUserHome 'xdg-runtime'
+$RunXdgConfigDirs = Join-Path $RunUserHome 'xdg-config-dirs'
+$RunXdgDataDirs = Join-Path $RunUserHome 'xdg-data-dirs'
+$RunAppData = Join-Path $RunUserHome 'appdata'
+$RunLocalAppData = Join-Path $RunUserHome 'localappdata'
+$CollisionTestLog = Join-Path $RunDir 'collision-naming-test.log'
+$CollisionAPITestLog = Join-Path $RunDir 'collision-api-test.log'
+$StateLockTestBin = Join-Path $RunDir 'cmd-state-lock.test.exe'
+$SchedulerTestLog = Join-Path $RunDir 'scheduler-filename-test.log'
 $DiagnosticTestDest = Join-Path $SrcDir 'cmd\windows-startup-diagnostic_test.go'
 $DiagnosticState = Join-Path $RunDir 'diagnostic-state'
 $DiagAppData = Join-Path $DiagnosticState 'appdata'
@@ -145,7 +463,7 @@ $RunPrefix = $RunDir + [System.IO.Path]::DirectorySeparatorChar
 
 # Never overwrite preexisting data: every per-run path must be absent
 # (a fresh GUID dir guarantees this; presence means a bug or collision).
-foreach ($p in @($Archive, $SrcParent, $SrcDir, $SandboxTmp, $GoTmp, $GoCache, $GoModCache, $GoPathDir, $DiagnosticTestDest, $DiagnosticState, $DiagAppData, $DiagLocalAppData, $DiagUserProfile, $DiagHome, $DiagTemp, $DiagXdgConfig, $DiagXdgState, $DiagXdgData, $DiagXdgCache, $DiagXdgRuntime, $DiagXdgConfigDirs, $DiagXdgDataDirs, $DiagnosticMarkerFile, $DiagnosticPreflightFile, $DiagnosticPreflightErrnoFile)) {
+foreach ($p in @($Archive, $SrcParent, $SrcDir, $CollisionTestDest, $CollisionAPITestDest, $StateLockTestDest, $SandboxTmp, $GoTmp, $GoCache, $GoModCache, $GoPathDir, $RunUserHome, $RunXdgConfig, $RunXdgState, $RunXdgData, $RunXdgCache, $RunXdgRuntime, $RunXdgConfigDirs, $RunXdgDataDirs, $RunAppData, $RunLocalAppData, $CollisionTestLog, $CollisionAPITestLog, $StateLockTestBin, $SchedulerTestLog, $DiagnosticTestDest, $DiagnosticState, $DiagAppData, $DiagLocalAppData, $DiagUserProfile, $DiagHome, $DiagTemp, $DiagXdgConfig, $DiagXdgState, $DiagXdgData, $DiagXdgCache, $DiagXdgRuntime, $DiagXdgConfigDirs, $DiagXdgDataDirs, $DiagnosticMarkerFile, $DiagnosticPreflightFile, $DiagnosticPreflightErrnoFile)) {
   if (-not $p.StartsWith($RunPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
     throw "Per-run path escaped confinement: $p. Refusing to build."
   }
@@ -160,6 +478,10 @@ New-Item -ItemType Directory -Path $GoTmp | Out-Null
 New-Item -ItemType Directory -Path $GoCache | Out-Null
 New-Item -ItemType Directory -Path $GoModCache | Out-Null
 New-Item -ItemType Directory -Path $GoPathDir | Out-Null
+New-Item -ItemType Directory -Path $RunUserHome | Out-Null
+foreach ($d in @($RunXdgConfig, $RunXdgState, $RunXdgData, $RunXdgCache, $RunXdgRuntime, $RunXdgConfigDirs, $RunXdgDataDirs, $RunAppData, $RunLocalAppData)) {
+  New-Item -ItemType Directory -Path $d | Out-Null
+}
 # Diagnostic-only setup: created only when the opt-in gate is open.
 if ($DiagnosticEnabled) {
   New-Item -ItemType Directory -Path $DiagnosticState | Out-Null
@@ -176,6 +498,18 @@ $env:GOTMPDIR = $GoTmp
 $env:GOCACHE = $GoCache
 $env:GOMODCACHE = $GoModCache
 $env:GOPATH = $GoPathDir
+# Confine user/home and XDG directories so cached XDG paths cannot escape.
+$env:HOME = $RunUserHome
+$env:USERPROFILE = $RunUserHome
+$env:APPDATA = $RunAppData
+$env:LOCALAPPDATA = $RunLocalAppData
+$env:XDG_CONFIG_HOME = $RunXdgConfig
+$env:XDG_STATE_HOME = $RunXdgState
+$env:XDG_DATA_HOME = $RunXdgData
+$env:XDG_CACHE_HOME = $RunXdgCache
+$env:XDG_RUNTIME_DIR = $RunXdgRuntime
+$env:XDG_CONFIG_DIRS = $RunXdgConfigDirs
+$env:XDG_DATA_DIRS = $RunXdgDataDirs
 
 Write-Host 'Downloading pinned Surge source archive (in-repo staging only)...'
 & curl.exe -sSL --fail --retry 3 --max-time 300 -o $Archive $CodeloadUrl
@@ -209,9 +543,11 @@ for ($i = 0; $i -lt $UpstreamBytes.Length; $i++) {
   }
 }
 
-Write-Host 'Verifying patch has no diff --git headers (silently skipped under staging)...'
-if (Select-String -Path $Patch -Pattern '^diff --git' -Quiet) {
-  throw "Patch contains 'diff --git' headers, which git apply silently skips when run from the gitignored staging subdir. Use traditional headers only."
+Write-Host 'Verifying patches have no diff --git headers (silently skipped under staging)...'
+foreach ($PatchFile in @($Patch, $CollisionPatch, $ReplacePatch, $PromptPatch, $StateLockPatch, $AttemptPatch)) {
+  if (Select-String -Path $PatchFile -Pattern '^diff --git' -Quiet) {
+    throw "Patch $PatchFile contains 'diff --git' headers, which git apply silently skips when run from the gitignored staging subdir. Use traditional headers only."
+  }
 }
 
 Write-Host 'Applying loopback patch strictly (fail closed on mismatch)...'
@@ -221,6 +557,61 @@ try {
   if ($LASTEXITCODE -ne 0) { throw "git apply --check failed with exit code $LASTEXITCODE" }
   & git -c core.autocrlf=false apply --verbose $Patch
   if ($LASTEXITCODE -ne 0) { throw "git apply failed with exit code $LASTEXITCODE" }
+} finally {
+  Pop-Location
+}
+
+Write-Host 'Applying collision naming patch strictly after loopback (fail closed on mismatch)...'
+Push-Location $SrcDir
+try {
+  & git -c core.autocrlf=false apply --check --verbose $CollisionPatch
+  if ($LASTEXITCODE -ne 0) { throw "collision naming git apply --check failed with exit code $LASTEXITCODE" }
+  & git -c core.autocrlf=false apply --verbose $CollisionPatch
+  if ($LASTEXITCODE -ne 0) { throw "collision naming git apply failed with exit code $LASTEXITCODE" }
+} finally {
+  Pop-Location
+}
+
+Write-Host 'Applying collision replace lifecycle patch (authorized replacement only) strictly after naming (fail closed on mismatch)...'
+Push-Location $SrcDir
+try {
+  & git -c core.autocrlf=false apply --check --verbose $ReplacePatch
+  if ($LASTEXITCODE -ne 0) { throw "collision replace git apply --check failed with exit code $LASTEXITCODE" }
+  & git -c core.autocrlf=false apply --verbose $ReplacePatch
+  if ($LASTEXITCODE -ne 0) { throw "collision replace git apply failed with exit code $LASTEXITCODE" }
+} finally {
+  Pop-Location
+}
+
+Write-Host 'Applying opt-in collision prompt patch strictly after replace (fail closed on mismatch)...'
+Push-Location $SrcDir
+try {
+  & git -c core.autocrlf=false apply --check --verbose $PromptPatch
+  if ($LASTEXITCODE -ne 0) { throw "collision prompt git apply --check failed with exit code $LASTEXITCODE" }
+  & git -c core.autocrlf=false apply --verbose $PromptPatch
+  if ($LASTEXITCODE -ne 0) { throw "collision prompt git apply failed with exit code $LASTEXITCODE" }
+} finally {
+  Pop-Location
+}
+
+Write-Host 'Applying store-scoped advisory state lock patch strictly after prompt (fail closed on mismatch)...'
+Push-Location $SrcDir
+try {
+  & git -c core.autocrlf=false apply --check --verbose $StateLockPatch
+  if ($LASTEXITCODE -ne 0) { throw "store state lock git apply --check failed with exit code $LASTEXITCODE" }
+  & git -c core.autocrlf=false apply --verbose $StateLockPatch
+  if ($LASTEXITCODE -ne 0) { throw "store state lock git apply failed with exit code $LASTEXITCODE" }
+} finally {
+  Pop-Location
+}
+
+Write-Host 'Applying attempt lifecycle fence patch strictly after state lock (fail closed on mismatch)...'
+Push-Location $SrcDir
+try {
+  & git -c core.autocrlf=false apply --check --verbose $AttemptPatch
+  if ($LASTEXITCODE -ne 0) { throw "attempt lifecycle git apply --check failed with exit code $LASTEXITCODE" }
+  & git -c core.autocrlf=false apply --verbose $AttemptPatch
+  if ($LASTEXITCODE -ne 0) { throw "attempt lifecycle git apply failed with exit code $LASTEXITCODE" }
 } finally {
   Pop-Location
 }
@@ -366,37 +757,1068 @@ foreach ($f in $ForbiddenPemTests) {
   }
 }
 
-Write-Host 'Checking gofmt on patched files...'
-$GofmtOut = & gofmt -l $HttpServerFile $CmdTestFile $SettingsFile 2>&1
+Write-Host 'Verifying store-scoped advisory state lock patch content...'
+$StateLockGo = Join-Path $SrcDir 'cmd\state_store_lock.go'
+$StateLockUnixGo = Join-Path $SrcDir 'cmd\state_store_lock_unix.go'
+$StateLockWindowsGo = Join-Path $SrcDir 'cmd\state_store_lock_windows.go'
+$StateOwnershipGo = Join-Path $SrcDir 'cmd\state_ownership.go'
+$RestartHandoffUnixGo = Join-Path $SrcDir 'cmd\restart_handoff_unix.go'
+$RestartHandoffWindowsGo = Join-Path $SrcDir 'cmd\restart_handoff_windows.go'
+foreach ($requiredFile in @($StateLockGo, $StateLockUnixGo, $StateLockWindowsGo, $StateOwnershipGo, $RestartHandoffUnixGo, $RestartHandoffWindowsGo)) {
+  if (-not (Test-Path -LiteralPath $requiredFile -PathType Leaf)) {
+    throw "Store state lock patch file missing: $requiredFile. Refusing to build."
+  }
+}
+foreach ($required in @(
+  'const stateStoreLockFilename = ".surge-state.lock"',
+  'ErrStateStoreInUse',
+  'ErrStateStoreLockUnavailable',
+  'func AcquireStateStoreLock',
+  'validateStateStoreLayout',
+  'isUnsafeStateReparse',
+  'cooperating patched Surge',
+  'not fenced by this lock'
+)) {
+  if (-not (Select-String -LiteralPath $StateLockGo -Pattern ([regex]::Escape($required)) -Quiet)) {
+    throw "Store state lock patch lacks required marker: $required. Refusing to build."
+  }
+}
+if (Select-String -LiteralPath $StateLockGo -Pattern 'os\.Remove' -Quiet) {
+  throw 'Store state lock implementation must never unlink the lock file. Refusing to build.'
+}
+foreach ($required in @(
+  'isUnsafeStateReparse',
+  'validateStateRegularFile',
+  'validateStateLockHandle'
+)) {
+  if (-not (Select-String -LiteralPath $StateLockUnixGo -Pattern ([regex]::Escape($required)) -Quiet)) {
+    throw "Store state lock unix implementation lacks required marker: $required. Refusing to build."
+  }
+  if (-not (Select-String -LiteralPath $StateLockWindowsGo -Pattern ([regex]::Escape($required)) -Quiet)) {
+    throw "Store state lock windows implementation lacks required marker: $required. Refusing to build."
+  }
+}
+foreach ($required in @('O_NOFOLLOW', 'Nlink')) {
+  if (-not (Select-String -LiteralPath $StateLockUnixGo -Pattern ([regex]::Escape($required)) -Quiet)) {
+    throw "Store state lock unix implementation lacks required marker: $required. Refusing to build."
+  }
+}
+foreach ($required in @('FILE_ATTRIBUTE_REPARSE_POINT', 'NumberOfLinks')) {
+  if (-not (Select-String -LiteralPath $StateLockWindowsGo -Pattern ([regex]::Escape($required)) -Quiet)) {
+    throw "Store state lock windows implementation lacks required marker: $required. Refusing to build."
+  }
+}
+foreach ($required in @(
+  'acquireLocalStateStoreOwnership',
+  'acquireStateStoreLockWithRetry',
+  'consumeRestartStateLockRetry',
+  'restartStateLockRetryEnv',
+  'restartStateLockRetryTimeout',
+  'restartStateLockRetryInterval',
+  '!errors.Is(err, ErrStateStoreInUse)',
+  'makeLocalOwnershipRelease',
+  'retainStateStoreLockUntilProcessExit',
+  'ErrResetSettingsWithRemote',
+  'store.CloseDB()'
+)) {
+  if (-not (Select-String -LiteralPath $StateOwnershipGo -Pattern ([regex]::Escape($required)) -Quiet)) {
+    throw "State ownership helper lacks required marker: $required. Refusing to build."
+  }
+}
+if (Select-String -LiteralPath $StateOwnershipGo -Pattern 'stateLock\.Release' -Quiet) {
+  throw 'Daemon ownership helper must not explicitly release the state lock. Refusing to build.'
+}
+$DaemonRootGo = Join-Path $SrcDir 'cmd\root.go'
+foreach ($required in @(
+  'runRestartedProcess',
+  'resolveHostTarget()',
+  'ErrResetSettingsWithRemote'
+)) {
+  if (-not (Select-String -LiteralPath $DaemonRootGo -Pattern ([regex]::Escape($required)) -Quiet)) {
+    throw "Daemon root lacks required marker: $required. Refusing to build."
+  }
+}
+if ((Select-String -LiteralPath $DaemonRootGo -SimpleMatch 'awaitRestartHandoffOwnerExit' -Quiet) -or (Select-String -LiteralPath $RestartHandoffUnixGo -SimpleMatch 'awaitRestartHandoffOwnerExit' -Quiet) -or (Select-String -LiteralPath $RestartHandoffWindowsGo -SimpleMatch 'awaitRestartHandoffOwnerExit' -Quiet)) {
+  throw 'Restart handoff owner-wait path must be removed. Refusing to build.'
+}
+foreach ($required in @('runRestartedProcess')) {
+  if (-not (Select-String -LiteralPath $RestartHandoffUnixGo -Pattern ([regex]::Escape($required)) -Quiet)) {
+    throw "Unix restart handoff lacks required marker: $required. Refusing to build."
+  }
+}
+if (Select-String -LiteralPath $RestartHandoffUnixGo -SimpleMatch 'restartStateLockRetryEnv' -Quiet) {
+  throw 'Unix restart exec must preserve its environment behavior. Refusing to build.'
+}
+foreach ($required in @('runRestartedProcess', 'restartStateLockRetryEnv', 'cmd.Start()')) {
+  if (-not (Select-String -LiteralPath $RestartHandoffWindowsGo -Pattern ([regex]::Escape($required)) -Quiet)) {
+    throw "Windows restart handoff lacks required marker: $required. Refusing to build."
+  }
+}
+if (Select-String -LiteralPath $RestartHandoffWindowsGo -Pattern 'SURGUI_RESTART_PARENT_HANDLE|DuplicateHandle|AdditionalInheritedHandles|WaitForSingleObject|GetCurrentProcess' -Quiet) {
+  throw 'Windows restart handoff must not pass or wait on process handles. Refusing to build.'
+}
+foreach ($daemonFile in @($DaemonRootGo, (Join-Path $SrcDir 'cmd\server.go'), (Join-Path $SrcDir 'cmd\root_http_server.go'))) {
+  if (Select-String -LiteralPath $daemonFile -Pattern 'stateLock\.Release' -Quiet) {
+    throw 'Daemon root must not explicitly release the state lock. Refusing to build.'
+  }
+}
+if (Select-String -LiteralPath (Join-Path $SrcDir 'cmd\fetch_session.go') -Pattern 'storeLock\.Release' -Quiet) {
+  throw 'Foreground fetch session must not explicitly release the state lock. Refusing to build.'
+}
+
+Write-Host 'Verifying attempt lifecycle fence patch content...'
+$AttemptLifecycleGo = Join-Path $SrcDir 'internal\orchestrator\attempt_lifecycle.go'
+$AttemptIdentityGo = Join-Path $SrcDir 'internal\store\attempt_identity.go'
+foreach ($attemptFile in @($AttemptLifecycleGo, $AttemptIdentityGo)) {
+  if (-not (Test-Path -LiteralPath $attemptFile -PathType Leaf)) {
+    throw "Attempt lifecycle patch file missing: $attemptFile. Refusing to build."
+  }
+}
+foreach ($required in @(
+  'func (mgr *LifecycleManager) attemptIDUnavailable',
+  'func (mgr *LifecycleManager) acquireAttemptAdmission',
+  'func (mgr *LifecycleManager) attemptCheckResume',
+  'func (mgr *LifecycleManager) processAttemptRemoval'
+)) {
+  if (-not (Select-String -LiteralPath $AttemptLifecycleGo -Pattern ([regex]::Escape($required)) -Quiet)) {
+    throw "Attempt lifecycle patch lacks required marker: $required. Refusing to build."
+  }
+}
+foreach ($required in @(
+  'func AttemptIdentityState',
+  'func AttemptIDUnavailable',
+  'func BeginAttemptRetirement',
+  'func DeleteDownloadStateRecord',
+  'func CompleteAttemptRetirement',
+  'func ConfirmAttemptRetirement'
+)) {
+  if (-not (Select-String -LiteralPath $AttemptIdentityGo -Pattern ([regex]::Escape($required)) -Quiet)) {
+    throw "Durable attempt identity store lacks required marker: $required. Refusing to build."
+  }
+}
+Write-Host 'Verifying admission checkpoint wiring (BeginAdmission wired; enqueue CommitAdmission DRAFT wired and unverified; narrow resumeOne admission guard wired; startup cleanup deferral guard wired; restart cleanup enforcement, marker resurrection, public API status mapping, and e2e remain NOT wired/NOT verified)...'
+$AdmissionCommitGo = Join-Path $SrcDir 'internal\store\admission_commit.go'
+$AdmissionCommitTestGo = Join-Path $SrcDir 'internal\store\admission_commit_test.go'
+foreach ($admissionFile in @($AdmissionCommitGo, $AdmissionCommitTestGo)) {
+  if (-not (Test-Path -LiteralPath $admissionFile -PathType Leaf)) {
+    throw "Admission commit primitive file missing: $admissionFile. Refusing to build."
+  }
+}
+foreach ($required in @(
+  'AdmissionIntent',
+  'AdmissionCommitted',
+  'ErrAdmissionOutcomeUnknown',
+  'func AdmissionState',
+  'admissionStateLocked',
+  'func BeginAdmission',
+  'func CommitAdmission',
+  'func IsAdmissionOutcomeUnknown',
+  'atomicWrite'
+)) {
+  if (-not (Select-String -LiteralPath $AdmissionCommitGo -Pattern ([regex]::Escape($required)) -Quiet)) {
+    throw "Admission commit primitive lacks required marker: $required. Refusing to build."
+  }
+}
+if (Select-String -LiteralPath $AdmissionCommitGo -SimpleMatch 'os.Remove' -Quiet) {
+  throw 'Admission commit primitive must never remove files. Refusing to build.'
+}
+$EventsGo = Join-Path $SrcDir 'internal\orchestrator\events.go'
+foreach ($required in @(
+  'mgr.attemptEventIsStale',
+  'mgr.processAttemptRemoval',
+  'renameArtifactNoReplace'
+)) {
+  if (-not (Select-String -LiteralPath $EventsGo -Pattern ([regex]::Escape($required)) -Quiet)) {
+    throw "Lifecycle event worker lacks required marker: $required. Refusing to build."
+  }
+}
+foreach ($forbidden in @('RemoveIncompleteFile', 'finalizeCompletedFile', 'renameCompletedFile')) {
+  if (Select-String -LiteralPath $EventsGo -Pattern ([regex]::Escape($forbidden)) -Quiet) {
+    throw "Lifecycle event worker retains forbidden file-removal marker: $forbidden. Refusing to build."
+  }
+}
+foreach ($forbidden in @('RemoveIncompleteFile', 'os.Remove')) {
+  if (Select-String -LiteralPath $AttemptLifecycleGo -Pattern ([regex]::Escape($forbidden)) -Quiet) {
+    throw "Attempt lifecycle removal path retains file-unlink marker: $forbidden. Refusing to build."
+  }
+}
+$SchedulerGo = Join-Path $SrcDir 'internal\scheduler\scheduler.go'
+foreach ($required in @('func (p *Scheduler) RemovalSettled', 'func (p *Scheduler) SetWorkerDoneHookForTest', 'func (p *Scheduler) AddWithPreparationAndBeforeStart')) {
+  if (-not (Select-String -LiteralPath $SchedulerGo -Pattern ([regex]::Escape($required)) -Quiet)) {
+    throw "Scheduler lacks required settlement marker: $required. Refusing to build."
+  }
+}
+foreach ($required in @('StopUnconfirmed', 'RemovalUnconfirmed')) {
+  if (-not (Select-String -LiteralPath $SchedulerGo -Pattern ([regex]::Escape($required)) -Quiet) -or -not (Select-String -LiteralPath (Join-Path $SrcDir 'internal\orchestrator\pause_resume.go') -Pattern ([regex]::Escape($required)) -Quiet)) {
+    throw "Scheduler/orchestrator lacks unconfirmed active removal marker: $required. Refusing to build."
+  }
+}
+$ManagerGo = Join-Path $SrcDir 'internal\orchestrator\manager.go'
+foreach ($required in @('acquireAttemptAdmission', 'attemptBeforeAdmissionHook', 'attemptIDUnavailable(cfg.ID)', 'store.BeginAdmission(cfg.ID)', 'working reservation was retained')) {
+  if (-not (Select-String -LiteralPath $ManagerGo -Pattern ([regex]::Escape($required)) -Quiet)) {
+    throw "Enqueue admission lacks required marker: $required. Refusing to build."
+  }
+}
+$PauseResumeGo = Join-Path $SrcDir 'internal\orchestrator\pause_resume.go'
+foreach ($required in @('attemptCheckResume', 'attemptResumeAfterCheckHook', 'attemptPhaseRetiring', 'attemptPhaseRemovalPending', 'store.ConfirmAttemptRetirement', 'resumeAdmissionGuard', 'store.AdmissionState(id)')) {
+  if (-not (Select-String -LiteralPath $PauseResumeGo -Pattern ([regex]::Escape($required)) -Quiet)) {
+    throw "Resume/cancel lifecycle lacks required marker: $required. Refusing to build."
+  }
+}
+$EventBusGo = Join-Path $SrcDir 'internal\orchestrator\event_bus.go'
+if (-not (Select-String -LiteralPath $EventBusGo -Pattern ([regex]::Escape('func (bus *EventBus) PublishContext')) -Quiet) -or -not (Select-String -LiteralPath $ManagerGo -Pattern ([regex]::Escape('AddWithPreparationAndBeforeStart')) -Quiet)) {
+  throw 'Bounded attempt event ordering or publication markers missing. Refusing to build.'
+}
+if (-not (Select-String -LiteralPath (Join-Path $SrcDir 'internal\store\state.go') -Pattern ([regex]::Escape('ErrMetadataWriteUnconfirmed')) -Quiet)) {
+  throw 'Metadata-write uncertainty marker missing. Refusing to build.'
+}
+foreach ($required in @('ErrStartupCleanupDeferred', 'startupCleanupAdmissionGuardLocked', 'deferStartupCleanup')) {
+  if (-not (Select-String -LiteralPath (Join-Path $SrcDir 'internal\store\state.go') -Pattern ([regex]::Escape($required)) -Quiet)) {
+    throw "Startup cleanup admission safety marker missing: $required. Refusing to build."
+  }
+}
+Write-Host 'Verifying admission-managed startup selection wiring and privacy...'
+$StartupCmdTestGo = Join-Path $SrcDir 'cmd\startup_selection_test.go'
+$StartupTuiTestGo = Join-Path $SrcDir 'internal\tui\startup_selection_test.go'
+foreach ($startupTestFile in @($StartupCmdTestGo, $StartupTuiTestGo)) {
+  if (-not (Test-Path -LiteralPath $startupTestFile -PathType Leaf)) {
+    throw "Startup selection test file missing: $startupTestFile. Refusing to build."
+  }
+}
+foreach ($required in @('admission_managed,omitempty', 'scheduler_member,omitempty', 'ShouldAutoResumeAtStartup', 'AdmissionManaged *bool', 'SchedulerMember *bool')) {
+  if (-not (Select-String -LiteralPath (Join-Path $SrcDir 'internal\types\models.go') -Pattern ([regex]::Escape($required)) -Quiet)) {
+    throw "Admission provenance or scheduler membership status field lacks required marker: $required. Refusing to build."
+  }
+}
+foreach ($required in @('admissionManagedPointer', 'AdmissionManaged = admissionManagedPointer', 'schedulerMemberPointer', 'schedulerMemberPointer(true)', 'schedulerMemberPointer(false)', 'ErrDownloadListUnavailable', 'sanitizeDownloadListError')) {
+  if (-not (Select-String -LiteralPath (Join-Path $SrcDir 'internal\service\local_service.go') -Pattern ([regex]::Escape($required)) -Quiet)) {
+    throw "Local service provenance or scheduler membership mapping lacks required marker: $required. Refusing to build."
+  }
+}
+if (-not (Select-String -LiteralPath (Join-Path $SrcDir 'cmd\root_startup.go') -Pattern ([regex]::Escape('types.ShouldAutoResumeAtStartup')) -Quiet)) {
+  throw 'Server startup selection lacks admission-managed policy marker. Refusing to build.'
+}
+foreach ($required in @('ShouldAutoResumeAtStartup', 'startupResumeIDs', 'startupResumeCmd', 'downloadModelFromLiveStatus', 'SchedulerMember != nil', 's.SchedulerMember != nil && !*s.SchedulerMember', 's.SchedulerMember != nil && *s.SchedulerMember', 'schedulerMembershipUnknown', 'QueuedSchedulerUnconfirmedMessage')) {
+  if (-not (Select-String -LiteralPath (Join-Path $SrcDir 'internal\tui\model.go') -Pattern ([regex]::Escape($required)) -Quiet)) {
+    throw "TUI startup selection lacks required marker: $required. Refusing to build."
+  }
+}
+$TuiUpdateEventsGo = Join-Path $SrcDir 'internal\tui\update_events.go'
+if (-not (Select-String -LiteralPath $TuiUpdateEventsGo -SimpleMatch 'downloadModelFromLiveStatus' -Quiet)) {
+  throw 'TUI resync lacks live status mapping marker. Refusing to build.'
+}
+$TuiUpdateDashboardGo = Join-Path $SrcDir 'internal\tui\update_dashboard.go'
+if (-not (Select-String -LiteralPath $TuiUpdateDashboardGo -SimpleMatch 'd.schedulerMembershipUnknown' -Quiet)) {
+  throw 'TUI manual toggle lacks unknown-membership guard marker. Refusing to build.'
+}
+if (Select-String -LiteralPath $TuiUpdateEventsGo -SimpleMatch 'downloadModelFromStatus' -Quiet) {
+  throw 'TUI resync still uses startup selector mapping. Refusing to build.'
+}
+foreach ($required in @('loadRemoteStartupStatuses', 'newRemoteRootModel')) {
+  if (-not (Select-String -LiteralPath (Join-Path $SrcDir 'cmd\connect.go') -Pattern ([regex]::Escape($required)) -Quiet)) {
+    throw "Remote startup connection lacks required marker: $required. Refusing to build."
+  }
+}
+if (Select-String -LiteralPath (Join-Path $SrcDir 'cmd\connect.go') -SimpleMatch 'remoteStartupProvenanceError' -Quiet) {
+  throw 'Remote startup connection still rejects missing provenance. Refusing to build.'
+}
+
+$TestCleanSystemEnvNames = @('PATH', 'SystemRoot', 'SystemDrive', 'windir', 'ComSpec', 'PATHEXT', 'GOROOT')
+$TestCleanEnv = @{
+  'HOME'              = $RunUserHome
+  'USERPROFILE'       = $RunUserHome
+  'APPDATA'           = $RunAppData
+  'LOCALAPPDATA'      = $RunLocalAppData
+  'XDG_CONFIG_HOME'   = $RunXdgConfig
+  'XDG_STATE_HOME'    = $RunXdgState
+  'XDG_DATA_HOME'     = $RunXdgData
+  'XDG_CACHE_HOME'    = $RunXdgCache
+  'XDG_RUNTIME_DIR'   = $RunXdgRuntime
+  'XDG_CONFIG_DIRS'   = $RunXdgConfigDirs
+  'XDG_DATA_DIRS'     = $RunXdgDataDirs
+  'TEMP'              = $SandboxTmp
+  'TMP'               = $SandboxTmp
+  'TMPDIR'            = $SandboxTmp
+  'GOTMPDIR'          = $GoTmp
+  'GOCACHE'           = $GoCache
+  'GOMODCACHE'        = $GoModCache
+  'GOPATH'            = $GoPathDir
+  'GOFLAGS'           = '-trimpath'
+  'GOTOOLCHAIN'       = 'local'
+  'CGO_ENABLED'       = '0'
+  'GOMAXPROCS'        = '2'
+  'GOMEMLIMIT'        = '2GiB'
+  'LANG'              = 'C'
+  'LC_ALL'            = 'C'
+}
+$TestLogCap = 1048576
+function Set-SurguiTestCleanEnvironment {
+  param([System.Diagnostics.ProcessStartInfo]$ProcessInfo)
+  $useEnvDict = ($ProcessInfo.PSObject.Properties.Name -contains 'Environment')
+  if ($useEnvDict) { $ProcessInfo.Environment.Clear() } else { $ProcessInfo.EnvironmentVariables.Clear() }
+  foreach ($n in $TestCleanSystemEnvNames) {
+    $v = [System.Environment]::GetEnvironmentVariable($n, [System.EnvironmentVariableTarget]::Process)
+    if (-not [string]::IsNullOrEmpty($v)) {
+      if ($useEnvDict) { $ProcessInfo.Environment[$n] = $v } else { $ProcessInfo.EnvironmentVariables[$n] = $v }
+    }
+  }
+  foreach ($k in $TestCleanEnv.Keys) {
+    $v = [string]$TestCleanEnv[$k]
+    if ($useEnvDict) { $ProcessInfo.Environment[$k] = $v } else { $ProcessInfo.EnvironmentVariables[$k] = $v }
+  }
+}
+function Stop-SurguiCleanTestProcess {
+  param([System.Diagnostics.Process]$Process)
+  if ($null -eq $Process) { return $true }
+  try {
+    if (-not $Process.HasExited) {
+      try {
+        $Process.Kill($true)
+      } catch {
+        if (-not $Process.HasExited) { return $false }
+      }
+    }
+    if (-not $Process.WaitForExit(5000)) { return $false }
+    return $true
+  } catch {
+    return $false
+  }
+}
+function Invoke-SurguiCleanGoTest {
+  param(
+    [string]$Label,
+    [string]$Package,
+    [string]$Pattern,
+    [string]$ExtraEnvName = '',
+    [string]$ExtraEnvValue = '',
+    [int]$DeadlineMs = 600000
+  )
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $psi.FileName = 'go'
+  [void]$psi.ArgumentList.Add('test')
+  [void]$psi.ArgumentList.Add('-p')
+  [void]$psi.ArgumentList.Add('1')
+  [void]$psi.ArgumentList.Add($Package)
+  [void]$psi.ArgumentList.Add('-run')
+  [void]$psi.ArgumentList.Add($Pattern)
+  [void]$psi.ArgumentList.Add('-count=1')
+  [void]$psi.ArgumentList.Add('-v')
+  $psi.WorkingDirectory = $SrcDir
+  $psi.UseShellExecute = $false
+  $psi.RedirectStandardOutput = $true
+  $psi.RedirectStandardError = $true
+  $psi.CreateNoWindow = $true
+  Set-SurguiTestCleanEnvironment $psi
+  if (-not [string]::IsNullOrEmpty($ExtraEnvName)) {
+    $useEnvDict = ($psi.PSObject.Properties.Name -contains 'Environment')
+    if ($useEnvDict) { $psi.Environment[$ExtraEnvName] = $ExtraEnvValue } else { $psi.EnvironmentVariables[$ExtraEnvName] = $ExtraEnvValue }
+  }
+  $proc = $null
+  try {
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    if ($null -eq $proc) { throw "SURGUI_TEST_FAIL label=$Label enum=start_failed" }
+    $outSb = [System.Text.StringBuilder]::new()
+    $errSb = [System.Text.StringBuilder]::new()
+    $outBuf = [char[]]::new(4096)
+    $errBuf = [char[]]::new(4096)
+    $outTask = $proc.StandardOutput.ReadAsync($outBuf, 0, $outBuf.Length)
+    $errTask = $proc.StandardError.ReadAsync($errBuf, 0, $errBuf.Length)
+    $outDone = $false
+    $errDone = $false
+    $captured = 0
+    $overflow = $false
+    $timedOut = $false
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
+    while (-not ($outDone -and $errDone)) {
+      $pending = [System.Collections.Generic.List[System.Threading.Tasks.Task]]::new()
+      if (-not $outDone) { [void]$pending.Add([System.Threading.Tasks.Task]$outTask) }
+      if (-not $errDone) { [void]$pending.Add([System.Threading.Tasks.Task]$errTask) }
+      $ready = [System.Threading.Tasks.Task]::WaitAny($pending.ToArray(), 50)
+      if ($ready -ge 0) {
+        $doneTask = $pending[$ready]
+        if ((-not $outDone) -and [System.Object]::ReferenceEquals($doneTask, $outTask)) {
+          $read = $outTask.GetAwaiter().GetResult()
+          if ($read -le 0) {
+            $outDone = $true
+          } else {
+            $remaining = $TestLogCap - $captured
+            if ($read -gt $remaining) {
+              $overflow = $true
+              $take = $remaining
+            } else {
+              $take = $read
+            }
+            if ($take -gt 0) {
+              [void]$outSb.Append($outBuf, 0, $take)
+              $captured += $take
+            }
+            $outTask = $proc.StandardOutput.ReadAsync($outBuf, 0, $outBuf.Length)
+          }
+        } elseif ((-not $errDone) -and [System.Object]::ReferenceEquals($doneTask, $errTask)) {
+          $read = $errTask.GetAwaiter().GetResult()
+          if ($read -le 0) {
+            $errDone = $true
+          } else {
+            $remaining = $TestLogCap - $captured
+            if ($read -gt $remaining) {
+              $overflow = $true
+              $take = $remaining
+            } else {
+              $take = $read
+            }
+            if ($take -gt 0) {
+              [void]$errSb.Append($errBuf, 0, $take)
+              $captured += $take
+            }
+            $errTask = $proc.StandardError.ReadAsync($errBuf, 0, $errBuf.Length)
+          }
+        }
+      }
+      if ($clock.ElapsedMilliseconds -ge $DeadlineMs) {
+        $timedOut = $true
+        break
+      }
+    }
+    if ($timedOut) {
+      if (-not (Stop-SurguiCleanTestProcess $proc)) { throw "SURGUI_TEST_FAIL label=$Label enum=teardown_failed" }
+      throw "SURGUI_TEST_FAIL label=$Label enum=timeout"
+    }
+    if (-not $proc.WaitForExit(5000)) {
+      if (-not (Stop-SurguiCleanTestProcess $proc)) { throw "SURGUI_TEST_FAIL label=$Label enum=teardown_failed" }
+      throw "SURGUI_TEST_FAIL label=$Label enum=timeout"
+    }
+    if ($overflow) { throw "SURGUI_TEST_FAIL label=$Label enum=output_cap_exceeded" }
+    return [pscustomobject]@{
+      ExitCode = $proc.ExitCode
+      Output   = $outSb.ToString()
+      Error    = $errSb.ToString()
+    }
+  } catch {
+    if ($null -ne $proc) {
+      if (-not (Stop-SurguiCleanTestProcess $proc)) { throw "SURGUI_TEST_FAIL label=$Label enum=teardown_failed" }
+    }
+    $message = $_.Exception.Message
+    if ($message.StartsWith('SURGUI_TEST_FAIL label=')) { throw $message }
+    throw "SURGUI_TEST_FAIL label=$Label enum=runner_error"
+  }
+}
+
+Write-Host 'Copying collision naming regression test into staged orchestrator (no overwrite)...'
+if (-not (Test-Path -LiteralPath $CollisionTest -PathType Leaf)) {
+  throw "Collision naming test source missing: $CollisionTest. Refusing to build."
+}
+if (-not $CollisionTestDest.StartsWith($RunPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+  throw 'Collision naming test destination escaped per-run confinement. Refusing to build.'
+}
+if (Test-Path -LiteralPath $CollisionTestDest) {
+  throw "Refusing to overwrite staged collision naming test: $CollisionTestDest. Refusing to build."
+}
+Copy-Item -LiteralPath $CollisionTest -Destination $CollisionTestDest -ErrorAction Stop
+$CollisionSourceHash = (Get-FileHash -LiteralPath $CollisionTest -Algorithm SHA256).Hash
+$CollisionDestHash = (Get-FileHash -LiteralPath $CollisionTestDest -Algorithm SHA256).Hash
+if ($CollisionSourceHash -ne $CollisionDestHash) {
+  throw "Staged collision naming test differs from source: $CollisionTestDest. Refusing to build."
+}
+$CollisionRunPattern = ''
+foreach ($name in $CollisionTestNames) {
+  if (-not (Select-String -LiteralPath $CollisionTestDest -Pattern ('func ' + $name + '\(t \*testing\.T\)') -Quiet)) {
+    throw "Staged collision naming test lacks expected test: $name. Refusing to build."
+  }
+  if ($CollisionRunPattern -eq '') {
+    $CollisionRunPattern = $name
+  } else {
+    $CollisionRunPattern = $CollisionRunPattern + '|' + $name
+  }
+}
+
+Write-Host 'Copying collision API regression test into staged cmd (no overwrite)...'
+if (-not (Test-Path -LiteralPath $CollisionAPITest -PathType Leaf)) {
+  throw "Collision API test source missing: $CollisionAPITest. Refusing to build."
+}
+if (-not $CollisionAPITestDest.StartsWith($RunPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+  throw 'Collision API test destination escaped per-run confinement. Refusing to build.'
+}
+if (Test-Path -LiteralPath $CollisionAPITestDest) {
+  throw "Refusing to overwrite staged collision API test: $CollisionAPITestDest. Refusing to build."
+}
+Copy-Item -LiteralPath $CollisionAPITest -Destination $CollisionAPITestDest -ErrorAction Stop
+$CollisionAPISourceHash = (Get-FileHash -LiteralPath $CollisionAPITest -Algorithm SHA256).Hash
+$CollisionAPIDestHash = (Get-FileHash -LiteralPath $CollisionAPITestDest -Algorithm SHA256).Hash
+if ($CollisionAPISourceHash -ne $CollisionAPIDestHash) {
+  throw "Staged collision API test differs from source: $CollisionAPITestDest. Refusing to build."
+}
+$CollisionAPIRunPattern = ''
+foreach ($name in $CollisionAPITestNames) {
+  if (-not (Select-String -LiteralPath $CollisionAPITestDest -Pattern ('func ' + $name + '\(t \*testing\.T\)') -Quiet)) {
+    throw "Staged collision API test lacks expected test: $name. Refusing to build."
+  }
+  if ($CollisionAPIRunPattern -eq '') {
+    $CollisionAPIRunPattern = $name
+  } else {
+    $CollisionAPIRunPattern = $CollisionAPIRunPattern + '|' + $name
+  }
+}
+
+Write-Host 'Copying store-scoped advisory state lock regression test into staged cmd (no overwrite)...'
+if (-not (Test-Path -LiteralPath $StateLockTest -PathType Leaf)) {
+  throw 'SURGUI_STATE_LOCK_TEST_FAIL enum=source_missing'
+}
+if (-not $StateLockTestDest.StartsWith($RunPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+  throw 'SURGUI_STATE_LOCK_TEST_FAIL enum=destination_escaped'
+}
+if (Test-Path -LiteralPath $StateLockTestDest) {
+  throw 'SURGUI_STATE_LOCK_TEST_FAIL enum=destination_exists'
+}
+try {
+  Copy-Item -LiteralPath $StateLockTest -Destination $StateLockTestDest -ErrorAction Stop
+  $StateLockSourceHash = (Get-FileHash -LiteralPath $StateLockTest -Algorithm SHA256 -ErrorAction Stop).Hash
+  $StateLockDestHash = (Get-FileHash -LiteralPath $StateLockTestDest -Algorithm SHA256 -ErrorAction Stop).Hash
+} catch {
+  throw 'SURGUI_STATE_LOCK_TEST_FAIL enum=staging_copy_failed'
+}
+if ($StateLockSourceHash -ne $StateLockDestHash) {
+  throw 'SURGUI_STATE_LOCK_TEST_FAIL enum=staging_copy_mismatch'
+}
+foreach ($name in $StateLockTestNames) {
+  if (-not (Select-String -LiteralPath $StateLockTestDest -Pattern ('func ' + $name + '\(t \*testing\.T\)') -Quiet)) {
+    throw 'SURGUI_STATE_LOCK_TEST_FAIL enum=expected_test_missing'
+  }
+}
+
+Write-Host 'Checking gofmt on all patched Go sources and staged tests...'
+$GofmtFiles = @(
+  $HttpServerFile,
+  $CmdTestFile,
+  $SettingsFile,
+  $StateLockGo,
+  $StateLockUnixGo,
+  $StateLockWindowsGo,
+  $StateOwnershipGo,
+  $RestartHandoffUnixGo,
+  $RestartHandoffWindowsGo,
+  $DaemonRootGo,
+  (Join-Path $SrcDir 'cmd\server.go'),
+  (Join-Path $SrcDir 'cmd\fetch_session.go'),
+  (Join-Path $SrcDir 'cmd\http_api.go'),
+  (Join-Path $SrcDir 'cmd\root_downloads.go'),
+  (Join-Path $SrcDir 'cmd\root_startup.go'),
+  (Join-Path $SrcDir 'cmd\rm.go'),
+  (Join-Path $SrcDir 'cmd\connect.go'),
+  (Join-Path $SrcDir 'cmd\startup_selection_test.go'),
+  $AttemptLifecycleGo,
+  $AttemptIdentityGo,
+  $EventsGo,
+  (Join-Path $SrcDir 'internal\orchestrator\event_bus.go'),
+  $ManagerGo,
+  $PauseResumeGo,
+  $SchedulerGo,
+  $AdmissionCommitGo,
+  $AdmissionCommitTestGo,
+  (Join-Path $SrcDir 'internal\store\db.go'),
+  (Join-Path $SrcDir 'internal\store\state.go'),
+  (Join-Path $SrcDir 'internal\store\sync_dir_unix.go'),
+  (Join-Path $SrcDir 'internal\store\sync_dir_windows.go'),
+  (Join-Path $SrcDir 'internal\types\errors.go'),
+  (Join-Path $SrcDir 'internal\types\events.go'),
+  (Join-Path $SrcDir 'internal\types\models.go'),
+  (Join-Path $SrcDir 'internal\service\interface.go'),
+  (Join-Path $SrcDir 'internal\service\local_service.go'),
+  (Join-Path $SrcDir 'internal\service\local_service_test.go'),
+  (Join-Path $SrcDir 'internal\service\remote_service.go'),
+  (Join-Path $SrcDir 'internal\tui\model.go'),
+  (Join-Path $SrcDir 'internal\tui\update_dashboard.go'),
+  (Join-Path $SrcDir 'internal\tui\update_events.go'),
+  (Join-Path $SrcDir 'internal\tui\startup_selection_test.go'),
+  (Join-Path $SrcDir 'internal\orchestrator\removal_publication_test.go'),
+  $CollisionTestDest,
+  $CollisionAPITestDest,
+  $StateLockTestDest
+)
+foreach ($gofmtFile in $GofmtFiles) {
+  if (-not (Test-Path -LiteralPath $gofmtFile -PathType Leaf)) {
+    throw "gofmt target missing after staging: $gofmtFile. Refusing to build."
+  }
+}
+$GofmtOut = & gofmt -l $GofmtFiles 2>&1
 $GofmtCode = $LASTEXITCODE
 if ($GofmtCode -ne 0) {
-  throw "gofmt execution failed with exit code $GofmtCode : $GofmtOut. Refusing to build."
+  throw "gofmt execution failed with exit code $GofmtCode. Refusing to build."
 }
 $GofmtText = (($GofmtOut | ForEach-Object { "$_".Trim() } | Where-Object { $_ -ne '' }) -join "`n").Trim()
 if ($GofmtText -ne '') {
-  throw "Patched file not gofmt-clean: $GofmtText. Refusing to build."
+  throw "Patched or staged file not gofmt-clean: $GofmtText. Refusing to build."
 }
 
-Write-Host 'Running managed + related Go tests (fail closed)...'
-Push-Location $SrcDir
-try {
-  $env:CGO_ENABLED = '0'
-  $env:GOTOOLCHAIN = 'local'
-  $env:GOMAXPROCS = '2'
-  $env:GOMEMLIMIT = '2GiB'
-  $env:GOFLAGS = '-trimpath'
-  $env:TMPDIR = $SandboxTmp
-  $env:TMP = $SandboxTmp
-  $env:TEMP = $SandboxTmp
-  $env:GOTMPDIR = $GoTmp
-  $env:GOCACHE = $GoCache
-  $env:GOMODCACHE = $GoModCache
-  $env:GOPATH = $GoPathDir
-  & go test -p 1 ./cmd/ -run 'TestSurguiManaged|TestFindAvailablePort|TestStartHTTPServer|TestBindServerListener' -count=1 -v
-  if ($LASTEXITCODE -ne 0) { throw "go test failed with exit code $LASTEXITCODE" }
-} finally {
-  Pop-Location
+Write-Host 'Running managed + related Go tests (fail closed, clean env, bounded output)...'
+$ManagedResult = Invoke-SurguiCleanGoTest -Label 'managed' -Package './cmd/' -Pattern 'TestSurguiManaged|TestFindAvailablePort|TestStartHTTPServer|TestBindServerListener'
+if ($ManagedResult.ExitCode -ne 0) { throw "managed/related go test failed with exit code $($ManagedResult.ExitCode)" }
+
+Write-Host 'Running collision naming regression tests (fail closed, clean env, bounded output)...'
+$CollisionTestResult = Invoke-SurguiCleanGoTest -Label 'collision-naming' -Package './internal/orchestrator' -Pattern "^($CollisionRunPattern)$"
+$CollisionTestExit = $CollisionTestResult.ExitCode
+$CollisionTestOutput = @($CollisionTestResult.Output -split '\r?\n')
+foreach ($name in $CollisionTestNames) {
+  if (-not ($CollisionTestOutput | Select-String -SimpleMatch ('=== RUN   ' + $name) -Quiet)) {
+    throw "collision naming go test did not run expected test: $name (zero-match guard). Refusing to build."
+  }
 }
+if ($CollisionTestExit -ne 0) { throw "collision naming go test failed with exit code $CollisionTestExit" }
+foreach ($name in $AttemptOrchTestNames) {
+  $runCount = @($CollisionTestOutput | Where-Object { $_.TrimEnd() -eq ('=== RUN   ' + $name) }).Count
+  $passCount = @($CollisionTestOutput | Where-Object { $_.TrimEnd() -match ('^--- PASS: ' + [regex]::Escape($name) + ' \([0-9]+\.[0-9]+s\)$') }).Count
+  $skipCount = @($CollisionTestOutput | Where-Object { $_.TrimEnd() -match ('^\s*--- SKIP: ' + [regex]::Escape($name) + '([/ ]|$)') }).Count
+  if ($runCount -ne 1 -or $passCount -ne 1 -or $skipCount -ne 0) {
+    throw "attempt lifecycle test selection mismatch for $name (run=$runCount pass=$passCount skip=$skipCount). Refusing to build."
+  }
+  Write-Host "SURGUI_ATTEMPT_TEST package=internal/orchestrator name=$name run=RUN pass=PASS skip=NONE"
+}
+
+Write-Host 'Running collision API regression tests (fail closed, clean env, bounded output)...'
+$CollisionAPITestSystemRootValue = $env:SystemRoot
+if ([string]::IsNullOrEmpty($CollisionAPITestSystemRootValue)) { throw 'collision API test requires parent SystemRoot. Refusing to build.' }
+$CollisionAPITestResult = Invoke-SurguiCleanGoTest -Label 'collision-api' -Package './cmd' -Pattern "^($CollisionAPIRunPattern)$" -ExtraEnvName 'SURGUI_COLLISION_TEST_SYSTEM_ROOT' -ExtraEnvValue $CollisionAPITestSystemRootValue
+$CollisionAPITestExit = $CollisionAPITestResult.ExitCode
+$CollisionAPITestOutput = @($CollisionAPITestResult.Output -split '\r?\n')
+foreach ($name in $CollisionAPITestNames) {
+  if (-not ($CollisionAPITestOutput | Select-String -SimpleMatch ('=== RUN   ' + $name) -Quiet)) {
+    throw "collision API go test did not run expected test: $name (zero-match guard). Refusing to build."
+  }
+}
+if ($CollisionAPITestExit -ne 0) { throw "collision API go test failed with exit code $CollisionAPITestExit" }
+foreach ($name in $AttemptAPITestNames) {
+  $runCount = @($CollisionAPITestOutput | Where-Object { $_.TrimEnd() -eq ('=== RUN   ' + $name) }).Count
+  $passCount = @($CollisionAPITestOutput | Where-Object { $_.TrimEnd() -match ('^--- PASS: ' + [regex]::Escape($name) + ' \([0-9]+\.[0-9]+s\)$') }).Count
+  $skipCount = @($CollisionAPITestOutput | Where-Object { $_.TrimEnd() -match ('^\s*--- SKIP: ' + [regex]::Escape($name) + '([/ ]|$)') }).Count
+  if ($runCount -ne 1 -or $passCount -ne 1 -or $skipCount -ne 0) {
+    throw "attempt lifecycle API selection mismatch for $name (run=$runCount pass=$passCount skip=$skipCount). Refusing to build."
+  }
+  Write-Host "SURGUI_ATTEMPT_TEST package=cmd name=$name run=RUN pass=PASS skip=NONE"
+}
+
+Write-Host 'Running admission storage primitive and enqueue intent checkpoint tests (bounded, fail closed)...'
+$AdmissionCommitRunPattern = ($AdmissionCommitTestNames -join '|')
+$AdmissionCommitResult = Invoke-SurguiCleanGoTest -Label 'admission-commit' -Package './internal/store' -Pattern "^($AdmissionCommitRunPattern)$"
+$AdmissionCommitExit = $AdmissionCommitResult.ExitCode
+$AdmissionCommitOutput = @($AdmissionCommitResult.Output -split '\r?\n')
+$AdmissionCommitSkipLines = @($AdmissionCommitOutput | Where-Object { $_.TrimEnd() -match '^\s*--- SKIP: ' })
+if ($AdmissionCommitSkipLines.Count -ne 0) {
+  throw 'admission commit store test reported an explicit capability skip (including unavailable Windows symlink privilege); no-skip gate fails closed. Refusing to build.'
+}
+foreach ($name in $AdmissionCommitTestNames) {
+  if (-not ($AdmissionCommitOutput | Select-String -SimpleMatch ('=== RUN   ' + $name) -Quiet)) {
+    throw "admission commit store go test did not run expected test: $name (zero-match guard). Refusing to build."
+  }
+}
+if ($AdmissionCommitExit -ne 0) { throw "admission commit store go test failed with exit code $AdmissionCommitExit" }
+foreach ($name in $AdmissionCommitTestNames) {
+  $runCount = @($AdmissionCommitOutput | Where-Object { $_.TrimEnd() -eq ('=== RUN   ' + $name) }).Count
+  $passCount = @($AdmissionCommitOutput | Where-Object { $_.TrimEnd() -match ('^--- PASS: ' + [regex]::Escape($name) + ' \([0-9]+\.[0-9]+s\)$') }).Count
+  $skipCount = @($AdmissionCommitOutput | Where-Object { $_.TrimEnd() -match ('^\s*--- SKIP: ' + [regex]::Escape($name) + '( |$)') }).Count
+  if ($runCount -ne 1 -or $passCount -ne 1 -or $skipCount -ne 0) {
+    throw "admission commit store test selection mismatch for $name (run=$runCount pass=$passCount skip=$skipCount). Refusing to build."
+  }
+  Write-Host "SURGUI_ADMISSION_COMMIT_TEST package=internal/store name=$name run=RUN pass=PASS skip=NONE"
+}
+
+Write-Host 'Running local download service membership and store-failure tests (bounded, fail closed)...'
+$StartupServiceTestGo = Join-Path $SrcDir 'internal\service\local_service_test.go'
+if (-not (Test-Path -LiteralPath $StartupServiceTestGo -PathType Leaf)) {
+  throw "Startup service test file missing: $StartupServiceTestGo. Refusing to build."
+}
+foreach ($name in $StartupServiceTestNames) {
+  if (-not (Select-String -LiteralPath $StartupServiceTestGo -Pattern ('func ' + $name + '\(t \*testing\.T\)') -Quiet)) {
+    throw "Startup service test source lacks expected test: $name. Refusing to build."
+  }
+}
+$StartupServiceRunPattern = ($StartupServiceTestNames -join '|')
+$StartupServiceResult = Invoke-SurguiCleanGoTest -Label 'startup-service' -Package './internal/service' -Pattern "^($StartupServiceRunPattern)$"
+$StartupServiceOutput = @($StartupServiceResult.Output -split '\r?\n')
+if (@($StartupServiceOutput | Where-Object { $_.TrimEnd() -match '^\s*--- SKIP: ' }).Count -ne 0) {
+  throw 'startup service test reported an explicit skip; no-skip gate fails closed. Refusing to build.'
+}
+foreach ($name in $StartupServiceTestNames) {
+  if (-not ($StartupServiceOutput | Select-String -SimpleMatch ('=== RUN   ' + $name) -Quiet)) {
+    throw "startup service go test did not run expected test: $name (zero-match guard). Refusing to build."
+  }
+}
+if ($StartupServiceResult.ExitCode -ne 0) { throw "startup service go test failed with exit code $($StartupServiceResult.ExitCode)" }
+foreach ($name in $StartupServiceTestNames) {
+  $runCount = @($StartupServiceOutput | Where-Object { $_.TrimEnd() -eq ('=== RUN   ' + $name) }).Count
+  $passCount = @($StartupServiceOutput | Where-Object { $_.TrimEnd() -match ('^--- PASS: ' + [regex]::Escape($name) + ' \([0-9]+\.[0-9]+s\)$') }).Count
+  $skipCount = @($StartupServiceOutput | Where-Object { $_.TrimEnd() -match ('^\s*--- SKIP: ' + [regex]::Escape($name) + '( |$)') }).Count
+  if ($runCount -ne 1 -or $passCount -ne 1 -or $skipCount -ne 0) {
+    throw "startup service test selection mismatch for $name (run=$runCount pass=$passCount skip=$skipCount). Refusing to build."
+  }
+  Write-Host "SURGUI_STARTUP_SELECTION_TEST package=internal/service name=$name run=RUN pass=PASS skip=NONE"
+}
+
+Write-Host 'Running admission-managed startup selection tests (cmd, bounded, fail closed)...'
+$StartupCmdSystemRootValue = $env:SystemRoot
+if ([string]::IsNullOrEmpty($StartupCmdSystemRootValue)) { throw 'startup cmd test requires parent SystemRoot. Refusing to build.' }
+$StartupCmdRunPattern = ($StartupCmdTestNames -join '|')
+$StartupCmdResult = Invoke-SurguiCleanGoTest -Label 'startup-cmd' -Package './cmd' -Pattern "^($StartupCmdRunPattern)$" -ExtraEnvName 'SURGUI_COLLISION_TEST_SYSTEM_ROOT' -ExtraEnvValue $StartupCmdSystemRootValue
+$StartupCmdOutput = @($StartupCmdResult.Output -split '\r?\n')
+if (@($StartupCmdOutput | Where-Object { $_.TrimEnd() -match '^\s*--- SKIP: ' }).Count -ne 0) {
+  throw 'startup cmd test reported an explicit skip; no-skip gate fails closed. Refusing to build.'
+}
+foreach ($name in $StartupCmdTestNames) {
+  if (-not ($StartupCmdOutput | Select-String -SimpleMatch ('=== RUN   ' + $name) -Quiet)) {
+    throw "startup cmd go test did not run expected test: $name (zero-match guard). Refusing to build."
+  }
+}
+if ($StartupCmdResult.ExitCode -ne 0) { throw "startup cmd go test failed with exit code $($StartupCmdResult.ExitCode)" }
+foreach ($name in $StartupCmdTestNames) {
+  $runCount = @($StartupCmdOutput | Where-Object { $_.TrimEnd() -eq ('=== RUN   ' + $name) }).Count
+  $passCount = @($StartupCmdOutput | Where-Object { $_.TrimEnd() -match ('^--- PASS: ' + [regex]::Escape($name) + ' \([0-9]+\.[0-9]+s\)$') }).Count
+  $skipCount = @($StartupCmdOutput | Where-Object { $_.TrimEnd() -match ('^\s*--- SKIP: ' + [regex]::Escape($name) + '( |$)') }).Count
+  if ($runCount -ne 1 -or $passCount -ne 1 -or $skipCount -ne 0) {
+    throw "startup cmd test selection mismatch for $name (run=$runCount pass=$passCount skip=$skipCount). Refusing to build."
+  }
+  Write-Host "SURGUI_STARTUP_SELECTION_TEST package=cmd name=$name run=RUN pass=PASS skip=NONE"
+}
+
+Write-Host 'Running admission-managed startup selection tests (TUI, bounded, fail closed)...'
+$StartupTuiRunPattern = ($StartupTuiTestNames -join '|')
+$StartupTuiResult = Invoke-SurguiCleanGoTest -Label 'startup-tui' -Package './internal/tui' -Pattern "^($StartupTuiRunPattern)$"
+$StartupTuiOutput = @($StartupTuiResult.Output -split '\r?\n')
+if (@($StartupTuiOutput | Where-Object { $_.TrimEnd() -match '^\s*--- SKIP: ' }).Count -ne 0) {
+  throw 'startup TUI test reported an explicit skip; no-skip gate fails closed. Refusing to build.'
+}
+foreach ($name in $StartupTuiTestNames) {
+  if (-not ($StartupTuiOutput | Select-String -SimpleMatch ('=== RUN   ' + $name) -Quiet)) {
+    throw "startup TUI go test did not run expected test: $name (zero-match guard). Refusing to build."
+  }
+}
+if ($StartupTuiResult.ExitCode -ne 0) { throw "startup TUI go test failed with exit code $($StartupTuiResult.ExitCode)" }
+foreach ($name in $StartupTuiTestNames) {
+  $runCount = @($StartupTuiOutput | Where-Object { $_.TrimEnd() -eq ('=== RUN   ' + $name) }).Count
+  $passCount = @($StartupTuiOutput | Where-Object { $_.TrimEnd() -match ('^--- PASS: ' + [regex]::Escape($name) + ' \([0-9]+\.[0-9]+s\)$') }).Count
+  $skipCount = @($StartupTuiOutput | Where-Object { $_.TrimEnd() -match ('^\s*--- SKIP: ' + [regex]::Escape($name) + '( |$)') }).Count
+  if ($runCount -ne 1 -or $passCount -ne 1 -or $skipCount -ne 0) {
+    throw "startup TUI test selection mismatch for $name (run=$runCount pass=$passCount skip=$skipCount). Refusing to build."
+  }
+  Write-Host "SURGUI_STARTUP_SELECTION_TEST package=internal/tui name=$name run=RUN pass=PASS skip=NONE"
+}
+foreach ($name in $StartupTuiMandatorySubtests) {
+  $shortName = $name.Substring($name.LastIndexOf('/') + 1)
+  if (-not (Select-String -LiteralPath $StartupTuiTestGo -SimpleMatch ('"' + $shortName + '"') -Quiet)) {
+    throw "Startup TUI test source lacks expected mandatory subtest: $name. Refusing to build."
+  }
+  $runCount = @($StartupTuiOutput | Where-Object { $_.TrimEnd() -eq ('=== RUN   ' + $name) }).Count
+  $passCount = @($StartupTuiOutput | Where-Object { $_.TrimEnd() -match ('^\s*--- PASS: ' + [regex]::Escape($name) + ' \([0-9]+\.[0-9]+s\)$') }).Count
+  $skipCount = @($StartupTuiOutput | Where-Object { $_.TrimEnd() -match ('^\s*--- SKIP: ' + [regex]::Escape($name) + '( |$)') }).Count
+  if ($runCount -ne 1 -or $passCount -ne 1 -or $skipCount -ne 0) {
+    throw "startup TUI mandatory subtest selection mismatch for $name (run=$runCount pass=$passCount skip=$skipCount). Refusing to build."
+  }
+  Write-Host "SURGUI_STARTUP_SELECTION_TEST package=internal/tui subtest=$name run=RUN pass=PASS skip=NONE"
+}
+
+Write-Host 'SURGUI_ADMISSION_CHECKPOINT begin_wired=YES commit_wired=DRAFT resume_guard_wired=YES startup_cleanup_deferral_wired=YES restart_resume_wired=NO api_status_mapping_wired=NO e2e_tests=NO whole_protocol_safe=NO startup_selection_wired=YES'
+
+# The canonical junction test and real-process fixture are intentionally not
+# invoked in this production Windows build gate: they can spawn child
+# processes, and whole process-tree/parent-child teardown cannot be guaranteed
+# on ephemeral Actions without unverified bespoke kill logic. The test file is
+# retained intact in the source tree. Exactly the five selected no-child
+# in-process tests are compiled ahead of execution (`go test -c` to a private
+# staged executable) and then run by invoking that test binary directly.
+# Compile may spawn tools: it relies on the existing per-job Actions timeout as
+# its outer fallback and its process-tree teardown is NOT independently
+# verified. Compile and test both start from a cleared child environment with
+# only the minimal allowlist below (no inherited CI secrets). The direct test
+# process has a bounded wall-clock deadline, kill/wait of the actual Process
+# handle before reporting, and strictly capped in-memory capture parsed but
+# never emitted as raw logs. Windows actual full TUI restart and real
+# cross-process ownership are UNVERIFIED here, not a full safety pass.
+if ($StateLockTestNames.Count -ne 5) {
+  throw 'SURGUI_STATE_LOCK_TEST_FAIL enum=test_count_mismatch'
+}
+$StateLockSystemEnvNames = @('PATH', 'SystemRoot', 'SystemDrive', 'windir', 'ComSpec', 'PATHEXT', 'GOROOT')
+$StateLockEnv = @{
+  'HOME'              = $RunUserHome
+  'USERPROFILE'       = $RunUserHome
+  'APPDATA'           = $RunAppData
+  'LOCALAPPDATA'      = $RunLocalAppData
+  'XDG_CONFIG_HOME'   = $RunXdgConfig
+  'XDG_STATE_HOME'    = $RunXdgState
+  'XDG_DATA_HOME'     = $RunXdgData
+  'XDG_CACHE_HOME'    = $RunXdgCache
+  'XDG_RUNTIME_DIR'   = $RunXdgRuntime
+  'XDG_CONFIG_DIRS'   = $RunXdgConfigDirs
+  'XDG_DATA_DIRS'     = $RunXdgDataDirs
+  'TEMP'              = $SandboxTmp
+  'TMP'               = $SandboxTmp
+  'TMPDIR'            = $SandboxTmp
+  'GOTMPDIR'          = $GoTmp
+  'GOCACHE'           = $GoCache
+  'GOMODCACHE'        = $GoModCache
+  'GOPATH'            = $GoPathDir
+  'GOFLAGS'           = '-trimpath'
+  'GOTOOLCHAIN'       = 'local'
+  'GOPROXY'           = 'off'
+  'GOSUMDB'           = 'off'
+  'CGO_ENABLED'       = '0'
+  'GOMAXPROCS'        = '2'
+  'GOMEMLIMIT'        = '2GiB'
+}
+function Set-SurguiStateLockCleanEnvironment {
+  param([System.Diagnostics.ProcessStartInfo]$ProcessInfo)
+  $useEnvDict = ($ProcessInfo.PSObject.Properties.Name -contains 'Environment')
+  if ($useEnvDict) { $ProcessInfo.Environment.Clear() } else { $ProcessInfo.EnvironmentVariables.Clear() }
+  foreach ($n in $StateLockSystemEnvNames) {
+    $v = [System.Environment]::GetEnvironmentVariable($n, [System.EnvironmentVariableTarget]::Process)
+    if (-not [string]::IsNullOrEmpty($v)) {
+      if ($useEnvDict) { $ProcessInfo.Environment[$n] = $v } else { $ProcessInfo.EnvironmentVariables[$n] = $v }
+    }
+  }
+  foreach ($k in $StateLockEnv.Keys) {
+    $v = [string]$StateLockEnv[$k]
+    if ($useEnvDict) { $ProcessInfo.Environment[$k] = $v } else { $ProcessInfo.EnvironmentVariables[$k] = $v }
+  }
+}
+
+Write-Host 'Compiling store-scoped advisory state lock test binary (private staged executable; Actions job timeout is outer fallback)...'
+try {
+  $StateLockCompilePsi = New-Object System.Diagnostics.ProcessStartInfo
+  $StateLockCompilePsi.FileName = 'go'
+  [void]$StateLockCompilePsi.ArgumentList.Add('test')
+  [void]$StateLockCompilePsi.ArgumentList.Add('-c')
+  [void]$StateLockCompilePsi.ArgumentList.Add('-o')
+  [void]$StateLockCompilePsi.ArgumentList.Add($StateLockTestBin)
+  [void]$StateLockCompilePsi.ArgumentList.Add('./cmd')
+  $StateLockCompilePsi.WorkingDirectory = $SrcDir
+  $StateLockCompilePsi.UseShellExecute = $false
+  $StateLockCompilePsi.RedirectStandardOutput = $true
+  $StateLockCompilePsi.RedirectStandardError = $true
+  $StateLockCompilePsi.CreateNoWindow = $true
+  Set-SurguiStateLockCleanEnvironment $StateLockCompilePsi
+  $StateLockCompileProcess = [System.Diagnostics.Process]::Start($StateLockCompilePsi)
+  if ($null -eq $StateLockCompileProcess) {
+    throw 'SURGUI_STATE_LOCK_TEST_FAIL enum=compile_failed'
+  }
+  # Discard compile output without retaining or emitting raw bytes.
+  $StateLockCompileOutDiscard = $StateLockCompileProcess.StandardOutput.BaseStream.CopyToAsync([System.IO.Stream]::Null)
+  $StateLockCompileErrDiscard = $StateLockCompileProcess.StandardError.BaseStream.CopyToAsync([System.IO.Stream]::Null)
+  $StateLockCompileProcess.WaitForExit()
+  if ($StateLockCompileProcess.ExitCode -ne 0) {
+    throw 'SURGUI_STATE_LOCK_TEST_FAIL enum=compile_failed'
+  }
+} catch {
+  $StateLockCompileMessage = $_.Exception.Message
+  if ($StateLockCompileMessage.StartsWith('SURGUI_STATE_LOCK_TEST_FAIL enum=')) {
+    throw $StateLockCompileMessage
+  }
+  throw 'SURGUI_STATE_LOCK_TEST_FAIL enum=compile_failed'
+}
+if (-not (Test-Path -LiteralPath $StateLockTestBin -PathType Leaf)) {
+  throw 'SURGUI_STATE_LOCK_TEST_FAIL enum=compile_missing'
+}
+
+function Stop-SurguiStateLockTestProcess {
+  param([System.Diagnostics.Process]$Process)
+  if ($null -eq $Process) { return $true }
+  try {
+    if (-not $Process.HasExited) {
+      try {
+        $Process.Kill($true)
+      } catch {
+        if (-not $Process.HasExited) { return $false }
+      }
+    }
+    if (-not $Process.WaitForExit(5000)) { return $false }
+    return $true
+  } catch {
+    return $false
+  }
+}
+
+Write-Host 'Running store-scoped advisory state lock in-process tests (direct test binary, bounded, fail closed)...'
+$StateLockRunPattern = ($StateLockTestNames -join '|')
+$StateLockDeadlineMs = 240000
+$StateLockTestLogCap = 65536
+$StateLockProcess = $null
+try {
+  $StateLockPsi = New-Object System.Diagnostics.ProcessStartInfo
+  $StateLockPsi.FileName = $StateLockTestBin
+  [void]$StateLockPsi.ArgumentList.Add('-test.run')
+  [void]$StateLockPsi.ArgumentList.Add('^(' + $StateLockRunPattern + ')$')
+  [void]$StateLockPsi.ArgumentList.Add('-test.v')
+  [void]$StateLockPsi.ArgumentList.Add('-test.count=1')
+  [void]$StateLockPsi.ArgumentList.Add('-test.timeout=180s')
+  $StateLockPsi.WorkingDirectory = $SrcDir
+  $StateLockPsi.UseShellExecute = $false
+  $StateLockPsi.RedirectStandardOutput = $true
+  $StateLockPsi.RedirectStandardError = $true
+  $StateLockPsi.CreateNoWindow = $true
+
+  # Start from an empty child environment so CI secrets are never inherited.
+  # Only the explicit non-secret allowlist is copied in, and isolated
+  # HOME/APPDATA/USERPROFILE/TEMP/XDG/cache locations plus Go runtime/toolchain
+  # flags are set before the direct test process starts.
+  Set-SurguiStateLockCleanEnvironment $StateLockPsi
+
+  $StateLockProcess = [System.Diagnostics.Process]::Start($StateLockPsi)
+  if ($null -eq $StateLockProcess) {
+    throw 'SURGUI_STATE_LOCK_TEST_FAIL enum=start_failed'
+  }
+
+  $StateLockOut = [System.Text.StringBuilder]::new()
+  $StateLockErr = [System.Text.StringBuilder]::new()
+  $StateLockOutBuf = [char[]]::new(4096)
+  $StateLockErrBuf = [char[]]::new(4096)
+  $StateLockOutTask = $StateLockProcess.StandardOutput.ReadAsync($StateLockOutBuf, 0, $StateLockOutBuf.Length)
+  $StateLockErrTask = $StateLockProcess.StandardError.ReadAsync($StateLockErrBuf, 0, $StateLockErrBuf.Length)
+  $StateLockOutDone = $false
+  $StateLockErrDone = $false
+  $StateLockCaptured = 0
+  $StateLockOverflow = $false
+  $StateLockTimedOut = $false
+  $StateLockClock = [System.Diagnostics.Stopwatch]::StartNew()
+
+  while (-not ($StateLockOutDone -and $StateLockErrDone)) {
+    $StateLockPending = [System.Collections.Generic.List[System.Threading.Tasks.Task]]::new()
+    if (-not $StateLockOutDone) { [void]$StateLockPending.Add([System.Threading.Tasks.Task]$StateLockOutTask) }
+    if (-not $StateLockErrDone) { [void]$StateLockPending.Add([System.Threading.Tasks.Task]$StateLockErrTask) }
+    $StateLockReady = [System.Threading.Tasks.Task]::WaitAny($StateLockPending.ToArray(), 50)
+    if ($StateLockReady -ge 0) {
+      $StateLockDoneTask = $StateLockPending[$StateLockReady]
+      if ((-not $StateLockOutDone) -and [System.Object]::ReferenceEquals($StateLockDoneTask, $StateLockOutTask)) {
+        $StateLockRead = $StateLockOutTask.GetAwaiter().GetResult()
+        if ($StateLockRead -le 0) {
+          $StateLockOutDone = $true
+        } else {
+          $StateLockRemaining = $StateLockTestLogCap - $StateLockCaptured
+          if ($StateLockRead -gt $StateLockRemaining) {
+            $StateLockOverflow = $true
+            $StateLockTake = $StateLockRemaining
+          } else {
+            $StateLockTake = $StateLockRead
+          }
+          if ($StateLockTake -gt 0) {
+            [void]$StateLockOut.Append($StateLockOutBuf, 0, $StateLockTake)
+            $StateLockCaptured += $StateLockTake
+          }
+          $StateLockOutTask = $StateLockProcess.StandardOutput.ReadAsync($StateLockOutBuf, 0, $StateLockOutBuf.Length)
+        }
+      } elseif ((-not $StateLockErrDone) -and [System.Object]::ReferenceEquals($StateLockDoneTask, $StateLockErrTask)) {
+        $StateLockRead = $StateLockErrTask.GetAwaiter().GetResult()
+        if ($StateLockRead -le 0) {
+          $StateLockErrDone = $true
+        } else {
+          $StateLockRemaining = $StateLockTestLogCap - $StateLockCaptured
+          if ($StateLockRead -gt $StateLockRemaining) {
+            $StateLockOverflow = $true
+            $StateLockTake = $StateLockRemaining
+          } else {
+            $StateLockTake = $StateLockRead
+          }
+          if ($StateLockTake -gt 0) {
+            [void]$StateLockErr.Append($StateLockErrBuf, 0, $StateLockTake)
+            $StateLockCaptured += $StateLockTake
+          }
+          $StateLockErrTask = $StateLockProcess.StandardError.ReadAsync($StateLockErrBuf, 0, $StateLockErrBuf.Length)
+        }
+      }
+    }
+    if ($StateLockClock.ElapsedMilliseconds -ge $StateLockDeadlineMs) {
+      $StateLockTimedOut = $true
+      break
+    }
+  }
+
+  if ($StateLockTimedOut) {
+    if (-not (Stop-SurguiStateLockTestProcess $StateLockProcess)) {
+      throw 'SURGUI_STATE_LOCK_TEST_FAIL enum=teardown_failed'
+    }
+    throw 'SURGUI_STATE_LOCK_TEST_FAIL enum=timeout'
+  }
+  if (-not $StateLockProcess.WaitForExit(5000)) {
+    if (-not (Stop-SurguiStateLockTestProcess $StateLockProcess)) {
+      throw 'SURGUI_STATE_LOCK_TEST_FAIL enum=teardown_failed'
+    }
+    throw 'SURGUI_STATE_LOCK_TEST_FAIL enum=timeout'
+  }
+
+  if ($StateLockOverflow) {
+    throw 'SURGUI_STATE_LOCK_TEST_FAIL enum=output_cap_exceeded'
+  }
+  $StateLockStdoutText = $StateLockOut.ToString()
+  $StateLockStderrText = $StateLockErr.ToString()
+  $StateLockCombinedText = $StateLockStdoutText + "`n" + $StateLockStderrText
+  $StateLockLines = @($StateLockStdoutText -split '\r?\n')
+  if ($StateLockCombinedText -match '(?m)^\s*--- SKIP:') {
+    throw 'SURGUI_STATE_LOCK_TEST_FAIL enum=skipped'
+  }
+  if ($StateLockProcess.ExitCode -ne 0) {
+    throw 'SURGUI_STATE_LOCK_TEST_FAIL enum=test_failed'
+  }
+  $StateLockRunTotal = @($StateLockLines | Where-Object { $_ -cmatch '^=== RUN   ' }).Count
+  if ($StateLockRunTotal -ne $StateLockTestNames.Count) {
+    throw 'SURGUI_STATE_LOCK_TEST_FAIL enum=run_mismatch'
+  }
+  $StateLockPassTotal = @($StateLockLines | Where-Object { $_ -cmatch '^--- PASS: ' }).Count
+  if ($StateLockPassTotal -ne $StateLockTestNames.Count) {
+    throw 'SURGUI_STATE_LOCK_TEST_FAIL enum=pass_mismatch'
+  }
+  foreach ($name in $StateLockTestNames) {
+    $StateLockRunCount = @($StateLockLines | Where-Object { $_ -ceq ('=== RUN   ' + $name) }).Count
+    $StateLockPassPattern = '^--- PASS: ' + [regex]::Escape($name) + ' \([0-9]+\.[0-9]+s\)$'
+    $StateLockPassCount = @($StateLockLines | Where-Object { $_ -cmatch $StateLockPassPattern }).Count
+    if ($StateLockRunCount -ne 1) {
+      throw 'SURGUI_STATE_LOCK_TEST_FAIL enum=run_mismatch'
+    }
+    if ($StateLockPassCount -ne 1) {
+      throw 'SURGUI_STATE_LOCK_TEST_FAIL enum=pass_mismatch'
+    }
+  }
+  if (@($StateLockLines | Where-Object { $_ -ceq 'PASS' }).Count -ne 1) {
+    throw 'SURGUI_STATE_LOCK_TEST_FAIL enum=summary_missing'
+  }
+} catch {
+  if ($null -ne $StateLockProcess) {
+    if (-not (Stop-SurguiStateLockTestProcess $StateLockProcess)) {
+      throw 'SURGUI_STATE_LOCK_TEST_FAIL enum=teardown_failed'
+    }
+  }
+  $StateLockMessage = $_.Exception.Message
+  if ($StateLockMessage.StartsWith('SURGUI_STATE_LOCK_TEST_FAIL enum=')) {
+    throw $StateLockMessage
+  }
+  throw 'SURGUI_STATE_LOCK_TEST_FAIL enum=runner_error'
+}
+
+foreach ($name in $StateLockTestNames) {
+  Write-Host "SURGUI_STATE_LOCK_TEST platform=windows mode=in_process_only name=$name run=RUN pass=PASS skip=NONE"
+}
+Write-Host 'SURGUI_STATE_LOCK_TEST_UNVERIFIED platform=windows scope=in_process_only real_cross_process_ownership=UNVERIFIED actual_tui_restart=UNVERIFIED compile_process_tree_teardown=NOT_INDEPENDENTLY_VERIFIED compile_outer_fallback=actions_job_timeout full_safety_pass=NO reason=process_tree_teardown_unverifiable'
+
+Write-Host 'Verifying scheduler filename resolution test is present...'
+$SchedulerFilenameTest = Join-Path $SrcDir 'internal\scheduler\filename_test.go'
+if (-not (Test-Path -LiteralPath $SchedulerFilenameTest -PathType Leaf)) {
+  throw "Scheduler filename test source missing: $SchedulerFilenameTest. Refusing to build."
+}
+$SchedulerRunPattern = ''
+foreach ($name in $SchedulerTestNames) {
+  if (-not (Select-String -LiteralPath $SchedulerFilenameTest -Pattern ('func ' + $name + '\(t \*testing\.T\)') -Quiet)) {
+    throw "Scheduler filename test lacks expected test: $name. Refusing to build."
+  }
+  if ($SchedulerRunPattern -eq '') {
+    $SchedulerRunPattern = $name
+  } else {
+    $SchedulerRunPattern = $SchedulerRunPattern + '|' + $name
+  }
+}
+
+Write-Host 'Running scheduler filename resolution regression tests (fail closed, clean env, bounded output)...'
+$SchedulerTestResult = Invoke-SurguiCleanGoTest -Label 'scheduler-filename' -Package './internal/scheduler' -Pattern "^($SchedulerRunPattern)$"
+$SchedulerTestExit = $SchedulerTestResult.ExitCode
+$SchedulerTestOutput = @($SchedulerTestResult.Output -split '\r?\n')
+foreach ($name in $SchedulerTestNames) {
+  if (-not ($SchedulerTestOutput | Select-String -SimpleMatch ('=== RUN   ' + $name) -Quiet)) {
+    throw "scheduler filename go test did not run expected test: $name (zero-match guard). Refusing to build."
+  }
+}
+if ($SchedulerTestExit -ne 0) { throw "scheduler filename go test failed with exit code $SchedulerTestExit" }
 
 # ---------------------------------------------------------------------------
 # Windows startup diagnostic (test-only, nonfatal evidence).

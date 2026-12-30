@@ -1,10 +1,13 @@
 <script lang="ts">
   import QueueScreen from "./QueueScreen.svelte";
+  import CollisionDialog from "./CollisionDialog.svelte";
   import { SAMPLE_ITEMS } from "./sampleData";
-  import type { BulkAction, QueueItem } from "./queue/types";
+  import type { BulkAction, QueueItem, RecordRetireTarget } from "./queue/types";
+  import type { SelectedRemovalTarget } from "./queue/selected-removal";
   import { NativeQueueController } from "./queue/native-controller";
   import { projectBatchRecovery } from "./queue/native-controller";
-  import type { BatchRecoveryView, NativeState } from "./queue/native-controller";
+  import type { BatchRecoveryView, CollisionAction, NativeState } from "./queue/native-controller";
+  import { focusAfterAdmissionDismiss } from "./queue/admission-focus";
   import {
     BATCH_STATUS_LABELS,
     MAX_BATCH_LINES,
@@ -12,16 +15,30 @@
     MAX_CONCURRENT_DOWNLOADS_MAX,
     MAX_CONCURRENT_DOWNLOADS_MIN,
     consumeRecoveryDraft,
+    downloadDirErrorMessage,
     formatRateBpsToMb,
+    isFolderPickerResultStale,
     isValidMaxConcurrentValue,
     mergeRecoverableLines,
+    normalizePickedFolder,
     parseRateMbToBps,
     rateInputErrorMessage,
     resolveBatchDraft,
+    resolveFolderPickerResult,
+    validateDownloadDirValue,
   } from "./queue/queue";
+  import {
+    focusRestoreStep,
+    restoreUnconfirmedToDraft,
+  } from "./queue/unconfirmed-restore";
+  import {
+    buildUnconfirmedRestoreEntries,
+    orderedRecoveryLines,
+    type UnconfirmedRestoreEntry,
+  } from "./queue/unconfirmed-restore";
   import { draftAfterConnectionLoss, resolveAppTab, type AppTab } from "./queue/view-tabs";
   import { onDestroy, onMount } from "svelte";
-  import { untrack } from "svelte";
+  import { tick, untrack } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
   import logoUrl from "../assets/surge-logo.webp";
@@ -41,11 +58,11 @@
   let endpoint = $state("");
   let token = $state("");
   let addUrl = $state("");
-  // View tabs: Downloads is the default; Settings holds speed, concurrency
-  // and advanced connection. Drafts live outside the tab conditional so
+  // View tabs: Downloads is the default; Settings holds speed, concurrency,
+  // folder and advanced connection. Drafts live outside the tab conditional so
   // switching tabs never clears edits and never restarts the daemon.
   let activeTab = $state<AppTab>("downloads");
-  let snapshot = $state<NativeState>({ phase: "offline", items: [], error: null, refreshing: false, controllingId: null, adding: false, addOutcome: null, batch: null, managed: false, rateLimitBps: null, rateLoading: false, rateSaving: false, rateError: null, rateUnconfirmed: false, maxConcurrent: null, maxConcurrentLoading: false, maxConcurrentSaving: false, maxConcurrentError: null, maxConcurrentUnconfirmed: false, maxConcurrentRestartPending: false, locationOpeningId: null, locationError: null, locationErrorId: null, bulkAction: null, bulkSummary: null, bulkUncertainties: [], bulkUncertaintyOverflow: 0, hashIntentWarnings: [], hashIntentWarningOverflow: 0, hashDefaultEnabled: null, hashDefaultLoading: false, hashDefaultSaving: false, hashDefaultError: null, hashes: [], hashesLoading: false, hashError: null });
+  let snapshot = $state<NativeState>({ phase: "offline", connectionSeq: 0, items: [], error: null, refreshing: false, controllingId: null, adding: false, addOutcome: null, collision: null, batch: null, admissionNotices: [], managed: false, rateLimitBps: null, rateLoading: false, rateSaving: false, rateError: null, rateUnconfirmed: false, maxConcurrent: null, maxConcurrentLoading: false, maxConcurrentSaving: false, maxConcurrentError: null, maxConcurrentUnconfirmed: false, maxConcurrentRestartPending: false, downloadDir: null, downloadDirLoading: false, downloadDirSaving: false, downloadDirError: null, downloadDirUnconfirmed: false, locationOpeningId: null, locationError: null, locationErrorId: null, bulkAction: null, bulkSummary: null, bulkUncertainties: [], bulkUncertaintyOverflow: 0, hashIntentWarnings: [], hashIntentWarningOverflow: 0, hashDefaultEnabled: null, hashDefaultLoading: false, hashDefaultSaving: false, hashDefaultError: null, hashes: [], hashesLoading: false, hashError: null });
   // Per-batch hash choice. Initialized from the persisted default; the user
   // may override per batch without changing the default. Snapshotted once at
   // submission so an in-flight toggle cannot retarget the running batch.
@@ -60,11 +77,31 @@
   let maxConcurrentDraft = $state("");
   let maxConcurrentDirty = $state(false);
   let maxConcurrentTouched = $state(false);
+  let downloadDirDraft = $state("");
+  let downloadDirDirty = $state(false);
+  let downloadDirTouched = $state(false);
+  let downloadDirPicking = $state(false);
+  let downloadDirPickerError = $state<string | null>(null);
+  // Bumps on every user keystroke in the folder input so a pick that settles
+  // after newer typing is recognised as stale even if the text reverted.
+  let downloadDirRevision = $state(0);
   let addOperationSeq = 0;
   let rateSaveSeq = 0;
   let maxConcurrentSaveSeq = 0;
+  let downloadDirSaveSeq = 0;
   let recoveredBatches = $state<BatchRecoveryView[]>([]);
   let pendingRecoveryLines = $state<string[]>([]);
+  // Never included in rendered state or automatic recovery. Session only.
+  let unconfirmedLines: string[] = [];
+  let unconfirmedRestoreEntries: UnconfirmedRestoreEntry[] = [];
+  let unconfirmedCount = $state(0);
+  let confirmUnconfirmedRestore = $state(false);
+  let revealedAdmissionLinks = $state<Record<string, string | null>>({});
+  let knownAdmissionHandles: string[] = [];
+  let addUrlInput = $state<HTMLTextAreaElement | null>(null);
+  let addPanelFallback = $state<HTMLElement | null>(null);
+  let restoreTriggerButton = $state<HTMLButtonElement | null>(null);
+  let cancelRestoreButton = $state<HTMLButtonElement | null>(null);
   const maxConcurrentOptions = Array.from(
     { length: MAX_CONCURRENT_DOWNLOADS_MAX - MAX_CONCURRENT_DOWNLOADS_MIN + 1 },
     (_, index) => MAX_CONCURRENT_DOWNLOADS_MIN + index,
@@ -112,6 +149,8 @@
   const isAdding = $derived(snapshot.adding === true);
   const isManaged = $derived(snapshot.managed === true);
   const batch = $derived(snapshot.batch ?? null);
+  const collisionPrompt = $derived(snapshot.collision ?? null);
+  const admissionNotices = $derived(snapshot.admissionNotices ?? []);
   const batchRunning = $derived(batch?.running === true);
   // Disable the whole add surface for the entire batch, not just the gaps
   // between individual add requests.
@@ -122,6 +161,8 @@
     isConnected ||
       addUrl.trim().length > 0 ||
       pendingRecoveryLines.length > 0 ||
+      unconfirmedCount > 0 ||
+      admissionNotices.length > 0 ||
       recoveredBatches.length > 0,
   );
   const batchHasAmbiguous = $derived(
@@ -296,6 +337,55 @@
     });
   });
 
+  // Load the saved default download folder once per connection epoch. The
+  // read runs even with a dirty draft surviving reconnect; the mirror below
+  // never overwrites an edit, so nothing reaches the daemon without save.
+  $effect(() => {
+    const phase = snapshot.phase;
+    const known = snapshot.downloadDir;
+    const loading = snapshot.downloadDirLoading === true;
+    const poisoned = snapshot.downloadDirUnconfirmed === true;
+    const concurrentPoisoned = snapshot.maxConcurrentUnconfirmed === true;
+    untrack(() => {
+      if (!isTauri || !controller) return;
+      if (phase !== "connected") return;
+      if (known !== null || loading || poisoned || concurrentPoisoned) return;
+      if (!controller.tryClaimDownloadDirAutoLoad()) return;
+      void controller.loadDownloadDir();
+    });
+  });
+
+  // Mirror the saved folder into the input only while the user has no unsaved
+  // edit, so background loads never clobber typing.
+  $effect(() => {
+    const known = snapshot.downloadDir;
+    untrack(() => {
+      if (downloadDirDirty) return;
+      if (known === null || known === undefined) return;
+      downloadDirDraft = known;
+      downloadDirTouched = false;
+    });
+  });
+
+  // A clean folder draft is cleared when the connection leaves connected so a
+  // stale path never looks like the new daemon's folder. A dirty draft
+  // survives reconnect and is only applied by an explicit save.
+  $effect(() => {
+    const phase = snapshot.phase;
+    untrack(() => {
+      if (phase !== "connected") {
+        const next = draftAfterConnectionLoss(
+          downloadDirDraft,
+          downloadDirDirty,
+          downloadDirTouched,
+        );
+        downloadDirDraft = next.draft;
+        downloadDirDirty = next.dirty;
+        downloadDirTouched = next.touched;
+      }
+    });
+  });
+
   // Detached batch lines wait outside the controller until no batch is running.
   // Merging appends after any newer draft, so recovery can never overwrite text
   // the user typed while reconnecting. It does not wait for a connection: the
@@ -307,6 +397,27 @@
       if (busy || queued === 0) return;
       addUrl = mergeRecoverableLines(addUrl, pendingRecoveryLines);
       pendingRecoveryLines = [];
+    });
+  });
+
+  $effect(() => {
+    const handles = admissionNotices.map((notice) => notice.handle);
+    untrack(() => {
+      const hasNewNotice = handles.some((handle) => !knownAdmissionHandles.includes(handle));
+      if (hasNewNotice) {
+        if (Object.keys(revealedAdmissionLinks).length > 0) revealedAdmissionLinks = {};
+      } else {
+        const next = { ...revealedAdmissionLinks };
+        let changed = false;
+        for (const handle of Object.keys(next)) {
+          if (!handles.includes(handle)) {
+            delete next[handle];
+            changed = true;
+          }
+        }
+        if (changed) revealedAdmissionLinks = next;
+      }
+      knownAdmissionHandles = handles;
     });
   });
 
@@ -439,6 +550,188 @@
       : `Saved daemon value: ${maxConcurrent}. Surge applies it only after a daemon restart; the app does not restart it.`,
   );
 
+  const downloadDir = $derived(snapshot.downloadDir ?? null);
+  const downloadDirLoading = $derived(snapshot.downloadDirLoading === true);
+  const downloadDirSaving = $derived(snapshot.downloadDirSaving === true);
+  const downloadDirError = $derived(snapshot.downloadDirError ?? null);
+  const downloadDirUnconfirmed = $derived(snapshot.downloadDirUnconfirmed === true);
+  const downloadDirSettingsBlocked = $derived(
+    downloadDirUnconfirmed || maxConcurrentUnconfirmed,
+  );
+  const downloadDirValidation = $derived(validateDownloadDirValue(downloadDirDraft));
+  const downloadDirLocalError = $derived(
+    downloadDirTouched && !downloadDirValidation.ok
+      ? downloadDirErrorMessage(downloadDirValidation.reason)
+      : null,
+  );
+  const downloadDirInvalid = $derived(!!(downloadDirLocalError || downloadDirError));
+  const downloadDirErrorVisible = $derived(
+    !downloadDirLoading && !!(downloadDirLocalError || downloadDirError),
+  );
+  const downloadDirDescribedBy = $derived(
+    downloadDirErrorVisible
+      ? "download-dir-help download-dir-error"
+      : "download-dir-help",
+  );
+  const downloadDirCanSave = $derived(
+    isManaged &&
+      isConnected &&
+      !downloadDirLoading &&
+      !downloadDirSaving &&
+      !downloadDirSettingsBlocked &&
+      downloadDir !== null &&
+      downloadDirValidation.ok &&
+      downloadDirDraft !== downloadDir,
+  );
+  const downloadDirInputDisabled = $derived(
+    !isManaged ||
+      !isConnected ||
+      downloadDirLoading ||
+      downloadDirSaving ||
+      downloadDirSettingsBlocked ||
+      downloadDir === null,
+  );
+  const downloadDirSavedLabel = $derived(
+    downloadDir === null
+      ? null
+      : downloadDir === ""
+        ? "Saved: daemon current directory. New downloads use it; queued downloads are unchanged."
+        : `Saved: ${downloadDir}. New downloads use it; queued downloads are unchanged.`,
+  );
+  // Native folder picker: managed bundled-daemon connections only. A manual
+  // (possibly remote) daemon's filesystem is not this machine's, so the
+  // picker is disabled there and the typed daemon-side path remains the only
+  // route. Cancellation leaves the draft untouched; a pick only fills the
+  // draft and still requires an explicit Save (no auto-write, no shell).
+  const downloadDirPickerDisabled = $derived(
+    !isManaged ||
+      !isConnected ||
+      downloadDirLoading ||
+      downloadDirSaving ||
+      downloadDirSettingsBlocked ||
+      downloadDir === null ||
+      downloadDirPicking,
+  );
+  const downloadDirPickerVisibleError = $derived(
+    !downloadDirLoading && downloadDirPickerError !== null,
+  );
+
+  async function handleDownloadDirBrowse() {
+    if (!isTauri || !controller || downloadDirPickerDisabled) return;
+    const activeController = controller;
+    // Capture the connection epoch and the exact draft/revision before the
+    // native dialog opens. Anything typed, reconnected or swapped while the
+    // dialog is open makes the late result stale and it must be dropped.
+    const captured = {
+      epoch: activeController.connectionEpoch(),
+      draft: downloadDirDraft,
+      revision: downloadDirRevision,
+    };
+    downloadDirPicking = true;
+    downloadDirPickerError = null;
+    try {
+      const dialog = await import("@tauri-apps/plugin-dialog").catch(() => null);
+      if (!dialog || typeof dialog.open !== "function") {
+        if (
+          !isFolderPickerResultStale(captured, {
+            epoch: activeController.connectionEpoch(),
+            draft: downloadDirDraft,
+            revision: downloadDirRevision,
+            connected: snapshot.phase === "connected",
+            sameController: controller === activeController,
+          })
+        ) {
+          downloadDirPickerError =
+            "Folder picker is unavailable in this build. Type or paste the daemon-side path.";
+        }
+        return;
+      }
+      // Native dialog only; never spawns a shell. `directory: true` keeps the
+      // picker to folders; cancellation resolves to null and is swallowed.
+      const picked = await dialog.open({
+        directory: true,
+        multiple: false,
+        title: "Choose default download folder",
+      });
+      const settlement = resolveFolderPickerResult(
+        captured,
+        {
+          epoch: activeController.connectionEpoch(),
+          draft: downloadDirDraft,
+          revision: downloadDirRevision,
+          connected: snapshot.phase === "connected",
+          sameController: controller === activeController,
+        },
+        normalizePickedFolder(picked),
+      );
+      // Stale picks, stale cancellations and stale validation failures never
+      // touch the draft and never write an error. A fresh pick only fills
+      // the draft and still requires an explicit Save (no auto-write).
+      if (settlement.kind === "ignore") return;
+      if (settlement.kind === "invalid") {
+        downloadDirPickerError = downloadDirErrorMessage(settlement.reason);
+        return;
+      }
+      downloadDirDraft = settlement.value;
+      downloadDirDirty = true;
+      downloadDirTouched = true;
+      downloadDirRevision += 1;
+      downloadDirPickerError = null;
+    } catch {
+      if (
+        isFolderPickerResultStale(captured, {
+          epoch: activeController.connectionEpoch(),
+          draft: downloadDirDraft,
+          revision: downloadDirRevision,
+          connected: snapshot.phase === "connected",
+          sameController: controller === activeController,
+        })
+      ) {
+        return;
+      }
+      downloadDirPickerError = "Folder picker could not be opened. Try again.";
+    } finally {
+      downloadDirPicking = false;
+    }
+  }
+
+  async function handleDownloadDirSave(event: SubmitEvent) {
+    event.preventDefault();
+    if (!isTauri || !controller) return;
+    if (!isManaged || !isConnected || downloadDirSaving || downloadDirLoading || downloadDirSettingsBlocked) return;
+    downloadDirTouched = true;
+    const checked = validateDownloadDirValue(downloadDirDraft);
+    if (!checked.ok || downloadDir === null) return;
+    const activeController = controller;
+    const epoch = activeController.connectionEpoch();
+    const requestId = ++downloadDirSaveSeq;
+    const before = downloadDir;
+    const value = checked.value;
+    const submittedDraft = downloadDirDraft;
+    // Keep the draft dirty until the daemon confirms on the same epoch. If the
+    // connection drops, the submitted draft and its uncertain outcome stay
+    // visible; nothing is auto-retried on reconnect.
+    const ok = await activeController.setDownloadDir(before, value);
+    // Only the connection/request that started this save may touch the draft.
+    if (controller !== activeController) return;
+    if (requestId !== downloadDirSaveSeq) return;
+    if (epoch !== activeController.connectionEpoch()) return;
+    // A newer edit wins over a late confirmation; never clear or overwrite it.
+    if (downloadDirDraft !== submittedDraft) return;
+    if (ok) {
+      untrack(() => {
+        downloadDirDraft = value;
+        downloadDirDirty = false;
+        downloadDirTouched = false;
+        downloadDirRevision += 1;
+      });
+    } else {
+      untrack(() => {
+        downloadDirDirty = true;
+      });
+    }
+  }
+
   async function handleMaxConcurrentSave(event: SubmitEvent) {
     event.preventDefault();
     if (!isTauri || !controller) return;
@@ -563,9 +856,18 @@
     const notices: BatchRecoveryView[] = [];
     const lines: string[] = [];
     for (const recovery of drained) {
+      const entries = buildUnconfirmedRestoreEntries(
+        orderedRecoveryLines(recovery.results, {
+          ambiguous: recovery.uncertain,
+          unsent: recovery.unsent,
+          rejected: recovery.rejected,
+        }),
+      );
       const projected = projectBatchRecovery(recovery);
       notices.push(projected.view);
       lines.push(...projected.lines);
+      unconfirmedLines.push(...projected.unconfirmed);
+      unconfirmedRestoreEntries.push(...entries);
       // Drop the raw signed arrays now that only redacted results and the
       // editable-draft lines remain.
       recovery.results.length = 0;
@@ -574,6 +876,7 @@
       recovery.rejected.length = 0;
     }
     recoveredBatches = [...recoveredBatches, ...notices];
+    unconfirmedCount = unconfirmedLines.length;
     pendingRecoveryLines = [...pendingRecoveryLines, ...lines];
     if (!addBusy) restoreRecoveredDraft();
   }
@@ -613,6 +916,15 @@
     maxConcurrentDraft = maxNext.draft;
     maxConcurrentDirty = maxNext.dirty;
     maxConcurrentTouched = maxNext.touched;
+    const dirNext = draftAfterConnectionLoss(
+      downloadDirDraft,
+      downloadDirDirty,
+      downloadDirTouched,
+    );
+    downloadDirDraft = dirNext.draft;
+    downloadDirDirty = dirNext.dirty;
+    downloadDirTouched = dirNext.touched;
+    downloadDirPickerError = null;
     hashBatchDirty = false;
     void activeController?.disconnect();
     pullRecoveries(activeController);
@@ -644,6 +956,19 @@
     maxConcurrentDirty = false;
     maxConcurrentTouched = false;
     void controller.loadMaxConcurrent();
+  }
+
+  function handleDownloadDirRetry() {
+    if (!controller) return;
+    if (!isConnected || downloadDirLoading || downloadDirSaving || downloadDirSettingsBlocked) return;
+    // Reloading discards the unsaved draft so the fresh daemon value can be
+    // mirrored into the input (e.g. after a 409 conflict). Bumping the
+    // revision invalidates any picker still open from before the discard.
+    downloadDirDirty = false;
+    downloadDirTouched = false;
+    downloadDirRevision += 1;
+    downloadDirPickerError = null;
+    void controller.loadDownloadDir();
   }
 
   function handleHashRetry() {
@@ -711,11 +1036,32 @@
     }
   }
 
-  function handleNativeControl(action: "pause" | "resume" | "removeRecord", id: string) {
+  function handleNativeControl(action: "pause" | "resume", id: string) {
     // Native-only: always route through the controller bridge. Never mutate
     // rows locally; ack does not mean the daemon transitioned (it settles async).
     if (!isTauri) return;
     void controller?.control(action, id);
+  }
+
+  function handleNativeRetire(target: RecordRetireTarget) {
+    // Native-only: relay the exact captured ID+incarnation+connection key.
+    // Never retarget from a fresher row or fetch a new token.
+    if (!isTauri || typeof target.connectionKey !== "number") return;
+    void controller?.retireRecord(target.id, target.incarnation, target.connectionKey);
+  }
+
+  function handleNativeRetireSelected(targets: ReadonlyArray<SelectedRemovalTarget>) {
+    // Native connected only: relay the exact frozen targets handed off by the
+    // selected-removal confirmation. The controller rechecks the current
+    // epoch and snapshot; no list refresh or automatic retry is triggered.
+    if (!isTauri || !isConnected || !controller) return;
+    void controller.retireSelected(targets);
+  }
+
+  function handleDismissSelectedRetire() {
+    // Explicit dismissal only; the controller keeps unresolved outcomes until then.
+    if (!isTauri || !controller) return;
+    controller.dismissSelectedRetire();
   }
 
   function handleBulkControl(action: BulkAction) {
@@ -744,6 +1090,89 @@
     controller?.dismissHashIntentWarningOverflow();
   }
 
+  function isAdmissionLinkShown(handle: string): boolean {
+    return (
+      Object.prototype.hasOwnProperty.call(revealedAdmissionLinks, handle) &&
+      revealedAdmissionLinks[handle] !== null
+    );
+  }
+
+  function isAdmissionLinkUnavailable(handle: string): boolean {
+    return (
+      Object.prototype.hasOwnProperty.call(revealedAdmissionLinks, handle) &&
+      revealedAdmissionLinks[handle] === null
+    );
+  }
+
+  function clearRevealedAdmissionLink(handle: string): void {
+    if (!Object.prototype.hasOwnProperty.call(revealedAdmissionLinks, handle)) return;
+    const next = { ...revealedAdmissionLinks };
+    delete next[handle];
+    revealedAdmissionLinks = next;
+  }
+
+  function handleToggleAdmissionLink(handle: string): void {
+    if (!controller) return;
+    if (isAdmissionLinkShown(handle)) {
+      clearRevealedAdmissionLink(handle);
+      return;
+    }
+    const link = controller.revealAdmissionLink(handle);
+    const next = { ...revealedAdmissionLinks };
+    next[handle] = typeof link === "string" && link.length > 0 ? link : null;
+    revealedAdmissionLinks = next;
+  }
+
+  function handleCheckAdmission(handle: string) {
+    if (!isTauri || !controller) return;
+    void controller.checkAdmissionStatus(handle);
+  }
+
+  async function handleDismissAdmission(handle: string): Promise<void> {
+    if (!isTauri || !controller) return;
+    clearRevealedAdmissionLink(handle);
+    const handles = admissionNotices.map((notice) => notice.handle);
+    const dismissed = await controller.dismissAdmission(handle);
+    if (!dismissed) return;
+    await tick();
+    const buttons =
+      typeof document === "undefined"
+        ? []
+        : Array.from(
+            document.querySelectorAll<HTMLButtonElement>(
+              "[data-admission-action][data-admission-handle]",
+            ),
+          );
+    const controls = buttons
+      .filter((button) => button.dataset.admissionHandle !== undefined)
+      .map((button) => ({
+        handle: button.dataset.admissionHandle ?? "",
+        disabled: button.disabled,
+        focus: () => button.focus(),
+      }));
+    focusAfterAdmissionDismiss(handle, {
+      handles,
+      controls,
+      addInput: addUrlInput,
+      addPanelFallback,
+    });
+  }
+
+  function handleCollisionChoose(action: CollisionAction) {
+    if (!isTauri) return;
+    controller?.resolveCollision(action);
+  }
+
+  function handleCollisionDismiss() {
+    if (!isTauri) return;
+    controller?.dismissCollision();
+  }
+
+  function handleCollisionUnsupported(message: string) {
+    if (!isTauri) return;
+    controller?.failCollision(message);
+  }
+
   async function handleAdd(event: SubmitEvent) {
     event.preventDefault();
     if (!isTauri || !controller) return;
@@ -761,6 +1190,15 @@
     const hashChoiceRevisionAtSubmit = hashChoiceRevision;
     addUrl = "";
     const result = await activeController.addBatch(input, hashSnapshot);
+    const restoreEntries = buildUnconfirmedRestoreEntries(
+      orderedRecoveryLines(result.results, {
+        ambiguous: result.unconfirmed,
+        recoverable: result.recoverable,
+      }),
+    );
+    unconfirmedLines.push(...result.unconfirmed);
+    unconfirmedRestoreEntries.push(...restoreEntries);
+    unconfirmedCount = unconfirmedLines.length;
     // A reconnect, a newer submission or a disposed controller makes this
     // result stale; the resolver returns null and leaves the input untouched.
     // Accepted, pending and duplicate links are complete. Recoverable lines
@@ -798,6 +1236,51 @@
     }
     // A newly queued batch may carry hash intents; reconcile visible rows.
     if (isManaged) void activeController.refreshHashes();
+  }
+
+  async function beginUnconfirmedRestore(): Promise<void> {
+    if (addBusy || unconfirmedLines.length === 0) return;
+    confirmUnconfirmedRestore = true;
+    await tick();
+    focusRestoreStep("open", {
+      trigger: restoreTriggerButton,
+      cancel: cancelRestoreButton,
+      editor: addUrlInput,
+    });
+  }
+
+  function cancelUnconfirmedRestore(): void {
+    confirmUnconfirmedRestore = false;
+    void tick().then(() => {
+      focusRestoreStep("cancel", {
+        trigger: restoreTriggerButton,
+        cancel: cancelRestoreButton,
+        editor: addUrlInput,
+      });
+    });
+  }
+
+  async function restoreUnconfirmed(): Promise<void> {
+    const outcome = restoreUnconfirmedToDraft({
+      draft: addUrl,
+      unconfirmed: unconfirmedLines,
+      entries: unconfirmedRestoreEntries,
+      confirmed: confirmUnconfirmedRestore,
+      busy: addBusy,
+    });
+    if (!outcome.applied) return;
+    // This only edits the draft. It never submits or invokes the controller.
+    addUrl = outcome.draft;
+    unconfirmedLines = outcome.remaining;
+    unconfirmedRestoreEntries = [];
+    unconfirmedCount = 0;
+    confirmUnconfirmedRestore = false;
+    await tick();
+    focusRestoreStep("confirmed", {
+      trigger: restoreTriggerButton,
+      cancel: cancelRestoreButton,
+      editor: addUrlInput,
+    });
   }
 </script>
 
@@ -914,12 +1397,109 @@
             </button>
           </div>
         {/each}
-        <p class="add-feedback">Each link above carries its exact outcome. Unconfirmed means the daemon may have accepted it; Not attempted means it was never sent; Invalid or Failed means it was rejected. Full original links are available only in the editable field; nothing was retried automatically.</p>
+        <p class="add-feedback">Unconfirmed means the daemon may have accepted it; those links are kept separately. Not attempted means it was never sent; Invalid or Failed means it was rejected. Nothing was retried automatically.</p>
       </section>
     {/if}
     <div id="panel-downloads" role="tabpanel" aria-labelledby="tab-downloads" tabindex="0" hidden={activeTab !== "downloads"}>
     {#if showAddPanel}
-      <section class="add-panel" aria-label="Add downloads">
+      <section class="add-panel" aria-label="Add downloads" tabindex="-1" bind:this={addPanelFallback}>
+        {#if unconfirmedCount > 0}
+          <div class="batch-summary" aria-label="Unconfirmed links">
+            <p class="add-feedback" role="status">{unconfirmedCount} unconfirmed link{unconfirmedCount === 1 ? "" : "s"} kept separately from the editor.</p>
+            {#if confirmUnconfirmedRestore}
+              <p class="add-feedback" role="alert">These may already have been added; restoring can lead to duplicates. Restoring only places the links in the editor; it does not submit them.</p>
+              <div class="add-actions">
+                <button type="button" class="btn" disabled={addBusy} onclick={restoreUnconfirmed}>Confirm restore</button>
+                <button type="button" class="btn" bind:this={cancelRestoreButton} onclick={cancelUnconfirmedRestore}>Cancel</button>
+              </div>
+            {:else}
+              <button type="button" class="btn" bind:this={restoreTriggerButton} disabled={addBusy} onclick={beginUnconfirmedRestore}>Restore unconfirmed links</button>
+            {/if}
+          </div>
+        {/if}
+        {#if admissionNotices.length > 0}
+          <div class="admission-notices" role="group" aria-label="Unconfirmed admission status">
+            <p class="add-feedback">Initial add attempts could not be confirmed. A matching status record may belong to an earlier attempt; it does not prove this request was admitted, is running, or that its file is safe. Checking status never retries, adds, or deletes. Reveal link can show the original request, if available. Do not resend based on status alone. Unconfirmed links remain separate until you explicitly restore them.</p>
+            <ul class="admission-list">
+              {#each admissionNotices as notice (notice.handle)}
+                <li
+                  class="admission-row"
+                  data-admission-handle={notice.handle}
+                  aria-busy={notice.checking || notice.dismissing ? "true" : undefined}
+                >
+                  <p class="admission-meta">Attempt {notice.attempt}</p>
+                  <p
+                    class="admission-link-warning"
+                    id={`admission-link-warning-${notice.handle}`}
+                  >Warning: revealing shows the full original link for this attempt as plain text. Links can contain secrets and can be visible to anyone viewing this screen.</p>
+                  {#if !notice.available}
+                    <p class="admission-status" role="status">Status unavailable after the connection changed. Check status is disabled; Dismiss clears only this local warning.</p>
+                  {:else if notice.checking}
+                    <p class="admission-status" role="status">Checking historical status…</p>
+                  {:else if notice.check === "intent"}
+                    <p class="admission-status" role="status">Historical advisory: a matching intent record may belong to an earlier attempt. It cannot prove this attempt was admitted; the add result is unclear. Check status does not retry, add, or delete anything.</p>
+                  {:else if notice.check === "committed"}
+                    <p class="admission-status" role="status">Historical advisory: a matching committed record may belong to an earlier attempt. It cannot prove this attempt was admitted, is running, or that the file is safe. Check status does not retry, add, or delete anything.</p>
+                  {:else if notice.check === "inconclusive"}
+                    <p class="admission-status" role="status">Inconclusive: status cannot be determined. Checking status did not retry, add, or delete anything.</p>
+                  {:else}
+                    <p class="admission-status" role="note">Outcome unclear. Reveal link can show the original request, if available. Status alone does not confirm it was admitted. Check status does not retry, add, or delete anything.</p>
+                  {/if}
+                  {#if notice.error}
+                    <p class="conn-error" role="alert">{notice.error}</p>
+                  {/if}
+                  {#if isAdmissionLinkShown(notice.handle)}
+                    <div class="admission-link-reveal" id={`admission-link-${notice.handle}`}>
+                      <p class="admission-link-value">{revealedAdmissionLinks[notice.handle]}</p>
+                    </div>
+                  {:else if isAdmissionLinkUnavailable(notice.handle)}
+                    <p class="admission-status" id={`admission-link-${notice.handle}`} role="status">Original link unavailable. It cannot be recovered or guessed from the saved list, batch position, or status checks.</p>
+                  {/if}
+                  <div class="add-actions">
+                    <button
+                      type="button"
+                      class="btn"
+                      data-admission-action="check"
+                      data-admission-handle={notice.handle}
+                      onclick={() => handleCheckAdmission(notice.handle)}
+                      disabled={!notice.available || notice.checking || notice.dismissing}
+                      aria-busy={notice.checking ? "true" : undefined}
+                      aria-label={`Check status for admission warning ${notice.attempt}`}
+                    >
+                      {notice.checking ? "Checking…" : "Check status"}
+                    </button>
+                    <button
+                      type="button"
+                      class="btn"
+                      data-admission-action="dismiss"
+                      data-admission-handle={notice.handle}
+                      onclick={() => handleDismissAdmission(notice.handle)}
+                      disabled={notice.dismissing || notice.checking}
+                      aria-busy={notice.dismissing ? "true" : undefined}
+                      aria-label={`Dismiss admission warning ${notice.attempt}`}
+                    >
+                      {notice.dismissing ? "Dismissing…" : "Dismiss"}
+                    </button>
+                    <button
+                      type="button"
+                      class="btn"
+                      data-admission-action="reveal"
+                      data-admission-handle={notice.handle}
+                      onclick={() => handleToggleAdmissionLink(notice.handle)}
+                      disabled={notice.dismissing}
+                      aria-expanded={isAdmissionLinkShown(notice.handle) ? "true" : "false"}
+                      aria-controls={isAdmissionLinkShown(notice.handle) || isAdmissionLinkUnavailable(notice.handle) ? `admission-link-${notice.handle}` : undefined}
+                      aria-describedby={`admission-link-warning-${notice.handle}`}
+                      aria-label={isAdmissionLinkShown(notice.handle) ? `Hide link for admission warning ${notice.attempt}` : `Reveal link for admission warning ${notice.attempt}`}
+                    >
+                      {isAdmissionLinkShown(notice.handle) ? "Hide link" : "Reveal link"}
+                    </button>
+                  </div>
+                </li>
+              {/each}
+            </ul>
+          </div>
+        {/if}
         <form class="add-form" onsubmit={handleAdd}>
           <div class="field add-field">
             <label class="field-label" for="add-url">Download URLs</label>
@@ -931,6 +1511,7 @@
               autocomplete="off"
               spellcheck="false"
               placeholder="https://example.com/file.iso"
+              bind:this={addUrlInput}
               bind:value={addUrl}
               disabled={addBusy}
             ></textarea>
@@ -1042,7 +1623,7 @@
               </ol>
             {/if}
             {#if !batch.running && batchHasAmbiguous}
-              <p class="add-feedback">Unconfirmed links stay above and are not retried. Check the daemon queue before resending.</p>
+              <p class="add-feedback">Unconfirmed requests may already be in the daemon queue. Check the queue before resending.</p>
             {/if}
           </div>
         {:else if isAdding}
@@ -1061,8 +1642,16 @@
     <QueueScreen
       items={snapshot.items}
       mode={queueMode}
+      connectionKey={snapshot.connectionSeq ?? snapshot.phase}
       controllingId={snapshot.controllingId ?? null}
+      selectedPauseAvailable={snapshot.selectedPauseAvailable ?? false}
+      selectedPause={snapshot.selectedPause ?? null}
+      selectedRetire={snapshot.selectedRetire ?? null}
+      onPauseSelected={(targets) => { void controller?.pauseSelected(targets); }}
+      onRetireSelected={handleNativeRetireSelected}
+      onDismissSelectedRetire={handleDismissSelectedRetire}
       onControl={handleNativeControl}
+      onRetireRecord={handleNativeRetire}
       isManaged={isManaged}
       openingId={locationOpeningId}
       locationError={locationError}
@@ -1233,12 +1822,81 @@
           <p class="add-feedback" role="status">{maxConcurrentSavedLabel}</p>
         {/if}
       </section>
+      <section class="add-panel" aria-label="Default download folder">
+        <form class="add-form" onsubmit={handleDownloadDirSave}>
+          <div class="field add-field">
+            <label class="field-label" for="download-dir">Default download folder</label>
+            <input
+              id="download-dir"
+              class="field-input"
+              type="text"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="Empty means daemon current directory"
+              bind:value={downloadDirDraft}
+              oninput={() => { downloadDirDirty = true; downloadDirTouched = true; downloadDirRevision += 1; }}
+              onblur={() => { downloadDirTouched = true; }}
+              disabled={downloadDirInputDisabled}
+              aria-describedby={downloadDirDescribedBy}
+              aria-invalid={downloadDirInvalid ? "true" : "false"}
+            />
+            <p class="field-help" id="download-dir-help">Daemon folder for new downloads; empty means the daemon current directory. Saved immediately without a restart. Already queued downloads keep their add-time destination. Bundled daemon only: Browse opens the native folder picker on this machine, or type/paste the daemon-side path. The picker is disabled on manual connections because a remote daemon's filesystem is not this machine's.</p>
+          </div>
+          <div class="add-actions">
+            <button
+              type="button"
+              class="btn"
+              onclick={handleDownloadDirBrowse}
+              disabled={downloadDirPickerDisabled}
+              aria-busy={downloadDirPicking ? "true" : undefined}
+              aria-describedby="download-dir-help"
+              title={!isManaged ? "Folder picker needs the bundled daemon connection" : "Choose a folder with the native picker"}
+            >
+              {downloadDirPicking ? "Choosing…" : "Browse…"}
+            </button>
+            <button
+              type="submit"
+              class="btn"
+              disabled={!downloadDirCanSave}
+              aria-busy={downloadDirSaving ? "true" : undefined}
+            >
+              {downloadDirSaving ? "Saving…" : "Save folder"}
+            </button>
+          </div>
+        </form>
+        {#if downloadDirLoading}
+          <p class="add-feedback" role="status">Loading download folder…</p>
+        {:else if downloadDirUnconfirmed}
+          <p class="conn-error" id="download-dir-error" role="alert">Default download folder could not be confirmed. Settings controls are disabled until the app restarts to avoid unsafe writes; the daemon may have saved a value.</p>
+        {:else if downloadDirError}
+          <p class="conn-error" id="download-dir-error" role="alert">{downloadDirError}</p>
+          <div class="add-actions">
+            <button type="button" class="btn" onclick={handleDownloadDirRetry} disabled={downloadDirLoading}>
+              Retry loading folder
+            </button>
+          </div>
+        {:else if downloadDirPickerVisibleError}
+          <p class="conn-error" id="download-dir-error" role="alert">{downloadDirPickerError}</p>
+        {:else if downloadDirLocalError}
+          <p class="conn-error" id="download-dir-error" role="alert">{downloadDirLocalError}</p>
+        {:else if !isManaged}
+          <p class="add-feedback" role="note">Read-only on manual connections. Saving requires the bundled daemon; the folder picker is disabled because a remote daemon's filesystem is not this machine's.</p>
+        {:else if downloadDirSavedLabel}
+          <p class="add-feedback" role="status">{downloadDirSavedLabel}</p>
+        {/if}
+      </section>
       {#if !isConnected}
         <section class="add-panel" aria-label="Settings unavailable offline">
-          <p class="add-feedback" role="note">Settings stay visible but are disabled offline. Connect the daemon to load speed and concurrency values. Unsaved edits are preserved across reconnect and are only sent when you explicitly save them; the daemon is never restarted by switching tabs.</p>
+          <p class="add-feedback" role="note">Settings stay visible but are disabled offline. Connect the daemon to load speed, concurrency and folder values. Unsaved edits are preserved across reconnect and are only sent when you explicitly save them; the daemon is never restarted by switching tabs.</p>
         </section>
       {/if}
     </div>
+    <CollisionDialog
+      prompt={collisionPrompt}
+      onchoose={handleCollisionChoose}
+      onunsupported={handleCollisionUnsupported}
+      ondismiss={handleCollisionDismiss}
+    />
   {/if}
 </main>
 
@@ -1677,6 +2335,96 @@
   .batch-summary {
     margin-top: var(--space-sm);
     min-width: 0;
+  }
+
+  .admission-notices {
+    margin-top: var(--space-sm);
+    border: 1px solid var(--color-rule);
+    border-radius: 0;
+    background: var(--color-paper);
+    padding: var(--space-sm) var(--space-md);
+    min-width: 0;
+  }
+
+  .admission-list {
+    list-style: none;
+    margin: var(--space-xs) 0 0;
+    padding: 0;
+    border-top: 1px solid var(--color-rule);
+    min-width: 0;
+  }
+
+  .admission-row {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2xs);
+    padding-block: var(--space-sm);
+    border-bottom: 1px solid var(--color-rule);
+    min-width: 0;
+  }
+
+  .admission-row:last-child {
+    border-bottom: 0;
+  }
+
+  .admission-meta {
+    margin: 0;
+    font-family: var(--font-mono);
+    font-size: var(--text-xs);
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--color-ink);
+    overflow-wrap: anywhere;
+    min-width: 0;
+  }
+
+  .admission-status {
+    margin: 0;
+    font-size: var(--text-sm);
+    line-height: 1.5;
+    color: var(--color-muted);
+    overflow-wrap: anywhere;
+    min-width: 0;
+  }
+
+  .admission-link-warning {
+    margin: 0;
+    font-size: var(--text-sm);
+    line-height: 1.5;
+    color: var(--color-ink-2);
+    overflow-wrap: anywhere;
+    min-width: 0;
+  }
+
+  .admission-link-reveal {
+    box-sizing: border-box;
+    margin: 0;
+    padding: var(--space-xs) var(--space-sm);
+    border: 1px solid var(--color-rule-2);
+    background: var(--color-paper-2);
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .admission-link-value {
+    margin: 0;
+    font-family: var(--font-mono);
+    font-size: var(--text-sm);
+    line-height: 1.5;
+    color: var(--color-ink);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    min-width: 0;
+  }
+
+  .admission-row .conn-error {
+    margin: 0;
+  }
+
+  .admission-row .add-actions {
+    margin-top: var(--space-2xs);
   }
 
   .batch-results {
