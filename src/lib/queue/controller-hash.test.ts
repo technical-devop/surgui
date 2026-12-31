@@ -128,8 +128,9 @@ describe("batch hash snapshot", () => {
       const addCalls = calls.filter((x) => x.command === "add_download_with_options");
       assert.equal(addCalls.length, 4);
       for (const call of addCalls) assert.equal(call.args.hash, false);
-      // Unconfirmed + unattempted stay recoverable.
-      assert.ok(result.recoverable.length >= 1);
+      // The ambiguous link is kept separately; no unsent tail remains here.
+      assert.deepEqual(result.unconfirmed, ["https://example.com/d.bin"]);
+      assert.deepEqual(result.recoverable, []);
     } finally {
       c.dispose();
     }

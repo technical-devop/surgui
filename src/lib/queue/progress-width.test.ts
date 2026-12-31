@@ -13,6 +13,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { progressRatio } from "./queue.ts";
+import { queueRowInspectLabel } from "./selected-pause.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const src = fs.readFileSync(path.join(here, "..", "QueueScreen.svelte"), "utf8");
@@ -87,8 +88,24 @@ describe("QueueScreen progress-fill fractional width", () => {
     assert.ok(src.includes("<span>{pct}%</span>"), "row meta percent text must use rounded pct");
     assert.ok(src.includes("<div><dt>Progress</dt><dd>{pct}%</dd></div>"), "detail percent text must use rounded pct");
     assert.ok(
-      src.includes("${pct} percent"),
-      "row aria-label must keep the rounded percent",
+      src.includes("queueRowInspectLabel(item.name, item.status, lifecycleSuffix(item), pct, requestOrdinal)"),
+      "row aria-label must pass the rounded pct to queueRowInspectLabel",
+    );
+    assert.equal(
+      queueRowInspectLabel("live.iso", "active", "", 0),
+      "Inspect live.iso, status active, 0 percent",
+    );
+    assert.equal(
+      queueRowInspectLabel("live.iso", "active", "", 50),
+      "Inspect live.iso, status active, 50 percent",
+    );
+    assert.equal(
+      queueRowInspectLabel("live.iso", "active", "", 100, 3),
+      "Inspect live.iso, status active, 100 percent, Request 3",
+    );
+    assert.equal(
+      queueRowInspectLabel("live.iso", "active", ", verifying download", 12),
+      "Inspect live.iso, status active, verifying download, 12 percent",
     );
   });
 });

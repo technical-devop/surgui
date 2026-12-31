@@ -1,0 +1,2281 @@
+--- a/internal/orchestrator/events.go
++++ b/internal/orchestrator/events.go
+@@ -1,9 +1,13 @@
+ package orchestrator
+ 
+ import (
++	"crypto/rand"
++	"encoding/base64"
+ 	"errors"
+ 	"fmt"
+ 	"os"
++	"path/filepath"
++	"sync"
+ 	"syscall"
+ 	"time"
+ 
+@@ -19,6 +23,16 @@ var (
+ 	renameCompletedFile        = retryRename
+ 	copyCompletedFile          = utils.CopyFile
+ 	notify                     = utils.Notify
++
++	// afterReplacementPublicationHook pauses a replacement after the artifact is
++	// published but before the terminal record is persisted. Tests use it to hold
++	// the exact window that Cancel must not observe.
++	afterReplacementPublicationHook func()
++
++	// beforeReplacementErrorPersistHook runs after a replacement EventError has
++	// validated live authorization and before its error row is persisted. Tests
++	// use it to hold the exact Cancel/EventError decision window.
++	beforeReplacementErrorPersistHook func()
+ )
+ 
+ // advanceRemainingTasks keeps saved chunk boundaries aligned when pause
+@@ -218,6 +232,9 @@ func (mgr *LifecycleManager) StartEventWorker(ch <-chan types.DownloadEvent) {
+ 			if m.MinChunkSize != 0 {
+ 				snapshot.MinChunkSize = m.MinChunkSize
+ 			}
++			if existing != nil && existing.Artifact.ReplacementID != "" && snapshot.Artifact.ReplacementID == "" {
++				snapshot.Artifact = existing.Artifact
++			}
+ 			if existing != nil {
+ 				if snapshot.Filename == "" {
+ 					snapshot.Filename = existing.Filename
+@@ -316,10 +333,75 @@ func (mgr *LifecycleManager) StartEventWorker(ch <-chan types.DownloadEvent) {
+ 
+ 		case types.EventError:
+ 			existing, _ := store.GetDownload(m.DownloadID)
++			// Build the effective policy before merging the event policy into the
++			// existing row so a late error can never drop fields the persisted row
++			// already owns.
++			replacementPolicy := m.Artifact
++			if existing != nil && (isReplacementPolicy(m.Artifact) || isReplacementPolicy(existing.Artifact)) {
++				replacementPolicy = mergeReplacementPolicy(replacementPolicy, existing.Artifact)
++			}
++			replacement := isReplacementPolicy(replacementPolicy)
++			// A real scheduler EventError carries the full replacement policy,
++			// but merge a sparse effective policy back so it cannot drop fields
++			// the persisted row already owns.
++			if replacement {
++				m.Artifact = replacementPolicy
++			}
+ 			if existing != nil && m.Artifact != (types.ArtifactPolicy{}) {
+ 				existing.Artifact = m.Artifact
+ 			}
+ 
++			releaseReplacementErrorGate := func() {}
++			if replacement {
++				// Serialize the authorization decision and error persistence with
++				// Cancel/removal. The scheduler closes its done channel before
++				// emitting EventError, so Cancel can run concurrently with this
++				// handler for the same job. Cancel revokes and marks the
++				// cancellation under this same gate, so an error handler that wins
++				// the gate first finishes persisting before Cancel returns; one
++				// that loses the gate observes the revocation and cannot recreate
++				// the row. The gate is released before any notification and never
++				// covers a blocking Publish.
++				unlock := lockReplacementPublication(m.DownloadID)
++				var released bool
++				releaseReplacementErrorGate = func() {
++					if !released {
++						released = true
++						unlock()
++					}
++				}
++				// Cancel may have removed the row or decided cancellation while
++				// this event was queued. Re-read under the gate so a sparse event
++				// cannot restore stale digest or marker fields either.
++				if current, _ := store.GetDownload(m.DownloadID); current != nil {
++					replacementPolicy = mergeReplacementPolicy(replacementPolicy, current.Artifact)
++					m.Artifact = replacementPolicy
++					existing = current
++					existing.Artifact = replacementPolicy
++				}
++				if replacementPublicationWasCanceled(m.DownloadID) ||
++					!replacementResumeAllowed(m.DownloadID, replacementPolicy) {
++					// The one-use authorization is gone because Cancel/removal
++					// revoked it, finalization claimed it, or this row was replayed
++					// after a restart. A late scheduler error must not recreate a
++					// cancelled row or overwrite a terminal outcome.
++					releaseReplacementErrorGate()
++					utils.Debug("Lifecycle: Ignoring replacement error without live authorization for %s", m.DownloadID)
++					break
++				}
++				if errors.Is(m.Err, types.ErrIntegrityMismatch) {
++					// A scheduler-side digest mismatch is terminal for this
++					// replacement: revoke the one-use authorization before
++					// persisting the error so a later resume or completion cannot
++					// publish the unverified artifact. Other transient errors keep
++					// the authorization and still persist below.
++					revokeReplacementAuthorization(m.DownloadID)
++				}
++				if beforeReplacementErrorPersistHook != nil {
++					beforeReplacementErrorPersistHook()
++				}
++			}
++
+ 			if m.State != nil {
+ 				// Pause-grade snapshot: persist detail state for breakpoint resume.
+ 				stateSnapshot := m.State
+@@ -379,6 +461,9 @@ func (mgr *LifecycleManager) StartEventWorker(ch <-chan types.DownloadEvent) {
+ 					}
+ 				}
+ 
++				if existing != nil && (replacement || isReplacementPolicy(snapshot.Artifact)) {
++					snapshot.Artifact = mergeReplacementPolicy(snapshot.Artifact, replacementPolicy)
++				}
+ 				// Materialize identity into snapshot before SaveStateWithOptions —
+ 				// the store writes state.URL/DestPath/ID, not the function args.
+ 				if m.DownloadID != "" {
+@@ -410,7 +495,11 @@ func (mgr *LifecycleManager) StartEventWorker(ch <-chan types.DownloadEvent) {
+ 					TimeTaken:    snapshot.Elapsed / int64(time.Millisecond),
+ 				}
+ 				if m.Err != nil {
+-					entry.Error = m.Err.Error()
++					if replacement {
++						entry.Error = replacementPublicError(m.Err).Error()
++					} else {
++						entry.Error = m.Err.Error()
++					}
+ 				}
+ 				if existing != nil {
+ 					entry.URLHash = existing.URLHash
+@@ -419,13 +508,21 @@ func (mgr *LifecycleManager) StartEventWorker(ch <-chan types.DownloadEvent) {
+ 					entry.URLHash = store.URLHash(url)
+ 				}
+ 				if err := store.AddToMasterList(entry); err != nil {
+-					utils.Debug("Lifecycle: Failed to persist error state: %v", err)
++					if replacement {
++						utils.Debug("Lifecycle: Failed to persist replacement error state")
++					} else {
++						utils.Debug("Lifecycle: Failed to persist error state: %v", err)
++					}
+ 				}
+ 				if destPath != "" && url != "" {
+ 					if err := store.SaveStateWithOptions(url, destPath, &snapshot, store.SaveStateOptions{
+ 						SkipFileHash: true,
+ 					}); err != nil {
+-						utils.Debug("Lifecycle: Failed to persist error detail state: %v", err)
++						if replacement {
++							utils.Debug("Lifecycle: Failed to persist replacement error detail state")
++						} else {
++							utils.Debug("Lifecycle: Failed to persist error detail state: %v", err)
++						}
+ 					}
+ 				} else {
+ 					utils.Debug("Lifecycle: Skipping SaveState on error for %s: destPath=%q host=%q", m.DownloadID, destPath, utils.URLHostForLog(url))
+@@ -438,7 +535,11 @@ func (mgr *LifecycleManager) StartEventWorker(ch <-chan types.DownloadEvent) {
+ 				existing.Downloaded = max(existing.Downloaded, m.Downloaded)
+ 				existing.ErrorCode = artifactErrorCode(m.Err)
+ 				if m.Err != nil {
+-					existing.Error = m.Err.Error()
++					if replacement {
++						existing.Error = replacementPublicError(m.Err).Error()
++					} else {
++						existing.Error = m.Err.Error()
++					}
+ 				}
+ 				if m.Filename != "" {
+ 					existing.Filename = m.Filename
+@@ -451,9 +552,14 @@ func (mgr *LifecycleManager) StartEventWorker(ch <-chan types.DownloadEvent) {
+ 					existing.URLHash = store.URLHash(m.URL)
+ 				}
+ 				if err := store.AddToMasterList(*existing); err != nil {
+-					utils.Debug("Lifecycle: Failed to persist error state: %v", err)
++					if replacement {
++						utils.Debug("Lifecycle: Failed to persist replacement error state")
++					} else {
++						utils.Debug("Lifecycle: Failed to persist error state: %v", err)
++					}
+ 				}
+ 			}
++			releaseReplacementErrorGate()
+ 			if settings := mgr.GetSettings(); settings != nil && config.Resolve[bool](settings.General.DownloadCompleteNotification) {
+ 				filename := m.Filename
+ 				if filename == "" && existing != nil {
+@@ -464,7 +570,9 @@ func (mgr *LifecycleManager) StartEventWorker(ch <-chan types.DownloadEvent) {
+ 				}
+ 
+ 				msg := "Download failed"
+-				if m.Err != nil {
++				if replacement {
++					msg = replacementPublicError(m.Err).Error()
++				} else if m.Err != nil {
+ 					msg = m.Err.Error()
+ 				}
+ 
+@@ -472,12 +580,16 @@ func (mgr *LifecycleManager) StartEventWorker(ch <-chan types.DownloadEvent) {
+ 			}
+ 
+ 		case types.EventRemoved:
++			// Removal is terminal: drop any live replacement authorization so a
++			// cancelled job cannot be resumed or finalized later.
++			revokeReplacementAuthorization(m.DownloadID)
+ 			// Remove resume metadata before touching files so a deleted download does not
+ 			// come back during startup recovery. DeleteState atomically removes both the
+ 			// detail gob and the master list entry, so no separate RemoveFromMasterList call
+ 			// is needed.
+-			if err := store.DeleteState(m.DownloadID); err != nil {
+-				utils.Debug("Lifecycle: Failed to delete state: %v", err)
++			deleteErr := store.DeleteState(m.DownloadID)
++			if deleteErr != nil {
++				utils.Debug("Lifecycle: Failed to delete state: %v", deleteErr)
+ 			}
+ 
+ 			// Only incomplete working files should be removed here; completed files have
+@@ -487,6 +599,12 @@ func (mgr *LifecycleManager) StartEventWorker(ch <-chan types.DownloadEvent) {
+ 					utils.Debug("Lifecycle: Failed to remove incomplete file: %v", err)
+ 				}
+ 			}
++			// Only clear the tombstone once removal is durable. If deletion
++			// failed, keeping it prevents a queued completion from overwriting the
++			// still-present row with a terminal state after Cancel returned.
++			if deleteErr == nil {
++				clearReplacementPublicationCanceled(m.DownloadID)
++			}
+ 
+ 		case types.EventQueued:
+ 			// enqueueResolved already persisted this record synchronously (status="queued")
+@@ -494,7 +612,7 @@ func (mgr *LifecycleManager) StartEventWorker(ch <-chan types.DownloadEvent) {
+ 			// Only write if absent to avoid regressing an already-advanced status
+ 			// (e.g. "downloading") when EventStarted races ahead of this event.
+ 			if existing, _ := store.GetDownload(m.DownloadID); existing == nil {
+-				if err := store.AddToMasterList(types.DownloadRecord{
++				if err := store.AddToMasterList(types.DownloadRecord{Artifact: m.Artifact,
+ 					ID:           m.DownloadID,
+ 					URL:          m.URL,
+ 					URLHash:      store.URLHash(m.URL),
+@@ -522,9 +640,18 @@ func (mgr *LifecycleManager) StartEventWorker(ch <-chan types.DownloadEvent) {
+ }
+ 
+ func (mgr *LifecycleManager) finalizeDownload(m types.DownloadEvent) *types.DownloadEvent {
++	// Deliberately do not take the per-ID download lock here. That lock orders
++	// enqueue/removal publication and is held across blocking event-bus ingress;
++	// a lifecycle worker waiting on it cannot drain the reliable queue that the
++	// publisher needs. Replacement finalization instead coordinates with Cancel
++	// through the narrower replacement publication gate, which is never held
++	// across eventBus.Publish.
+ 	if existing, _ := store.GetDownload(m.DownloadID); existing != nil && existing.Status == "completed" {
+ 		return nil
+ 	}
++	if replacementPublicationWasCanceled(m.DownloadID) {
++		return nil
++	}
+ 	var avgSpeed float64
+ 	if m.Elapsed.Seconds() > 0 {
+ 		avgSpeed = float64(m.Total) / m.Elapsed.Seconds()
+@@ -549,11 +676,57 @@ func (mgr *LifecycleManager) finalizeDownload(m types.DownloadEvent) *types.Down
+ 	if existing != nil && existing.Artifact != (types.ArtifactPolicy{}) {
+ 		policy.OnExists = existing.Artifact.OnExists
+ 		policy.ExpectedSHA256 = existing.Artifact.ExpectedSHA256
++		policy.ReplacementID = existing.Artifact.ReplacementID
+ 	}
++	replacement := isReplacementPolicy(policy)
+ 	// Completion only becomes durable once the working file is promoted, so a
+ 	// finalization failure must stay retryable instead of being recorded as done.
+-	if err := finalizeArtifact(destPath, policy); err != nil {
+-		utils.Debug("Lifecycle: Failed to finalize completed file at %s: %v", destPath, err)
++	// Replacement is deliberately not retryable: authorization is claimed once
++	// and every ambiguous failure leaves the recoverable files untouched.
++	var finalizeErr error
++	var unlockPublication func()
++	releasePublication := func() {
++		if unlockPublication != nil {
++			unlockPublication()
++			unlockPublication = nil
++		}
++	}
++	if replacement {
++		// Keep the per-ID publication gate from before the one-use claim through
++		// the committed terminal record. Cancel therefore either revokes first (so
++		// this completion must stop) or observes completed/error, never the stale
++		// "downloading" row left after the file move. The gate is released before
++		// any result publication below; it is never held across eventBus.Publish.
++		unlockPublication = lockReplacementPublication(m.DownloadID)
++		defer releasePublication()
++		if replacementPublicationWasCanceled(m.DownloadID) {
++			return nil
++		}
++		// Cancel may have removed the row while this completion was queued. A
++		// cancelled replacement must stay removed instead of being resurrected.
++		existing, _ = store.GetDownload(m.DownloadID)
++		if existing == nil {
++			return nil
++		}
++		if existing.Artifact != (types.ArtifactPolicy{}) {
++			policy.OnExists = existing.Artifact.OnExists
++			policy.ExpectedSHA256 = existing.Artifact.ExpectedSHA256
++			policy.ReplacementID = existing.Artifact.ReplacementID
++		}
++		finalizeErr = finalizeReplacementArtifactLocked(m.DownloadID, destPath, policy, existing, mgr)
++		if finalizeErr == nil && afterReplacementPublicationHook != nil {
++			afterReplacementPublicationHook()
++		}
++	} else {
++		finalizeErr = finalizeArtifact(destPath, policy)
++	}
++	if finalizeErr != nil {
++		err := finalizeErr
++		if replacement {
++			utils.Debug("Lifecycle: Replacement finalization failed: %v", err)
++		} else {
++			utils.Debug("Lifecycle: Failed to finalize completed file at %s: %v", destPath, err)
++		}
+ 		errEntry := types.DownloadRecord{Artifact: policy, ErrorCode: artifactErrorCode(err),
+ 			ID:           m.DownloadID,
+ 			URL:          url,
+@@ -574,8 +747,13 @@ func (mgr *LifecycleManager) finalizeDownload(m types.DownloadEvent) *types.Down
+ 			errEntry.MinChunkSize = existing.MinChunkSize
+ 		}
+ 		if err := store.AddToMasterList(errEntry); err != nil {
+-			utils.Debug("Lifecycle: Failed to persist finalization error state: %v", err)
++			if replacement {
++				utils.Debug("Lifecycle: Failed to persist replacement finalization error state")
++			} else {
++				utils.Debug("Lifecycle: Failed to persist finalization error state: %v", err)
++			}
+ 		}
++		releasePublication()
+ 		if filename == "" {
+ 			filename = m.DownloadID
+ 		}
+@@ -613,14 +791,33 @@ func (mgr *LifecycleManager) finalizeDownload(m types.DownloadEvent) *types.Down
+ 		}
+ 	})
+ 	if completionErr != nil {
+-		utils.Debug("Lifecycle: Failed to persist completed download: %v", completionErr)
++		if replacement {
++			utils.Debug("Lifecycle: Failed to persist completed replacement download")
++		} else {
++			utils.Debug("Lifecycle: Failed to persist completed download: %v", completionErr)
++		}
+ 	}
+ 
++	// If this read or the write above fails after a successful replacement
++	// publication, the persisted row may still describe the pre-publication
++	// state. Once the in-memory outcome is gone (for example after restart),
++	// that stale row cannot be distinguished from a never-published replacement.
++	// Fail closed on files instead of claiming a durable completion: Cancel's
++	// removal only touches the .surge working path, so the published target and
++	// its backup survive even when this terminal record cannot be persisted.
+ 	saved, readErr := store.GetDownload(m.DownloadID)
++	releasePublication()
+ 	if readErr != nil || saved == nil || saved.Status != "completed" {
+-		err := completionErr
+-		if err == nil {
+-			err = fmt.Errorf("could not read committed completion: %v", readErr)
++		var err error
++		if replacement {
++			// A replacement failure must never surface a raw store or
++			// completion error (both can contain filesystem paths).
++			err = errReplacementFailed
++		} else {
++			err = completionErr
++			if err == nil {
++				err = fmt.Errorf("could not read committed completion: %v", readErr)
++			}
+ 		}
+ 		return &types.DownloadEvent{
+ 			Type: types.EventError, DownloadID: m.DownloadID, Filename: filename,
+@@ -629,7 +826,13 @@ func (mgr *LifecycleManager) finalizeDownload(m types.DownloadEvent) *types.Down
+ 	}
+ 	if saved.CategoryOverride != nil && mgr.eventBus != nil {
+ 		event := types.DownloadEvent{Type: types.EventSystem, DownloadID: m.DownloadID, CategoryOverride: saved.CategoryOverride, DestPath: saved.DestPath}
+-		if saved.CategoryMoveError != "" {
++		if replacement {
++			// Replacement diagnostics stay generic: category move and completion
++			// errors can both embed filesystem paths.
++			if saved.CategoryMoveError != "" || completionErr != nil {
++				event.Message = "Category move failed; file kept at original location"
++			}
++		} else if saved.CategoryMoveError != "" {
+ 			event.Message = "Category move failed; file kept at original location: " + saved.CategoryMoveError
+ 		} else if completionErr != nil {
+ 			event.Message = completionErr.Error()
+@@ -674,7 +877,581 @@ func artifactErrorCode(err error) string {
+ 	return ""
+ }
+ 
++const (
++	artifactBackupSuffix   = ".surge-backup-"
++	artifactBackupAttempts = 1000
++)
++
++// artifactBackupPath supports the legacy numeric package tests and the
++// deterministic per-job form used by recovery. Production replacement always
++// uses replacementBackupPath directly; no recovery decision is based on the
++// legacy numeric spelling.
++func artifactBackupPath(path string, identity ...any) string {
++	if len(identity) == 2 {
++		jobID, jobOK := identity[0].(string)
++		marker, markerOK := identity[1].(string)
++		if jobOK && markerOK {
++			return replacementBackupPath(path, jobID, marker)
++		}
++	}
++	if len(identity) == 1 {
++		if attempt, ok := identity[0].(int); ok {
++			return fmt.Sprintf("%s%s%d", path, artifactBackupSuffix, attempt)
++		}
++	}
++	return path + artifactBackupSuffix + "invalid"
++}
++
++// replacementBackupPath derives a stable, non-guessable backup candidate from
++// the exact job ID and the random replacement marker. The raw values never
++// appear in a filesystem name.
++func replacementBackupPath(destination, jobID, marker string) string {
++	return destination + artifactBackupSuffix + replacementRecoveryDigest(jobID, marker)
++}
++
++func artifactBackupCandidate(destination, jobID, marker string) string {
++	return replacementBackupPath(destination, jobID, marker)
++}
++
++func replacementBackupCandidate(destination, jobID, marker string) string {
++	return replacementBackupPath(destination, jobID, marker)
++}
++
++func statRegularFile(path string) (os.FileInfo, error) {
++	info, err := os.Lstat(path)
++	if err != nil {
++		return nil, err
++	}
++	if info.Mode()&os.ModeSymlink != 0 {
++		return nil, fmt.Errorf("%s must not be a symlink", path)
++	}
++	if !info.Mode().IsRegular() {
++		return nil, fmt.Errorf("%s must be a regular file", path)
++	}
++	return info, nil
++}
++
++// Replacement authorization is process-local and one-use. The persisted
++// ReplacementID marker is only a correlation value: it never authorizes a
++// replacement by itself, so a restart with an empty in-memory registry fails
++// closed even when a marked record is replayed from disk.
++const replacementMarkerBytes = 32
++
++type ReplacementAuthorization struct {
++	marker      string
++	destination string
++	target      os.FileInfo
++	jobID       string
++	enqueueing  bool
++	bound       bool
++	claimed     bool
++}
++
++type replacementAuthorizationRegistry struct {
++	sync.Mutex
++	byMarker map[string]*ReplacementAuthorization
++	byID     map[string]*ReplacementAuthorization
++}
++
++var replacementAuthorizations = &replacementAuthorizationRegistry{
++	byMarker: make(map[string]*ReplacementAuthorization),
++	byID:     make(map[string]*ReplacementAuthorization),
++}
++
++var (
++	errReplacementNotAuthorized   = errors.New("artifact replacement is not authorized")
++	errReplacementMarkerMismatch  = errors.New("artifact replacement marker mismatch; files retained")
++	errReplacementTargetRegular   = errors.New("artifact replacement target is not a regular file")
++	errReplacementWorking         = errors.New("artifact replacement working file is not a regular file; files retained")
++	errReplacementUnsupported     = errors.New("artifact replacement no-replace operation is unsupported; files retained")
++	errReplacementFailed          = errors.New("artifact replacement failed; recoverable files retained")
++	errReplacementCleanupRequired = errors.New("artifact replacement failed; cleanup required for retained files")
++	errReplacementTargetChanged   = fmt.Errorf("artifact replacement target changed; files retained: %w", types.ErrDestinationExists)
++	errReplacementDigest          = fmt.Errorf("artifact replacement digest verification failed; working file retained: %w", types.ErrIntegrityMismatch)
++	errReplacementConflict        = fmt.Errorf("artifact replacement conflicts with an active download; files retained: %w", types.ErrDestinationExists)
++	// errReplacementRecoveryRequired is deliberately distinct from the
++	// pre-move target-changed error. Once the original destination has been
++	// moved to its recovery candidate, a publish conflict means local recovery
++	// is needed, not that the approved target changed before the backup.
++	errReplacementRecoveryRequired  = errors.New("artifact replacement requires local recovery; files retained")
++	errReplacementCandidateExists   = errors.New("artifact replacement backup candidate already exists; files retained")
++	errReplacementManifestExists    = errors.New("artifact replacement recovery record already exists; files retained")
++	errReplacementManifestWrite     = errors.New("artifact replacement recovery record could not be created; files retained")
++	errReplacementRecoveryInvalid   = errors.New("artifact replacement recovery record is invalid")
++	errReplacementRecoveryUnavailable = errors.New("artifact replacement recovery record is unavailable")
++)
++
++func isReplacementPolicy(policy types.ArtifactPolicy) bool {
++	return policy.OnExists == "replace" || policy.ReplacementID != ""
++}
++
++// mergeReplacementPolicy keeps the persisted authorization intent authoritative
++// while allowing the event to report verification results. A sparse or replayed
++// EventError therefore cannot redirect the marker, weaken the original digest
++// requirement, or blank a legitimate persisted verification field.
++func mergeReplacementPolicy(event, persisted types.ArtifactPolicy) types.ArtifactPolicy {
++	merged := event
++	if persisted.ReplacementID != "" {
++		merged.ReplacementID = persisted.ReplacementID
++	}
++	if persisted.OnExists != "" {
++		merged.OnExists = persisted.OnExists
++	}
++	if persisted.ExpectedSHA256 != "" {
++		merged.ExpectedSHA256 = persisted.ExpectedSHA256
++	}
++	if merged.SHA256 == "" {
++		merged.SHA256 = persisted.SHA256
++	}
++	if merged.Verification == "" {
++		merged.Verification = persisted.Verification
++	}
++	return merged
++}
++
++func sameLifecyclePath(first, second string) bool {
++	return utils.EnsureAbsPath(filepath.Clean(first)) == utils.EnsureAbsPath(filepath.Clean(second))
++}
++
++func sameFileInfo(expected, current os.FileInfo) bool {
++	return expected != nil && current != nil &&
++		os.SameFile(expected, current) &&
++		expected.Size() == current.Size() &&
++		expected.ModTime().Equal(current.ModTime())
++}
++
++// NewReplacementAuthorization binds the prompt-time FileInfo and resolved
++// destination into a fresh process-local authorization. The generated job ID
++// is bound later, before the scheduler can run the job.
++func NewReplacementAuthorization(destination string, target os.FileInfo) (*ReplacementAuthorization, error) {
++	if destination == "" || target == nil || target.Mode()&os.ModeSymlink != 0 || !target.Mode().IsRegular() {
++		return nil, errReplacementTargetRegular
++	}
++	random := make([]byte, replacementMarkerBytes)
++	if _, err := rand.Read(random); err != nil {
++		return nil, fmt.Errorf("generate replacement marker: %w", err)
++	}
++	auth := &ReplacementAuthorization{
++		marker:      base64.RawURLEncoding.EncodeToString(random),
++		destination: utils.EnsureAbsPath(filepath.Clean(destination)),
++		target:      target,
++	}
++	replacementAuthorizations.Lock()
++	defer replacementAuthorizations.Unlock()
++	if replacementAuthorizations.byMarker == nil {
++		replacementAuthorizations.byMarker = make(map[string]*ReplacementAuthorization)
++	}
++	if replacementAuthorizations.byID == nil {
++		replacementAuthorizations.byID = make(map[string]*ReplacementAuthorization)
++	}
++	replacementAuthorizations.byMarker[auth.marker] = auth
++	return auth, nil
++}
++
++func (a *ReplacementAuthorization) markerID() string {
++	if a == nil {
++		return ""
++	}
++	replacementAuthorizations.Lock()
++	defer replacementAuthorizations.Unlock()
++	return a.marker
++}
++
++func (a *ReplacementAuthorization) destinationPath() string {
++	if a == nil {
++		return ""
++	}
++	replacementAuthorizations.Lock()
++	defer replacementAuthorizations.Unlock()
++	return a.destination
++}
++
++func (a *ReplacementAuthorization) beginEnqueue() error {
++	if a == nil {
++		return errReplacementNotAuthorized
++	}
++	replacementAuthorizations.Lock()
++	defer replacementAuthorizations.Unlock()
++	if a.claimed || a.bound || a.enqueueing || replacementAuthorizations.byMarker[a.marker] != a {
++		return errReplacementNotAuthorized
++	}
++	a.enqueueing = true
++	return nil
++}
++
++func (a *ReplacementAuthorization) bind(id string) error {
++	if a == nil || id == "" {
++		return errReplacementNotAuthorized
++	}
++	replacementAuthorizations.Lock()
++	defer replacementAuthorizations.Unlock()
++	if a.claimed || a.bound || !a.enqueueing || replacementAuthorizations.byMarker[a.marker] != a {
++		return errReplacementNotAuthorized
++	}
++	if existing := replacementAuthorizations.byID[id]; existing != nil {
++		return errReplacementNotAuthorized
++	}
++	a.enqueueing = false
++	a.jobID = id
++	a.bound = true
++	replacementAuthorizations.byID[id] = a
++	return nil
++}
++
++func (a *ReplacementAuthorization) abandon() {
++	if a == nil {
++		return
++	}
++	replacementAuthorizations.Lock()
++	defer replacementAuthorizations.Unlock()
++	if a.claimed {
++		return
++	}
++	a.enqueueing = false
++	if a.bound && replacementAuthorizations.byID[a.jobID] == a {
++		delete(replacementAuthorizations.byID, a.jobID)
++	}
++	if replacementAuthorizations.byMarker[a.marker] == a {
++		delete(replacementAuthorizations.byMarker, a.marker)
++	}
++}
++
++// revokeReplacementAuthorization removes every live authorization for id. It is
++// idempotent so repeated cancellation, removal, or failure handling cannot
++// resurrect a one-use authorization or panic on an already-revoked job. It
++// reports whether a live authorization was actually revoked.
++func revokeReplacementAuthorization(id string) bool {
++	if id == "" {
++		return false
++	}
++	replacementAuthorizations.Lock()
++	defer replacementAuthorizations.Unlock()
++	auth := replacementAuthorizations.byID[id]
++	if auth == nil || auth.claimed {
++		return false
++	}
++	delete(replacementAuthorizations.byID, id)
++	if replacementAuthorizations.byMarker[auth.marker] == auth {
++		delete(replacementAuthorizations.byMarker, auth.marker)
++	}
++	return true
++}
++
++func claimReplacementAuthorization(id string, policy types.ArtifactPolicy, destination string) (*ReplacementAuthorization, bool) {
++	if id == "" || policy.ReplacementID == "" {
++		return nil, false
++	}
++	replacementAuthorizations.Lock()
++	defer replacementAuthorizations.Unlock()
++	auth := replacementAuthorizations.byID[id]
++	if auth == nil || auth.claimed || !auth.bound ||
++		auth.marker != policy.ReplacementID ||
++		!sameLifecyclePath(auth.destination, destination) {
++		return nil, false
++	}
++	auth.claimed = true
++	delete(replacementAuthorizations.byID, id)
++	delete(replacementAuthorizations.byMarker, auth.marker)
++	return auth, true
++}
++
++func replacementResumeAllowed(id string, policy types.ArtifactPolicy) bool {
++	if !isReplacementPolicy(policy) {
++		return true
++	}
++	if id == "" || policy.ReplacementID == "" {
++		return false
++	}
++	replacementAuthorizations.Lock()
++	defer replacementAuthorizations.Unlock()
++	auth := replacementAuthorizations.byID[id]
++	return auth != nil && auth.bound && !auth.claimed && auth.marker == policy.ReplacementID
++}
++
++func replacementActiveConflict(mgr *LifecycleManager, selfID, destination string) bool {
++	if mgr == nil || mgr.pool == nil {
++		return false
++	}
++	target := utils.EnsureAbsPath(filepath.Clean(destination))
++	for _, cfg := range mgr.pool.GetAll() {
++		if cfg.ID == selfID {
++			continue
++		}
++		other := cfg.DestPath
++		if other == "" && cfg.OutputPath != "" && cfg.Filename != "" {
++			other = filepath.Join(cfg.OutputPath, cfg.Filename)
++		}
++		if other == "" {
++			continue
++		}
++		if utils.EnsureAbsPath(filepath.Clean(other)) == target {
++			return true
++		}
++	}
++	return false
++}
++
++// replacementPublicationLock is a per-ID gate that serializes only the
++// cancel/revoke decision with replacement claim, file publication, and terminal
++// record persistence. It is intentionally separate from the download lock:
++// that lock is held across
++// blocking queued/removal publication, so a lifecycle worker must never need it
++// to make progress. This gate is never held across eventBus.Publish and is
++// acquired only for the short critical section that decides an outcome.
++type replacementPublicationLock struct {
++	mu    sync.Mutex
++	users int // Includes callers waiting to acquire mu.
++}
++
++var replacementPublicationLocks = struct {
++	sync.Mutex
++	byID     map[string]*replacementPublicationLock
++	canceled map[string]struct{}
++}{
++	byID:     make(map[string]*replacementPublicationLock),
++	canceled: make(map[string]struct{}),
++}
++
++// markReplacementPublicationCanceled records that Cancel won the publication
++// decision for id. Finalization checks this under the same gate, so a queued
++// completion cannot persist a terminal record after Cancel returned.
++func markReplacementPublicationCanceled(id string) {
++	if id == "" {
++		return
++	}
++	replacementPublicationLocks.Lock()
++	if replacementPublicationLocks.canceled == nil {
++		replacementPublicationLocks.canceled = make(map[string]struct{})
++	}
++	replacementPublicationLocks.canceled[id] = struct{}{}
++	replacementPublicationLocks.Unlock()
++}
++
++func clearReplacementPublicationCanceled(id string) {
++	if id == "" {
++		return
++	}
++	replacementPublicationLocks.Lock()
++	delete(replacementPublicationLocks.canceled, id)
++	replacementPublicationLocks.Unlock()
++}
++
++func replacementPublicationWasCanceled(id string) bool {
++	if id == "" {
++		return false
++	}
++	replacementPublicationLocks.Lock()
++	_, canceled := replacementPublicationLocks.canceled[id]
++	replacementPublicationLocks.Unlock()
++	return canceled
++}
++
++// lockReplacementPublication serializes cancel/revoke decisions with
++// replacement finalization for one ID. Lock order: the existing per-ID download
++// lock may be held before this gate (Cancel), but this gate never acquires the
++// download lock. Scheduler work is never performed while acquiring the gate.
++func lockReplacementPublication(id string) func() {
++	if id == "" {
++		return func() {}
++	}
++	replacementPublicationLocks.Lock()
++	lock := replacementPublicationLocks.byID[id]
++	if lock == nil {
++		lock = &replacementPublicationLock{}
++		replacementPublicationLocks.byID[id] = lock
++	}
++	lock.users++
++	replacementPublicationLocks.Unlock()
++
++	lock.mu.Lock()
++	return func() {
++		lock.mu.Unlock()
++		replacementPublicationLocks.Lock()
++		lock.users--
++		if lock.users == 0 {
++			delete(replacementPublicationLocks.byID, id)
++		}
++		replacementPublicationLocks.Unlock()
++	}
++}
++
++// finalizeReplacementArtifact serializes a standalone replacement finalization
++// through the publication gate. Production finalization calls the locked form
++// so the same gate also covers terminal-record persistence.
++func finalizeReplacementArtifact(id, path string, policy types.ArtifactPolicy, existing *types.DownloadRecord, mgr *LifecycleManager) error {
++	unlockPublication := lockReplacementPublication(id)
++	defer unlockPublication()
++	return finalizeReplacementArtifactLocked(id, path, policy, existing, mgr)
++}
++
++// finalizeReplacementArtifactLocked verifies the completed digest first,
++// requires the persisted marker to match a live one-use authorization for the
++// exact job and destination, claims that authorization once, then checks the
++// approved target identity and active conflicts before moving anything. The
++// caller must hold the per-ID replacement publication gate.
++func finalizeReplacementArtifactLocked(id, path string, policy types.ArtifactPolicy, existing *types.DownloadRecord, mgr *LifecycleManager) error {
++	if replacementPublicationWasCanceled(id) {
++		return errReplacementNotAuthorized
++	}
++	if existing == nil || existing.ID != id ||
++		existing.Artifact.ReplacementID == "" || policy.ReplacementID == "" {
++		return errReplacementNotAuthorized
++	}
++	if policy.ReplacementID != existing.Artifact.ReplacementID {
++		return errReplacementMarkerMismatch
++	}
++	if policy.ExpectedSHA256 != "" && (policy.Verification != "verified" || policy.SHA256 != policy.ExpectedSHA256) {
++		// Integrity failure is terminal for this replacement: revoke the live
++		// authorization before returning so it cannot be retried or resumed.
++		revokeReplacementAuthorization(id)
++		return errReplacementDigest
++	}
++	if !sameLifecyclePath(existing.DestPath, path) {
++		return errReplacementNotAuthorized
++	}
++	// The scheduler verified the working path earlier, but this finalizer has
++	// not read those bytes. Rehash the working .surge against the authoritative
++	// persisted digest before claiming the one-use authorization and before any
++	// backup or recovery metadata, so a substitution between scheduler
++	// verification and this rename fails closed.
++	expectedDigest := existing.Artifact.ExpectedSHA256
++	if expectedDigest == "" {
++		expectedDigest = policy.ExpectedSHA256
++	}
++	if err := verifyReplacementWorkingDigest(path+types.IncompleteSuffix, expectedDigest); err != nil {
++		// Any rehash failure is terminal for this replacement. Revoke the live
++		// authorization through the existing integrity-failure path so it cannot
++		// be retried or resumed, even for open/read/path failures.
++		revokeReplacementAuthorization(id)
++		return err
++	}
++
++	auth, ok := claimReplacementAuthorization(id, policy, path)
++	if !ok || auth.target == nil {
++		return errReplacementNotAuthorized
++	}
++	if replacementActiveConflict(mgr, id, path) {
++		return errReplacementConflict
++	}
++	if _, err := statRegularFile(path + types.IncompleteSuffix); err != nil {
++		return errReplacementWorking
++	}
++	current, err := statRegularFile(path)
++	if err != nil || !sameFileInfo(auth.target, current) {
++		return errReplacementTargetChanged
++	}
++	if err := finalizeArtifactReplaceWithRecovery(id, policy.ReplacementID, path, auth.target); err != nil {
++		switch {
++		case errors.Is(err, errReplacementRecoveryRequired):
++			return errReplacementRecoveryRequired
++		case errors.Is(err, errors.ErrUnsupported):
++			return errReplacementUnsupported
++		case errors.Is(err, errReplacementCandidateExists),
++			errors.Is(err, errReplacementManifestExists),
++			errors.Is(err, errReplacementManifestWrite):
++			// Recovery metadata could not be established safely. No target file
++			// was moved, so retain the generic replacement failure status.
++			return errReplacementFailed
++		case errors.Is(err, types.ErrDestinationExists):
++			return errReplacementTargetChanged
++		default:
++			return errReplacementFailed
++		}
++	}
++	return nil
++}
++
++// finalizeArtifactReplace is retained for internal package tests. Production
++// replacement goes through finalizeReplacementArtifact so it cannot bypass
++// process-local authorization or the persisted marker checks.
++func finalizeArtifactReplace(path string, identity ...string) error {
++	originalInfo, err := statRegularFile(path)
++	if err != nil {
++		return fmt.Errorf("replace artifact: existing destination: %w", err)
++	}
++	return finalizeArtifactReplaceWithSnapshot(path, originalInfo, identity...)
++}
++
++func finalizeArtifactReplaceWithSnapshot(path string, expected os.FileInfo, identity ...string) error {
++	if len(identity) == 2 {
++		return finalizeArtifactReplaceWithRecovery(identity[0], identity[1], path, expected)
++	}
++	workingPath := path + types.IncompleteSuffix
++	if _, err := statRegularFile(workingPath); err != nil {
++		return fmt.Errorf("replace artifact: completed working file: %w", err)
++	}
++	originalInfo, err := statRegularFile(path)
++	if err != nil {
++		return fmt.Errorf("replace artifact: existing destination: %w", err)
++	}
++	if !sameFileInfo(expected, originalInfo) {
++		return fmt.Errorf("replace artifact: destination changed before backup: %w", types.ErrDestinationExists)
++	}
++	backupPath, err := moveArtifactToUniqueBackup(path, originalInfo)
++	if err != nil {
++		return err
++	}
++	if err := renameArtifactNoReplace(workingPath, path); err != nil {
++		if errors.Is(err, errors.ErrUnsupported) {
++			return fmt.Errorf("replace artifact: no-replace publish unsupported; backup %s and working file %s retained: %w", backupPath, workingPath, err)
++		}
++		return fmt.Errorf("replace artifact: no-replace publish failed; backup %s and working file %s retained: %w", backupPath, workingPath, err)
++	}
++	return nil
++}
++
++func moveArtifactToUniqueBackup(path string, expected os.FileInfo, identity ...string) (string, error) {
++	if len(identity) == 2 {
++		candidate := replacementBackupPath(path, identity[0], identity[1])
++		current, err := statRegularFile(path)
++		if err != nil {
++			return "", fmt.Errorf("replace artifact: recheck destination before backup: %w", err)
++		}
++		if !sameFileInfo(expected, current) {
++			return "", fmt.Errorf("replace artifact: destination changed before backup: %w", types.ErrDestinationExists)
++		}
++		if err := replacementCandidateMustBeAbsent(candidate); err != nil {
++			return "", err
++		}
++		if err := renameArtifactNoReplace(path, candidate); err != nil {
++			if errors.Is(err, errors.ErrUnsupported) {
++				return "", fmt.Errorf("replace artifact: no-replace backup unsupported: %w", err)
++			}
++			if os.IsExist(err) {
++				return "", errReplacementCandidateExists
++			}
++			return "", errReplacementFailed
++		}
++		return candidate, nil
++	}
++	for attempt := 1; attempt <= artifactBackupAttempts; attempt++ {
++		current, err := statRegularFile(path)
++		if err != nil {
++			return "", fmt.Errorf("replace artifact: recheck destination before backup: %w", err)
++		}
++		if !sameFileInfo(expected, current) {
++			return "", fmt.Errorf("replace artifact: destination changed before backup: %w", types.ErrDestinationExists)
++		}
++		candidate := artifactBackupPath(path, attempt)
++		err = renameArtifactNoReplace(path, candidate)
++		if err == nil {
++			return candidate, nil
++		}
++		if errors.Is(err, errors.ErrUnsupported) {
++			return "", fmt.Errorf("replace artifact: no-replace backup unsupported: %w", err)
++		}
++		if os.IsExist(err) {
++			continue
++		}
++		return "", fmt.Errorf("replace artifact: no-replace backup failed: %w", err)
++	}
++	return "", fmt.Errorf("replace artifact: no unused backup name after %d attempts: %w", artifactBackupAttempts, types.ErrDestinationExists)
++}
++
+ func finalizeArtifact(path string, policy types.ArtifactPolicy) error {
++	if isReplacementPolicy(policy) {
++		return errReplacementNotAuthorized
++	}
+ 	if policy.ExpectedSHA256 != "" && (policy.Verification != "verified" || policy.SHA256 != policy.ExpectedSHA256) {
+ 		return types.ErrIntegrityMismatch
+ 	}
+--- a/internal/orchestrator/file_utils.go
++++ b/internal/orchestrator/file_utils.go
+@@ -219,11 +219,17 @@ func resolveDestinationWithPolicyAndSuffix(url, candidateFilename, defaultDir st
+ 	// Safety: Truncate early so GetUniqueFilename has room to append a suffix
+ 	filename = utils.TruncateFilename(filename)
+ 
+-	if onExists == "fail" {
++	if onExists == "fail" || onExists == "replace" {
+ 		if !filepath.IsLocal(filename) || strings.ContainsAny(filename, "/\\:\x00") || filename == "." {
+ 			return "", "", fmt.Errorf("invalid filename")
+ 		}
+-		for _, path := range []string{filepath.Join(destPath, filename), filepath.Join(destPath, filename) + types.IncompleteSuffix} {
++		// Replacement keeps the exact prompted destination, so only the working
++		// reservation and active-name conflicts are probed here.
++		checkPaths := []string{filepath.Join(destPath, filename) + types.IncompleteSuffix}
++		if onExists == "fail" {
++			checkPaths = append(checkPaths, filepath.Join(destPath, filename))
++		}
++		for _, path := range checkPaths {
+ 			if _, err := os.Lstat(path); err == nil {
+ 				return destPath, filename, types.ErrDestinationExists
+ 			} else if !os.IsNotExist(err) {
+--- a/internal/orchestrator/pause_resume.go
++++ b/internal/orchestrator/pause_resume.go
+@@ -81,6 +81,9 @@ func hydrateConfigFromDisk(cfg *types.DownloadRecord) {
+ 	if len(cfg.Headers) == 0 && len(saved.Headers) > 0 {
+ 		cfg.Headers = maps.Clone(saved.Headers)
+ 	}
++	if saved.Artifact.ReplacementID != "" {
++		cfg.Artifact = saved.Artifact
++	}
+ }
+ 
+ // Resume resumes a paused download.
+@@ -109,6 +112,9 @@ func (mgr *LifecycleManager) Resume(id string) error {
+ 	if cfg := mgr.pool.ExtractPausedConfig(id); cfg != nil {
+ 		hydrateConfigFromDisk(cfg)
+ 		cfg.IsResume = true
++		if !replacementResumeAllowed(id, cfg.Artifact) {
++			return errReplacementNotAuthorized
++		}
+ 
+ 		if mgr.eventBus != nil {
+ 			cfg.ProgressCh = mgr.eventBus.InputCh
+@@ -154,6 +160,9 @@ func (mgr *LifecycleManager) Resume(id string) error {
+ 	}
+ 
+ 	cfg := buildResumeConfig(id, outputPath, entry, savedState, settings)
++	if !replacementResumeAllowed(id, cfg.Artifact) {
++		return errReplacementNotAuthorized
++	}
+ 
+ 	if mgr.eventBus != nil {
+ 		cfg.ProgressCh = mgr.eventBus.InputCh
+@@ -224,6 +233,10 @@ func (mgr *LifecycleManager) ResumeBatch(ids []string) []error {
+ 		if cfg := mgr.pool.ExtractPausedConfig(id); cfg != nil {
+ 			hydrateConfigFromDisk(cfg)
+ 			cfg.IsResume = true
++			if !replacementResumeAllowed(id, cfg.Artifact) {
++				errs[i] = errReplacementNotAuthorized
++				continue
++			}
+ 
+ 			if mgr.eventBus != nil {
+ 				cfg.ProgressCh = mgr.eventBus.InputCh
+@@ -290,6 +303,10 @@ func (mgr *LifecycleManager) ResumeBatch(ids []string) []error {
+ 		}
+ 
+ 		cfg := buildResumeConfig(id, outputPath, entry, savedState, settings)
++		if !replacementResumeAllowed(id, cfg.Artifact) {
++			errs[idx] = errReplacementNotAuthorized
++			continue
++		}
+ 
+ 		if mgr.eventBus != nil {
+ 			cfg.ProgressCh = mgr.eventBus.InputCh
+@@ -326,6 +343,19 @@ func (mgr *LifecycleManager) Cancel(id string) error {
+ 	if store.IsMoving(id) {
+ 		return types.ErrMoving
+ 	}
++
++	// Decide cancellation under the per-ID replacement publication gate, then
++	// release it before the potentially blocking removal publication below.
++	// If replacement finalization already claimed the gate, this waits until its
++	// publication outcome is known; otherwise revocation makes a later
++	// finalization fail closed without replacing anything. Lock order is the
++	// existing per-ID download lock (held by Cancel) before this gate.
++	unlockPublication := lockReplacementPublication(id)
++	if revokeReplacementAuthorization(id) {
++		markReplacementPublicationCanceled(id)
++	}
++	unlockPublication()
++
+ 	var filename, destPath string
+ 	var completed bool
+ 	var found bool
+--- /dev/null
++++ b/internal/orchestrator/replacement_recovery.go
+@@ -0,0 +1,654 @@
++package orchestrator
++
++import (
++	"crypto/sha256"
++	"encoding/hex"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"os"
++	"path/filepath"
++	"strings"
++	"time"
++
++	"github.com/SurgeDM/Surge/internal/store"
++	"github.com/SurgeDM/Surge/internal/types"
++	"github.com/SurgeDM/Surge/internal/utils"
++)
++
++// Replacement working-file hash seams let deterministic tests exercise the
++// fail-closed open/read/path-change branches without touching real user files.
++// Production opens the file with the platform-specific safe helper, uses io.Copy
++// for a bounded streaming read, and does nothing after the read.
++var (
++	replacementWorkingOpen = openReplacementWorkingFile
++	replacementWorkingRead = func(dst io.Writer, src io.Reader) (int64, error) {
++		return io.Copy(dst, src)
++	}
++	replacementWorkingAfterRead = func(string) {}
++)
++
++// verifyReplacementWorkingDigest rehashes the completed working file against the
++// persisted ExpectedSHA256 before any backup, recovery metadata, or rename. It
++// streams the file once so memory stays bounded, rejects symlinks and
++// non-regular files, and fails closed on open/stat/read errors or on a pathname
++// identity/size/modtime change around the read. Errors are deliberately
++// path-free. An empty expected digest preserves the existing no-digest
++// behavior and performs no read.
++//
++// This bounds the deterministic scheduler-verification-to-finalization window.
++// It does not prevent a same-user external writer from modifying the file
++// during or after this hash, nor a pathname swap after the final identity
++// check; that residual same-user race is explicitly out of scope.
++//
++// The read is synchronous on the lifecycle worker: an in-progress hash cannot
++// be interrupted by a queued Cancel, which waits for the read to resolve before
++// it can decide the publication outcome. This bounds, but does not eliminate,
++// the same-user substitution race described above.
++func verifyReplacementWorkingDigest(workingPath, expected string) error {
++	if expected == "" {
++		return nil
++	}
++	before, err := statRegularFile(workingPath)
++	if err != nil {
++		return errReplacementWorking
++	}
++	file, err := replacementWorkingOpen(workingPath)
++	if err != nil {
++		return errReplacementWorking
++	}
++	closed := false
++	closeFile := func() error {
++		if closed {
++			return nil
++		}
++		closed = true
++		return file.Close()
++	}
++	defer func() { _ = closeFile() }()
++
++	opened, err := file.Stat()
++	if err != nil || !opened.Mode().IsRegular() || !sameFileInfo(before, opened) {
++		return errReplacementWorking
++	}
++	hasher := sha256.New()
++	if _, err := replacementWorkingRead(hasher, file); err != nil {
++		return errReplacementWorking
++	}
++	readInfo, err := file.Stat()
++	if err != nil || !readInfo.Mode().IsRegular() || !sameFileInfo(opened, readInfo) {
++		return errReplacementWorking
++	}
++	// Close before the caller can rename the working path (required on Windows).
++	if err := closeFile(); err != nil {
++		return errReplacementWorking
++	}
++	replacementWorkingAfterRead(workingPath)
++	post, err := statRegularFile(workingPath)
++	if err != nil || !sameFileInfo(opened, post) {
++		return errReplacementWorking
++	}
++	if !strings.EqualFold(hex.EncodeToString(hasher.Sum(nil)), expected) {
++		return errReplacementDigest
++	}
++	return nil
++}
++
++const (
++	replacementRecoveryVersion       = 1
++	replacementRecoverySuffix        = ".surge-recovery-"
++	replacementRecoveryMaxBytes      = 16 << 10
++	replacementRecoveryMaxJobIDBytes = 512
++	replacementRecoveryMaxPathBytes  = 4096
++	// replacementRecoveryStatusAvailable is a fixed availability marker, not a
++	// phase or history inferred from which files happen to exist. Callers must
++	// read the explicit presence booleans instead of interpreting this value as
++	// progress.
++	replacementRecoveryStatusAvailable = "recovery_record_present"
++)
++
++// ReplacementRecoveryManifest is the immutable, non-sensitive process-crash
++// marker written before any replacement file is moved. It deliberately records
++// no destination path, job ID, or replacement marker: the exact mapping lives
++// in the daemon's create-only local recovery record instead. Because the
++// marker itself carries no path or marker data, a permissive platform ACL
++// cannot disclose that data through it. The marker is not an authorization
++// token; the live one-use replacement authorization remains the only thing
++// that can permit a replacement.
++type ReplacementRecoveryManifest struct {
++	Version   int       `json:"version"`
++	CreatedAt time.Time `json:"created_at"`
++}
++
++type replacementRecoveryManifest = ReplacementRecoveryManifest
++
++// ReplacementRecoveryLookup is a read-only, explicitly requested view of one
++// job's retained recovery metadata. Ordinary lifecycle events never contain
++// these paths. Status is a fixed availability marker. The presence booleans are
++// direct observations of the filesystem at lookup time; they are never used to
++// infer or reconstruct a phase, ordering, or history. OwnershipVerified is
++// always false: a file merely existing at the recorded candidate name is not
++// proof that it still belongs to this job.
++type ReplacementRecoveryLookup struct {
++	JobID              string `json:"job_id"`
++	Status             string `json:"status"`
++	Destination        string `json:"destination,omitempty"`
++	Working            string `json:"working,omitempty"`
++	Candidate          string `json:"candidate,omitempty"`
++	Manifest           string `json:"manifest,omitempty"`
++	ManifestPresent    bool   `json:"manifest_present"`
++	DestinationPresent bool   `json:"destination_present"`
++	WorkingPresent     bool   `json:"working_present"`
++	CandidatePresent   bool   `json:"candidate_present"`
++	OwnershipVerified  bool   `json:"ownership_verified"`
++}
++
++type ReplacementRecoveryInfo = ReplacementRecoveryLookup
++
++func replacementRecoveryDigest(jobID, marker string) string {
++	sum := sha256.Sum256([]byte(jobID + "\x00" + marker))
++	return hex.EncodeToString(sum[:])
++}
++
++func replacementRecoveryManifestPath(destination, jobID, marker string) string {
++	return filepath.Join(filepath.Dir(destination), replacementRecoverySuffix+replacementRecoveryDigest(jobID, marker))
++}
++
++func replacementRecoveryManifestPathForJob(destination, jobID, marker string) string {
++	return replacementRecoveryManifestPath(destination, jobID, marker)
++}
++
++func newReplacementRecoveryManifest() *ReplacementRecoveryManifest {
++	return &ReplacementRecoveryManifest{
++		Version:   replacementRecoveryVersion,
++		CreatedAt: time.Now().UTC(),
++	}
++}
++
++func validReplacementRecoveryText(value string) bool {
++	return value != "" && len(value) <= replacementRecoveryMaxPathBytes && !strings.ContainsRune(value, 0)
++}
++
++func cleanReplacementRecoveryPath(value string) (string, error) {
++	if !validReplacementRecoveryText(value) || !filepath.IsAbs(value) {
++		return "", errReplacementRecoveryInvalid
++	}
++	clean := filepath.Clean(value)
++	if clean != value || !filepath.IsAbs(clean) {
++		return "", errReplacementRecoveryInvalid
++	}
++	if len(clean) > replacementRecoveryMaxPathBytes {
++		return "", errReplacementRecoveryInvalid
++	}
++	return clean, nil
++}
++
++// validateReplacementRecoveryManifestReopen mirrors readReplacementRecoveryManifest
++// so a freshly written marker is checked through the exact same production
++// reader before the original destination is touched. When expected is non-nil
++// the reopened marker must match that exact marker, not merely be a valid one.
++func validateReplacementRecoveryManifestReopen(manifestPath string, expected *ReplacementRecoveryManifest) error {
++	reopened, err := readReplacementRecoveryManifest(manifestPath)
++	if err != nil {
++		return err
++	}
++	if expected != nil && (reopened.Version != expected.Version || !reopened.CreatedAt.Equal(expected.CreatedAt)) {
++		return errReplacementRecoveryInvalid
++	}
++	return nil
++}
++
++func validateReplacementRecoveryManifest(manifest *ReplacementRecoveryManifest) error {
++	if manifest == nil || manifest.Version != replacementRecoveryVersion || manifest.CreatedAt.IsZero() {
++		return errReplacementRecoveryInvalid
++	}
++	return nil
++}
++
++func readReplacementRecoveryManifest(manifestPath string) (*ReplacementRecoveryManifest, error) {
++	file, err := openReplacementRecoveryManifest(manifestPath)
++	if err != nil {
++		return nil, err
++	}
++	defer func() { _ = file.Close() }()
++
++	opened, err := file.Stat()
++	if err != nil || !opened.Mode().IsRegular() {
++		return nil, errReplacementRecoveryInvalid
++	}
++	if opened.Size() <= 0 || opened.Size() > replacementRecoveryMaxBytes {
++		return nil, errReplacementRecoveryInvalid
++	}
++	if !replacementRecoveryManifestPermissionsOK(opened) {
++		return nil, errReplacementRecoveryInvalid
++	}
++
++	decoder := json.NewDecoder(io.LimitReader(file, replacementRecoveryMaxBytes+1))
++	decoder.DisallowUnknownFields()
++	var manifest ReplacementRecoveryManifest
++	if err := decoder.Decode(&manifest); err != nil {
++		return nil, errReplacementRecoveryInvalid
++	}
++	if err := decoder.Decode(&struct{}{}); err != io.EOF {
++		return nil, errReplacementRecoveryInvalid
++	}
++	if err := validateReplacementRecoveryManifest(&manifest); err != nil {
++		return nil, err
++	}
++	return &manifest, nil
++}
++
++func ReadReplacementRecoveryManifest(manifestPath string) (*ReplacementRecoveryManifest, error) {
++	return readReplacementRecoveryManifest(manifestPath)
++}
++
++// Injectable file operations let tests exercise real short-write, sync, and
++// close failures without changing production behavior.
++var (
++	replacementManifestWrite = func(file *os.File, data []byte) (int, error) {
++		return file.Write(data)
++	}
++	replacementManifestSync = func(file *os.File) error {
++		return file.Sync()
++	}
++	replacementManifestClose = func(file *os.File) error {
++		return file.Close()
++	}
++	putReplacementRecovery = store.PutReplacementRecovery
++	getReplacementRecovery = store.GetReplacementRecovery
++
++	// replacementRecoveryBeforeOpen is a deterministic test seam invoked by the
++	// platform safe-open helper: on Windows after the regular-file Lstat and on
++	// Unix immediately before the no-follow, non-blocking open. Production does
++	// nothing here.
++	replacementRecoveryBeforeOpen = func(string) {}
++	// replacementRecoveryRetentionPoint runs when a marker may have been
++	// created but the operation failed. Production deliberately retains the
++	// marker and mapping: after an error it no longer has a trustworthy
++	// original identity, and another process may have substituted the path.
++	// Tests substitute a distinct file here to prove nothing is removed.
++	replacementRecoveryRetentionPoint = func(string) {}
++)
++
++func writeReplacementRecoveryManifestFile(manifestPath string, manifest *ReplacementRecoveryManifest) error {
++	data, err := json.Marshal(manifest)
++	if err != nil || len(data) == 0 || len(data) > replacementRecoveryMaxBytes {
++		return errReplacementManifestWrite
++	}
++	file, err := os.OpenFile(manifestPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
++	if err != nil {
++		if os.IsExist(err) {
++			return errReplacementManifestExists
++		}
++		return errReplacementManifestWrite
++	}
++
++	created, statErr := file.Stat()
++	if statErr != nil || !created.Mode().IsRegular() {
++		_ = file.Close()
++		replacementRecoveryRetentionPoint(manifestPath)
++		return errReplacementManifestWrite
++	}
++
++	failed := func() error {
++		_ = file.Close()
++		replacementRecoveryRetentionPoint(manifestPath)
++		return errReplacementManifestWrite
++	}
++
++	if !replacementRecoveryManifestPermissionsOK(created) {
++		return failed()
++	}
++	written, writeErr := replacementManifestWrite(file, data)
++	if writeErr != nil || written != len(data) {
++		return failed()
++	}
++	if err := replacementManifestSync(file); err != nil {
++		return failed()
++	}
++	writtenInfo, err := file.Stat()
++	if err != nil || !writtenInfo.Mode().IsRegular() || writtenInfo.Size() != int64(len(data)) {
++		return failed()
++	}
++	if !replacementRecoveryManifestPermissionsOK(writtenInfo) {
++		return failed()
++	}
++	closeErr := replacementManifestClose(file)
++	if closeErr != nil {
++		replacementRecoveryRetentionPoint(manifestPath)
++		return errReplacementManifestWrite
++	}
++	if err := validateReplacementRecoveryManifestReopen(manifestPath, manifest); err != nil {
++		replacementRecoveryRetentionPoint(manifestPath)
++		return errReplacementManifestWrite
++	}
++	return nil
++}
++
++// writeReplacementRecoveryManifest is a package variable so deterministic tests
++// can force a pre-move metadata failure without touching user files.
++var writeReplacementRecoveryManifest = writeReplacementRecoveryManifestFile
++
++func newReplacementRecoveryMapping(jobID, destination, working, candidate, manifestPath string, createdAt time.Time) *store.ReplacementRecoveryRecord {
++	return &store.ReplacementRecoveryRecord{
++		Version:     replacementRecoveryVersion,
++		JobID:       jobID,
++		Destination: destination,
++		Working:     working,
++		Candidate:   candidate,
++		Manifest:    manifestPath,
++		CreatedAt:   createdAt,
++	}
++}
++
++func sameReplacementRecoveryMapping(left, right *store.ReplacementRecoveryRecord) bool {
++	if left == nil || right == nil {
++		return false
++	}
++	return left.Version == right.Version &&
++		left.JobID == right.JobID &&
++		left.Destination == right.Destination &&
++		left.Working == right.Working &&
++		left.Candidate == right.Candidate &&
++		left.Manifest == right.Manifest &&
++		left.CreatedAt.Equal(right.CreatedAt)
++}
++
++// persistReplacementRecoveryMapping commits the independent mapping and then
++// reads it back through the production store path. Movement is not allowed
++// unless both the create-only commit and the independent read-back succeed.
++// A read-back error is ambiguous: the mapping may already be durable. It is
++// never retried automatically; the caller fails closed and retains both the
++// mapping and the marker for explicit, read-only inspection. A retained
++// mapping is never authorization and cannot itself permit a replacement.
++func persistReplacementRecoveryMapping(mapping *store.ReplacementRecoveryRecord) error {
++	if err := putReplacementRecovery(mapping); err != nil {
++		if errors.Is(err, store.ErrReplacementRecoveryExists) {
++			return errReplacementManifestExists
++		}
++		return errReplacementManifestWrite
++	}
++	stored, err := getReplacementRecovery(mapping.JobID)
++	if err != nil || !sameReplacementRecoveryMapping(stored, mapping) {
++		return errReplacementManifestWrite
++	}
++	return nil
++}
++
++func replacementMappingLookup(jobID string, mapping *store.ReplacementRecoveryRecord) (*ReplacementRecoveryLookup, error) {
++	if mapping == nil || mapping.Version != replacementRecoveryVersion || mapping.JobID != jobID || mapping.CreatedAt.IsZero() {
++		return nil, errReplacementRecoveryInvalid
++	}
++	destination, err := cleanReplacementRecoveryPath(mapping.Destination)
++	if err != nil {
++		return nil, err
++	}
++	working, err := cleanReplacementRecoveryPath(mapping.Working)
++	if err != nil {
++		return nil, err
++	}
++	candidate, err := cleanReplacementRecoveryPath(mapping.Candidate)
++	if err != nil {
++		return nil, err
++	}
++	manifestPath, err := cleanReplacementRecoveryPath(mapping.Manifest)
++	if err != nil {
++		return nil, err
++	}
++	if working != destination+types.IncompleteSuffix ||
++		filepath.Dir(candidate) != filepath.Dir(destination) ||
++		filepath.Dir(manifestPath) != filepath.Dir(destination) {
++		return nil, errReplacementRecoveryInvalid
++	}
++	manifest, err := readReplacementRecoveryManifest(manifestPath)
++	if err != nil {
++		return nil, err
++	}
++	if manifest.Version != mapping.Version || !manifest.CreatedAt.Equal(mapping.CreatedAt) {
++		return nil, errReplacementRecoveryInvalid
++	}
++	return &ReplacementRecoveryLookup{
++		JobID:              jobID,
++		Status:             replacementRecoveryStatusAvailable,
++		Destination:        destination,
++		Working:            working,
++		Candidate:          candidate,
++		Manifest:           manifestPath,
++		ManifestPresent:    true,
++		DestinationPresent: replacementPathExists(destination),
++		WorkingPresent:     replacementPathExists(working),
++		CandidatePresent:   replacementPathExists(candidate),
++		OwnershipVerified:  false,
++	}, nil
++}
++
++func validateReplacementRecoveryPaths(destination, jobID, marker string) (string, string, error) {
++	if !validReplacementRecoveryText(jobID) || len(jobID) > replacementRecoveryMaxJobIDBytes ||
++		!validReplacementRecoveryText(marker) {
++		return "", "", errReplacementRecoveryInvalid
++	}
++	destination, err := cleanReplacementRecoveryPath(destination)
++	if err != nil {
++		return "", "", err
++	}
++	candidate := replacementBackupPath(destination, jobID, marker)
++	if len(candidate) > replacementRecoveryMaxPathBytes ||
++		filepath.Dir(candidate) != filepath.Dir(destination) {
++		return "", "", errReplacementRecoveryInvalid
++	}
++	manifestPath := replacementRecoveryManifestPath(destination, jobID, marker)
++	if len(manifestPath) > replacementRecoveryMaxPathBytes ||
++		filepath.Dir(manifestPath) != filepath.Dir(destination) {
++		return "", "", errReplacementRecoveryInvalid
++	}
++	return candidate, manifestPath, nil
++}
++
++func createReplacementRecoveryManifest(destination, jobID, marker string) (*ReplacementRecoveryManifest, string, error) {
++	candidate, manifestPath, err := validateReplacementRecoveryPaths(destination, jobID, marker)
++	if err != nil {
++		return nil, "", err
++	}
++	destination, err = cleanReplacementRecoveryPath(destination)
++	if err != nil {
++		return nil, "", err
++	}
++	if err := replacementCandidateMustBeAbsent(candidate); err != nil {
++		return nil, "", err
++	}
++	manifest := newReplacementRecoveryManifest()
++	if err := writeReplacementRecoveryManifest(manifestPath, manifest); err != nil {
++		return nil, "", err
++	}
++	mapping := newReplacementRecoveryMapping(jobID, destination, destination+types.IncompleteSuffix, candidate, manifestPath, manifest.CreatedAt)
++	if err := persistReplacementRecoveryMapping(mapping); err != nil {
++		// Never delete the marker here. A fresh Lstat is not proof of the
++		// original identity: another process may have substituted the path
++		// after this marker was created. Retain it even when ownership is
++		// uncertain, preserving no-clobber and no-auto-restore.
++		replacementRecoveryRetentionPoint(manifestPath)
++		return nil, "", err
++	}
++	return manifest, manifestPath, nil
++}
++
++func replacementCandidateMustBeAbsent(candidate string) error {
++	_, err := os.Lstat(candidate)
++	if err == nil {
++		return errReplacementCandidateExists
++	}
++	if !os.IsNotExist(err) {
++		return errReplacementManifestWrite
++	}
++	return nil
++}
++
++func finalizeArtifactReplaceWithRecovery(jobID, marker, path string, expected os.FileInfo) error {
++	if !validReplacementRecoveryText(jobID) || len(jobID) > replacementRecoveryMaxJobIDBytes ||
++		!validReplacementRecoveryText(marker) {
++		return errReplacementNotAuthorized
++	}
++	path = utils.EnsureAbsPath(filepath.Clean(path))
++	workingPath := path + types.IncompleteSuffix
++	if _, err := statRegularFile(workingPath); err != nil {
++		return errReplacementWorking
++	}
++	originalInfo, err := statRegularFile(path)
++	if err != nil {
++		return errReplacementTargetChanged
++	}
++	if !sameFileInfo(expected, originalInfo) {
++		return errReplacementTargetChanged
++	}
++
++	candidate, manifestPath, err := validateReplacementRecoveryPaths(path, jobID, marker)
++	if err != nil {
++		return err
++	}
++	if err := replacementCandidateMustBeAbsent(candidate); err != nil {
++		return err
++	}
++	if _, err := os.Lstat(manifestPath); err == nil {
++		return errReplacementManifestExists
++	} else if !os.IsNotExist(err) {
++		return errReplacementManifestWrite
++	}
++	manifest, _, err := createReplacementRecoveryManifest(path, jobID, marker)
++	if err != nil {
++		return err
++	}
++
++	// Recheck both sides after the mapping becomes durable, then move with the
++	// no-replace primitive. The candidate was chosen deterministically, so a
++	// conflict is a hard fail-closed condition rather than a new suffix.
++	if err := replacementCandidateMustBeAbsent(candidate); err != nil {
++		return err
++	}
++	if err := validateReplacementRecoveryManifestReopen(manifestPath, manifest); err != nil {
++		// The marker changed between creation and the move. Fail closed without
++		// touching the original or the working file.
++		return errReplacementManifestWrite
++	}
++	current, err := statRegularFile(path)
++	if err != nil || !sameFileInfo(expected, current) {
++		return errReplacementTargetChanged
++	}
++	if err := renameArtifactNoReplace(path, candidate); err != nil {
++		switch {
++		case errors.Is(err, errors.ErrUnsupported):
++			return fmt.Errorf("replace artifact: no-replace backup unsupported: %w", err)
++		case os.IsExist(err):
++			return errReplacementCandidateExists
++		default:
++			return errReplacementFailed
++		}
++	}
++
++	// From this point on the original destination is at the recorded candidate.
++	// Any publish failure is recoverable only by explicit local examination.
++	if err := renameArtifactNoReplace(workingPath, path); err != nil {
++		return errReplacementRecoveryRequired
++	}
++	return nil
++}
++
++func replacementPublicError(err error) error {
++	if errors.Is(err, errReplacementRecoveryRequired) {
++		return errReplacementRecoveryRequired
++	}
++	return errReplacementFailed
++}
++
++func replacementPathExists(path string) bool {
++	if path == "" {
++		return false
++	}
++	_, err := os.Lstat(path)
++	return err == nil
++}
++
++func buildReplacementRecoveryLookup(jobID, destination, marker string, manifestPath string, manifest *ReplacementRecoveryManifest) (*ReplacementRecoveryLookup, error) {
++	destination, err := cleanReplacementRecoveryPath(destination)
++	if err != nil {
++		return nil, err
++	}
++	if manifest == nil {
++		return nil, errReplacementRecoveryInvalid
++	}
++	_, expectedManifestPath, err := validateReplacementRecoveryPaths(destination, jobID, marker)
++	if err != nil {
++		return nil, err
++	}
++	if !sameLifecyclePath(expectedManifestPath, manifestPath) {
++		return nil, errReplacementRecoveryInvalid
++	}
++	candidate := replacementBackupPath(destination, jobID, marker)
++	working := destination + types.IncompleteSuffix
++	return &ReplacementRecoveryLookup{
++		JobID:              jobID,
++		Status:             replacementRecoveryStatusAvailable,
++		Destination:        destination,
++		Working:            working,
++		Candidate:          candidate,
++		Manifest:           manifestPath,
++		ManifestPresent:    true,
++		DestinationPresent: replacementPathExists(destination),
++		WorkingPresent:     replacementPathExists(working),
++		CandidatePresent:   replacementPathExists(candidate),
++		OwnershipVerified:  false,
++	}, nil
++}
++
++func lookupReplacementRecovery(jobID string) (*ReplacementRecoveryLookup, error) {
++	if !validReplacementRecoveryText(jobID) || len(jobID) > replacementRecoveryMaxJobIDBytes {
++		return nil, errReplacementRecoveryInvalid
++	}
++	mapping, err := getReplacementRecovery(jobID)
++	if err != nil || mapping == nil {
++		return nil, errReplacementRecoveryUnavailable
++	}
++	return replacementMappingLookup(jobID, mapping)
++}
++
++// LookupReplacementRecovery is the explicit local, read-only recovery lookup.
++// It never mutates, restores, or deletes anything and never inspects a
++// candidate unless the durable, independent mapping names it for the requested
++// job. It does not require the download record to still exist.
++func LookupReplacementRecovery(jobID string) (*ReplacementRecoveryLookup, error) {
++	return lookupReplacementRecovery(jobID)
++}
++
++func LookupReplacementRecoveryStatus(jobID string) (*ReplacementRecoveryLookup, error) {
++	return lookupReplacementRecovery(jobID)
++}
++
++// LookupReplacementRecoveryAt is the same read-only check for embedders that
++// already have the exact destination and persisted marker. The durable mapping
++// wins when it exists, so a later category move or download-record change
++// cannot re-anchor the lookup. If no mapping exists it falls back to the
++// deterministic marker path for compatibility. It is an internal Go library
++// entry point, not a standalone command or CLI. It performs no mutation and
++// never restores anything.
++func LookupReplacementRecoveryAt(destination, jobID, marker string) (*ReplacementRecoveryLookup, error) {
++	if !validReplacementRecoveryText(jobID) || len(jobID) > replacementRecoveryMaxJobIDBytes ||
++		!validReplacementRecoveryText(marker) {
++		return nil, errReplacementRecoveryInvalid
++	}
++	destination, err := cleanReplacementRecoveryPath(utils.EnsureAbsPath(filepath.Clean(destination)))
++	if err != nil {
++		return nil, err
++	}
++	if mapping, mappingErr := getReplacementRecovery(jobID); mappingErr == nil && mapping != nil {
++		return replacementMappingLookup(jobID, mapping)
++	}
++	_, manifestPath, err := validateReplacementRecoveryPaths(destination, jobID, marker)
++	if err != nil {
++		return nil, err
++	}
++	manifest, err := readReplacementRecoveryManifest(manifestPath)
++	if err != nil {
++		return nil, err
++	}
++	return buildReplacementRecoveryLookup(jobID, destination, marker, manifestPath, manifest)
++}
+--- /dev/null
++++ b/internal/orchestrator/replacement_recovery_open_unix.go
+@@ -0,0 +1,42 @@
++//go:build !windows
++
++package orchestrator
++
++import (
++	"errors"
++	"os"
++
++	"golang.org/x/sys/unix"
++)
++
++// openReplacementRecoveryManifest opens a marker without following a symbolic
++// link and without blocking when the pathname has been swapped for a FIFO or
++// other special file. O_NONBLOCK makes a FIFO return immediately even when no
++// writer is present; the caller then rejects every non-regular opened file.
++// This bounds the known validation-to-open blocking window. It does not claim
++// race freedom against arbitrary external writers.
++func openReplacementRecoveryManifest(manifestPath string) (*os.File, error) {
++	// Unix has no regular-file Lstat here; this is the equivalent pre-open seam.
++	replacementRecoveryBeforeOpen(manifestPath)
++	fd, err := unix.Open(manifestPath, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
++	if err != nil {
++		if errors.Is(err, unix.ELOOP) {
++			return nil, errReplacementRecoveryInvalid
++		}
++		return nil, errReplacementRecoveryUnavailable
++	}
++	file := os.NewFile(uintptr(fd), manifestPath)
++	if file == nil {
++		_ = unix.Close(fd)
++		return nil, errReplacementRecoveryUnavailable
++	}
++	return file, nil
++}
++
++// replacementRecoveryMakeFIFOForTest lets the bounded adversarial regression
++// create a FIFO without importing Unix-only packages into the cross-platform
++// test file. The regression explicitly skips the FIFO case on Windows, where
++// it instead exercises the supported non-regular substitution path.
++func replacementRecoveryMakeFIFOForTest(path string, mode uint32) error {
++	return unix.Mkfifo(path, mode)
++}
+--- /dev/null
++++ b/internal/orchestrator/replacement_recovery_open_windows.go
+@@ -0,0 +1,40 @@
++//go:build windows
++
++package orchestrator
++
++import (
++	"errors"
++	"os"
++)
++
++// openReplacementRecoveryManifest preserves the Windows behavior: reject a
++// symlink or non-regular pathname before opening, then require the opened file
++// to be the same regular file. The standard os package has no O_NOFOLLOW or
++// O_NONBLOCK equivalent here, so this path keeps the existing identity check
++// rather than weakening file safety. FIFO blocking is a Unix-specific hazard;
++// Windows still exercises the non-regular substitution regression.
++func openReplacementRecoveryManifest(manifestPath string) (*os.File, error) {
++	info, err := os.Lstat(manifestPath)
++	if err != nil {
++		return nil, errReplacementRecoveryUnavailable
++	}
++	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
++		return nil, errReplacementRecoveryInvalid
++	}
++	// Run the test seam after the regular-file Lstat and before the open.
++	replacementRecoveryBeforeOpen(manifestPath)
++	file, err := os.Open(manifestPath)
++	if err != nil {
++		return nil, errReplacementRecoveryUnavailable
++	}
++	opened, err := file.Stat()
++	if err != nil || !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
++		_ = file.Close()
++		return nil, errReplacementRecoveryInvalid
++	}
++	return file, nil
++}
++
++func replacementRecoveryMakeFIFOForTest(string, uint32) error {
++	return errors.New("FIFO construction is unavailable on Windows")
++}
+--- /dev/null
++++ b/internal/orchestrator/replacement_working_open_unix.go
+@@ -0,0 +1,34 @@
++//go:build !windows
++
++package orchestrator
++
++import (
++	"os"
++
++	"golang.org/x/sys/unix"
++)
++
++// replacementWorkingBeforeOpen is a deterministic test seam invoked immediately
++// before the no-follow, non-blocking working-file open. Production does nothing.
++var replacementWorkingBeforeOpen = func(string) {}
++
++// openReplacementWorkingFile opens the completed working file without following
++// a symbolic link and without blocking when the pathname was swapped for a FIFO
++// or other special file after the caller's regular-file check. O_NONBLOCK makes
++// a FIFO return immediately even when no writer is present; the caller then
++// rejects every non-regular opened file. This bounds the checked-stat-to-open
++// window for the working rehash. It does not claim race freedom against
++// arbitrary same-user external writers.
++func openReplacementWorkingFile(path string) (*os.File, error) {
++	replacementWorkingBeforeOpen(path)
++	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
++	if err != nil {
++		return nil, errReplacementWorking
++	}
++	file := os.NewFile(uintptr(fd), path)
++	if file == nil {
++		_ = unix.Close(fd)
++		return nil, errReplacementWorking
++	}
++	return file, nil
++}
+--- /dev/null
++++ b/internal/orchestrator/replacement_working_open_windows.go
+@@ -0,0 +1,37 @@
++//go:build windows
++
++package orchestrator
++
++import "os"
++
++// replacementWorkingBeforeOpen is a deterministic test seam invoked after the
++// regular-file Lstat and before the Windows working-file open. Production does
++// nothing.
++var replacementWorkingBeforeOpen = func(string) {}
++
++// openReplacementWorkingFile preserves the Windows behavior: reject a symlink
++// or non-regular pathname before opening, then require the opened file to be the
++// same regular file. The standard os package has no O_NOFOLLOW or O_NONBLOCK
++// equivalent here, so this path keeps the existing identity check rather than
++// weakening file safety. FIFO blocking is a Unix-specific hazard; Windows still
++// exercises the non-regular substitution regression.
++func openReplacementWorkingFile(path string) (*os.File, error) {
++	info, err := os.Lstat(path)
++	if err != nil {
++		return nil, errReplacementWorking
++	}
++	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
++		return nil, errReplacementWorking
++	}
++	replacementWorkingBeforeOpen(path)
++	file, err := os.Open(path)
++	if err != nil {
++		return nil, errReplacementWorking
++	}
++	opened, err := file.Stat()
++	if err != nil || !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
++		_ = file.Close()
++		return nil, errReplacementWorking
++	}
++	return file, nil
++}
+--- /dev/null
++++ b/internal/orchestrator/replacement_recovery_perms_unix.go
+@@ -0,0 +1,28 @@
++//go:build !windows
++
++package orchestrator
++
++import (
++	"os"
++
++	"golang.org/x/sys/unix"
++)
++
++// replacementRecoveryManifestPermissionsOK enforces the Unix privacy boundary:
++// the marker must be owner-readable and owner-writable with no group or other
++// access. A restrictive umask that strips the owner bits (for example a 000
++// result) fails closed before any move.
++func replacementRecoveryManifestPermissionsOK(info os.FileInfo) bool {
++	if info == nil {
++		return false
++	}
++	perm := info.Mode().Perm()
++	return perm&0o600 == 0o600 && perm&0o077 == 0
++}
++
++// replacementRecoverySetUmaskForTest lets the cross-platform regression test
++// exercise a restrictive umask on Unix. Windows has no umask equivalent.
++func replacementRecoverySetUmaskForTest(mask int) func() {
++	previous := unix.Umask(mask)
++	return func() { unix.Umask(previous) }
++}
+--- /dev/null
++++ b/internal/orchestrator/replacement_recovery_perms_windows.go
+@@ -0,0 +1,19 @@
++//go:build windows
++
++package orchestrator
++
++import "os"
++
++// replacementRecoveryManifestPermissionsOK does not attempt to interpret
++// Windows file mode bits as an ACL. The crash marker intentionally contains no
++// destination path, job ID, or replacement marker, so inheriting a permissive
++// Windows ACL cannot disclose sensitive path or marker data. Confidentiality is
++// therefore provided by data minimization rather than by an unverified ACL
++// claim. The reader still rejects non-regular files and symlinks.
++func replacementRecoveryManifestPermissionsOK(info os.FileInfo) bool {
++	return info != nil && info.Mode().IsRegular()
++}
++
++// replacementRecoverySetUmaskForTest is a no-op because Windows has no umask.
++// The Unix-only restrictive-umask regression is skipped on Windows.
++func replacementRecoverySetUmaskForTest(int) func() { return func() {} }
+--- /dev/null
++++ b/internal/store/replacement_recovery.go
+@@ -0,0 +1,237 @@
++package store
++
++import (
++	"bytes"
++	"crypto/sha256"
++	"encoding/gob"
++	"encoding/hex"
++	"errors"
++	"io"
++	"os"
++	"path/filepath"
++	"strings"
++	"time"
++)
++
++const (
++	// ReplacementRecoveryVersion is the durable recovery-record format version.
++	ReplacementRecoveryVersion = 1
++
++	replacementRecoveryDirName      = "replacements"
++	replacementRecoveryMaxBytes     = 16 << 10
++	replacementRecoveryMaxJobIDSize = 512
++	replacementRecoveryMaxPathSize  = 4096
++)
++
++var (
++	ErrReplacementRecoveryExists      = errors.New("replacement recovery record already exists")
++	ErrReplacementRecoveryInvalid     = errors.New("replacement recovery record invalid")
++	ErrReplacementRecoveryUnavailable = errors.New("replacement recovery record unavailable")
++)
++
++// ReplacementRecoveryBeforeOpenForTest is a deterministic test seam invoked by
++// the platform safe-open helper: on Windows after the regular-file Lstat and on
++// Unix immediately before the no-follow, non-blocking open. Production does
++// nothing here.
++var ReplacementRecoveryBeforeOpenForTest = func(string) {}
++
++// ReplacementRecoveryRecord is a durable, create-only mapping from a job ID to
++// the original destination and retained candidate. It deliberately contains no
++// request headers, URLs, or tokens. It is not an authorization token and grants
++// nothing by itself.
++type ReplacementRecoveryRecord struct {
++	Version     int
++	JobID       string
++	Destination string
++	Working     string
++	Candidate   string
++	Manifest    string
++	CreatedAt   time.Time
++}
++
++func validReplacementRecoveryJobID(jobID string) bool {
++	if jobID == "" || len(jobID) > replacementRecoveryMaxJobIDSize || strings.ContainsRune(jobID, 0) {
++		return false
++	}
++	for _, r := range jobID {
++		if r < 0x20 || r == 0x7f {
++			return false
++		}
++	}
++	return true
++}
++
++func validReplacementRecoveryStoredPath(path string) bool {
++	if path == "" || len(path) > replacementRecoveryMaxPathSize || strings.ContainsRune(path, 0) {
++		return false
++	}
++	return filepath.IsAbs(path) && filepath.Clean(path) == path
++}
++
++func validateReplacementRecoveryRecord(record *ReplacementRecoveryRecord) error {
++	if record == nil || record.Version != ReplacementRecoveryVersion ||
++		!validReplacementRecoveryJobID(record.JobID) || record.CreatedAt.IsZero() {
++		return ErrReplacementRecoveryInvalid
++	}
++	for _, path := range []string{record.Destination, record.Working, record.Candidate, record.Manifest} {
++		if !validReplacementRecoveryStoredPath(path) {
++			return ErrReplacementRecoveryInvalid
++		}
++	}
++	dir := filepath.Dir(record.Destination)
++	if filepath.Dir(record.Working) != dir || filepath.Dir(record.Candidate) != dir || filepath.Dir(record.Manifest) != dir {
++		return ErrReplacementRecoveryInvalid
++	}
++	return nil
++}
++
++func replacementRecoveryKey(jobID string) string {
++	sum := sha256.Sum256([]byte("surge-replacement-recovery\x00" + jobID))
++	return hex.EncodeToString(sum[:])
++}
++
++func replacementRecoveryFilePath(dir, jobID string) string {
++	return filepath.Join(dir, replacementRecoveryDirName, replacementRecoveryKey(jobID)+".gob")
++}
++
++func replacementRecoveryStateDir() (string, error) {
++	masterMu.RLock()
++	dir := baseDir
++	masterMu.RUnlock()
++	if dir == "" {
++		return "", ErrReplacementRecoveryUnavailable
++	}
++	return dir, nil
++}
++
++func readReplacementRecoveryFile(path string) (*ReplacementRecoveryRecord, error) {
++	file, err := openReplacementRecoveryFile(path)
++	if err != nil {
++		return nil, err
++	}
++	defer func() { _ = file.Close() }()
++
++	opened, err := file.Stat()
++	if err != nil || !opened.Mode().IsRegular() {
++		return nil, ErrReplacementRecoveryInvalid
++	}
++	if opened.Size() <= 0 || opened.Size() > replacementRecoveryMaxBytes {
++		return nil, ErrReplacementRecoveryInvalid
++	}
++
++	decoder := gob.NewDecoder(io.LimitReader(file, replacementRecoveryMaxBytes+1))
++	var record ReplacementRecoveryRecord
++	if err := decoder.Decode(&record); err != nil {
++		return nil, ErrReplacementRecoveryInvalid
++	}
++	if err := decoder.Decode(&struct{}{}); err != io.EOF {
++		return nil, ErrReplacementRecoveryInvalid
++	}
++	if err := validateReplacementRecoveryRecord(&record); err != nil {
++		return nil, err
++	}
++	return &record, nil
++}
++
++func sameReplacementRecoveryRecord(left, right *ReplacementRecoveryRecord) bool {
++	if left == nil || right == nil {
++		return false
++	}
++	return left.Version == right.Version &&
++		left.JobID == right.JobID &&
++		left.Destination == right.Destination &&
++		left.Working == right.Working &&
++		left.Candidate == right.Candidate &&
++		left.Manifest == right.Manifest &&
++		left.CreatedAt.Equal(right.CreatedAt)
++}
++
++// PutReplacementRecovery creates one durable recovery mapping for a job. It is
++// create-only: an existing mapping is never overwritten, and the record is
++// validated by an independent read-back before this function reports success.
++// Nothing in the normal download lifecycle removes this record. On any error
++// after the create-only open, the record is retained even when it is partial or
++// its ownership is uncertain: another process may have substituted the path,
++// and a retained record is never authorization. Errors are not retried
++// automatically; callers fail closed and can inspect what remains.
++func PutReplacementRecovery(record *ReplacementRecoveryRecord) error {
++	if err := validateReplacementRecoveryRecord(record); err != nil {
++		return err
++	}
++	if err := ensureDirs(); err != nil {
++		return ErrReplacementRecoveryUnavailable
++	}
++	dir, err := replacementRecoveryStateDir()
++	if err != nil {
++		return err
++	}
++	recoveryDir := filepath.Join(dir, replacementRecoveryDirName)
++	if err := os.MkdirAll(recoveryDir, 0o755); err != nil {
++		return ErrReplacementRecoveryUnavailable
++	}
++	path := replacementRecoveryFilePath(dir, record.JobID)
++
++	var buffer bytes.Buffer
++	if err := gob.NewEncoder(&buffer).Encode(*record); err != nil {
++		return ErrReplacementRecoveryInvalid
++	}
++	data := buffer.Bytes()
++	if len(data) == 0 || len(data) > replacementRecoveryMaxBytes {
++		return ErrReplacementRecoveryInvalid
++	}
++
++	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
++	if err != nil {
++		if os.IsExist(err) {
++			return ErrReplacementRecoveryExists
++		}
++		return ErrReplacementRecoveryUnavailable
++	}
++	created, err := file.Stat()
++	if err != nil || !created.Mode().IsRegular() {
++		_ = file.Close()
++		return ErrReplacementRecoveryUnavailable
++	}
++	failed := func() error {
++		_ = file.Close()
++		return ErrReplacementRecoveryUnavailable
++	}
++	if written, writeErr := file.Write(data); writeErr != nil || written != len(data) {
++		return failed()
++	}
++	if err := file.Sync(); err != nil {
++		return failed()
++	}
++	writtenInfo, err := file.Stat()
++	if err != nil || !writtenInfo.Mode().IsRegular() || writtenInfo.Size() != int64(len(data)) {
++		return failed()
++	}
++	if err := file.Close(); err != nil {
++		return ErrReplacementRecoveryUnavailable
++	}
++	readBack, err := readReplacementRecoveryFile(path)
++	if err != nil || !sameReplacementRecoveryRecord(readBack, record) {
++		return ErrReplacementRecoveryInvalid
++	}
++	return nil
++}
++
++// GetReplacementRecovery reads a durable recovery mapping by job ID without
++// consulting the download record, its destination, or its replacement marker.
++func GetReplacementRecovery(jobID string) (*ReplacementRecoveryRecord, error) {
++	if !validReplacementRecoveryJobID(jobID) {
++		return nil, ErrReplacementRecoveryInvalid
++	}
++	dir, err := replacementRecoveryStateDir()
++	if err != nil {
++		return nil, err
++	}
++	record, err := readReplacementRecoveryFile(replacementRecoveryFilePath(dir, jobID))
++	if err != nil {
++		return nil, err
++	}
++	if record.JobID != jobID {
++		return nil, ErrReplacementRecoveryInvalid
++	}
++	return record, nil
++}
+--- /dev/null
++++ b/internal/store/replacement_recovery_open_unix.go
+@@ -0,0 +1,34 @@
++//go:build !windows
++
++package store
++
++import (
++	"errors"
++	"os"
++
++	"golang.org/x/sys/unix"
++)
++
++// openReplacementRecoveryFile opens a durable mapping without following a
++// symbolic link and without blocking when the pathname was swapped for a FIFO
++// or other special file. O_NONBLOCK makes a FIFO return immediately even when
++// no writer is present; the caller then rejects every non-regular file. This
++// bounds the known validation-to-open blocking window and does not claim race
++// freedom against arbitrary external writers.
++func openReplacementRecoveryFile(path string) (*os.File, error) {
++	// Unix has no regular-file Lstat here; this is the equivalent pre-open seam.
++	ReplacementRecoveryBeforeOpenForTest(path)
++	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
++	if err != nil {
++		if errors.Is(err, unix.ELOOP) {
++			return nil, ErrReplacementRecoveryInvalid
++		}
++		return nil, ErrReplacementRecoveryUnavailable
++	}
++	file := os.NewFile(uintptr(fd), path)
++	if file == nil {
++		_ = unix.Close(fd)
++		return nil, ErrReplacementRecoveryUnavailable
++	}
++	return file, nil
++}
+--- /dev/null
++++ b/internal/store/replacement_recovery_open_windows.go
+@@ -0,0 +1,32 @@
++//go:build windows
++
++package store
++
++import "os"
++
++// openReplacementRecoveryFile preserves the Windows behavior: reject a symlink
++// or non-regular pathname before opening, then require the opened file to be
++// the same regular file. The standard os package has no O_NOFOLLOW or
++// O_NONBLOCK equivalent here, so this path keeps the existing identity check
++// rather than weakening file safety. FIFO blocking is a Unix-specific hazard.
++func openReplacementRecoveryFile(path string) (*os.File, error) {
++	info, err := os.Lstat(path)
++	if err != nil {
++		return nil, ErrReplacementRecoveryUnavailable
++	}
++	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
++		return nil, ErrReplacementRecoveryInvalid
++	}
++	// Run the test seam after the regular-file Lstat and before the open.
++	ReplacementRecoveryBeforeOpenForTest(path)
++	file, err := os.Open(path)
++	if err != nil {
++		return nil, ErrReplacementRecoveryUnavailable
++	}
++	opened, err := file.Stat()
++	if err != nil || !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
++		_ = file.Close()
++		return nil, ErrReplacementRecoveryInvalid
++	}
++	return file, nil
++}
+--- a/internal/types/artifact.go
++++ b/internal/types/artifact.go
+@@ -19,12 +19,19 @@ type ArtifactPolicy struct {
+ 	ExpectedSHA256 string `json:"expected_sha256,omitempty"`
+ 	SHA256         string `json:"sha256,omitempty"`
+ 	Verification   string `json:"verification,omitempty"`
++	// ReplacementID marks an internally authorized replacement job. It is an
++	// opaque, non-secret correlation value and never grants permission on its
++	// own; process-local authorization is still required at finalization.
++	ReplacementID string `json:"replacement_id,omitempty"`
+ }
+ 
+ func (p ArtifactPolicy) Validate() error {
+ 	if p.SHA256 != "" || p.Verification != "" {
+ 		return errors.New("computed digest and verification fields cannot be supplied by a caller")
+ 	}
++	if p.ReplacementID != "" {
++		return errors.New("replacement id cannot be supplied by a caller")
++	}
+ 	if p.OnExists != "" && p.OnExists != "fail" && p.OnExists != "rename" {
+ 		return errors.New("on_exists must be fail or rename")
+ 	}

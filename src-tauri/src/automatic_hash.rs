@@ -236,6 +236,7 @@ mod tests {
             moving: false,
             file_missing: false,
             phase: None,
+            incarnation: None,
             category_override: None,
             processing: false,
             processed: false,

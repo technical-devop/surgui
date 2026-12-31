@@ -1,0 +1,716 @@
+--- /dev/null
++++ b/cmd/state_store_lock.go
+@@ -0,0 +1,156 @@
++package cmd
++
++import (
++	"errors"
++	"os"
++	"path/filepath"
++	"sync"
++)
++
++// The state store lock is advisory and only for cooperating patched Surge
++// daemons that acquire the same lock. Older Surge binaries, direct file
++// writers, and filesystem adversaries are not fenced by this lock.
++const stateStoreLockFilename = ".surge-state.lock"
++
++var (
++	// ErrStateStoreInUse is returned when another cooperating patched Surge
++	// daemon already owns the canonical state data directory.
++	ErrStateStoreInUse = errors.New("another compatible Surge instance is already using this state directory")
++	// ErrStateStoreLockUnavailable is returned when exclusive ownership cannot
++	// be established unambiguously or the platform/filesystem lock is unsupported.
++	ErrStateStoreLockUnavailable = errors.New("exclusive ownership of the Surge state directory is unavailable")
++)
++
++// StateStoreLock owns an exclusive advisory lock tied to a canonical state
++// data directory. The lock file is intentionally never unlinked or replaced,
++// either while held or on release; process death releases the OS lock.
++type StateStoreLock struct {
++	mu       sync.Mutex
++	file     *os.File
++	released bool
++}
++
++// stateStoreLockPath resolves the actual canonical state data directory and
++// returns the stable lock path inside it. The acquisition path only creates
++// the configured state directory and its own lock file; it does not create or
++// mutate store bytes, config files, or the separate runtime lock.
++func stateStoreLockPath(stateDir string) (string, error) {
++	if stateDir == "" {
++		return "", ErrStateStoreLockUnavailable
++	}
++	absDir, err := filepath.Abs(stateDir)
++	if err != nil {
++		return "", ErrStateStoreLockUnavailable
++	}
++	if err := os.MkdirAll(absDir, 0o755); err != nil {
++		return "", ErrStateStoreLockUnavailable
++	}
++	resolvedDir, err := filepath.EvalSymlinks(absDir)
++	if err != nil {
++		return "", ErrStateStoreLockUnavailable
++	}
++	resolvedDir, err = filepath.Abs(resolvedDir)
++	if err != nil {
++		return "", ErrStateStoreLockUnavailable
++	}
++	resolvedDir = filepath.Clean(resolvedDir)
++	info, err := os.Lstat(resolvedDir)
++	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || isUnsafeStateReparse(resolvedDir, info) {
++		return "", ErrStateStoreLockUnavailable
++	}
++	return filepath.Join(resolvedDir, stateStoreLockFilename), nil
++}
++
++// validateStateStoreLayout fails closed when existing store paths can alias a
++// different store: symlinked/reparse state subdirectories, symlinked/reparse
++// master or detail files, or ambiguously hardlinked existing store entries.
++func validateStateStoreLayout(stateDir string) error {
++	dirInfo, err := os.Lstat(stateDir)
++	if err != nil || !dirInfo.IsDir() || dirInfo.Mode()&os.ModeSymlink != 0 || isUnsafeStateReparse(stateDir, dirInfo) {
++		return ErrStateStoreLockUnavailable
++	}
++	masterPath := filepath.Join(stateDir, "master.gob")
++	if masterInfo, err := os.Lstat(masterPath); err == nil {
++		if err := validateStateRegularFile(masterPath, masterInfo); err != nil {
++			return ErrStateStoreLockUnavailable
++		}
++	} else if !os.IsNotExist(err) {
++		return ErrStateStoreLockUnavailable
++	}
++	detailsDir := filepath.Join(stateDir, "details")
++	detailsInfo, err := os.Lstat(detailsDir)
++	if os.IsNotExist(err) {
++		return nil
++	}
++	if err != nil || detailsInfo.Mode()&os.ModeSymlink != 0 || !detailsInfo.IsDir() || isUnsafeStateReparse(detailsDir, detailsInfo) {
++		return ErrStateStoreLockUnavailable
++	}
++	entries, err := os.ReadDir(detailsDir)
++	if err != nil {
++		return ErrStateStoreLockUnavailable
++	}
++	for _, entry := range entries {
++		detailPath := filepath.Join(detailsDir, entry.Name())
++		detailInfo, err := os.Lstat(detailPath)
++		if err != nil {
++			return ErrStateStoreLockUnavailable
++		}
++		if err := validateStateRegularFile(detailPath, detailInfo); err != nil {
++			return ErrStateStoreLockUnavailable
++		}
++	}
++	return nil
++}
++
++// AcquireStateStoreLock acquires exclusive advisory ownership for stateDir.
++// It fails closed on ambiguity or unsupported locking and returns only
++// sanitized errors. Existing store data is only inspected, never modified.
++func AcquireStateStoreLock(stateDir string) (*StateStoreLock, error) {
++	lockPath, err := stateStoreLockPath(stateDir)
++	if err != nil {
++		return nil, ErrStateStoreLockUnavailable
++	}
++	file, acquired, err := acquireStateStoreFile(lockPath)
++	if err != nil {
++		return nil, ErrStateStoreLockUnavailable
++	}
++	if !acquired {
++		if file != nil {
++			_ = file.Close()
++		}
++		return nil, ErrStateStoreInUse
++	}
++	if err := validateStateStoreLayout(filepath.Dir(lockPath)); err != nil {
++		_ = unlockStateStoreFile(file)
++		_ = file.Close()
++		return nil, ErrStateStoreLockUnavailable
++	}
++	return &StateStoreLock{file: file}, nil
++}
++
++// Release unlocks and closes this handle for scoped callers/tests. Daemon and
++// foreground ownership paths keep their handle until process exit instead of
++// calling Release while any writer may still be active. Release never removes
++// or replaces the lock file.
++func (l *StateStoreLock) Release() error {
++	if l == nil {
++		return nil
++	}
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	if l.released {
++		return nil
++	}
++	l.released = true
++	file := l.file
++	l.file = nil
++	if file == nil {
++		return nil
++	}
++	unlockErr := unlockStateStoreFile(file)
++	closeErr := file.Close()
++	if unlockErr != nil || closeErr != nil {
++		return ErrStateStoreLockUnavailable
++	}
++	return nil
++}
+--- /dev/null
++++ b/cmd/state_store_lock_unix.go
+@@ -0,0 +1,74 @@
++//go:build !windows
++
++package cmd
++
++import (
++	"errors"
++	"os"
++	"syscall"
++
++	"golang.org/x/sys/unix"
++)
++
++func isUnsafeStateReparse(_ string, info os.FileInfo) bool {
++	return info == nil || info.Mode()&os.ModeSymlink != 0
++}
++
++func validateStateRegularFile(_ string, info os.FileInfo) error {
++	if info == nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
++		return ErrStateStoreLockUnavailable
++	}
++	st, ok := info.Sys().(*syscall.Stat_t)
++	if !ok || st.Nlink != 1 {
++		return ErrStateStoreLockUnavailable
++	}
++	return nil
++}
++
++func validateStateLockHandle(_ *os.File, info os.FileInfo) error {
++	return validateStateRegularFile("", info)
++}
++
++func acquireStateStoreFile(lockPath string) (*os.File, bool, error) {
++	fd, err := unix.Open(lockPath, unix.O_CREAT|unix.O_RDWR|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0o600)
++	if err != nil {
++		return nil, false, err
++	}
++	file := os.NewFile(uintptr(fd), lockPath)
++	if file == nil {
++		_ = unix.Close(fd)
++		return nil, false, errors.New("state lock file handle unavailable")
++	}
++	opened, err := file.Stat()
++	if err != nil || !opened.Mode().IsRegular() {
++		_ = file.Close()
++		return nil, false, errors.New("state lock path is not a regular file")
++	}
++	if err := validateStateLockHandle(file, opened); err != nil {
++		_ = file.Close()
++		return nil, false, errors.New("state lock path is ambiguous")
++	}
++	if err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
++		_ = file.Close()
++		if errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EAGAIN) {
++			return nil, false, nil
++		}
++		return nil, false, err
++	}
++	pathInfo, err := os.Lstat(lockPath)
++	if err != nil || pathInfo.Mode()&os.ModeSymlink != 0 || !pathInfo.Mode().IsRegular() || !os.SameFile(pathInfo, opened) {
++		_ = unix.Flock(fd, unix.LOCK_UN)
++		_ = file.Close()
++		return nil, false, errors.New("state lock path changed during acquisition")
++	}
++	if err := validateStateLockHandle(file, pathInfo); err != nil {
++		_ = unix.Flock(fd, unix.LOCK_UN)
++		_ = file.Close()
++		return nil, false, errors.New("state lock path is ambiguous")
++	}
++	return file, true, nil
++}
++
++func unlockStateStoreFile(file *os.File) error {
++	return unix.Flock(int(file.Fd()), unix.LOCK_UN)
++}
+--- /dev/null
++++ b/cmd/state_store_lock_windows.go
+@@ -0,0 +1,136 @@
++//go:build windows
++
++package cmd
++
++import (
++	"errors"
++	"os"
++
++	"golang.org/x/sys/windows"
++)
++
++func isUnsafeStateReparse(path string, info os.FileInfo) bool {
++	if info == nil || info.Mode()&os.ModeSymlink != 0 {
++		return true
++	}
++	if path == "" {
++		// Handle-based callers also check FileAttributes from the open handle.
++		return false
++	}
++	pathPtr, err := windows.UTF16PtrFromString(path)
++	if err != nil {
++		return true
++	}
++	handle, err := windows.CreateFile(
++		pathPtr,
++		windows.FILE_READ_ATTRIBUTES,
++		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
++		nil,
++		windows.OPEN_EXISTING,
++		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT,
++		0,
++	)
++	if err != nil {
++		return true
++	}
++	defer func() { _ = windows.CloseHandle(handle) }()
++	var handleInfo windows.ByHandleFileInformation
++	if err := windows.GetFileInformationByHandle(handle, &handleInfo); err != nil {
++		return true
++	}
++	return handleInfo.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0
++}
++
++func validateStateRegularFile(path string, info os.FileInfo) error {
++	if info == nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || isUnsafeStateReparse(path, info) {
++		return ErrStateStoreLockUnavailable
++	}
++	file, err := os.Open(path)
++	if err != nil {
++		return ErrStateStoreLockUnavailable
++	}
++	defer func() { _ = file.Close() }()
++	opened, err := file.Stat()
++	if err != nil || !opened.Mode().IsRegular() || isUnsafeStateReparse(path, opened) || !os.SameFile(info, opened) {
++		return ErrStateStoreLockUnavailable
++	}
++	var handleInfo windows.ByHandleFileInformation
++	if err := windows.GetFileInformationByHandle(windows.Handle(file.Fd()), &handleInfo); err != nil {
++		return ErrStateStoreLockUnavailable
++	}
++	if handleInfo.NumberOfLinks != 1 || handleInfo.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
++		return ErrStateStoreLockUnavailable
++	}
++	return nil
++}
++
++func validateStateLockHandle(file *os.File, info os.FileInfo) error {
++	if info == nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || isUnsafeStateReparse("", info) {
++		return ErrStateStoreLockUnavailable
++	}
++	var handleInfo windows.ByHandleFileInformation
++	if err := windows.GetFileInformationByHandle(windows.Handle(file.Fd()), &handleInfo); err != nil {
++		return ErrStateStoreLockUnavailable
++	}
++	if handleInfo.NumberOfLinks != 1 || handleInfo.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
++		return ErrStateStoreLockUnavailable
++	}
++	return nil
++}
++
++func acquireStateStoreFile(lockPath string) (*os.File, bool, error) {
++	pathInfoBefore, statErr := os.Lstat(lockPath)
++	if statErr != nil && !os.IsNotExist(statErr) {
++		return nil, false, statErr
++	}
++	if statErr == nil && (pathInfoBefore.Mode()&os.ModeSymlink != 0 || !pathInfoBefore.Mode().IsRegular() || isUnsafeStateReparse(lockPath, pathInfoBefore)) {
++		return nil, false, errors.New("state lock path is not a regular file")
++	}
++	file, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
++	if err != nil {
++		return nil, false, err
++	}
++	opened, err := file.Stat()
++	if err != nil || !opened.Mode().IsRegular() {
++		_ = file.Close()
++		return nil, false, errors.New("state lock path is not a regular file")
++	}
++	if err := validateStateLockHandle(file, opened); err != nil {
++		_ = file.Close()
++		return nil, false, errors.New("state lock path is ambiguous")
++	}
++	pathInfoAfter, err := os.Lstat(lockPath)
++	if err != nil || pathInfoAfter.Mode()&os.ModeSymlink != 0 || !pathInfoAfter.Mode().IsRegular() || isUnsafeStateReparse(lockPath, pathInfoAfter) || !os.SameFile(pathInfoAfter, opened) {
++		_ = file.Close()
++		return nil, false, errors.New("state lock path changed during acquisition")
++	}
++	if statErr == nil && !os.SameFile(pathInfoBefore, opened) {
++		_ = file.Close()
++		return nil, false, errors.New("state lock path was replaced during acquisition")
++	}
++	overlapped := new(windows.Overlapped)
++	err = windows.LockFileEx(windows.Handle(file.Fd()), windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, overlapped)
++	if err != nil {
++		_ = file.Close()
++		if errors.Is(err, windows.ERROR_LOCK_VIOLATION) {
++			return nil, false, nil
++		}
++		return nil, false, err
++	}
++	pathInfoFinal, err := os.Lstat(lockPath)
++	if err != nil || pathInfoFinal.Mode()&os.ModeSymlink != 0 || !pathInfoFinal.Mode().IsRegular() || isUnsafeStateReparse(lockPath, pathInfoFinal) || !os.SameFile(pathInfoFinal, opened) {
++		_ = unlockStateStoreFile(file)
++		_ = file.Close()
++		return nil, false, errors.New("state lock path changed during acquisition")
++	}
++	if err := validateStateLockHandle(file, pathInfoFinal); err != nil {
++		_ = unlockStateStoreFile(file)
++		_ = file.Close()
++		return nil, false, errors.New("state lock path is ambiguous")
++	}
++	return file, true, nil
++}
++
++func unlockStateStoreFile(file *os.File) error {
++	return windows.UnlockFileEx(windows.Handle(file.Fd()), 0, 1, 0, new(windows.Overlapped))
++}
+--- /dev/null
++++ b/cmd/state_ownership.go
+@@ -0,0 +1,100 @@
++package cmd
++
++import (
++	"errors"
++	"os"
++	"sync"
++	"time"
++
++	"github.com/SurgeDM/Surge/internal/config"
++	"github.com/SurgeDM/Surge/internal/store"
++	"github.com/SurgeDM/Surge/internal/utils"
++)
++
++// ErrResetSettingsWithRemote is returned when --reset-settings is requested
++// with a remote host target, where resetting local config would be ambiguous.
++var ErrResetSettingsWithRemote = errors.New("--reset-settings cannot be used with a remote host; run it locally without --host")
++
++const (
++	restartStateLockRetryEnv      = "SURGUI_RESTART_STATE_LOCK_RETRY"
++	restartStateLockRetryTimeout  = 15 * time.Second
++	restartStateLockRetryInterval = 50 * time.Millisecond
++)
++
++var processLifetimeStateLocksMu sync.Mutex
++var processLifetimeStateLocks []*StateStoreLock
++
++// retainStateStoreLockUntilProcessExit pins the OS lock handle in package
++// state so GC cannot close it and no shutdown path explicitly releases it.
++// The OS closes the handle only when the process exits, after every possible
++// writer and helper goroutine is gone.
++func retainStateStoreLockUntilProcessExit(lock *StateStoreLock) {
++	if lock == nil {
++		return
++	}
++	processLifetimeStateLocksMu.Lock()
++	processLifetimeStateLocks = append(processLifetimeStateLocks, lock)
++	processLifetimeStateLocksMu.Unlock()
++}
++
++func consumeRestartStateLockRetry() bool {
++	raw, present := os.LookupEnv(restartStateLockRetryEnv)
++	if !present {
++		return false
++	}
++	_ = os.Unsetenv(restartStateLockRetryEnv)
++	return raw == "1"
++}
++
++// acquireStateStoreLockWithRetry retries only explicit lock contention while
++// a previous restart owner exits. Any other failure fails closed immediately,
++// and the store is never touched until the OS lock is genuinely acquired.
++func acquireStateStoreLockWithRetry(stateDir string, timeout, interval time.Duration) (*StateStoreLock, error) {
++	deadline := time.Now().Add(timeout)
++	for {
++		lock, err := AcquireStateStoreLock(stateDir)
++		if err == nil {
++			return lock, nil
++		}
++		if !errors.Is(err, ErrStateStoreInUse) {
++			return nil, err
++		}
++		remaining := time.Until(deadline)
++		if remaining <= 0 {
++			return nil, err
++		}
++		wait := interval
++		if wait <= 0 || wait > remaining {
++			wait = remaining
++		}
++		time.Sleep(wait)
++	}
++}
++
++func acquireLocalStateStoreOwnership() (*StateStoreLock, error) {
++	stateDir := config.GetStateDir()
++	if !consumeRestartStateLockRetry() {
++		return AcquireStateStoreLock(stateDir)
++	}
++	return acquireStateStoreLockWithRetry(stateDir, restartStateLockRetryTimeout, restartStateLockRetryInterval)
++}
++
++// makeLocalOwnershipRelease closes the configured store backend and releases
++// only the separate runtime instance lock. Daemon roots intentionally keep the
++// state lock handle until process exit: shutdown does not join every HTTP
++// category-move path, so releasing the state lock after server/store teardown
++// could allow a successor to write while an old goroutine is still active.
++func makeLocalOwnershipRelease(stateLock *StateStoreLock, runtimeLock *InstanceLock) func() {
++	retainStateStoreLockUntilProcessExit(stateLock)
++	var once sync.Once
++	return func() {
++		once.Do(func() {
++			store.CloseDB()
++			if runtimeLock != nil {
++				if err := runtimeLock.Release(); err != nil {
++					utils.Debug("Error releasing lock: %v", err)
++				}
++			}
++		})
++	}
++}
+--- /dev/null
++++ b/cmd/restart_handoff_unix.go
+@@ -0,0 +1,9 @@
++//go:build !windows
++
++package cmd
++
++import "github.com/SurgeDM/Surge/internal/utils"
++
++func runRestartedProcess(executable string, args []string, env []string) error {
++	return utils.Run(executable, args, env)
++}
+--- /dev/null
++++ b/cmd/restart_handoff_windows.go
+@@ -0,0 +1,39 @@
++//go:build windows
++
++package cmd
++
++import (
++	"errors"
++	"os"
++	"os/exec"
++	"strings"
++)
++
++var errRestartUnavailable = errors.New("restart handoff unavailable")
++
++func runRestartedProcess(executable string, args []string, env []string) error {
++	if len(args) == 0 {
++		return errRestartUnavailable
++	}
++	childEnv := make([]string, 0, len(env)+1)
++	for _, entry := range env {
++		key := entry
++		if index := strings.IndexByte(entry, '='); index >= 0 {
++			key = entry[:index]
++		}
++		if strings.EqualFold(key, restartStateLockRetryEnv) {
++			continue
++		}
++		childEnv = append(childEnv, entry)
++	}
++	childEnv = append(childEnv, restartStateLockRetryEnv+"=1")
++	cmd := exec.Command(executable, args[1:]...)
++	cmd.Stdout = os.Stdout
++	cmd.Stderr = os.Stderr
++	cmd.Stdin = os.Stdin
++	cmd.Env = childEnv
++	if err := cmd.Start(); err != nil {
++		return errRestartUnavailable
++	}
++	return nil
++}
+--- a/cmd/root.go
++++ b/cmd/root.go
+@@ -380,11 +380,15 @@
+ 		return nil, fmt.Errorf("surge is already running. Use 'surge add <url>' to add a download to the active instance")
+ 	}
+ 
+-	return func() {
+-		if err := lock.Release(); err != nil {
+-			utils.Debug("Error releasing lock: %v", err)
++	stateLock, err := acquireLocalStateStoreOwnership()
++	if err != nil {
++		if releaseErr := lock.Release(); releaseErr != nil {
++			utils.Debug("Error releasing lock: %v", releaseErr)
+ 		}
+-	}, nil
++		return nil, err
++	}
++
++	return makeLocalOwnershipRelease(stateLock, lock), nil
+ }
+ 
+ func initializeRootLocalRuntime() error {
+@@ -459,14 +463,9 @@
+ 	SilenceErrors: true, //errors are printed in main.go this prevents double printing
+ 	SilenceUsage:  true, // prevent usage text from being printed on every error
+ 	RunE: func(cmd *cobra.Command, args []string) error {
+-		if reset, _ := cmd.Flags().GetBool("reset-settings"); reset {
+-			err1 := utils.RemoveFile(config.GetSettingsPath())
+-			err2 := utils.RemoveFile(config.GetKeyMapConfigPath())
+-			if err1 != nil || err2 != nil {
+-				fmt.Printf("Error resetting settings: %v, %v\n", err1, err2)
+-			} else {
+-				fmt.Println("Settings and keybindings have been reset to defaults.")
+-			}
++		resetSettings, _ := cmd.Flags().GetBool("reset-settings")
++		if resetSettings && resolveHostTarget() != "" {
++			return ErrResetSettingsWithRemote
+ 		}
+ 
+ 		if ranRemote, err := maybeRunRemoteTUI(cmd, args); err != nil {
+@@ -503,6 +502,26 @@
+ 		}
+ 		defer releaseLock()
+ 
++		// Destructive config reset runs only after both the runtime lock and the
++		// held state-store lock are owned, including when config and state share
++		// a directory on Windows.
++		if resetSettings {
++			err1 := utils.RemoveFile(config.GetSettingsPath())
++			err2 := utils.RemoveFile(config.GetKeyMapConfigPath())
++			if err1 != nil || err2 != nil {
++				fmt.Printf("Error resetting settings: %v, %v\n", err1, err2)
++			} else {
++				fmt.Println("Settings and keybindings have been reset to defaults.")
++			}
++		}
++
++		orderlyShutdown := false
++		defer func() {
++			if !orderlyShutdown {
++				_ = defaultGlobalShutdown()
++			}
++		}()
++
+ 		savePID()
+ 		defer removePID()
+ 
+@@ -518,7 +537,9 @@
+ 		defer cleanup()
+ 
+ 		queueInitialRootDownloads(args, opts)
+-		return startTUI(port, opts.exitWhenDone, opts.noResume, releaseLock)
++		err = startTUI(port, opts.exitWhenDone, opts.noResume, releaseLock)
++		orderlyShutdown = true
++		return err
+ 	},
+ }
+ 
+@@ -641,7 +662,7 @@
+ 		}
+ 	}
+ 
+-	return utils.Run(executable, os.Args, os.Environ())
++	return runRestartedProcess(executable, os.Args, os.Environ())
+ }
+ 
+ // Execute adds all child commands to the root command and sets flags appropriately.
+--- a/cmd/server.go
++++ b/cmd/server.go
+@@ -50,9 +50,19 @@
+ 		if !isMaster {
+ 			return fmt.Errorf("surge server is already running")
+ 		}
++		stateLock, err := acquireLocalStateStoreOwnership()
++		if err != nil {
++			if releaseErr := lock.Release(); releaseErr != nil {
++				utils.Debug("Error releasing lock: %v", releaseErr)
++			}
++			return err
++		}
++		releaseOwnership := makeLocalOwnershipRelease(stateLock, lock)
++		defer releaseOwnership()
++		orderlyShutdown := false
+ 		defer func() {
+-			if err := lock.Release(); err != nil {
+-				utils.Debug("Error releasing lock: %v", err)
++			if !orderlyShutdown {
++				_ = defaultGlobalShutdown()
+ 			}
+ 		}()
+ 
+@@ -78,7 +88,11 @@
+ 
+ 		// Get token flag
+ 		tokenFlag := resolveServerToken(cmd)
+-		return startServerLogic(cmd, args, portFlag, batchFile, outputDir, exitWhenDone, noResume, tokenFlag)
++		if err := startServerLogic(cmd, args, portFlag, batchFile, outputDir, exitWhenDone, noResume, tokenFlag); err != nil {
++			return err
++		}
++		orderlyShutdown = true
++		return nil
+ 	},
+ }
+ 
+--- a/cmd/fetch_session.go
++++ b/cmd/fetch_session.go
+@@ -79,6 +79,12 @@
+ 	if !acquired {
+ 		return nil, clioutput.NewError(clioutput.Conflict, "Another process owns this fetch session.", nil)
+ 	}
++	storeLock, err := AcquireStateStoreLock(dir)
++	if err != nil {
++		_ = lock.Release()
++		return nil, err
++	}
++	retainStateStoreLockUntilProcessExit(storeLock)
+ 	success := false
+ 	defer func() {
+ 		if !success {
+@@ -170,6 +176,10 @@
+ 		} else {
+ 			store.Configure(filepath.Join(o.previousState, "surge.db"))
+ 		}
++		// The isolated session state lock is retained until process exit: it is
++		// not released before the event worker has joined, and shutdown does not
++		// prove every post-download/category helper writer has stopped. Fail
++		// closed instead of releasing while any path may still write.
+ 		_ = o.lock.Release()
+ 		return true
+ 	case <-force:
+--- a/cmd/root_http_server.go
++++ b/cmd/root_http_server.go
+@@ -393,9 +393,19 @@
+ 	if !isMaster {
+ 		return fmt.Errorf("surgui managed server: surge server is already running")
+ 	}
++	stateLock, err := acquireLocalStateStoreOwnership()
++	if err != nil {
++		if releaseErr := lock.Release(); releaseErr != nil {
++			utils.Debug("Error releasing lock: %v", releaseErr)
++		}
++		return fmt.Errorf("surgui managed server: %w", err)
++	}
++	releaseOwnership := makeLocalOwnershipRelease(stateLock, lock)
++	defer releaseOwnership()
++	orderlyShutdown := false
+ 	defer func() {
+-		if err := lock.Release(); err != nil {
+-			utils.Debug("Error releasing lock: %v", err)
++		if !orderlyShutdown {
++			_ = defaultGlobalShutdown()
+ 		}
+ 	}()
+ 
+@@ -470,7 +480,9 @@
+ 		_ = executeGlobalShutdown(reason)
+ 	case <-serveErrCh:
+ 		_ = executeGlobalShutdown("surgui managed server: HTTPS server error")
++		orderlyShutdown = true
+ 		return fmt.Errorf("surgui managed server: HTTPS server error")
+ 	}
++	orderlyShutdown = true
+ 	return nil
+ }

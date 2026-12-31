@@ -8,10 +8,13 @@ import type {
   QueueItem,
 } from "./types.ts";
 import {
+  batchLinkDisplayLabel,
   batchStatusMessage,
+  isValidDownloadDirValue,
   isValidMaxConcurrentValue,
   planUrlLines,
-  redactUrlForDisplay,
+  validateDownloadDirValue,
+  validateDownloadUrl,
   type BatchLinkStatus,
   type BatchPlanEntry,
   type UrlLineError,
@@ -25,18 +28,69 @@ import {
   sanitizeStreamState,
 } from "./progress.ts";
 import { sanitizeDownloadHashes, type DownloadHash } from "./hashes.ts";
+import { reliableSelectedGeneration, safeSelectedName, validRecordIncarnation, type SelectedPauseTarget } from "./selected-pause.ts";
+import type { SelectedRemovalTarget } from "./selected-removal.ts";
 
 export type NativePhase = "offline" | "connecting" | "connected" | "error";
 
-export type AddOutcome = "queued" | "pendingApproval" | "duplicate";
+export type AddOutcome = "queued" | "pendingApproval" | "duplicate" | "collision";
+
+/** One of the pinned daemon collision decisions. */
+export type CollisionAction = "replace" | "download_anyway" | "cancel";
+
+/**
+ * Display-safe collision prompt. `handle` is a local opaque one-use token from
+ * Rust; the daemon's decision id never reaches the frontend. `filename` is
+ * untrusted daemon text and is rendered only as text.
+ */
+export interface CollisionPromptState {
+  handle: string;
+  filename: string;
+  /**
+   * pending   — waiting for the user's choice
+   * submitting — decision POST is in flight
+   * error     — the decision was consumed and failed; dismiss only (never retry)
+   */
+  phase: "pending" | "submitting" | "error";
+  error?: string | null;
+}
 
 export interface BatchLinkResult {
   index: number;
-  /** Redacted display label; the full line stays only in the editable input. */
+  /** Generic ordinal display label; the full line stays only in the editable input. */
   line: string;
   status: BatchLinkStatus;
   message: string;
   reason?: UrlLineError;
+}
+
+export type AdmissionCheckOutcome =
+  | "idle"
+  | "checking"
+  | "intent"
+  | "committed"
+  | "inconclusive";
+
+/**
+ * Display-safe projection of one initial correlated-add ambiguity. It never
+ * contains a URL, path, bearer token, backend admission id or raw IPC error.
+ * The handle is a local opaque controller token used only to target actions.
+ */
+export interface AdmissionNotice {
+  handle: string;
+  /** Local attempt sequence number; never a backend identifier. */
+  attempt: number;
+  /** Original batch entry index (zero-based) or 0 for a single add. */
+  batchIndex: number;
+  /** True when this notice came from the single-add path, not a batch. */
+  singleAdd: boolean;
+  /** True only while the binding still belongs to the active managed connection. */
+  available: boolean;
+  checking: boolean;
+  dismissing: boolean;
+  check: AdmissionCheckOutcome;
+  /** Fixed dismiss failure text, when present. */
+  error: string | null;
 }
 
 export interface BatchState {
@@ -50,8 +104,10 @@ export interface BatchState {
 
 export interface BatchResult {
   results: BatchLinkResult[];
-  /** Invalid, failed, unconfirmed and unattempted lines to keep in the input. */
+  /** Invalid, failed and unattempted lines to keep in the input. */
   recoverable: string[];
+  /** Full unconfirmed lines; restore to the editor only after explicit consent. */
+  unconfirmed: string[];
 }
 
 /**
@@ -91,29 +147,81 @@ export interface BatchRecoveryView {
 export function projectBatchRecovery(recovery: BatchRecovery): {
   view: BatchRecoveryView;
   lines: string[];
+  unconfirmed: string[];
 } {
+  let unsent = 0;
+  let rejected = 0;
   return {
     view: {
       id: recovery.id,
-      results: recovery.results.map((result) => ({ ...result })),
+      results: recovery.results.map((result) => ({
+        ...result,
+        line: batchLinkDisplayLabel(result.index),
+      })),
       acceptedCount: recovery.acceptedCount,
       uncertainCount: recovery.uncertain.length,
       unsentCount: recovery.unsent.length,
       rejectedCount: recovery.rejected.length,
     },
-    lines: [...recovery.uncertain, ...recovery.unsent, ...recovery.rejected],
+    lines: recovery.results.flatMap((result) => {
+      if (result.status === "unattempted") return [recovery.unsent[unsent++]];
+      if (result.status === "invalid" || result.status === "failed") return [recovery.rejected[rejected++]];
+      return [];
+    }),
+    unconfirmed: [...recovery.uncertain],
   };
+}
+
+export type SelectedRetireStatus =
+  | "requesting"
+  | "acknowledged"
+  | "unconfirmed"
+  | "not-attempted";
+
+export interface SelectedRetireResult {
+  /** Zero-based request index; never a daemon identifier or record token. */
+  index: number;
+  status: SelectedRetireStatus;
+}
+
+export interface SelectedRetireState {
+  running: boolean;
+  previousConnection?: boolean;
+  results: SelectedRetireResult[];
+  /** Fixed sanitized uncertainty notice; never carries server or user data. */
+  notice?: string;
 }
 
 export interface NativeState {
   phase: NativePhase;
+  /**
+   * UI-only connection generation for selection clearing. Mirrors the
+   * controller connection epoch (`connectionEpoch()`) in public state and
+   * every emitted snapshot. Not the Rust backend epoch and never a daemon
+   * identifier; no sensitive data. Bumps on every connect/managed-start/
+   * disconnect so same-phase reconnects with overlapping ids still clear
+   * stale UI selection.
+   */
+  connectionSeq?: number;
   items: QueueItem[];
   error: string | null;
   refreshing: boolean;
   controllingId?: string | null;
+  selectedPauseAvailable?: boolean;
+  selectedPause?: { running: boolean; previousConnection?: boolean; results: Array<{ id: string; addedAt: number; name: string; status: "acknowledged" | "unconfirmed" | "not-attempted" }> } | null;
+  /** Sanitized selected record-only retirement projection; never holds ids, tokens, names or errors. */
+  selectedRetire?: SelectedRetireState | null;
   adding?: boolean;
   addOutcome?: AddOutcome | null;
+  /** Pending destination collision prompt; null when nothing is waiting. */
+  collision?: CollisionPromptState | null;
   batch?: BatchState | null;
+  /**
+   * Session-only notices for initial correlated-add ambiguity on the managed
+   * hash-off route. Notices survive connection changes (marked unavailable)
+   * and are dismissed individually; they never include URLs or backend ids.
+   */
+  admissionNotices?: AdmissionNotice[];
   /** True only when the active connection is the owned bundled (managed) daemon. */
   managed?: boolean;
   /** Confirmed global limit in bytes/s; 0 = unlimited; null = unknown/not loaded. */
@@ -132,6 +240,13 @@ export interface NativeState {
   maxConcurrentUnconfirmed?: boolean;
   /** True only after this controller confirmed a save in this session. */
   maxConcurrentRestartPending?: boolean;
+  /** Saved `general.default_download_dir`; "" = daemon current dir; null = unknown. */
+  downloadDir?: string | null;
+  downloadDirLoading?: boolean;
+  downloadDirSaving?: boolean;
+  downloadDirError?: string | null;
+  /** True after SettingsUnconfirmed: settings writes disabled until app restart. */
+  downloadDirUnconfirmed?: boolean;
   locationOpeningId?: string | null;
   locationError?: string | null;
   locationErrorId?: string | null;
@@ -294,6 +409,10 @@ function sanitizePhase(value: unknown): QueueItem["phase"] {
   return KNOWN_PHASES.has(phase) ? (phase as NonNullable<QueueItem["phase"]>) : "unknown";
 }
 
+function sanitizeIncarnation(value: unknown): string | undefined {
+  return validRecordIncarnation(value) ? value : undefined;
+}
+
 function sanitizeItem(raw: unknown): QueueItem {
   const r = (raw ?? {}) as Record<string, unknown>;
   const statusRaw = typeof r.status === "string" ? r.status : "unknown";
@@ -313,6 +432,8 @@ function sanitizeItem(raw: unknown): QueueItem {
     bytesTotal,
     speedBps: toSafeSpeed(r.speedBps),
     addedAt: toSafeNumber(r.addedAt),
+    selectedPauseGenerationReliable: reliableSelectedGeneration(r.addedAt),
+    incarnation: sanitizeIncarnation(r.incarnation),
     phase: sanitizePhase(r.phase),
     processing: r.processing === true,
     processed: r.processed === true,
@@ -344,11 +465,56 @@ function extractCodeText(err: unknown): string {
   }
 }
 
+const RECORD_RETIRE_UNSUPPORTED_MESSAGE =
+  "This daemon does not support conditional record removal. Nothing was removed; update the daemon before trying again.";
+const RECORD_RETIRE_LEGACY_MESSAGE =
+  "This row has no supported daemon-issued record identity (legacy record or older daemon). Nothing was removed.";
+const RECORD_RETIRE_STALE_MESSAGE =
+  "The selected row changed or no longer exists before removal. Nothing was retargeted or removed.";
+const RECORD_RETIRE_MALFORMED_MESSAGE =
+  "The record identity was malformed. Nothing was sent and nothing was removed.";
+const RECORD_RETIRE_CONNECTION_CHANGED_MESSAGE =
+  "The connection changed before removal. Nothing was sent and nothing was removed.";
+const RECORD_RETIRE_UNCONFIRMED_MESSAGE =
+  "Record removal could not be confirmed. The daemon may finish it later or after a restart; nothing was retried automatically.";
+const RECORD_RETIRE_FALLBACK = "Could not remove the record. Nothing was removed; check the connection and try again.";
+const SELECTED_RETIRE_UNCONFIRMED_NOTICE =
+  "Selected record removal could not be confirmed. One or more requests may have completed, so some selected records may already have been removed. Nothing was retried automatically; check the queue before taking further action.";
+const MAX_SELECTED_RETIRE_TARGETS = 100;
+const MAX_SELECTED_RETIRE_ID_LENGTH = 1024;
+const MAX_OUTSTANDING_RETIRE_IPC = 8;
+const RETIRE_IPC_CAPACITY_MESSAGE =
+  "This request was not sent: too many earlier record removal requests are still awaiting confirmation. Earlier requests may still complete, and nothing was retried automatically; check the queue before taking further action.";
+
+interface CapturedSelectedRetireTarget {
+  readonly id: string;
+  readonly incarnation: string;
+  readonly connectionKey: number;
+}
+
+interface ActiveSelectedRetire {
+  epoch: number;
+  snapshotEpoch: number;
+  op: SelectedRetireState | null;
+  targets: ReadonlyArray<CapturedSelectedRetireTarget> | null;
+}
+
 function mapToSafeMessage(err: unknown, fallback: string): string | null {
   const text = extractCodeText(err).toLowerCase();
   if (text.includes("invalidendpoint")) return "Check the daemon address and try again.";
   if (text.includes("emptytoken")) return "Enter a bearer token to connect.";
   if (text.includes("unauthorized")) return "Connection refused — check the bearer token.";
+  if (text.includes("collisionapprovalunsupported")) {
+    return "Interactive approval and collision protection cannot be combined right now. Nothing was queued; disable interactive approval in Surge and try again.";
+  }
+  if (text.includes("collisionpromptrequired")) {
+    return "This add route cannot show the destination collision prompt. Nothing was queued; add the link from the app's add field.";
+  }
+  if (text.includes("retireunsupported")) return RECORD_RETIRE_UNSUPPORTED_MESSAGE;
+  if (text.includes("retirelegacy")) return RECORD_RETIRE_LEGACY_MESSAGE;
+  if (text.includes("retirestale")) return RECORD_RETIRE_STALE_MESSAGE;
+  if (text.includes("retiremalformed")) return RECORD_RETIRE_MALFORMED_MESSAGE;
+  if (text.includes("retireunconfirmed")) return RECORD_RETIRE_UNCONFIRMED_MESSAGE;
   if (text.includes("bodytoolarge")) return "Daemon response was too large. Try again.";
   if (text.includes("invalidresponse")) return "Daemon returned an unexpected response.";
   if (text.includes("notconnected")) return "Not connected to a daemon.";
@@ -359,11 +525,29 @@ function mapToSafeMessage(err: unknown, fallback: string): string | null {
   return fallback;
 }
 
+function mapRetireToSafeMessage(err: unknown): string {
+  const text = extractCodeText(err).toLowerCase();
+  if (text.includes("superseded") || text.includes("notconnected")) {
+    return RECORD_RETIRE_CONNECTION_CHANGED_MESSAGE;
+  }
+  return mapToSafeMessage(err, RECORD_RETIRE_FALLBACK) ?? RECORD_RETIRE_FALLBACK;
+}
+
 const CONNECT_FALLBACK = "Could not connect. Check the address and try again.";
 const REFRESH_FALLBACK = "Refresh failed. Check the connection and retry.";
 const ADD_FALLBACK = "Could not add download. Check the URL and try again.";
 const ADD_AMBIGUOUS_MESSAGE =
   "Add outcome could not be confirmed. The daemon may have accepted this URL; it was not retried.";
+const COLLISION_STALE_MESSAGE =
+  "This collision decision is no longer available (expired, already used, or the connection changed). Nothing was queued or replaced.";
+const COLLISION_UNCONFIRMED_MESSAGE =
+  "Collision decision outcome could not be confirmed. The daemon may have applied it; it was not retried.";
+const COLLISION_TARGET_CHANGED_MESSAGE =
+  "The existing file changed before replacement. Nothing was replaced or downloaded.";
+const COLLISION_FALLBACK =
+  "Could not apply the collision decision. Nothing was retried.";
+export const COLLISION_FALLBACK_UNSUPPORTED_MESSAGE =
+  "This system cannot safely show the destination collision prompt because the page behind it cannot be isolated from keyboard focus. Nothing was queued or replaced; update the app or WebView and try again.";
 const MANAGED_FALLBACK = "Could not start the bundled daemon. Try again.";
 const RATE_FALLBACK = "Could not load the download speed limit. Try again.";
 const RATE_SAVE_FALLBACK = "Could not save the download speed limit. Try again.";
@@ -371,6 +555,10 @@ const MAX_CONCURRENT_FALLBACK = "Could not load the daemon concurrency setting. 
 const MAX_CONCURRENT_SAVE_FALLBACK = "Could not save the daemon concurrency setting. Try again.";
 const MAX_CONCURRENT_UNCONFIRMED_MESSAGE =
   "Max simultaneous downloads could not be confirmed. This control is disabled until the app restarts to avoid unsafe writes.";
+const DOWNLOAD_DIR_FALLBACK = "Could not load the default download folder. Try again.";
+const DOWNLOAD_DIR_SAVE_FALLBACK = "Could not save the default download folder. Try again.";
+const DOWNLOAD_DIR_UNCONFIRMED_MESSAGE =
+  "Default download folder could not be confirmed. Settings controls are disabled until the app restarts to avoid unsafe writes.";
 const LOCATION_FALLBACK = "Download location could not be opened.";
 const RATE_UNCONFIRMED_MESSAGE =
   "Speed limit state could not be confirmed. Speed control is disabled until the app restarts to avoid unsafe writes.";
@@ -383,12 +571,16 @@ function isSuperseded(err: unknown): boolean {
   return extractCodeText(err).toLowerCase().includes("superseded");
 }
 
+/** Add outcomes that are settled without a collision decision. */
+type AcceptedAddOutcome = Exclude<AddOutcome, "collision">;
+
 type AddAttempt =
-  | { kind: "ok"; outcome: AddOutcome }
+  | { kind: "ok"; outcome: AcceptedAddOutcome }
+  | { kind: "cancelled" }
   | { kind: "busy" }
   | { kind: "stopped"; code: string }
-  | { kind: "failed"; code: string }
-  | { kind: "ambiguous"; code: string };
+  | { kind: "failed"; code: string; message?: string }
+  | { kind: "ambiguous"; code: string; message?: string };
 
 /**
  * Classify an add error without retrying anything.
@@ -406,6 +598,11 @@ function classifyAddError(err: unknown): "stopped" | "failed" | "ambiguous" {
   ) {
     return "failed";
   }
+  // The daemon rejected the collision opt-in before admission, so nothing was
+  // queued. This is a definitive failure, not an ambiguous in-flight request.
+  if (text.includes("collisionapprovalunsupported")) return "failed";
+  // The legacy route cannot present the managed prompt; nothing was sent.
+  if (text.includes("collisionpromptrequired")) return "failed";
   return "ambiguous";
 }
 
@@ -420,7 +617,7 @@ function isHashUnconfirmed(err: unknown): boolean {
 const KNOWN_BULK_ACTIONS: ReadonlySet<string> = new Set(["pauseAll", "resumeAll"]);
 const MAX_BULK_RESULTS = 100_000;
 const MAX_BULK_ID_LENGTH = 1024;
-/** Bounded number of independent unresolved bulk notices retained for display. */
+/** Bounded number of independent unresolved action notices retained for display. */
 const MAX_BULK_UNCERTAINTIES = 5;
 /** Bounded number of independent unresolved hash-intent warnings retained. */
 const MAX_HASH_INTENT_WARNINGS = 5;
@@ -434,16 +631,32 @@ const BULK_UNCONFIRMED_MESSAGE =
   "Bulk action outcome could not be confirmed. Downloads may have changed; the queue keeps refreshing periodically. Not retried automatically.";
 const BULK_NOT_CONNECTED_MESSAGE = "Not connected. No bulk action was sent.";
 const BULK_ITEM_ERROR_MESSAGE = "Daemon reported an error for this item.";
+const RECORD_RETIRE_UNCERTAIN_NOTICE =
+  "A record-only removal request from the previous connection may have been sent and may have completed. Its outcome was not confirmed and it was not retried automatically.";
+
+type UncertaintyAction = BulkAction | "retireRecord";
 
 function isBulkAction(value: unknown): value is BulkAction {
   return typeof value === "string" && KNOWN_BULK_ACTIONS.has(value);
 }
 
-function bulkLabel(action: BulkAction): string {
-  return action === "pauseAll" ? "Pause all" : "Resume all";
+function uncertaintyActionLabel(action: UncertaintyAction): string {
+  if (action === "pauseAll") return "Pause all";
+  if (action === "resumeAll") return "Resume all";
+  return "Record removal";
 }
 
-function bulkUncertaintyMessage(action: BulkAction, sameConnection: boolean): string {
+function bulkLabel(action: BulkAction): string {
+  return uncertaintyActionLabel(action);
+}
+
+function bulkUncertaintyMessage(action: UncertaintyAction, sameConnection: boolean): string {
+  if (action === "retireRecord") {
+    if (sameConnection) {
+      return "A record-only removal request may have been sent on this connection, but its outcome was not confirmed. It may still complete; it was not retried automatically.";
+    }
+    return RECORD_RETIRE_UNCERTAIN_NOTICE;
+  }
   const scope = sameConnection
     ? "was sent on this connection, but its outcome was not confirmed. It may still apply here."
     : "was sent on a previous connection, but its outcome was never confirmed. The current connection may be the same daemon, so the action may still apply here.";
@@ -576,6 +789,24 @@ function mapMaxConcurrentMessage(err: unknown, fallback: string): string {
   return fallback;
 }
 
+function mapDownloadDirMessage(err: unknown, fallback: string): string {
+  const text = extractCodeText(err).toLowerCase();
+  if (text.includes("settingsunconfirmed")) return DOWNLOAD_DIR_UNCONFIRMED_MESSAGE;
+  if (text.includes("settingsconflict")) {
+    return "The download folder changed since it was loaded. Reload it and try again.";
+  }
+  if (text.includes("managedconnectionrequired")) {
+    return "Default download folder needs the bundled daemon connection.";
+  }
+  if (text.includes("notconnected")) return "Not connected to a daemon.";
+  if (text.includes("invalidresponse")) return "Daemon returned an unexpected response.";
+  if (text.includes("timeout")) return "Connection timed out. Try again.";
+  if (text.includes("network")) return "Cannot reach the daemon. Check the connection and try again.";
+  if (text.includes("superseded")) return "Connection was replaced. Reload the setting and try again.";
+  if (/\bstate\b/.test(text)) return "Connection state unavailable. Try again.";
+  return fallback;
+}
+
 function sanitizeRateValue(raw: unknown): number {
   const n = typeof raw === "number" ? raw : Number(raw);
   if (!Number.isFinite(n) || !Number.isInteger(n) || n < 0 || n > JS_MAX_SAFE) throw "invalidResponse";
@@ -630,7 +861,30 @@ function mapManagedStartError(err: unknown): string {
   return MANAGED_FALLBACK;
 }
 
-const KNOWN_ADD_OUTCOMES: ReadonlySet<string> = new Set(["queued", "pendingApproval", "duplicate"]);
+const KNOWN_ADD_OUTCOMES: ReadonlySet<string> = new Set([
+  "queued",
+  "pendingApproval",
+  "duplicate",
+  "collision",
+]);
+
+interface CollisionChallenge {
+  handle: string;
+  filename: string;
+}
+
+/** Parse the display-safe challenge from a Rust add receipt, or null. */
+function parseCollisionChallenge(value: unknown): CollisionChallenge | null {
+  if (value === null || typeof value !== "object") return null;
+  const raw = value as Record<string, unknown>;
+  const handle = raw.handle;
+  const filename = raw.filename;
+  if (typeof handle !== "string" || handle.length === 0 || handle.length > 512) return null;
+  if (typeof filename !== "string" || filename.length === 0 || filename.length > 4096) {
+    return null;
+  }
+  return { handle, filename };
+}
 
 interface RefreshResult {
   ok: boolean;
@@ -741,8 +995,48 @@ interface ActiveBatchContext {
   results: BatchLinkResult[];
   nextIndex: number;
   inFlight: boolean;
+  /** Exact URLs whose add attempt was started in this batch. */
+  attemptedUrls: Set<string>;
   recoveryRecorded: boolean;
   sealed: boolean;
+}
+
+const MAX_ADMISSION_BINDINGS = 32;
+const MAX_CLEANUP_RETRIES_PER_ADD = 3;
+const CLEANUP_WAIT_MS = 100;
+const CLEANUP_RETRY_AFTER_MS = 1000;
+const MAX_CLEANUP_IPC_OUTSTANDING = 8;
+const DEFAULT_ADMISSION_IPC_TIMEOUT_MS = 5000;
+// Module-wide: disposed controllers and prior epochs can still have IPC pending.
+let cleanupIpcOutstanding = 0;
+// Module-wide bound on unresolved status-check replies.
+const MAX_ADMISSION_CHECK_IPC_OUTSTANDING = 8;
+let admissionCheckIpcOutstanding = 0;
+const ADMISSION_CLEANUP_BLOCKED_MESSAGE =
+  "Admission cleanup is unavailable. Restart the app to clear stuck local cleanup. No new download was sent.";
+const ADMISSION_DISMISS_FAILED_MESSAGE =
+  "Dismiss could not be confirmed. The notice was kept and nothing was retried, added, or removed; try Dismiss again.";
+const ADMISSION_DISMISS_BLOCKED_MESSAGE =
+  "Dismiss could not be started because local cleanup is busy. The notice was kept; try Dismiss again.";
+const ADMISSION_DISMISS_STALE_MESSAGE =
+  "Connection changed before dismissal was confirmed. The notice was kept; dismiss again to clear it locally without contacting the new connection.";
+const ADMISSION_DISMISS_TIMEOUT_MESSAGE =
+  "Dismiss was not confirmed in time. The notice was kept; nothing was retried, added, or removed. Restart the app if Dismiss stays unavailable.";
+interface AdmissionBinding {
+  handle: string;
+  attempt: number;
+  batchIndex: number;
+  singleAdd: boolean;
+  originalLink: string | null;
+  id: string | null;
+  epoch: number;
+  phase: "reserving" | "submitting" | "ambiguous" | "cleanup" | "unavailable";
+  cleanupInFlight: boolean;
+  cleanupStartedAt: number;
+  cleanupGeneration: number;
+  check: AdmissionCheckOutcome;
+  dismissInFlight: boolean;
+  dismissError: string | null;
 }
 
 /**
@@ -759,13 +1053,19 @@ interface ActiveBatchContext {
 export class NativeQueueController {
   readonly state: NativeState = {
     phase: "offline",
+    connectionSeq: 0,
     items: [],
     error: null,
     refreshing: false,
     controllingId: null,
+    selectedPauseAvailable: false,
+    selectedPause: null,
+    selectedRetire: null,
     adding: false,
     addOutcome: null,
+    collision: null,
     batch: null,
+    admissionNotices: [],
     managed: false,
     rateLimitBps: null,
     rateLoading: false,
@@ -778,6 +1078,11 @@ export class NativeQueueController {
     maxConcurrentError: null,
     maxConcurrentUnconfirmed: false,
     maxConcurrentRestartPending: false,
+    downloadDir: null,
+    downloadDirLoading: false,
+    downloadDirSaving: false,
+    downloadDirError: null,
+    downloadDirUnconfirmed: false,
     locationOpeningId: null,
     locationError: null,
     locationErrorId: null,
@@ -799,6 +1104,7 @@ export class NativeQueueController {
   };
 
   private epoch = 0;
+  private backendSnapshotEpoch: number | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
   private disposed = false;
   private streamListen: ListenFn | null;
@@ -834,6 +1140,16 @@ export class NativeQueueController {
   private bulkEpoch: number | null = null;
   private bulkSeq = 0;
   private bulkUncertaintySeq = 0;
+  private retireSeq = 0;
+  /**
+   * In-flight record-only retirement operations by local sequence. Each entry
+   * records once when its connection epoch is superseded, so a late success or
+   * error can never clear or duplicate that persistent notice.
+   */
+  private retirePending = new Map<number, { epoch: number; recorded: boolean }>();
+  private retireDispatchStarted = new WeakSet<object>();
+  private retireIpcOutstanding = 0;
+  private activeSelectedRetire: ActiveSelectedRetire | null = null;
   private hashIntentWarningSeq = 0;
   /**
    * Connection epoch that produced the currently displayed bulk summary. Used
@@ -844,6 +1160,31 @@ export class NativeQueueController {
   private bulkAwaitingReply = false;
   private bulkReconcilePending = false;
   private addEpoch: number | null = null;
+  // Reservations, uncertain attempts and failed cleanup all count toward the cap.
+  private admissionBindings = new Map<string, AdmissionBinding>();
+  private admissionHandleSeq = 0;
+  private admissionCleanupCursor = 0;
+  private admissionCleanupNow: () => number;
+  private admissionCleanupTimeoutMs: number;
+  private admissionIpcTimeoutMs: number;
+  /**
+   * Monotonic id for the prompt currently owned by this controller. A late
+   * continuation from an old prompt must never clear or overwrite a newer one.
+   */
+  private collisionSeq = 0;
+  private collisionPromptId: number | null = null;
+  /**
+   * Pending collision decision waiter. Bound to the connection epoch and the
+   * prompt identity at prompt time; a connection change resolves it with
+   * `null` so the stale handle is never sent to a replacement daemon, and a
+   * UI that cannot safely present choices resolves it with `{ failed }` so the
+   * pending add settles instead of hanging.
+   */
+  private collisionWait: {
+    epoch: number;
+    promptId: number;
+    resolve: (action: CollisionAction | { failed: string } | null) => void;
+  } | null = null;
   private managedEpoch: number | null = null;
   /** Epoch whose connection targets the persisted managed default store. */
   private managedStoreEpoch: number | null = null;
@@ -862,6 +1203,12 @@ export class NativeQueueController {
   private maxConcurrentAutoLoadEpoch: number | null = null;
   private maxConcurrentLoadPromise: Promise<void> | null = null;
   private maxConcurrentLoadEpoch: number | null = null;
+  private downloadDirSeq = 0;
+  private downloadDirWriteEpoch: number | null = null;
+  private downloadDirPoisoned = false;
+  private downloadDirAutoLoadEpoch: number | null = null;
+  private downloadDirLoadPromise: Promise<void> | null = null;
+  private downloadDirLoadEpoch: number | null = null;
   private batchEpoch: number | null = null;
   private batchIdentity: number | null = null;
   private batchSeq = 0;
@@ -922,11 +1269,23 @@ export class NativeQueueController {
       hashRefreshMs?: number;
       hashAutoMaxAttempts?: number;
       hashDefaultStore?: HashDefaultStoreCoordinator;
+      admissionCleanupNow?: () => number;
+      admissionCleanupTimeoutMs?: number;
+      admissionIpcTimeoutMs?: number;
     },
   ) {
     this.invoke = invoke;
     this.onChange = onChange;
     this.pollMs = pollMs;
+    this.admissionCleanupNow = options?.admissionCleanupNow ?? Date.now;
+    this.admissionCleanupTimeoutMs = options?.admissionCleanupTimeoutMs ?? CLEANUP_RETRY_AFTER_MS;
+    const admissionIpcTimeout = options?.admissionIpcTimeoutMs;
+    this.admissionIpcTimeoutMs =
+      typeof admissionIpcTimeout === "number" &&
+      Number.isFinite(admissionIpcTimeout) &&
+      admissionIpcTimeout > 0
+        ? admissionIpcTimeout
+        : DEFAULT_ADMISSION_IPC_TIMEOUT_MS;
     this.streamListen = typeof listen === "function" ? listen : null;
     this.reconcileRetryMs = options?.reconcileRetryMs ?? RECONCILE_RETRY_MS;
     const listenerTimeout = options?.listenerTimeoutMs;
@@ -954,6 +1313,389 @@ export class NativeQueueController {
   /** Monotonic connection epoch; changes on every connect/managed start/disconnect. */
   connectionEpoch(): number {
     return this.epoch;
+  }
+
+  /** Opaque local handles for uncertain attempts on the current connection. */
+  admissionStatusHandles(): string[] {
+    if (this.disposed) return [];
+    return [...this.admissionBindings.values()]
+      .filter((binding) => binding.phase === "ambiguous" && binding.epoch === this.epoch)
+      .map((binding) => binding.handle);
+  }
+
+  /** Display-safe notices for every retained initial ambiguous admission. */
+  admissionNotices(): AdmissionNotice[] {
+    return this.admissionNoticeList().map((notice) => ({ ...notice }));
+  }
+
+  revealAdmissionLink(handle: string): string | null {
+    if (this.disposed) return null;
+    const binding = this.admissionBindings.get(handle);
+    if (!binding || binding.phase !== "ambiguous") return null;
+    return typeof binding.originalLink === "string" && binding.originalLink.length > 0
+      ? binding.originalLink
+      : null;
+  }
+
+  private retainAdmissionLink(url: string): string | null {
+    if (typeof url !== "string" || url.length === 0) return null;
+    return validateDownloadUrl(url).ok ? url : null;
+  }
+
+  private scrubAdmissionLink(binding: AdmissionBinding | null | undefined): void {
+    if (binding) binding.originalLink = null;
+  }
+
+  private deleteAdmissionBinding(handle: string): void {
+    const binding = this.admissionBindings.get(handle);
+    if (!binding) return;
+    this.scrubAdmissionLink(binding);
+    this.admissionBindings.delete(handle);
+  }
+
+  private admissionNoticeList(): AdmissionNotice[] {
+    const notices: AdmissionNotice[] = [];
+    for (const binding of this.admissionBindings.values()) {
+      if (binding.phase !== "ambiguous") continue;
+      notices.push({
+        handle: binding.handle,
+        attempt: binding.attempt,
+        batchIndex: binding.batchIndex,
+        singleAdd: binding.singleAdd,
+        available:
+          !this.disposed &&
+          binding.epoch === this.epoch &&
+          this.state.phase === "connected" &&
+          this.state.managed === true,
+        checking: binding.check === "checking",
+        dismissing: binding.dismissInFlight,
+        check: binding.check,
+        error: binding.dismissError,
+      });
+    }
+    return notices;
+  }
+
+  private emitAdmissionChanged(binding: AdmissionBinding): void {
+    if (this.disposed) return;
+    if (this.admissionBindings.get(binding.handle) !== binding) return;
+    this.emit();
+  }
+
+  /**
+   * On a connection change, an already dispatched correlated add may have
+   * reached the old daemon, so keep a local unavailable notice for explicit
+   * dismissal. A reservation that was never dispatched sent no POST and is
+   * dropped instead of becoming a notice or holding a slot.
+   */
+  private handleAdmissionConnectionChange(): void {
+    for (const [handle, binding] of [...this.admissionBindings]) {
+      if (binding.phase === "submitting") {
+        binding.phase = "ambiguous";
+      } else if (binding.phase === "reserving") {
+        this.deleteAdmissionBinding(handle);
+      } else if (binding.phase !== "ambiguous") {
+        this.scrubAdmissionLink(binding);
+      }
+    }
+  }
+
+  /**
+   * Race one admission IPC against a fixed deadline. The underlying IPC still
+   * counts as outstanding until it actually settles, even after the caller has
+   * returned the bounded timeout outcome, so repeated retries cannot spawn
+   * unbounded unresolved calls.
+   */
+  private async raceAdmissionIpc(
+    start: () => Promise<unknown>,
+    onUnderlyingSettled: () => void,
+  ): Promise<
+    | { kind: "reply"; value: unknown }
+    | { kind: "error" }
+    | { kind: "timeout" }
+  > {
+    let underlying: Promise<unknown>;
+    try {
+      underlying = Promise.resolve(start());
+    } catch {
+      underlying = Promise.reject(new Error("ipc"));
+    }
+    const settled = underlying.then(
+      (value) => {
+        onUnderlyingSettled();
+        return { kind: "reply" as const, value };
+      },
+      () => {
+        onUnderlyingSettled();
+        return { kind: "error" as const };
+      },
+    );
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<{ kind: "timeout" }>((resolve) => {
+      timer = setTimeout(() => resolve({ kind: "timeout" }), this.admissionIpcTimeoutMs);
+    });
+    try {
+      return await Promise.race([settled, timeout]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
+  /** Historical observation only; never a completion fence or retry authority. */
+  async checkAdmissionStatus(handle: string): Promise<{ advisory: true; status: "intent" | "committed" | "inconclusive" }> {
+    const inconclusive = { advisory: true, status: "inconclusive" } as const;
+    const binding = this.admissionBindings.get(handle);
+    if (
+      !binding ||
+      binding.phase !== "ambiguous" ||
+      binding.id === null ||
+      this.disposed ||
+      binding.epoch !== this.epoch ||
+      this.state.phase !== "connected" ||
+      !this.state.managed
+    ) {
+      return inconclusive;
+    }
+    // One in-flight check per notice: a second click while checking sends no IPC.
+    if (binding.check === "checking" || binding.dismissInFlight) return inconclusive;
+    if (admissionCheckIpcOutstanding >= MAX_ADMISSION_CHECK_IPC_OUTSTANDING) {
+      binding.check = "inconclusive";
+      this.emitAdmissionChanged(binding);
+      return inconclusive;
+    }
+    const epoch = binding.epoch;
+    const id = binding.id;
+    binding.check = "checking";
+    this.emitAdmissionChanged(binding);
+    if (this.disposed) return inconclusive;
+    if (this.admissionBindings.get(handle) !== binding) return inconclusive;
+    if (binding.phase !== "ambiguous") {
+      if (binding.check === "checking") binding.check = "idle";
+      return inconclusive;
+    }
+    if (
+      binding.epoch !== epoch ||
+      this.epoch !== epoch ||
+      this.state.phase !== "connected" ||
+      !this.state.managed
+    ) {
+      if (binding.check === "checking") {
+        binding.check = "idle";
+        this.emitAdmissionChanged(binding);
+      }
+      return inconclusive;
+    }
+    admissionCheckIpcOutstanding += 1;
+    const outcome = await this.raceAdmissionIpc(
+      () => this.invoke("check_correlated_admission", { id }),
+      () => {
+        admissionCheckIpcOutstanding -= 1;
+      },
+    );
+    if (this.disposed) return inconclusive;
+    if (this.admissionBindings.get(handle) !== binding || binding.phase !== "ambiguous") {
+      return inconclusive;
+    }
+    if (outcome.kind === "timeout") {
+      if (this.epoch === epoch) {
+        binding.check = "inconclusive";
+      } else if (binding.check === "checking") {
+        binding.check = "idle";
+      }
+      this.emitAdmissionChanged(binding);
+      return inconclusive;
+    }
+    if (this.epoch !== epoch) {
+      // Fence stale results: never repaint a newer connection or binding.
+      if (binding.check === "checking") {
+        binding.check = "idle";
+        this.emitAdmissionChanged(binding);
+      }
+      return inconclusive;
+    }
+    let status: "intent" | "committed" | "inconclusive" = "inconclusive";
+    if (outcome.kind === "reply") {
+      const raw = outcome.value;
+      if (raw !== null && typeof raw === "object" && !Array.isArray(raw)) {
+        const result = raw as Record<string, unknown>;
+        if (
+          result.advisory === true &&
+          (result.status === "intent" ||
+            result.status === "committed" ||
+            result.status === "inconclusive")
+        ) {
+          status = result.status;
+        }
+      }
+    }
+    binding.check = status;
+    this.emitAdmissionChanged(binding);
+    return { advisory: true, status };
+  }
+
+  /**
+   * Dismiss one local admission notice. On the same live connection this asks
+   * the backend to release the unused reservation and removes the notice only
+   * after confirmation; failure keeps the notice with fixed error text so the
+   * user can try again. After a connection change the stale notice is removed
+   * locally without contacting the replacement daemon. This never resubmits,
+   * deletes a download, or restores an unconfirmed link.
+   */
+  async dismissAdmission(handle: string): Promise<boolean> {
+    if (this.disposed) return false;
+    const binding = this.admissionBindings.get(handle);
+    if (!binding || binding.phase !== "ambiguous") return false;
+    if (binding.dismissInFlight || binding.check === "checking") return false;
+    const sameConnection =
+      binding.epoch === this.epoch &&
+      binding.id !== null &&
+      this.state.phase === "connected" &&
+      this.state.managed === true;
+    if (!sameConnection) {
+      this.deleteAdmissionBinding(handle);
+      this.emit();
+      return true;
+    }
+    if (cleanupIpcOutstanding >= MAX_CLEANUP_IPC_OUTSTANDING) {
+      binding.dismissError = ADMISSION_DISMISS_BLOCKED_MESSAGE;
+      this.emitAdmissionChanged(binding);
+      return false;
+    }
+    const epoch = binding.epoch;
+    const id = binding.id;
+    if (id === null) return false;
+    binding.dismissInFlight = true;
+    binding.dismissError = null;
+    this.emitAdmissionChanged(binding);
+    if (this.disposed) return false;
+    if (this.admissionBindings.get(handle) !== binding) return false;
+    if (binding.phase !== "ambiguous") {
+      if (binding.dismissInFlight) binding.dismissInFlight = false;
+      return false;
+    }
+    if (
+      binding.epoch !== epoch ||
+      this.epoch !== epoch ||
+      this.state.phase !== "connected" ||
+      !this.state.managed
+    ) {
+      binding.dismissInFlight = false;
+      binding.dismissError = ADMISSION_DISMISS_STALE_MESSAGE;
+      this.emitAdmissionChanged(binding);
+      return false;
+    }
+    cleanupIpcOutstanding += 1;
+    const outcome = await this.raceAdmissionIpc(
+      () => this.invoke("release_correlated_admission", { id }),
+      () => {
+        cleanupIpcOutstanding -= 1;
+      },
+    );
+    if (this.disposed) return false;
+    if (this.admissionBindings.get(handle) !== binding || binding.phase !== "ambiguous") {
+      return false;
+    }
+    if (outcome.kind === "timeout") {
+      binding.dismissInFlight = false;
+      binding.dismissError =
+        this.epoch !== epoch
+          ? ADMISSION_DISMISS_STALE_MESSAGE
+          : ADMISSION_DISMISS_TIMEOUT_MESSAGE;
+      this.emitAdmissionChanged(binding);
+      return false;
+    }
+    if (this.epoch !== epoch) {
+      binding.dismissInFlight = false;
+      binding.dismissError = ADMISSION_DISMISS_STALE_MESSAGE;
+      this.emitAdmissionChanged(binding);
+      return false;
+    }
+    if (outcome.kind === "error") {
+      binding.dismissInFlight = false;
+      binding.dismissError = ADMISSION_DISMISS_FAILED_MESSAGE;
+      this.emitAdmissionChanged(binding);
+      return false;
+    }
+    const reply = outcome.value;
+    if (reply !== null && reply !== undefined) {
+      binding.dismissInFlight = false;
+      binding.dismissError = ADMISSION_DISMISS_FAILED_MESSAGE;
+      this.emitAdmissionChanged(binding);
+      return false;
+    }
+    this.deleteAdmissionBinding(handle);
+    this.emit();
+    return true;
+  }
+
+  /** Alias for the per-notice dismiss action. */
+  async dismissAdmissionNotice(handle: string): Promise<boolean> {
+    return this.dismissAdmission(handle);
+  }
+
+  private releaseAdmission(binding: AdmissionBinding): void {
+    this.scrubAdmissionLink(binding);
+    binding.phase = "cleanup";
+    if (binding.epoch !== this.epoch || this.disposed) return;
+    void this.tryReleaseAdmission(binding);
+  }
+
+  private async tryReleaseAdmission(binding: AdmissionBinding): Promise<void> {
+    if (binding.phase !== "cleanup" || binding.epoch !== this.epoch || this.disposed ||
+        this.admissionBindings.get(binding.handle) !== binding || cleanupIpcOutstanding >= MAX_CLEANUP_IPC_OUTSTANDING) return;
+    const now = this.admissionCleanupNow();
+    if (binding.cleanupInFlight && now - binding.cleanupStartedAt < this.admissionCleanupTimeoutMs) return;
+    const id = binding.id;
+    if (id === null) return;
+    binding.cleanupInFlight = true;
+    binding.cleanupStartedAt = now;
+    const generation = ++binding.cleanupGeneration;
+    cleanupIpcOutstanding += 1;
+    // Never forget until release is confirmed; cleanup is not checkable.
+    try {
+      const reply = await this.invoke("release_correlated_admission", { id });
+      if ((reply === null || reply === undefined) && !this.disposed && this.epoch === binding.epoch &&
+          binding.phase === "cleanup" && this.admissionBindings.get(binding.handle) === binding) {
+        this.deleteAdmissionBinding(binding.handle);
+      }
+    } catch {
+      // Cleanup cannot change an already captured result.
+    } finally {
+      cleanupIpcOutstanding -= 1;
+      if (binding.cleanupGeneration === generation) binding.cleanupInFlight = false;
+    }
+  }
+
+  /** Drop only cleanup present when a successful backend connection reset completed. */
+  private discardResetAdmissionCleanup(epoch: number): void {
+    for (const [handle, binding] of [...this.admissionBindings]) {
+      if (binding.phase === "cleanup" && binding.epoch < epoch) this.deleteAdmissionBinding(handle);
+    }
+  }
+
+  /** Retry only local cleanup, fairly and with a bounded wait when full. */
+  private async retryAdmissionCleanup(epoch: number): Promise<void> {
+    const eligible = [...this.admissionBindings.values()].filter((binding) =>
+      binding.phase === "cleanup" && binding.id !== null && binding.epoch === epoch &&
+      (!binding.cleanupInFlight || this.admissionCleanupNow() - binding.cleanupStartedAt >= this.admissionCleanupTimeoutMs),
+    );
+    if (eligible.length === 0) return;
+    const start = this.admissionCleanupCursor % eligible.length;
+    const count = Math.min(MAX_CLEANUP_RETRIES_PER_ADD, eligible.length);
+    this.admissionCleanupCursor = (start + count) % eligible.length;
+    const retries = Array.from({ length: count }, (_, index) =>
+      this.tryReleaseAdmission(eligible[(start + index) % eligible.length]),
+    );
+    if (this.admissionBindings.size < MAX_ADMISSION_BINDINGS) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        Promise.all(retries),
+        new Promise<void>((resolve) => { timer = setTimeout(resolve, CLEANUP_WAIT_MS); }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
   }
 
   /**
@@ -990,9 +1732,9 @@ export class NativeQueueController {
       id: ++this.batchRecoverySeq,
       acceptedCount,
       results: results.map((result) => ({ ...result })),
-      uncertain,
-      unsent,
-      rejected,
+      uncertain: [...uncertain],
+      unsent: [...unsent],
+      rejected: [...rejected],
     });
   }
 
@@ -1011,16 +1753,25 @@ export class NativeQueueController {
     const uncertain: string[] = [];
     const unsent: string[] = [];
     const rejected: string[] = [];
+    const seenUrls = new Set(context.attemptedUrls);
 
     for (const result of context.results) {
       const line = context.plan[result.index]?.line ?? result.line;
       if (result.status === "ambiguous") uncertain.push(line);
       else if (result.status === "unattempted") unsent.push(line);
       else if (result.status === "invalid" || result.status === "failed") rejected.push(line);
+      const entry = context.plan[result.index];
+      if (entry?.kind === "url") seenUrls.add(entry.url);
     }
 
-    let next = context.nextIndex;
-    if (context.inFlight && next < context.plan.length) {
+    // A result may already have been pushed before a synchronous reconnect
+    // from an onChange subscriber; never replay that settled index as tail.
+    let next = context.results.reduce(
+      (max, result) => Math.max(max, result.index + 1),
+      context.nextIndex,
+    );
+    const collisionDecisionInFlight = this.state.collision?.phase === "submitting";
+    if ((context.inFlight || collisionDecisionInFlight) && next < context.plan.length) {
       const entry = context.plan[next];
       uncertain.push(entry.line);
       displayResults.push(
@@ -1031,14 +1782,32 @@ export class NativeQueueController {
           "In-flight outcome unknown after the connection changed.",
         ),
       );
+      if (entry.kind === "url") seenUrls.add(entry.url);
       next += 1;
+    } else if (
+      this.state.collision?.phase === "pending" &&
+      next < context.plan.length
+    ) {
+      const entry = context.plan[next];
+      if (entry.kind === "url" && context.attemptedUrls.has(entry.url)) {
+        // The original add definitively collided and no decision was sent, so
+        // the URL is safe to restore as unattempted; only later exact repeats
+        // are duplicates.
+        unsent.push(entry.line);
+        displayResults.push(this.batchResult(entry, "unattempted"));
+        seenUrls.add(entry.url);
+        next += 1;
+      }
     }
     for (let index = next; index < context.plan.length; index++) {
       const entry = context.plan[index];
       if (entry.kind === "invalid") {
         rejected.push(entry.line);
         displayResults.push(this.batchResult(entry, "invalid", entry.reason));
+      } else if (entry.kind === "url" && seenUrls.has(entry.url)) {
+        displayResults.push(this.batchResult(entry, "duplicateInBatch"));
       } else {
+        if (entry.kind === "url") seenUrls.add(entry.url);
         unsent.push(entry.line);
         displayResults.push(
           this.batchResult(
@@ -1055,22 +1824,50 @@ export class NativeQueueController {
     context.recoveryRecorded = true;
   }
 
+  private projectSelectedRetire(): SelectedRetireState | null {
+    const op = this.state.selectedRetire;
+    if (op === null || op === undefined) return null;
+    const projected: SelectedRetireState = {
+      running: op.running === true,
+      ...(op.previousConnection === true ? { previousConnection: true } : {}),
+      results: op.results.map((result) => ({
+        index: result.index,
+        status: result.status,
+      })),
+    };
+    if (op.notice === SELECTED_RETIRE_UNCONFIRMED_NOTICE) {
+      projected.notice = SELECTED_RETIRE_UNCONFIRMED_NOTICE;
+    }
+    return projected;
+  }
+
   private emit(): void {
     if (this.disposed) return;
+    // Project the real connection epoch into public state so direct
+    // `state.connectionSeq` reads never go stale; snapshots below clone it.
+    this.state.connectionSeq = this.epoch;
+    const admissionNotices = this.admissionNoticeList();
+    this.state.admissionNotices = admissionNotices;
     this.onChange({
       phase: this.state.phase,
+      connectionSeq: this.state.connectionSeq,
       items: this.state.items.map((i) => ({ ...i })),
       error: this.state.error,
       refreshing: this.state.refreshing,
       controllingId: this.state.controllingId,
+      selectedPauseAvailable: this.state.selectedPauseAvailable ?? false,
+      selectedPause: this.state.selectedPause ? { ...this.state.selectedPause, results: this.state.selectedPause.results.map(r => ({ ...r })) } : null,
+      selectedRetire: this.projectSelectedRetire(),
       adding: this.state.adding ?? false,
       addOutcome: this.state.addOutcome ?? null,
+      collision: this.state.collision ? { ...this.state.collision } : null,
       batch: this.state.batch
         ? {
             ...this.state.batch,
             results: this.state.batch.results.map((result) => ({ ...result })),
           }
         : null,
+      admissionNotices: admissionNotices.map((notice) => ({ ...notice })),
       managed: this.state.managed ?? false,
       rateLimitBps: this.state.rateLimitBps ?? null,
       rateLoading: this.state.rateLoading ?? false,
@@ -1083,6 +1880,11 @@ export class NativeQueueController {
       maxConcurrentError: this.state.maxConcurrentError ?? null,
       maxConcurrentUnconfirmed: this.state.maxConcurrentUnconfirmed ?? false,
       maxConcurrentRestartPending: this.state.maxConcurrentRestartPending ?? false,
+      downloadDir: this.state.downloadDir ?? null,
+      downloadDirLoading: this.state.downloadDirLoading ?? false,
+      downloadDirSaving: this.state.downloadDirSaving ?? false,
+      downloadDirError: this.state.downloadDirError ?? null,
+      downloadDirUnconfirmed: this.state.downloadDirUnconfirmed ?? false,
       locationOpeningId: this.state.locationOpeningId ?? null,
       locationError: this.state.locationError ?? null,
       locationErrorId: this.state.locationErrorId ?? null,
@@ -1127,7 +1929,23 @@ export class NativeQueueController {
     this.recordBulkUncertainty(action, this.bulkSummaryEpoch === this.epoch);
   }
 
-  private recordBulkUncertainty(action: BulkAction, sameConnection: boolean): void {
+  /**
+   * Promote every still-pending retirement from a superseded connection into
+   * one conservative notice on the new connection. The controller cannot know
+   * whether the old daemon received the POST before the epoch changed, so the
+   * notice says it may have been sent and may have completed; it never retries
+   * or targets the replacement connection.
+   */
+  private noteRetireUncertainties(): void {
+    for (const pending of this.retirePending.values()) {
+      if (pending.epoch === this.epoch || pending.recorded) continue;
+      if (!this.retireDispatchStarted.has(pending)) continue;
+      pending.recorded = true;
+      this.recordBulkUncertainty("retireRecord", false);
+    }
+  }
+
+  private recordBulkUncertainty(action: UncertaintyAction, sameConnection: boolean): void {
     const notices = this.state.bulkUncertainties ?? [];
     notices.push({
       id: ++this.bulkUncertaintySeq,
@@ -1205,8 +2023,131 @@ export class NativeQueueController {
     this.emit();
   }
 
+  private retireIpcSlotAvailable(): boolean {
+    return this.retireIpcOutstanding < MAX_OUTSTANDING_RETIRE_IPC;
+  }
+
+  private failRetireIpcCapacity(): false {
+    this.state.error = RETIRE_IPC_CAPACITY_MESSAGE;
+    this.emit();
+    return false;
+  }
+
+  private reserveRetireIpcSlot(): (() => void) | null {
+    if (!this.retireIpcSlotAvailable()) return null;
+    this.retireIpcOutstanding += 1;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.retireIpcOutstanding -= 1;
+    };
+  }
+
+  private startRetireSnapshotIpc(
+    args: {
+      snapshotEpoch: number;
+      id: string;
+      incarnation: string;
+    },
+    dispatchMarker?: object,
+  ):
+    | { ok: true; pending: Promise<unknown> }
+    | { ok: false; capacity: true }
+    | { ok: false; capacity: false; error: unknown } {
+    const release = this.reserveRetireIpcSlot();
+    if (release === null) return { ok: false, capacity: true };
+    let pending: Promise<unknown>;
+    try {
+      if (dispatchMarker !== undefined) {
+        this.retireDispatchStarted.add(dispatchMarker);
+      }
+      pending = Promise.resolve(
+        this.invoke("retire_from_queue_snapshot", args),
+      );
+    } catch (error) {
+      release();
+      return { ok: false, capacity: false, error };
+    }
+    void pending.then(release, release);
+    return { ok: true, pending };
+  }
+
+  private releaseActiveSelectedRetire(active: ActiveSelectedRetire | null): void {
+    if (active === null) return;
+    active.targets = null;
+    active.op = null;
+    if (this.activeSelectedRetire === active) this.activeSelectedRetire = null;
+  }
+
+  private setSelectedRetireUnconfirmedNotice(op: SelectedRetireState): void {
+    op.notice = SELECTED_RETIRE_UNCONFIRMED_NOTICE;
+    // Keep the legacy error channel informative only when it is empty or
+    // already this action's fixed notice. An unrelated user/controller error
+    // is left intact and the dedicated selected notice still carries the
+    // unconfirmed outcome.
+    if (
+      this.state.error === null ||
+      this.state.error === SELECTED_RETIRE_UNCONFIRMED_NOTICE
+    ) {
+      this.state.error = SELECTED_RETIRE_UNCONFIRMED_NOTICE;
+    }
+  }
+
+  private markSelectedRetirePreviousConnection(): void {
+    this.releaseActiveSelectedRetire(this.activeSelectedRetire);
+    const op = this.state.selectedRetire;
+    if (op === null || op === undefined) return;
+    op.previousConnection = true;
+    op.running = false;
+    let unconfirmed = op.notice === SELECTED_RETIRE_UNCONFIRMED_NOTICE;
+    for (const result of op.results) {
+      if (result.status === "requesting") {
+        result.status = this.retireDispatchStarted.has(result)
+          ? "unconfirmed"
+          : "not-attempted";
+      }
+      if (result.status === "unconfirmed") unconfirmed = true;
+    }
+    if (unconfirmed) this.setSelectedRetireUnconfirmedNotice(op);
+  }
+
+  private clearSelectedRetireOnDispose(): void {
+    this.releaseActiveSelectedRetire(this.activeSelectedRetire);
+    this.state.selectedRetire = null;
+  }
+
+  private selectedRetireOutcomeUnresolved(op: SelectedRetireState): boolean {
+    if (op.running || op.previousConnection === true) return true;
+    return op.results.some((result) => result.status !== "acknowledged");
+  }
+
+  dismissSelectedRetire(): boolean {
+    if (this.disposed) return false;
+    const op = this.state.selectedRetire;
+    if (op === null || op === undefined || op.running) return false;
+    if (this.activeSelectedRetire !== null && this.activeSelectedRetire.op === op) return false;
+    this.state.selectedRetire = null;
+    this.emit();
+    return true;
+  }
+
   private resetBulkState(): void {
-    this.noteBulkUncertainty();
+    this.backendSnapshotEpoch = null;
+    this.state.selectedPauseAvailable = false;
+    if (this.state.selectedPause) {
+      this.state.selectedPause = { ...this.state.selectedPause, running: false, previousConnection: true };
+    }
+    if (this.disposed) {
+      this.retirePending.clear();
+      this.clearSelectedRetireOnDispose();
+      this.state.bulkUncertainties = [];
+      this.state.bulkUncertaintyOverflow = 0;
+    } else {
+      this.noteBulkUncertainty();
+      this.noteRetireUncertainties();
+      this.markSelectedRetirePreviousConnection();
+    }
     this.bulkEpoch = null;
     this.bulkSeq += 1;
     this.bulkAwaitingReply = false;
@@ -1237,6 +2178,16 @@ export class NativeQueueController {
     this.state.maxConcurrentError = this.maxConcurrentPoisoned
       ? MAX_CONCURRENT_UNCONFIRMED_MESSAGE
       : null;
+  }
+
+  private resetDownloadDirState(): void {
+    this.state.downloadDir = null;
+    this.state.downloadDirLoading = false;
+    this.state.downloadDirSaving = false;
+    this.state.downloadDirUnconfirmed =
+      this.downloadDirPoisoned || this.maxConcurrentPoisoned;
+    this.state.downloadDirError =
+      this.state.downloadDirUnconfirmed ? DOWNLOAD_DIR_UNCONFIRMED_MESSAGE : null;
   }
 
   private hashDefaultPoisoned(): boolean {
@@ -2550,7 +3501,10 @@ export class NativeQueueController {
   async connect(endpoint: string, token: string): Promise<void> {
     if (this.disposed) return;
     this.epoch += 1;
+    this.state.connectionSeq = this.epoch;
+    this.handleAdmissionConnectionChange();
     this.captureAbandonedBatch();
+    this.cancelPendingCollision();
     const epoch = this.epoch;
     this.clearStreamState();
     this.resetBulkState();
@@ -2564,6 +3518,9 @@ export class NativeQueueController {
     this.maxConcurrentWriteEpoch = null;
     this.maxConcurrentLoadPromise = null;
     this.maxConcurrentLoadEpoch = null;
+    this.downloadDirWriteEpoch = null;
+    this.downloadDirLoadPromise = null;
+    this.downloadDirLoadEpoch = null;
     this.batchEpoch = null;
     this.batchIdentity = null;
     this.state.batch = null;
@@ -2577,6 +3534,7 @@ export class NativeQueueController {
     this.state.addOutcome = null;
     this.state.batch = null;
     this.resetMaxConcurrentState();
+    this.resetDownloadDirState();
     this.resetHashState();
     this.state.managed = false;
     this.state.rateLimitBps = null;
@@ -2610,6 +3568,7 @@ export class NativeQueueController {
       this.state.addOutcome = null;
       this.state.batch = null;
       this.resetMaxConcurrentState();
+    this.resetDownloadDirState();
       this.state.managed = false;
       this.state.rateLimitBps = null;
       this.state.rateLoading = false;
@@ -2639,6 +3598,7 @@ export class NativeQueueController {
       this.state.addOutcome = null;
       this.state.batch = null;
       this.resetMaxConcurrentState();
+    this.resetDownloadDirState();
       this.state.managed = false;
       this.state.rateLimitBps = null;
       this.state.rateLoading = false;
@@ -2654,6 +3614,7 @@ export class NativeQueueController {
       this.emit();
       return;
     }
+    this.discardResetAdmissionCleanup(epoch);
     this.state.phase = "connected";
     this.state.items = items;
     this.state.error = null;
@@ -2663,6 +3624,7 @@ export class NativeQueueController {
     this.state.addOutcome = null;
     this.state.batch = null;
     this.resetMaxConcurrentState();
+    this.resetDownloadDirState();
     this.resetHashState();
     this.state.managed = false;
     this.state.rateLimitBps = null;
@@ -2699,7 +3661,10 @@ export class NativeQueueController {
     if (this.disposed) return false;
     if (this.managedEpoch === this.epoch) return false;
     this.epoch += 1;
+    this.state.connectionSeq = this.epoch;
+    this.handleAdmissionConnectionChange();
     this.captureAbandonedBatch();
+    this.cancelPendingCollision();
     const epoch = this.epoch;
     this.managedEpoch = epoch;
     this.managedStoreEpoch = epoch;
@@ -2713,6 +3678,9 @@ export class NativeQueueController {
     this.maxConcurrentWriteEpoch = null;
     this.maxConcurrentLoadPromise = null;
     this.maxConcurrentLoadEpoch = null;
+    this.downloadDirWriteEpoch = null;
+    this.downloadDirLoadPromise = null;
+    this.downloadDirLoadEpoch = null;
     this.batchEpoch = null;
     this.batchIdentity = null;
     this.state.batch = null;
@@ -2726,6 +3694,7 @@ export class NativeQueueController {
     this.state.addOutcome = null;
     this.state.batch = null;
     this.resetMaxConcurrentState();
+    this.resetDownloadDirState();
     this.resetHashState();
     this.state.managed = false;
     this.state.rateLimitBps = null;
@@ -2760,6 +3729,7 @@ export class NativeQueueController {
         this.state.addOutcome = null;
         this.state.batch = null;
         this.resetMaxConcurrentState();
+    this.resetDownloadDirState();
         this.state.managed = false;
         this.state.rateLimitBps = null;
         this.state.rateLoading = false;
@@ -2792,6 +3762,7 @@ export class NativeQueueController {
         this.state.addOutcome = null;
         this.state.batch = null;
         this.resetMaxConcurrentState();
+    this.resetDownloadDirState();
         this.state.managed = false;
         this.state.rateLimitBps = null;
         this.state.rateLoading = false;
@@ -2809,6 +3780,7 @@ export class NativeQueueController {
       }
       if (epoch !== this.epoch || this.disposed) return false;
       if (this.managedEpoch !== epoch) return false;
+      this.discardResetAdmissionCleanup(epoch);
       this.state.phase = "connected";
       this.state.items = items;
       this.state.error = null;
@@ -2818,6 +3790,7 @@ export class NativeQueueController {
       this.state.addOutcome = null;
       this.state.batch = null;
       this.resetMaxConcurrentState();
+    this.resetDownloadDirState();
       this.resetHashState();
       this.state.managed = true;
       // The initial snapshot can already contain completed rows; remember them
@@ -2903,11 +3876,14 @@ export class NativeQueueController {
     if (seq !== this.refreshSeq) return { ok: true, code: null };
     let items: QueueItem[];
     let cursor = 0;
+    let backendEpoch: number | null = null;
     try {
       const snapshot = sanitizeSnapshotPayload(raw);
       if (snapshot === null) throw "invalidResponse";
       items = sanitizeList(snapshot.items);
       cursor = snapshot.streamSeq;
+      const candidate = !Array.isArray(raw) && raw !== null && typeof raw === "object" ? (raw as Record<string, unknown>).epoch : null;
+      backendEpoch = typeof candidate === "number" && Number.isSafeInteger(candidate) && candidate >= 0 && snapshot.epoch === candidate ? candidate : null;
     } catch (err) {
       if (epoch !== this.epoch || this.disposed) return { ok: true, code: null };
       if (seq !== this.refreshSeq) return { ok: true, code: null };
@@ -2919,6 +3895,8 @@ export class NativeQueueController {
     if (epoch !== this.epoch || this.disposed) return { ok: true, code: null };
     if (seq !== this.refreshSeq) return { ok: true, code: null };
     this.state.phase = "connected";
+    this.backendSnapshotEpoch = backendEpoch;
+    this.state.selectedPauseAvailable = backendEpoch !== null;
     // Capture the current suspicion set before this read replaces it, so a
     // fresh follow-up read that is still ambiguous does not trigger an
     // unbounded chain of reads. Only a newly suspected id starts one.
@@ -2989,7 +3967,62 @@ export class NativeQueueController {
     return { ok: true, code: null };
   }
 
-  async control(action: "pause" | "resume" | "removeRecord", id: string): Promise<void> {
+  /** Acknowledgments are request receipts, never optimistic lifecycle updates. */
+  async pauseSelected(targets: SelectedPauseTarget[]): Promise<boolean> {
+    const epoch = this.epoch;
+    const snapshotEpoch = this.backendSnapshotEpoch;
+    const captured = targets.map(target => ({ id: target.id, addedAt: target.addedAt }));
+    const current = (target: SelectedPauseTarget): boolean => {
+      const matching = this.state.items.filter(row => row.id === target.id);
+      return matching.length === 1 && matching[0].selectedPauseGenerationReliable === true &&
+        reliableSelectedGeneration(target.addedAt) && matching[0].addedAt === target.addedAt;
+    };
+    if (this.disposed || this.state.phase !== "connected" || snapshotEpoch === null ||
+        this.controlEpoch === epoch || this.bulkEpoch === epoch || captured.length === 0 || captured.length > 100 ||
+        new Set(captured.map(target => target.id)).size !== captured.length ||
+        captured.some(target => !current(target))) return false;
+    this.controlEpoch = epoch;
+    const operation = { running: true, results: captured.map(target => ({ ...target,
+      name: safeSelectedName(this.state.items.find(row => row.id === target.id && row.addedAt === target.addedAt)!.name, target.id),
+      status: "not-attempted" as "acknowledged" | "unconfirmed" | "not-attempted" })) };
+    this.state.selectedPause = operation;
+    this.emit();
+    try {
+      for (const result of operation.results) {
+        if (this.disposed || this.epoch !== epoch || this.backendSnapshotEpoch !== snapshotEpoch ||
+            !current(result)) break;
+        result.status = "unconfirmed";
+        this.emit();
+        // An observer can synchronously trigger a state update during emit.
+        if (this.disposed || this.epoch !== epoch || this.backendSnapshotEpoch !== snapshotEpoch ||
+            !current(result)) {
+          result.status = "not-attempted";
+          break;
+        }
+        try {
+          const raw = await this.invoke("pause_from_queue_snapshot", { snapshotEpoch, id: result.id });
+          if (this.disposed || this.epoch !== epoch) break;
+          if (raw === null || typeof raw !== "object") break;
+          const ack = raw as Record<string, unknown>;
+          if (ack.acknowledged !== true || ack.action !== "pause" || ack.id !== result.id) break;
+          result.status = "acknowledged";
+          this.emit();
+        } catch { break; }
+      }
+      // A superseded request may still have applied to the old daemon. Follow
+      // the existing bulk reconciliation path without sending another action.
+      if (!this.disposed) await this.reconcileAfterBulk();
+      return !this.disposed && this.epoch === epoch && operation.results.every(r => r.status === "acknowledged");
+    } finally {
+      if (this.epoch === epoch && this.controlEpoch === epoch) {
+        this.controlEpoch = null;
+        operation.running = false;
+        if (!this.disposed) this.emit();
+      }
+    }
+  }
+
+  async control(action: "pause" | "resume", id: string): Promise<void> {
     if (this.disposed) return;
     if (this.state.phase !== "connected") return;
     if (this.controlEpoch === this.epoch) return;
@@ -3028,6 +4061,437 @@ export class NativeQueueController {
     }
   }
 
+  private captureSelectedRetireTargets(
+    raw: unknown,
+    items: readonly QueueItem[],
+    epoch: number,
+  ): ReadonlyArray<CapturedSelectedRetireTarget> | null {
+    try {
+      if (!Array.isArray(raw)) return null;
+      const length = raw.length;
+      if (length === 0 || length > MAX_SELECTED_RETIRE_TARGETS) return null;
+      const seen = new Set<string>();
+      const captured: CapturedSelectedRetireTarget[] = [];
+      for (let index = 0; index < length; index += 1) {
+        let id: unknown;
+        let incarnation: unknown;
+        let connectionKey: unknown;
+        try {
+          const entry: unknown = raw[index];
+          if (entry === null || typeof entry !== "object" || Array.isArray(entry)) return null;
+          const target = entry as Record<string, unknown>;
+          id = target.id;
+          incarnation = target.incarnation;
+          connectionKey = target.connectionKey;
+        } catch {
+          return null;
+        }
+        if (
+          typeof id !== "string" ||
+          id.length === 0 ||
+          id.length > MAX_SELECTED_RETIRE_ID_LENGTH ||
+          seen.has(id)
+        ) {
+          return null;
+        }
+        if (!validRecordIncarnation(incarnation)) return null;
+        if (
+          typeof connectionKey !== "number" ||
+          !Number.isSafeInteger(connectionKey) ||
+          connectionKey <= 0 ||
+          connectionKey >= Number.MAX_SAFE_INTEGER ||
+          connectionKey !== epoch
+        ) {
+          return null;
+        }
+        let matching: QueueItem | null = null;
+        let count = 0;
+        for (const row of items) {
+          if (row.id !== id) continue;
+          count += 1;
+          if (count === 1) matching = row;
+          else break;
+        }
+        if (count !== 1 || matching === null) return null;
+        const rowIncarnation: unknown = matching.incarnation;
+        if (!validRecordIncarnation(rowIncarnation) || rowIncarnation !== incarnation) return null;
+        seen.add(id);
+        captured.push(Object.freeze({ id, incarnation, connectionKey }));
+      }
+      return captured;
+    } catch {
+      return null;
+    }
+  }
+
+  private selectedRetireTargetsCurrent(
+    targets: ReadonlyArray<CapturedSelectedRetireTarget>,
+    epoch: number,
+    fromIndex: number,
+  ): boolean {
+    if (fromIndex < 0 || fromIndex > targets.length) return false;
+    for (let index = fromIndex; index < targets.length; index += 1) {
+      const target = targets[index];
+      if (target.connectionKey !== epoch) return false;
+      let matching: QueueItem | null = null;
+      let count = 0;
+      for (const row of this.state.items) {
+        if (row.id !== target.id) continue;
+        count += 1;
+        if (count === 1) matching = row;
+        else break;
+      }
+      if (count !== 1 || matching === null) return false;
+      const currentToken: unknown = matching.incarnation;
+      if (!validRecordIncarnation(currentToken) || currentToken !== target.incarnation) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private selectedRetireReservationValid(
+    active: ActiveSelectedRetire,
+    epoch: number,
+    snapshotEpoch: number,
+  ): boolean {
+    return (
+      !this.disposed &&
+      this.epoch === epoch &&
+      this.activeSelectedRetire === active &&
+      this.controlEpoch === epoch &&
+      this.state.phase === "connected" &&
+      this.backendSnapshotEpoch === snapshotEpoch
+    );
+  }
+
+  private selectedRetireFence(active: ActiveSelectedRetire, remainingFrom: number): boolean {
+    if (this.disposed || this.epoch !== active.epoch) return false;
+    if (this.activeSelectedRetire !== active) return false;
+    if (this.state.phase !== "connected") return false;
+    if (this.backendSnapshotEpoch !== active.snapshotEpoch) return false;
+    if (this.controlEpoch !== active.epoch) return false;
+    const targets = active.targets;
+    if (targets === null) return false;
+    if (remainingFrom < 0 || remainingFrom >= targets.length) return false;
+    return this.selectedRetireTargetsCurrent(targets, active.epoch, remainingFrom);
+  }
+
+  /**
+   * Retire each captured selected record sequentially through the distinct
+   * conditional snapshot route. Every target is validated and copied before
+   * any request; per-item projected state carries only request index and
+   * status. A connection change preserves a bounded previous-connection result
+   * and late replies never mutate or retarget the replacement connection.
+   * Exclusion stays held while an IPC promise is pending and is never released
+   * on a timeout, which could permit overlapping mutation. Ordinary Rust HTTP
+   * calls have a timeout, but a stuck IPC promise that never settles remains a
+   * limitation until an explicit connection change or dispose.
+   */
+  async retireSelected(targets: ReadonlyArray<SelectedRemovalTarget>): Promise<boolean> {
+    if (this.disposed) return false;
+    if (this.state.phase !== "connected") return false;
+    const epoch = this.epoch;
+    if (this.controlEpoch === epoch || this.bulkEpoch === epoch) return false;
+    if (this.activeSelectedRetire !== null) return false;
+    const prior = this.state.selectedRetire;
+    if (prior !== null && prior !== undefined && this.selectedRetireOutcomeUnresolved(prior)) {
+      return false;
+    }
+    const snapshotEpoch = this.backendSnapshotEpoch;
+    if (
+      typeof snapshotEpoch !== "number" ||
+      !Number.isSafeInteger(snapshotEpoch) ||
+      snapshotEpoch < 0
+    ) {
+      return false;
+    }
+    if (!this.retireIpcSlotAvailable()) return this.failRetireIpcCapacity();
+
+    // Reserve the shared exclusion before reading or iterating any
+    // caller-controlled target property. A hostile getter can synchronously
+    // invoke another controller action; that action must observe this
+    // reservation and fail closed rather than overlap with or be overwritten
+    // by this invocation.
+    const active: ActiveSelectedRetire = {
+      epoch,
+      snapshotEpoch,
+      op: null,
+      targets: null,
+    };
+    this.controlEpoch = epoch;
+    this.activeSelectedRetire = active;
+    let op: SelectedRetireState | null = null;
+    try {
+      const captured = this.captureSelectedRetireTargets(targets, this.state.items, epoch);
+      if (captured === null) return false;
+      if (!this.selectedRetireReservationValid(active, epoch, snapshotEpoch)) return false;
+      if (!this.selectedRetireTargetsCurrent(captured, epoch, 0)) return false;
+      if (!this.selectedRetireReservationValid(active, epoch, snapshotEpoch)) return false;
+      if (!this.retireIpcSlotAvailable()) return this.failRetireIpcCapacity();
+
+      const results: SelectedRetireResult[] = captured.map((_, index) => ({
+        index,
+        status: "not-attempted",
+      }));
+      const operation: SelectedRetireState = { running: true, results };
+      op = operation;
+      active.op = operation;
+      active.targets = captured;
+      this.state.selectedRetire = operation;
+      for (let index = 0; index < captured.length; index += 1) {
+        if (!this.selectedRetireFence(active, index)) break;
+        if (!this.retireIpcSlotAvailable()) {
+          this.state.error = RETIRE_IPC_CAPACITY_MESSAGE;
+          this.emit();
+          break;
+        }
+        const result = results[index];
+        const target = captured[index];
+        result.status = "requesting";
+        this.emit();
+        if (!this.selectedRetireFence(active, index)) {
+          if (
+            result.status === "requesting" &&
+            !this.disposed &&
+            this.epoch === epoch &&
+            this.activeSelectedRetire === active
+          ) {
+            result.status = "not-attempted";
+            this.emit();
+          }
+          break;
+        }
+        let raw: unknown;
+        try {
+          const started = this.startRetireSnapshotIpc(
+            {
+              snapshotEpoch,
+              id: target.id,
+              incarnation: target.incarnation,
+            },
+            result,
+          );
+          if (!started.ok) {
+            if (started.capacity) {
+              if (
+                !this.disposed &&
+                this.epoch === epoch &&
+                this.activeSelectedRetire === active
+              ) {
+                result.status = "not-attempted";
+                this.state.error = RETIRE_IPC_CAPACITY_MESSAGE;
+                this.emit();
+              }
+              break;
+            }
+            throw started.error;
+          }
+          raw = await started.pending;
+        } catch {
+          if (this.disposed || this.epoch !== epoch || this.activeSelectedRetire !== active) {
+            return false;
+          }
+          result.status = "unconfirmed";
+          this.setSelectedRetireUnconfirmedNotice(operation);
+          this.emit();
+          break;
+        }
+        if (this.disposed || this.epoch !== epoch || this.activeSelectedRetire !== active) {
+          return false;
+        }
+        let acknowledged: unknown;
+        let action: unknown;
+        let ackId: unknown;
+        let exactAck = false;
+        try {
+          const ack = raw as Record<string, unknown> | null;
+          if (ack !== null && typeof ack === "object" && !Array.isArray(ack)) {
+            acknowledged = ack.acknowledged;
+            action = ack.action;
+            ackId = ack.id;
+            exactAck =
+              acknowledged === true &&
+              action === "retireRecord" &&
+              ackId === target.id;
+          }
+        } catch {
+          exactAck = false;
+        }
+        if (
+          this.disposed ||
+          this.epoch !== epoch ||
+          this.activeSelectedRetire !== active ||
+          active.op !== operation ||
+          this.state.selectedRetire !== operation ||
+          this.controlEpoch !== epoch
+        ) {
+          return false;
+        }
+        if (!exactAck) {
+          result.status = "unconfirmed";
+          this.setSelectedRetireUnconfirmedNotice(operation);
+          this.emit();
+          break;
+        }
+        result.status = "acknowledged";
+        this.emit();
+      }
+      return (
+        !this.disposed &&
+        this.epoch === epoch &&
+        this.activeSelectedRetire === active &&
+        results.every((result) => result.status === "acknowledged")
+      );
+    } finally {
+      this.releaseActiveSelectedRetire(active);
+      if (this.controlEpoch === epoch) this.controlEpoch = null;
+      if (
+        op !== null &&
+        !this.disposed &&
+        this.epoch === epoch &&
+        this.state.selectedRetire === op &&
+        op.running
+      ) {
+        op.running = false;
+        this.emit();
+      }
+    }
+  }
+
+  /**
+   * Retire only the selected record metadata using the exact daemon-issued
+   * incarnation captured from the row snapshot and the UI connection key.
+   *
+   * Failures before IPC (connection changed, missing/malformed token, row
+   * missing/replaced/legacy) send no request and publish a fixed, honest
+   * message. The daemon revalidates the token under its per-record authority;
+   * a definitive rejection is classified without raw errors and an uncertain
+   * outcome is reported without retrying or claiming the queue refreshed.
+   * A confirmed receipt starts one post-action reconciliation read. If the
+   * connection changes while the request is in flight, its outcome becomes a
+   * persistent previous-connection notice on the replacement connection and is
+   * never retried or attributed to the new daemon.
+   */
+  async retireRecord(
+    id: string,
+    incarnation: string,
+    connectionKey: number,
+  ): Promise<boolean> {
+    if (this.disposed) return false;
+    if (this.state.phase !== "connected") return false;
+    if (this.controlEpoch === this.epoch) return false;
+    if (this.bulkEpoch === this.epoch) return false;
+    const epoch = this.epoch;
+    const snapshotEpoch = this.backendSnapshotEpoch;
+    const failLocal = (message: string): false => {
+      this.state.error = message;
+      this.emit();
+      return false;
+    };
+    if (
+      typeof connectionKey !== "number" ||
+      !Number.isSafeInteger(connectionKey) ||
+      connectionKey !== epoch
+    ) {
+      return failLocal(RECORD_RETIRE_CONNECTION_CHANGED_MESSAGE);
+    }
+    if (snapshotEpoch === null) {
+      return failLocal(RECORD_RETIRE_UNSUPPORTED_MESSAGE);
+    }
+    if (typeof id !== "string" || id.length === 0) {
+      return failLocal(RECORD_RETIRE_MALFORMED_MESSAGE);
+    }
+    if (!validRecordIncarnation(incarnation)) {
+      return failLocal(RECORD_RETIRE_MALFORMED_MESSAGE);
+    }
+    const matching = this.state.items.filter((row) => row.id === id);
+    if (matching.length !== 1) {
+      return failLocal(RECORD_RETIRE_STALE_MESSAGE);
+    }
+    const currentToken = matching[0].incarnation;
+    if (typeof currentToken !== "string" || currentToken.length === 0) {
+      return failLocal(RECORD_RETIRE_LEGACY_MESSAGE);
+    }
+    if (currentToken !== incarnation) {
+      return failLocal(RECORD_RETIRE_STALE_MESSAGE);
+    }
+    if (!this.retireIpcSlotAvailable()) {
+      return failLocal(RETIRE_IPC_CAPACITY_MESSAGE);
+    }
+
+    const opId = ++this.retireSeq;
+    const pendingOp = { epoch, recorded: false };
+    this.retirePending.set(opId, pendingOp);
+    this.controlEpoch = epoch;
+    this.state.controllingId = id;
+    this.emit();
+    try {
+      if (this.disposed || epoch !== this.epoch) return false;
+      const started = this.startRetireSnapshotIpc(
+        {
+          snapshotEpoch,
+          id,
+          incarnation,
+        },
+        pendingOp,
+      );
+      if (!started.ok) {
+        if (started.capacity) {
+          this.state.error = RETIRE_IPC_CAPACITY_MESSAGE;
+          this.emit();
+          return false;
+        }
+        throw started.error;
+      }
+      const raw = await started.pending;
+      if (this.disposed || epoch !== this.epoch) return false;
+      if (raw === null || typeof raw !== "object") {
+        this.state.error = RECORD_RETIRE_UNCONFIRMED_MESSAGE;
+        this.emit();
+        return false;
+      }
+      const ack = raw as Record<string, unknown>;
+      if (ack.acknowledged !== true || ack.action !== "retireRecord" || ack.id !== id) {
+        this.state.error = RECORD_RETIRE_UNCONFIRMED_MESSAGE;
+        this.emit();
+        return false;
+      }
+      // Exact ack validated: this op is no longer an unconfirmed POST, so a
+      // reconnect during the refresh below must not raise an uncertainty
+      // notice for it. Only this opId is cleared; busy protection via
+      // controlEpoch stays until the finally below settles.
+      this.retirePending.delete(opId);
+      const prior = this.refreshPromise !== null && this.refreshEpoch === epoch ? this.refreshPromise : null;
+      if (prior) {
+        await prior.then(() => {}, () => {});
+        if (epoch !== this.epoch || this.disposed) return false;
+      }
+      if (epoch !== this.epoch || this.disposed) return false;
+      await this.startRefresh();
+      return !this.disposed && epoch === this.epoch;
+    } catch (err) {
+      if (epoch !== this.epoch || this.disposed) return false;
+      this.state.error = mapRetireToSafeMessage(err);
+      const owned = this.refreshPromise !== null && this.refreshEpoch === epoch;
+      if (!owned) {
+        this.state.refreshing = false;
+      }
+      this.emit();
+      return false;
+    } finally {
+      this.retirePending.delete(opId);
+      const ownsControl = this.controlEpoch === epoch;
+      if (ownsControl) this.controlEpoch = null;
+      if (ownsControl && epoch === this.epoch && !this.disposed) {
+        if (this.state.controllingId === id) {
+          this.state.controllingId = null;
+          this.emit();
+        }
+      }
+    }
+  }
+
   /**
    * Apply Pause all or Resume all to the daemon's whole queue.
    *
@@ -3040,7 +4504,7 @@ export class NativeQueueController {
    * If the connection changes before the daemon answers, the outcome becomes a
    * persistent, previous-connection-scoped uncertainty notice instead of being
    * attributed to the replacement connection.
-   * Shares the single-control exclusion: one Pause/Resume/Remove or bulk op can
+   * Shares the single-control exclusion: one Pause/Resume/Retire or bulk op can
    * be in flight per connection epoch.
    */
   async bulkControl(action: BulkAction): Promise<boolean> {
@@ -3151,11 +4615,323 @@ export class NativeQueueController {
     await this.startRefresh();
   }
 
+  /** Resolve with the user's choice, null if the connection moved, or a
+   * `{ failed }` signal when the UI cannot safely present the decision. */
+  private waitForCollision(
+    epoch: number,
+    promptId: number,
+  ): Promise<CollisionAction | { failed: string } | null> {
+    return new Promise<CollisionAction | { failed: string } | null>((resolve) => {
+      this.collisionWait = { epoch, promptId, resolve };
+    });
+  }
+
+  /** Invalidate a pending prompt on a connection change; never retries. */
+  private cancelPendingCollision(): void {
+    const wait = this.collisionWait;
+    this.collisionWait = null;
+    this.collisionPromptId = null;
+    this.state.collision = null;
+    if (wait) wait.resolve(null);
+  }
+
+  /**
+   * Apply the user's collision choice exactly once.
+   *
+   * Returns false when no prompt is pending or it was already claimed; a
+   * double click therefore sends at most one decision POST. A stale epoch
+   * refuses the choice instead of forwarding it to a replacement daemon.
+   */
+  resolveCollision(action: CollisionAction): boolean {
+    if (this.disposed) return false;
+    const wait = this.collisionWait;
+    const prompt = this.state.collision;
+    if (!wait || !prompt || prompt.phase !== "pending") return false;
+    if (
+      wait.epoch !== this.epoch ||
+      wait.promptId !== this.collisionPromptId ||
+      this.state.phase !== "connected"
+    ) {
+      this.cancelPendingCollision();
+      this.emit();
+      return false;
+    }
+    this.state.collision = { ...prompt, phase: "submitting" as const };
+    this.collisionWait = null;
+    this.emit();
+    wait.resolve(action);
+    return true;
+  }
+
+  /**
+   * Fail a pending collision prompt closed when the UI cannot present choices
+   * safely (for example a fallback modal whose environment has no usable
+   * `inert`). The waiter is claimed before it is settled, so no decision can
+   * ever be sent, a second call cannot settle it twice, and the interrupted add
+   * resolves instead of hanging. The prompt is cleared; `message` is surfaced
+   * through the add result so the failure is visible and actionable. No daemon
+   * decision is sent; the unused one-use handle is discarded locally without
+   * blocking the UI, so nothing can be queued or replaced and the backend does
+   * not retain it until the next connection change.
+   */
+  failCollision(message: string): boolean {
+    if (this.disposed) return false;
+    const wait = this.collisionWait;
+    const prompt = this.state.collision;
+    if (!wait || !prompt || prompt.phase !== "pending") return false;
+    if (wait.promptId !== this.collisionPromptId || this.state.phase !== "connected") {
+      // The normal connection-change path owns this settlement.
+      this.cancelPendingCollision();
+      this.emit();
+      return false;
+    }
+    const handle = prompt.handle;
+    this.collisionWait = null;
+    this.collisionPromptId = null;
+    this.state.collision = null;
+    // A single add has no batch row to carry the message; a batch records it on
+    // the failed link instead.
+    if (this.activeBatch === null) {
+      this.state.addOutcome = null;
+      this.state.error = message;
+    }
+    this.emit();
+    wait.resolve({ failed: message });
+    this.discardCollisionHandle(handle);
+    return true;
+  }
+
+  /**
+   * Best-effort local discard of a handle the UI could not present. This never
+   * sends a daemon decision and never touches a newer prompt: it carries only
+   * the captured one-use handle, and the backend additionally fences the
+   * discard by connection epoch. Failures are ignored because a connection
+   * change also drops retained handles.
+   */
+  private discardCollisionHandle(handle: string): void {
+    try {
+      void this.invoke("discard_download_collision", { handle }).catch(() => {});
+    } catch {
+      // Local cleanup is best-effort and must never delay the failure path.
+    }
+  }
+
+  /** Close a terminal collision error notice. Never retries the decision. */
+  dismissCollision(): void {
+    if (this.disposed) return;
+    if (!this.state.collision || this.state.collision.phase !== "error") return;
+    this.collisionPromptId = null;
+    this.state.collision = null;
+    this.emit();
+  }
+
+  /**
+   * Clear only the prompt owned by `promptId`. A late continuation from an
+   * older prompt must not erase a newer prompt or clear its waiter.
+   */
+  private clearCollision(promptId?: number): void {
+    if (promptId !== undefined && promptId !== this.collisionPromptId) return;
+    this.collisionWait = null;
+    this.collisionPromptId = null;
+    if (this.state.collision !== null) {
+      this.state.collision = null;
+      this.emit();
+    }
+  }
+
+  /** Adopt the queued row after an accepted decision or plain add. */
+  private async adoptQueued(epoch: number): Promise<void> {
+    // Row adoption is best-effort. The queued acknowledgement is already
+    // accepted; a reconnect during this refresh must not downgrade it.
+    const prior =
+      this.refreshPromise !== null && this.refreshEpoch === epoch ? this.refreshPromise : null;
+    if (prior) {
+      await prior.then(
+        () => {},
+        () => {},
+      );
+    }
+    if (!this.disposed && epoch === this.epoch && this.addEpoch === epoch) {
+      await this.startRefresh();
+    }
+  }
+
+  /** Run the collision prompt, one decision POST, and the authoritative result. */
+  private async applyCollisionDecision(
+    epoch: number,
+    challenge: CollisionChallenge,
+    hashEnabled: boolean | undefined,
+    onAck?: (outcome: AcceptedAddOutcome, hashWarning?: string) => void,
+    onInflightChange?: (inflight: boolean) => void,
+  ): Promise<AddAttempt> {
+    const promptId = ++this.collisionSeq;
+    this.collisionPromptId = promptId;
+    this.state.collision = {
+      handle: challenge.handle,
+      filename: challenge.filename,
+      phase: "pending",
+    };
+    // The original add definitively collided; nothing was queued and no
+    // decision is in flight yet. Mark the link settled for recovery before
+    // announcing the prompt so a synchronous reconnect cannot mistake it for an
+    // in-flight add.
+    onInflightChange?.(false);
+    // Install the waiter BEFORE emitting. An onChange subscriber can
+    // synchronously resolve the prompt, dispose the controller, or reconnect.
+    // If the waiter did not exist yet, those paths would find no one to settle
+    // and this prompt would stay pending forever.
+    const pendingAction = this.waitForCollision(epoch, promptId);
+    this.emit();
+    const ownsPrompt = (): boolean =>
+      this.collisionPromptId === promptId && this.state.collision !== null;
+
+    const action = await pendingAction;
+    if (this.disposed) {
+      this.clearCollision(promptId);
+      return { kind: "stopped", code: "disposed" };
+    }
+    if (action === null || epoch !== this.epoch || this.addEpoch !== epoch) {
+      this.clearCollision(promptId);
+      return { kind: "ambiguous", code: "superseded" };
+    }
+    if (typeof action !== "string") {
+      // The UI could not safely present the decision. `failCollision` already
+      // cleared the prompt and claimed the waiter, so no choice is sent and the
+      // link settles as a definitive failure instead of hanging.
+      return { kind: "failed", code: "unsupported", message: action.failed };
+    }
+
+    // The decision POST may now reach the daemon; a reconnect from here on is
+    // genuinely ambiguous.
+    onInflightChange?.(true);
+    let raw: unknown;
+    try {
+      raw = await this.invoke("resolve_download_collision", {
+        handle: challenge.handle,
+        action,
+      });
+    } catch (err) {
+      if (this.disposed) {
+        this.clearCollision(promptId);
+        return { kind: "stopped", code: "disposed" };
+      }
+      if (action === "cancel") {
+        // A cancel can never queue a download. An unknown cancel outcome is
+        // still not an add, so never mark the link recoverable or ambiguous.
+        this.clearCollision(promptId);
+        return { kind: "cancelled" };
+      }
+      if (epoch !== this.epoch) {
+        this.clearCollision(promptId);
+        return { kind: "ambiguous", code: "superseded" };
+      }
+      const text = extractCodeText(err).toLowerCase();
+      if (text.includes("superseded")) {
+        this.clearCollision(promptId);
+        return { kind: "ambiguous", code: "superseded" };
+      }
+      let kind: "failed" | "ambiguous";
+      let message: string;
+      if (text.includes("collisionstale")) {
+        kind = "failed";
+        message = COLLISION_STALE_MESSAGE;
+      } else if (text.includes("collisionunconfirmed")) {
+        kind = "ambiguous";
+        message = COLLISION_UNCONFIRMED_MESSAGE;
+      } else if (
+        text.includes("unauthorized") ||
+        text.includes("invalidendpoint") ||
+        text.includes("emptytoken") ||
+        text.includes("invalidresponse")
+      ) {
+        kind = "failed";
+        message = COLLISION_FALLBACK;
+      } else {
+        kind = "ambiguous";
+        message = COLLISION_UNCONFIRMED_MESSAGE;
+      }
+      if (ownsPrompt()) {
+        this.state.collision = {
+          ...(this.state.collision ?? {
+            handle: challenge.handle,
+            filename: challenge.filename,
+            phase: "pending" as const,
+          }),
+          phase: "error" as const,
+          error: message,
+        };
+        this.emit();
+      }
+      return { kind, code: extractCodeText(err), message };
+    }
+    if (this.disposed) {
+      this.clearCollision(promptId);
+      return { kind: "stopped", code: "disposed" };
+    }
+    if (action === "cancel") {
+      this.clearCollision(promptId);
+      return { kind: "cancelled" };
+    }
+    if (epoch !== this.epoch) {
+      this.clearCollision(promptId);
+      return { kind: "ambiguous", code: "superseded" };
+    }
+
+    let status = "";
+    let hashRecorded: unknown;
+    if (raw !== null && typeof raw === "object") {
+      const dto = raw as Record<string, unknown>;
+      if (typeof dto.status === "string") status = dto.status;
+      hashRecorded = dto.hashRecorded;
+    }
+
+    if (status === "cancelled") {
+      this.clearCollision(promptId);
+      return { kind: "cancelled" };
+    }
+    if (status === "targetChanged") {
+      this.clearCollision(promptId);
+      return { kind: "failed", code: "targetchanged", message: COLLISION_TARGET_CHANGED_MESSAGE };
+    }
+    if (status !== "queued") {
+      // A success response we cannot parse may still have queued the file.
+      if (ownsPrompt()) {
+        this.state.collision = {
+          ...(this.state.collision ?? {
+            handle: challenge.handle,
+            filename: challenge.filename,
+            phase: "pending" as const,
+          }),
+          phase: "error" as const,
+          error: COLLISION_UNCONFIRMED_MESSAGE,
+        };
+        this.emit();
+      }
+      return { kind: "ambiguous", code: "invalidresponse", message: COLLISION_UNCONFIRMED_MESSAGE };
+    }
+
+    this.clearCollision(promptId);
+    // A queued decision that requested hashing but did not persist the intent
+    // leaves the accepted download without automatic hashing. Record one
+    // bounded warning; the accepted download is never retried.
+    const hashUnsaved =
+      hashEnabled === true && hashRecorded !== true;
+    if (hashUnsaved) this.recordHashIntentWarning();
+    onAck?.("queued", hashUnsaved ? HASH_INTENT_UNSAVED_MESSAGE : undefined);
+    this.state.addOutcome = "queued";
+    this.state.error = null;
+    await this.adoptQueued(epoch);
+    return { kind: "ok", outcome: "queued" };
+  }
+
   private async addAttempt(
     url: string,
     reportError: boolean,
-    onAck?: (outcome: AddOutcome, hashWarning?: string) => void,
+    onAck?: (outcome: AcceptedAddOutcome, hashWarning?: string) => void,
     hashEnabled?: boolean,
+    onInflightChange?: (inflight: boolean) => void,
+    batchIndex = 0,
+    singleAdd = false,
   ): Promise<AddAttempt> {
     if (this.disposed) return { kind: "stopped", code: "disposed" };
     if (this.state.phase !== "connected") return { kind: "stopped", code: "notconnected" };
@@ -3168,22 +4944,135 @@ export class NativeQueueController {
     this.emit();
     try {
       let raw: unknown;
+      let binding: AdmissionBinding | null = null;
       try {
-        // Per-batch hash choice is snapshotted once at submission. When the
-        // caller passes an explicit boolean, use the options IPC so the
-        // durable intent is bound to the confirmed queued id. Legacy callers
-        // without a snapshot keep the single-add route unchanged.
-        if (typeof hashEnabled === "boolean") {
-          raw = await this.invoke("add_download_with_options", { url, hash: hashEnabled });
+        // Managed non-hash adds use correlation; other calls keep their legacy
+        // bare or collision-capable options route.
+        const collisionRoute = typeof hashEnabled === "boolean" || this.state.managed;
+        if (this.state.managed === true && hashEnabled !== true) {
+          await this.retryAdmissionCleanup(epoch);
+          if (this.disposed || epoch !== this.epoch || this.addEpoch !== epoch) {
+            return { kind: "stopped", code: "superseded" };
+          }
+          if (cleanupIpcOutstanding >= MAX_CLEANUP_IPC_OUTSTANDING) {
+            if (reportError) this.state.error = ADMISSION_CLEANUP_BLOCKED_MESSAGE;
+            return { kind: "failed", code: "admissionCleanupUnavailable", message: ADMISSION_CLEANUP_BLOCKED_MESSAGE };
+          }
+          // Reserve a slot before awaiting IPC, including across epoch changes.
+          if (this.admissionBindings.size >= MAX_ADMISSION_BINDINGS) {
+            const cleanupBlocked = [...this.admissionBindings.values()].some((item) => item.phase === "cleanup");
+            const message = cleanupBlocked ? ADMISSION_CLEANUP_BLOCKED_MESSAGE : ADD_FALLBACK;
+            if (reportError) this.state.error = message;
+            return { kind: "failed", code: "admissionUnavailable", message };
+          }
+          const attempt = ++this.admissionHandleSeq;
+          const handle = `admission-${attempt}`;
+          binding = {
+            handle,
+            attempt,
+            batchIndex,
+            singleAdd,
+            originalLink: null,
+            id: null,
+            epoch,
+            phase: "reserving",
+            cleanupInFlight: false,
+            cleanupStartedAt: 0,
+            cleanupGeneration: 0,
+            check: "idle",
+            dismissInFlight: false,
+            dismissError: null,
+          };
+          this.admissionBindings.set(handle, binding);
+          let reservation: unknown;
+          try {
+            reservation = await this.invoke("reserve_correlated_admission");
+          } catch {
+            // No POST was attempted. An undelivered backend Prepared reservation
+            // may nevertheless remain there until its connection is reset.
+            this.deleteAdmissionBinding(handle);
+            if (reportError && epoch === this.epoch && !this.disposed) this.state.error = ADD_FALLBACK;
+            return { kind: "failed", code: "admissionUnavailable" };
+          }
+          const id = reservation !== null && typeof reservation === "object" && !Array.isArray(reservation)
+            ? (reservation as Record<string, unknown>).id : undefined;
+          if (typeof id !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id)) {
+            // No usable ID was received; no frontend cleanup is possible.
+            this.deleteAdmissionBinding(handle);
+            if (reportError && epoch === this.epoch && !this.disposed) this.state.error = ADD_FALLBACK;
+            return { kind: "failed", code: "admissionUnavailable" };
+          }
+          if (this.disposed || epoch !== this.epoch || this.addEpoch !== epoch) {
+            // No POST was attempted and the abandoned ID must never be sent on
+            // the replacement connection. A reservation that actually executed
+            // after the reset can remain orphaned in the backend until its next
+            // session reset; it is unavailable to this controller.
+            binding.phase = "unavailable";
+            if (this.admissionBindings.get(handle) === binding) this.deleteAdmissionBinding(handle);
+            return { kind: "stopped", code: "superseded" };
+          }
+          binding.id = id;
+          binding.originalLink = this.retainAdmissionLink(url);
+          binding.phase = "submitting";
+          try {
+            raw = await this.invoke("add_correlated_admission", { url, id });
+          } catch {
+            binding.phase = "ambiguous";
+            if (reportError && epoch === this.epoch && !this.disposed) this.state.error = ADD_AMBIGUOUS_MESSAGE;
+            this.emitAdmissionChanged(binding);
+            return { kind: "ambiguous", code: "admissionUnconfirmed" };
+          }
+          if (this.disposed || epoch !== this.epoch || this.addEpoch !== epoch) {
+            binding.phase = "ambiguous";
+            this.emitAdmissionChanged(binding);
+            return { kind: "ambiguous", code: "superseded" };
+          }
+          const receipt = raw !== null && typeof raw === "object" && !Array.isArray(raw)
+            ? raw as Record<string, unknown> : null;
+          if (receipt?.collision == null && (receipt?.status === "invalidInput" || receipt?.status === "collisionApprovalUnsupported" || receipt?.status === "unavailable")) {
+            this.releaseAdmission(binding);
+            if (reportError && epoch === this.epoch && !this.disposed) this.state.error = receipt.status === "collisionApprovalUnsupported"
+              ? mapToSafeMessage("collisionApprovalUnsupported", ADD_FALLBACK) : ADD_FALLBACK;
+            return { kind: "failed", code: "admissionRejected", message: receipt.status === "collisionApprovalUnsupported"
+              ? mapToSafeMessage("collisionApprovalUnsupported", ADD_FALLBACK) ?? ADD_FALLBACK : undefined };
+          }
+          const challenge = receipt?.status === "collision" ? parseCollisionChallenge(receipt.collision) : null;
+          if (!receipt || (receipt.status !== "queued" && receipt.status !== "duplicate" && receipt.status !== "collision") ||
+              (receipt.status === "collision" && !challenge) ||
+              (receipt.status !== "collision" && receipt.collision != null)) {
+            binding.phase = "ambiguous";
+            if (reportError && epoch === this.epoch && !this.disposed) this.state.error = ADD_AMBIGUOUS_MESSAGE;
+            this.emitAdmissionChanged(binding);
+            return { kind: "ambiguous", code: "admissionUnconfirmed" };
+          }
+          raw = { status: receipt.status, collision: challenge };
+        } else if (collisionRoute) {
+          raw = await this.invoke("add_download_with_options", {
+            url,
+            hash: hashEnabled === true,
+          });
         } else {
           raw = await this.invoke("add_download", { url });
         }
       } catch (err) {
+        if (binding?.phase === "submitting") {
+          binding.phase = "ambiguous";
+          if (reportError && epoch === this.epoch && !this.disposed) this.state.error = ADD_AMBIGUOUS_MESSAGE;
+          this.emitAdmissionChanged(binding);
+          return { kind: "ambiguous", code: "admissionUnconfirmed" };
+        }
         if (this.disposed) return { kind: "stopped", code: "disposed" };
         if (epoch !== this.epoch || this.addEpoch !== epoch) {
           return { kind: "ambiguous", code: "superseded" };
         }
         const classification = classifyAddError(err);
+        const errorText = extractCodeText(err).toLowerCase();
+        const definitiveMessage =
+          classification === "failed" &&
+          (errorText.includes("collisionapprovalunsupported") ||
+            errorText.includes("collisionpromptrequired"))
+            ? mapToSafeMessage(err, ADD_FALLBACK) ?? ADD_FALLBACK
+            : undefined;
         if (reportError) {
           this.state.addOutcome = null;
           this.state.error =
@@ -3194,7 +5083,7 @@ export class NativeQueueController {
         return classification === "stopped"
           ? { kind: "stopped", code: extractCodeText(err) }
           : classification === "failed"
-            ? { kind: "failed", code: extractCodeText(err) }
+            ? { kind: "failed", code: extractCodeText(err), message: definitiveMessage }
             : { kind: "ambiguous", code: extractCodeText(err) };
       }
       if (this.disposed) return { kind: "stopped", code: "disposed" };
@@ -3211,12 +5100,14 @@ export class NativeQueueController {
       // download needs a bounded warning; it never enters a message as data.
       let outcome = "";
       let hashRecorded: unknown;
+      let collisionRaw: unknown;
       if (typeof raw === "string") {
         outcome = raw;
       } else if (raw !== null && typeof raw === "object") {
         const receipt = raw as Record<string, unknown>;
         if (typeof receipt.status === "string") outcome = receipt.status;
         hashRecorded = receipt.hashRecorded;
+        collisionRaw = receipt.collision;
       }
       if (!KNOWN_ADD_OUTCOMES.has(outcome)) {
         if (reportError) {
@@ -3225,7 +5116,26 @@ export class NativeQueueController {
         }
         return { kind: "ambiguous", code: "invalidresponse" };
       }
-      const accepted = outcome as AddOutcome;
+      if (outcome === "collision") {
+        const challenge = parseCollisionChallenge(collisionRaw);
+        if (!challenge) {
+          if (reportError) {
+            this.state.addOutcome = null;
+            this.state.error = ADD_FALLBACK;
+          }
+          return { kind: "ambiguous", code: "invalidresponse" };
+        }
+        // The challenge is captured; a later decision is a distinct operation.
+        if (binding) this.releaseAdmission(binding);
+        return await this.applyCollisionDecision(
+          epoch,
+          challenge,
+          hashEnabled,
+          onAck,
+          onInflightChange,
+        );
+      }
+      const accepted = outcome as AcceptedAddOutcome;
       // A queued add that explicitly requested hashing but did not persist the
       // intent leaves the accepted download without automatic hashing. Record
       // one bounded, redacted warning; the accepted download is never retried.
@@ -3235,21 +5145,10 @@ export class NativeQueueController {
       onAck?.(accepted, hashUnsaved ? HASH_INTENT_UNSAVED_MESSAGE : undefined);
       this.state.addOutcome = accepted;
       this.state.error = null;
+      if (binding) this.releaseAdmission(binding);
       if (accepted !== "queued") return { kind: "ok", outcome: accepted };
 
-      // Row adoption is best-effort. The queued acknowledgement above is
-      // already accepted; a reconnect during this refresh must not downgrade
-      // it to ambiguous.
-      const prior = this.refreshPromise !== null && this.refreshEpoch === epoch ? this.refreshPromise : null;
-      if (prior) {
-        await prior.then(
-          () => {},
-          () => {},
-        );
-      }
-      if (!this.disposed && epoch === this.epoch && this.addEpoch === epoch) {
-        await this.startRefresh();
-      }
+      await this.adoptQueued(epoch);
       return { kind: "ok", outcome: accepted };
     } finally {
       if (this.addEpoch === epoch && epoch === this.epoch && !this.disposed) {
@@ -3262,9 +5161,20 @@ export class NativeQueueController {
     }
   }
 
-  /** Preserve the existing single-add contract for callers that only need a boolean. */
+  /**
+   * Preserve the existing single-add boolean contract. A managed connection
+   * uses correlated admission and a manual connection keeps the legacy route.
+   */
   async add(url: string): Promise<boolean> {
-    const result = await this.addAttempt(url, true);
+    const result = await this.addAttempt(
+      url,
+      true,
+      undefined,
+      undefined,
+      undefined,
+      0,
+      true,
+    );
     return result.kind === "ok";
   }
 
@@ -3274,20 +5184,21 @@ export class NativeQueueController {
    * unconfirmed request stops the batch; remaining links stay unattempted and
    * are returned for the input box. No link is ever retried automatically.
    * When `hashEnabled` is an explicit boolean it is snapshotted once for the
-   * whole batch and sent via `add_download_with_options`; legacy callers
-   * without a snapshot keep the single-add route unchanged.
+   * whole batch; managed connections always use the collision-capable options
+   * route, and only a manual legacy caller keeps the bare route.
    */
   async addBatch(input: string, hashEnabled?: boolean): Promise<BatchResult> {
     const plan = planUrlLines(input);
-    if (plan.length === 0) return { results: [], recoverable: [] };
+    if (plan.length === 0) return { results: [], recoverable: [], unconfirmed: [] };
     if (this.disposed) {
       return {
         results: plan.map((entry) => this.batchResult(entry, "unattempted")),
         recoverable: plan.map((entry) => entry.line),
+        unconfirmed: [],
       };
     }
     const epoch = this.epoch;
-    if (this.batchEpoch === epoch) return { results: [], recoverable: [] };
+    if (this.batchEpoch === epoch) return { results: [], recoverable: [], unconfirmed: [] };
     this.batchEpoch = epoch;
     const identity = ++this.batchSeq;
     this.batchIdentity = identity;
@@ -3309,6 +5220,7 @@ export class NativeQueueController {
       results,
       nextIndex: 0,
       inFlight: false,
+      attemptedUrls: new Set<string>(),
       recoveryRecorded: false,
       sealed: false,
     };
@@ -3333,8 +5245,19 @@ export class NativeQueueController {
       stopReason = reason;
     };
     const markRemainingUnattempted = (from: number): void => {
+      const seenUrls = new Set(context.attemptedUrls);
+      for (let index = 0; index < from && index < plan.length; index++) {
+        const entry = plan[index];
+        if (entry.kind === "url") seenUrls.add(entry.url);
+      }
       for (let index = from; index < plan.length; index++) {
-        push(this.batchResult(plan[index], "unattempted", undefined, "Batch stopped before this link was sent."));
+        const entry = plan[index];
+        if (entry.kind === "url" && seenUrls.has(entry.url)) {
+          push(this.batchResult(entry, "duplicateInBatch"));
+          continue;
+        }
+        if (entry.kind === "url") seenUrls.add(entry.url);
+        push(this.batchResult(entry, "unattempted", undefined, "Batch stopped before this link was sent."));
       }
     };
 
@@ -3385,6 +5308,7 @@ export class NativeQueueController {
           continue;
         }
         seenUrls.add(entry.url);
+        context.attemptedUrls.add(entry.url);
 
         context.inFlight = true;
         let acknowledged = false;
@@ -3404,6 +5328,10 @@ export class NativeQueueController {
               push(this.batchResult(entry, outcome, undefined, hashWarning));
             },
             hashEnabled,
+            (inflight) => {
+              if (ownsBatch()) context.inFlight = inflight;
+            },
+            index,
           );
         } finally {
           context.inFlight = false;
@@ -3412,6 +5340,8 @@ export class NativeQueueController {
           // Already recorded at the acknowledgement boundary above.
         } else if (attempt.kind === "ok") {
           push(this.batchResult(entry, attempt.outcome));
+        } else if (attempt.kind === "cancelled") {
+          push(this.batchResult(entry, "cancelled"));
         } else if (attempt.kind === "busy") {
           stop("Another add is already in progress. Remaining links were not attempted.");
           push(this.batchResult(entry, "unattempted"));
@@ -3423,13 +5353,19 @@ export class NativeQueueController {
           markRemainingUnattempted(index + 1);
           break;
         } else if (attempt.kind === "failed") {
-          push(this.batchResult(entry, "failed"));
-          stop("Batch stopped after a definitive failure. Remaining links were not attempted.");
+          push(this.batchResult(entry, "failed", undefined, attempt.message));
+          stop(
+            attempt.message ??
+              "Batch stopped after a definitive failure. Remaining links were not attempted.",
+          );
           markRemainingUnattempted(index + 1);
           break;
         } else {
-          push(this.batchResult(entry, "ambiguous"));
-          stop("Batch stopped on an unconfirmed request. Remaining links were not attempted.");
+          push(this.batchResult(entry, "ambiguous", undefined, attempt.message));
+          stop(
+            attempt.message ??
+              "Batch stopped on an unconfirmed request. Remaining links were not attempted.",
+          );
           markRemainingUnattempted(index + 1);
           break;
         }
@@ -3468,7 +5404,6 @@ export class NativeQueueController {
         (result) =>
           result.status === "invalid" ||
           result.status === "failed" ||
-          result.status === "ambiguous" ||
           result.status === "unattempted",
       )
       .map((result) => plan[result.index]?.line ?? result.line);
@@ -3478,7 +5413,7 @@ export class NativeQueueController {
     // still owns its result and must never be reported as interrupted. The
     // visible batch state is never touched here, so a newer batch keeps
     // ownership of the summary.
-    if (!this.disposed && !settledOwned && !context.recoveryRecorded && recoverable.length > 0) {
+    if (!this.disposed && !settledOwned && !context.recoveryRecorded && (recoverable.length > 0 || results.some((result) => result.status === "ambiguous"))) {
       const uncertain: string[] = [];
       const unsent: string[] = [];
       const rejected: string[] = [];
@@ -3492,7 +5427,11 @@ export class NativeQueueController {
       context.recoveryRecorded = true;
     }
 
-    return { results, recoverable };
+    const unconfirmed = settledOwned
+      ? results.filter((result) => result.status === "ambiguous")
+          .map((result) => plan[result.index]?.line ?? result.line)
+      : [];
+    return { results, recoverable, unconfirmed };
   }
 
   private batchResult(
@@ -3503,7 +5442,7 @@ export class NativeQueueController {
   ): BatchLinkResult {
     return {
       index: entry.index,
-      line: redactUrlForDisplay(entry.line),
+      line: batchLinkDisplayLabel(entry.index),
       status,
       message: message ?? batchStatusMessage(status, reason),
       ...(reason ? { reason } : {}),
@@ -3904,6 +5843,206 @@ export class NativeQueueController {
   }
 
   /**
+   * One-shot gate for the download-folder auto-load. Reconnect (epoch bump)
+   * allows exactly one new attempt; a failed read never loops.
+   */
+  tryClaimDownloadDirAutoLoad(): boolean {
+    if (this.disposed) return false;
+    if (this.state.phase !== "connected") return false;
+    if (
+      this.downloadDirPoisoned ||
+      this.maxConcurrentPoisoned ||
+      this.state.downloadDirUnconfirmed ||
+      this.state.maxConcurrentUnconfirmed
+    )
+      return false;
+    if (this.downloadDirAutoLoadEpoch === this.epoch) return false;
+    this.downloadDirAutoLoadEpoch = this.epoch;
+    return true;
+  }
+
+  /**
+   * Load the daemon's saved `general.default_download_dir` value. This is the
+   * persisted settings value; empty means the daemon's current directory. It
+   * has no live effect on already-queued downloads.
+   */
+  async loadDownloadDir(): Promise<void> {
+    if (this.disposed) return;
+    if (this.state.phase !== "connected") return;
+    if (this.downloadDirLoadPromise !== null && this.downloadDirLoadEpoch === this.epoch) {
+      return this.downloadDirLoadPromise;
+    }
+    const epoch = this.epoch;
+    const seq = (this.downloadDirSeq += 1);
+    const task = this.executeLoadDownloadDir(epoch, seq);
+    this.downloadDirLoadPromise = task;
+    this.downloadDirLoadEpoch = epoch;
+    return task.then(
+      () => {
+        if (this.downloadDirLoadPromise === task) {
+          this.downloadDirLoadPromise = null;
+          this.downloadDirLoadEpoch = null;
+        }
+      },
+      () => {
+        if (this.downloadDirLoadPromise === task) {
+          this.downloadDirLoadPromise = null;
+          this.downloadDirLoadEpoch = null;
+        }
+      },
+    );
+  }
+
+  private async executeLoadDownloadDir(epoch: number, seq: number): Promise<void> {
+    if (this.disposed) return;
+    if (this.downloadDirPoisoned || this.maxConcurrentPoisoned) return;
+    this.state.downloadDirLoading = true;
+    if (!this.state.downloadDirUnconfirmed) this.state.downloadDirError = null;
+    this.emit();
+    let raw: unknown;
+    try {
+      raw = await this.invoke("get_default_download_dir");
+    } catch (err) {
+      if (epoch !== this.epoch || this.disposed) return;
+      if (seq !== this.downloadDirSeq) return;
+      if (isSuperseded(err)) return;
+      this.state.downloadDirError = mapDownloadDirMessage(err, DOWNLOAD_DIR_FALLBACK);
+      this.state.downloadDirLoading = false;
+      this.emit();
+      return;
+    }
+    if (epoch !== this.epoch || this.disposed) return;
+    if (seq !== this.downloadDirSeq) return;
+    if (!isValidDownloadDirValue(raw)) {
+      this.state.downloadDirError = "Daemon returned an unexpected download folder value.";
+      this.state.downloadDirLoading = false;
+      this.emit();
+      return;
+    }
+    this.state.downloadDir = raw;
+    if (!this.state.downloadDirUnconfirmed) this.state.downloadDirError = null;
+    this.state.downloadDirLoading = false;
+    this.emit();
+  }
+
+  /**
+   * Save `general.default_download_dir` on the owned bundled daemon. The
+   * daemon persists it immediately without a restart; only downloads added
+   * after the save use it, queued records are untouched. `before` is the
+   * exact value the UI loaded so the daemon can reject a stale edit instead
+   * of overwriting a concurrent change. An unconfirmed outcome poisons the
+   * shared settings writer until the app restarts; nothing is retried.
+   */
+  async setDownloadDir(before: string, value: string): Promise<boolean> {
+    if (this.disposed) return false;
+    if (this.state.phase !== "connected") return false;
+    if (!this.state.managed) {
+      this.state.downloadDirError = "Default download folder needs the bundled daemon connection.";
+      this.emit();
+      return false;
+    }
+    if (
+      this.downloadDirPoisoned ||
+      this.maxConcurrentPoisoned ||
+      this.state.downloadDirUnconfirmed ||
+      this.state.maxConcurrentUnconfirmed
+    ) {
+      this.state.downloadDirError = DOWNLOAD_DIR_UNCONFIRMED_MESSAGE;
+      this.emit();
+      return false;
+    }
+    const beforeCheck = validateDownloadDirValue(before);
+    const valueCheck = validateDownloadDirValue(value);
+    if (!beforeCheck.ok || !valueCheck.ok) {
+      this.state.downloadDirError = "Enter a folder path, or leave it empty for the daemon default.";
+      this.emit();
+      return false;
+    }
+    if (before === value) {
+      this.state.downloadDirError = null;
+      this.emit();
+      return true;
+    }
+    const epoch = this.epoch;
+    if (this.downloadDirWriteEpoch === epoch) return false;
+    this.downloadDirWriteEpoch = epoch;
+    this.state.downloadDirSaving = true;
+    this.state.downloadDirError = null;
+    this.emit();
+    const poisonBoth = () => {
+      this.downloadDirPoisoned = true;
+      this.maxConcurrentPoisoned = true;
+    };
+    try {
+      let confirmed: unknown;
+      try {
+        confirmed = await this.invoke("set_default_download_dir", { before, value });
+      } catch (err) {
+        if (isSettingsUnconfirmed(err)) {
+          poisonBoth();
+          if (!this.disposed) {
+            this.state.downloadDirUnconfirmed = true;
+            this.state.maxConcurrentUnconfirmed = true;
+            this.state.downloadDirError = DOWNLOAD_DIR_UNCONFIRMED_MESSAGE;
+            this.state.maxConcurrentError = MAX_CONCURRENT_UNCONFIRMED_MESSAGE;
+            if (this.downloadDirWriteEpoch === epoch && epoch === this.epoch) {
+              this.state.downloadDirSaving = false;
+            }
+            this.emit();
+          }
+          return false;
+        }
+        if (epoch !== this.epoch || this.disposed) return false;
+        if (this.downloadDirWriteEpoch !== epoch) return false;
+        if (isSuperseded(err)) return false;
+        this.state.downloadDirError = mapDownloadDirMessage(err, DOWNLOAD_DIR_SAVE_FALLBACK);
+        this.state.downloadDirSaving = false;
+        this.emit();
+        return false;
+      }
+      if (isSettingsUnconfirmed(confirmed)) {
+        poisonBoth();
+        if (!this.disposed) {
+          this.state.downloadDirUnconfirmed = true;
+          this.state.maxConcurrentUnconfirmed = true;
+          this.state.downloadDirError = DOWNLOAD_DIR_UNCONFIRMED_MESSAGE;
+          this.state.maxConcurrentError = MAX_CONCURRENT_UNCONFIRMED_MESSAGE;
+          if (this.downloadDirWriteEpoch === epoch && epoch === this.epoch) {
+            this.state.downloadDirSaving = false;
+          }
+          this.emit();
+        }
+        return false;
+      }
+      if (epoch !== this.epoch || this.disposed) return false;
+      if (this.downloadDirWriteEpoch !== epoch) return false;
+      if (!isValidDownloadDirValue(confirmed) || confirmed !== value) {
+        poisonBoth();
+        this.state.downloadDirUnconfirmed = true;
+        this.state.maxConcurrentUnconfirmed = true;
+        this.state.downloadDirError = DOWNLOAD_DIR_UNCONFIRMED_MESSAGE;
+        this.state.maxConcurrentError = MAX_CONCURRENT_UNCONFIRMED_MESSAGE;
+        this.state.downloadDirSaving = false;
+        this.emit();
+        return false;
+      }
+      this.state.downloadDir = value;
+      this.state.downloadDirError = null;
+      this.state.downloadDirSaving = false;
+      this.emit();
+      return true;
+    } finally {
+      if (this.downloadDirWriteEpoch === epoch && epoch === this.epoch && !this.disposed) {
+        this.downloadDirWriteEpoch = null;
+        if (this.state.downloadDirSaving) {
+          this.state.downloadDirSaving = false;
+          this.emit();
+        }
+      }
+    }
+  }
+
+  /**
    * Open the containing folder of a completed download on the owned managed
    * daemon. Sends only the server-owned id; no path crosses IPC. Managed
    * only: manual/offline callers get a sanitized message without any IPC.
@@ -3988,7 +6127,11 @@ export class NativeQueueController {
 
   async disconnect(): Promise<void> {
     this.epoch += 1;
+    const epoch = this.epoch;
+    this.state.connectionSeq = this.epoch;
+    this.handleAdmissionConnectionChange();
     this.captureAbandonedBatch();
+    this.cancelPendingCollision();
     this.clearStreamState();
     this.resetBulkState();
     this.stopTimer();
@@ -4001,6 +6144,9 @@ export class NativeQueueController {
     this.maxConcurrentWriteEpoch = null;
     this.maxConcurrentLoadPromise = null;
     this.maxConcurrentLoadEpoch = null;
+    this.downloadDirWriteEpoch = null;
+    this.downloadDirLoadPromise = null;
+    this.downloadDirLoadEpoch = null;
     this.batchEpoch = null;
     this.batchIdentity = null;
     this.state.batch = null;
@@ -4014,6 +6160,7 @@ export class NativeQueueController {
     this.state.addOutcome = null;
     this.state.batch = null;
     this.resetMaxConcurrentState();
+    this.resetDownloadDirState();
     this.resetHashState();
     this.state.managed = false;
     this.state.rateLimitBps = null;
@@ -4030,6 +6177,7 @@ export class NativeQueueController {
     if (!this.disposed) this.emit();
     try {
       await this.invoke("disconnect_surge");
+      if (!this.disposed && this.epoch === epoch) this.discardResetAdmissionCleanup(epoch);
     } catch {
       // Stay offline; disconnect never surfaces transport detail.
     }
@@ -4038,7 +6186,9 @@ export class NativeQueueController {
   dispose(): void {
     if (this.disposed) return;
     this.epoch += 1;
+    this.state.connectionSeq = this.epoch;
     this.disposed = true;
+    this.cancelPendingCollision();
     this.hashDefaultStore.listeners.delete(this.hashDefaultStoreListener);
     this.clearStreamState();
     for (const unlisten of this.unlisteners.splice(0)) {
@@ -4050,6 +6200,11 @@ export class NativeQueueController {
     }
     this.activeBatch = null;
     this.batchRecoveries = [];
+    for (const binding of this.admissionBindings.values()) {
+      this.scrubAdmissionLink(binding);
+    }
+    this.admissionBindings.clear();
+    this.state.admissionNotices = [];
     this.resetBulkState();
     this.stopTimer();
     this.state.controllingId = null;
@@ -4064,10 +6219,14 @@ export class NativeQueueController {
     this.maxConcurrentWriteEpoch = null;
     this.maxConcurrentLoadPromise = null;
     this.maxConcurrentLoadEpoch = null;
+    this.downloadDirWriteEpoch = null;
+    this.downloadDirLoadPromise = null;
+    this.downloadDirLoadEpoch = null;
     this.batchEpoch = null;
     this.batchIdentity = null;
     this.state.batch = null;
     this.resetMaxConcurrentState();
+    this.resetDownloadDirState();
     this.resetHashState();
     this.locationEpoch = null;
     this.state.managed = false;
