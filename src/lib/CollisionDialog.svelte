@@ -40,12 +40,31 @@
   const pending = $derived(prompt?.phase === "pending");
   const submitting = $derived(prompt?.phase === "submitting");
   const failed = $derived(prompt?.phase === "error");
-  const anywaysName = $derived.by(() => {
-    const name = prompt?.filename ?? "";
-    const dot = name.lastIndexOf(".");
-    if (dot > 0) return `${name.slice(0, dot)} (1)${name.slice(dot)}`;
-    return `${name} (1)`;
+  // Filename privacy: the daemon-supplied filename stays out of the DOM
+  // until the user explicitly reveals it for this exact prompt. Identity
+  // is handle + filename, so a new prompt or a changed filename can never
+  // inherit a reveal. The derived guard below is synchronous — on the
+  // render where the identity changes, `filenameRevealed` is already
+  // false, so no frame can show the new filename before an effect runs.
+  // Ordinary phase updates for the same handle/filename keep the key.
+  const collisionKey = $derived(
+    prompt ? `${prompt.handle}\0${prompt.filename}` : null,
+  );
+  let revealedKey = $state<string | null>(null);
+  const filenameRevealed = $derived(
+    collisionKey !== null && revealedKey === collisionKey,
+  );
+
+  $effect(() => {
+    if (revealedKey !== null && revealedKey !== collisionKey) {
+      revealedKey = null;
+    }
   });
+
+  function toggleFilename() {
+    if (collisionKey === null) return;
+    revealedKey = filenameRevealed ? null : collisionKey;
+  }
 
   function clearBackgroundInert() {
     restoreDialogBackground(inertedBackground);
@@ -230,30 +249,38 @@
         <p class="collision-eyebrow">Destination collision</p>
         <h2 class="collision-title" id="collision-title">A file with this name already exists</h2>
 
-        <p class="collision-lead" id="collision-desc">
-          The download folder already contains a file named
-          <code class="collision-file">{prompt.filename}</code>. Choose what Surgui should do.
-        </p>
+        <div class="collision-filename">
+          <button
+            type="button"
+            class="collision-reveal"
+            aria-expanded={filenameRevealed}
+            onclick={toggleFilename}
+          >
+            {filenameRevealed ? "Hide filename" : "Reveal filename"}
+          </button>
+          <span class="collision-reveal-note" id="collision-desc">Filename may contain sensitive information.</span>
+          {#if filenameRevealed}
+            <p class="collision-revealed">
+              <code class="collision-file">{prompt.filename}</code>
+            </p>
+          {/if}
+        </div>
 
         <dl class="collision-options">
           <div class="collision-option">
             <dt>Replace</dt>
             <dd>
-              Replaces the existing file only when the new download finishes. The existing file is
-              moved aside to a backup beside it before the new file is put in place, so nothing is
-              deleted. If the existing file changes first, the replace is refused and both files stay.
+              After download, rechecks the file. Stops if a change is detected; otherwise
+              keeps a backup beside it.
             </dd>
           </div>
           <div class="collision-option">
             <dt>Download anyways</dt>
-            <dd>
-              Keeps the existing file and saves the new download under a numbered name such as
-              <code>{anywaysName}</code>. Nothing is overwritten.
-            </dd>
+            <dd>Keeps the existing file and saves a numbered copy.</dd>
           </div>
           <div class="collision-option">
             <dt>Cancel</dt>
-            <dd>Discards this decision. Nothing is downloaded or replaced.</dd>
+            <dd>Stops this download and keeps the existing file.</dd>
           </div>
         </dl>
 
@@ -305,9 +332,7 @@
               Cancel
             </button>
           </div>
-          <p class="collision-note">
-            This choice can be used once. If the connection drops, nothing is retried automatically.
-          </p>
+          <p class="collision-note">One-time choice. No automatic retry.</p>
         {/if}
       </div>
     {/if}
@@ -401,15 +426,6 @@
     min-width: 0;
   }
 
-  .collision-lead {
-    margin: 0;
-    font-size: var(--text-base);
-    line-height: 1.5;
-    color: var(--color-ink-2);
-    overflow-wrap: anywhere;
-    min-width: 0;
-  }
-
   code {
     font-family: var(--font-mono);
     font-size: var(--text-sm);
@@ -422,6 +438,57 @@
     background: var(--color-paper-3);
     border: 1px solid var(--color-rule);
     padding: 0 var(--space-2xs);
+  }
+
+  .collision-filename {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: var(--space-2xs) var(--space-sm);
+    min-width: 0;
+  }
+
+  .collision-reveal {
+    display: inline-flex;
+    align-items: center;
+    min-height: 1.75rem;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    background: none;
+    font: inherit;
+    font-family: var(--font-mono);
+    font-size: var(--text-xs);
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    color: var(--color-ink-2);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+
+  @media (hover: hover) {
+    .collision-reveal:hover {
+      color: var(--color-ink);
+    }
+  }
+
+  .collision-reveal:active {
+    transform: translateY(1px);
+  }
+
+  .collision-reveal-note {
+    font-size: var(--text-xs);
+    line-height: 1.5;
+    color: var(--color-muted);
+  }
+
+  .collision-revealed {
+    flex-basis: 100%;
+    margin: 0;
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
 
   .collision-options {
@@ -562,7 +629,8 @@
   }
 
   @media (prefers-reduced-motion: reduce) {
-    .collision-btn:active:not(:disabled) {
+    .collision-btn:active:not(:disabled),
+    .collision-reveal:active {
       transform: none;
     }
   }
