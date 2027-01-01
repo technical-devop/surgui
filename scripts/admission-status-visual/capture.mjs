@@ -820,9 +820,7 @@ async function collisionDialogWarningAndToggle(page) {
       return { warning: false, action: null };
     }
     const text = dialog.innerText ?? "";
-    const warning =
-      /\bwarning\b/i.test(text) &&
-      /(plain text|visible|sensitive|secrets?|anyone viewing)/i.test(text);
+    const warning = /filename\s+may\s+contain\s+sensitive\s+information\./i.test(text);
     const buttons = Array.from(dialog.querySelectorAll("button")).filter(
       (button) =>
         !button.disabled &&
