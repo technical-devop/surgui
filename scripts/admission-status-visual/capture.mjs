@@ -1905,8 +1905,9 @@ async function runCollisionPrivacyViewport(browser, viewport) {
     recordCheck(
       `collision-revealed.${viewport.id}.exact-filename-after-warning`,
       ordinaryShown.warning &&
-        (await collisionDialog.evaluate((dialog) =>
-          (dialog.innerText ?? "").includes(COLLISION_ORDINARY_FILENAME),
+        (await collisionDialog.evaluate(
+          (dialog, filename) => (dialog.innerText ?? "").includes(filename),
+          COLLISION_ORDINARY_FILENAME,
         )),
     );
     currentStep = "collision-revealed-snapshot";
