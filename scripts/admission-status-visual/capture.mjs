@@ -341,6 +341,21 @@ let pageErrorCount = 0;
 let currentStep = "startup";
 let currentViewport = "none";
 let lastControlGeometry = null;
+let lastToggleDiagnostics = null;
+
+const TOGGLE_ACTION_OUTCOMES = new Set(["pending", "ok", "timeout", "other"]);
+const TOGGLE_LABEL_RE = /^collision-(?:privacy|hidden|hidden-again)\.[a-z-]+$/;
+const TOGGLE_CHECK_SUFFIXES = new Set([
+  "toggle-geometry",
+  "toggle-visible",
+  "toggle-enabled",
+  "toggle-viewport",
+  "toggle-hit-target",
+  "scroll-timeout",
+  "scroll-other",
+  "click-timeout",
+  "click-other",
+]);
 
 class ProofFailure extends Error {
   constructor(checkId, message) {
@@ -1527,11 +1542,121 @@ async function runCollisionPrivacyViewport(browser, viewport) {
       name: new RegExp(`^${action}\\b`, "i"),
     });
     await waitFor(async () => ((await button.count()) === 1 ? true : null), `${label}-toggle`);
-    recordCheck(
-      `${label}.toggle-enabled`,
-      (await button.isVisible()) && (await button.isEnabled()),
+    const safeLabel = TOGGLE_LABEL_RE.test(label) ? label : "collision-unknown";
+    const toggleCheckId = (suffix) =>
+      TOGGLE_CHECK_SUFFIXES.has(suffix)
+        ? `${safeLabel}.${suffix}`
+        : `${safeLabel}.unsupported`;
+    const classifyActionError = (error) =>
+      error && typeof error === "object" && error.name === "TimeoutError"
+        ? "timeout"
+        : "other";
+    const diagnostics = {
+      label: safeLabel,
+      geometry: false,
+      visible: false,
+      enabled: false,
+      viewport: false,
+      hitTarget: false,
+      scroll: "pending",
+      click: "pending",
+    };
+    lastToggleDiagnostics = diagnostics;
+    try {
+      await button.scrollIntoViewIfNeeded({ timeout: WAIT_TIMEOUT_MS });
+      diagnostics.scroll = "ok";
+    } catch (error) {
+      diagnostics.scroll = classifyActionError(error);
+    }
+    // Let the instant scroll and any post-fullPage-screenshot viewport
+    // restoration settle over two frames before measuring and clicking.
+    await page.evaluate(
+      () =>
+        new Promise((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+        ),
     );
-    await button.click();
+    try {
+      const measured = await button.evaluate((el) => {
+        const rect = el.getBoundingClientRect();
+        const style = getComputedStyle(el);
+        const geometry =
+          Number.isFinite(rect.left) &&
+          Number.isFinite(rect.top) &&
+          Number.isFinite(rect.right) &&
+          Number.isFinite(rect.bottom) &&
+          Number.isFinite(rect.width) &&
+          Number.isFinite(rect.height) &&
+          rect.width > 0 &&
+          rect.height > 0;
+        const visible =
+          style.display !== "none" &&
+          style.visibility !== "hidden" &&
+          Number.parseFloat(style.opacity) > 0;
+        const enabled =
+          !(el instanceof HTMLButtonElement && el.disabled) &&
+          el.getAttribute("aria-disabled") !== "true" &&
+          !el.hasAttribute("inert") &&
+          !el.closest("[inert]");
+        const vw = window.innerWidth;
+        const vh = window.innerHeight;
+        const inWindow =
+          rect.left >= -0.5 &&
+          rect.top >= -0.5 &&
+          rect.right <= vw + 0.5 &&
+          rect.bottom <= vh + 0.5;
+        const dialog = document.querySelector("dialog.collision-dialog");
+        let inDialog = true;
+        if (dialog instanceof HTMLElement) {
+          const dRect = dialog.getBoundingClientRect();
+          const dStyle = getComputedStyle(dialog);
+          inDialog =
+            dStyle.display !== "none" &&
+            dStyle.visibility !== "hidden" &&
+            rect.left >= dRect.left - 0.5 &&
+            rect.right <= dRect.right + 0.5 &&
+            rect.top >= dRect.top - 0.5 &&
+            rect.bottom <= dRect.bottom + 0.5;
+        }
+        const viewport = geometry && inWindow && inDialog;
+        const cx = rect.left + rect.width / 2;
+        const cy = rect.top + rect.height / 2;
+        const hit = viewport ? document.elementFromPoint(cx, cy) : null;
+        const hitTarget =
+          hit instanceof Node && (hit === el || el.contains(hit));
+        return { geometry, visible, enabled, viewport, hitTarget };
+      });
+      diagnostics.geometry = measured.geometry === true;
+      diagnostics.visible = measured.visible === true;
+      diagnostics.enabled = measured.enabled === true;
+      diagnostics.viewport = measured.viewport === true;
+      diagnostics.hitTarget = measured.hitTarget === true;
+    } catch {
+      // Leave all measured booleans false; fixed check IDs report the state.
+    }
+    lastToggleDiagnostics = diagnostics;
+    recordCheck(toggleCheckId("toggle-geometry"), diagnostics.geometry);
+    recordCheck(toggleCheckId("toggle-visible"), diagnostics.visible);
+    recordCheck(toggleCheckId("toggle-enabled"), diagnostics.enabled);
+    recordCheck(toggleCheckId("toggle-viewport"), diagnostics.viewport);
+    recordCheck(toggleCheckId("toggle-hit-target"), diagnostics.hitTarget);
+    if (diagnostics.scroll !== "ok") {
+      throw new ProofFailure(
+        toggleCheckId(`scroll-${diagnostics.scroll}`),
+        `toggle scroll ${diagnostics.scroll}`,
+      );
+    }
+    try {
+      await button.click({ timeout: WAIT_TIMEOUT_MS });
+      diagnostics.click = "ok";
+    } catch (error) {
+      diagnostics.click = classifyActionError(error);
+      lastToggleDiagnostics = diagnostics;
+      throw new ProofFailure(
+        toggleCheckId(`click-${diagnostics.click}`),
+        `toggle click ${diagnostics.click}`,
+      );
+    }
   };
   const waitCancelledOutcome = (label) =>
     waitFor(async () => {
@@ -4009,6 +4134,27 @@ function writeDiagnostics(failure) {
     viewport: currentViewport,
     failedCheck: failure?.checkId ?? "unknown",
     controlGeometry: lastControlGeometry,
+    toggleDiagnostics:
+      lastToggleDiagnostics === null
+        ? null
+        : {
+            label:
+              typeof lastToggleDiagnostics.label === "string" &&
+              TOGGLE_LABEL_RE.test(lastToggleDiagnostics.label)
+                ? lastToggleDiagnostics.label
+                : "unsupported",
+            geometry: lastToggleDiagnostics.geometry === true,
+            visible: lastToggleDiagnostics.visible === true,
+            enabled: lastToggleDiagnostics.enabled === true,
+            viewport: lastToggleDiagnostics.viewport === true,
+            hitTarget: lastToggleDiagnostics.hitTarget === true,
+            scroll: TOGGLE_ACTION_OUTCOMES.has(lastToggleDiagnostics.scroll)
+              ? lastToggleDiagnostics.scroll
+              : "other",
+            click: TOGGLE_ACTION_OUTCOMES.has(lastToggleDiagnostics.click)
+              ? lastToggleDiagnostics.click
+              : "other",
+          },
     checksPassed: checks.filter((c) => c.pass).length,
     checksFailed: checks.filter((c) => !c.pass).map((c) => c.id),
     overflowPxByState: overflowByState,
@@ -4032,6 +4178,7 @@ function writeDiagnostics(failure) {
         viewport: currentViewport,
         failedCheck: "redacted:synthetic-value",
         controlGeometry: null,
+        toggleDiagnostics: null,
         checksPassed: 0,
         checksFailed: [],
         overflowPxByState: {},
