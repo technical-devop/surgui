@@ -39,11 +39,14 @@ describe("collision dialog filename privacy", () => {
       /(?:aria-label|title)\s*=[^>]*prompt\.filename/,
       "no attribute value may contain the filename expression anywhere on the tag",
     );
-    // The described-by lead is generic copy: it must never carry the name,
-    // or a screen reader would announce it before any reveal.
-    const lead = template.match(/<p class="collision-lead" id="collision-desc">([\s\S]*?)<\/p>/)?.[1] ?? "";
-    assert.match(lead, /An existing file has the same name\./);
-    assert.ok(!lead.includes("prompt.filename"), "the lead must not reference the filename");
+    // The described-by target is the generic privacy warning: it must never
+    // carry the name, or a screen reader would announce it before any reveal.
+    // The redundant lead paragraph that restated the title is gone.
+    assert.doesNotMatch(template, /<p class="collision-lead"/, "no lead paragraph may restate the title");
+    const describedBy =
+      template.match(/<span class="collision-reveal-note" id="collision-desc">([\s\S]*?)<\/span>/)?.[1] ?? "";
+    assert.equal(describedBy.trim(), "Filename may contain sensitive information.");
+    assert.ok(!describedBy.includes("prompt.filename"), "the described-by warning must not reference the filename");
     // Live regions only ever carry the static status/error copy.
     for (const live of template.match(/role="(?:status|alert)"[^<]*>([^<]*)/g) ?? []) {
       assert.ok(!live.includes("prompt.filename"), `live region must stay generic: ${live}`);
@@ -58,8 +61,8 @@ describe("collision dialog filename privacy", () => {
     assert.match(template, /Filename may contain sensitive information\./);
     assert.match(
       template,
-      /saves the new download under a numbered name\./,
-      "the download-anyway copy keeps the generic numbered-name wording",
+      /Keeps the existing file and saves a numbered copy\./,
+      "the download-anyway copy keeps the generic numbered-copy wording",
     );
     assert.doesNotMatch(dialog, /anywaysName/, "no derived numbered filename may be computed");
     assert.doesNotMatch(dialog, /\(1\)/, "no numbered-example derivation may remain");
@@ -102,15 +105,18 @@ describe("collision dialog filename privacy", () => {
     assert.match(choose, /onchoose\(action\)/, "decisions send only the action, never the filename");
 
     // Preserved behaviour: safe initial focus, native/fallback handling,
-    // one-use disabled actions, and the replacement backup/TOCTOU wording.
+    // one-use disabled actions, and the shortened replacement backup/recheck wording.
     assert.match(dialog, /cancelButton\?\.focus\(\)/);
     assert.match(dialog, /aria-labelledby="collision-title"/);
     assert.match(dialog, /aria-describedby="collision-desc"/);
     assert.match(dialog, /oncancel=\{handleCancel\}/);
     assert.match(dialog, /onkeydown=\{handleKeydown\}/);
     assert.match(dialog, /disabled=\{!pending\}/);
-    assert.match(dialog, /moved aside to a backup beside it/);
-    assert.match(dialog, /If the existing file changes first, the replace is refused/);
+    assert.match(dialog, /After download, rechecks the file\./);
+    assert.match(dialog, /Stops if a change is detected/);
+    assert.match(dialog, /keeps a backup beside it/);
+    assert.match(dialog, /Stops this download and keeps the existing file\./);
+    assert.match(dialog, /One-time choice\. No automatic retry\./);
     assert.match(dialog, /role="alert"/);
     assert.match(dialog, /role="status"/);
   });
