@@ -249,10 +249,6 @@
         <p class="collision-eyebrow">Destination collision</p>
         <h2 class="collision-title" id="collision-title">A file with this name already exists</h2>
 
-        <p class="collision-lead" id="collision-desc">
-          An existing file has the same name. Choose what Surgui should do.
-        </p>
-
         <div class="collision-filename">
           <button
             type="button"
@@ -262,7 +258,7 @@
           >
             {filenameRevealed ? "Hide filename" : "Reveal filename"}
           </button>
-          <span class="collision-reveal-note">Filename may contain sensitive information.</span>
+          <span class="collision-reveal-note" id="collision-desc">Filename may contain sensitive information.</span>
           {#if filenameRevealed}
             <p class="collision-revealed">
               <code class="collision-file">{prompt.filename}</code>
@@ -274,21 +270,17 @@
           <div class="collision-option">
             <dt>Replace</dt>
             <dd>
-              Replaces the existing file only when the new download finishes. The existing file is
-              moved aside to a backup beside it before the new file is put in place, so nothing is
-              deleted. If the existing file changes first, the replace is refused and both files stay.
+              After download, rechecks the file. Stops if a change is detected; otherwise
+              keeps a backup beside it.
             </dd>
           </div>
           <div class="collision-option">
             <dt>Download anyways</dt>
-            <dd>
-              Keeps the existing file and saves the new download under a numbered name. Nothing
-              is overwritten.
-            </dd>
+            <dd>Keeps the existing file and saves a numbered copy.</dd>
           </div>
           <div class="collision-option">
             <dt>Cancel</dt>
-            <dd>Discards this decision. Nothing is downloaded or replaced.</dd>
+            <dd>Stops this download and keeps the existing file.</dd>
           </div>
         </dl>
 
@@ -340,9 +332,7 @@
               Cancel
             </button>
           </div>
-          <p class="collision-note">
-            This choice can be used once. If the connection drops, nothing is retried automatically.
-          </p>
+          <p class="collision-note">One-time choice. No automatic retry.</p>
         {/if}
       </div>
     {/if}
@@ -432,15 +422,6 @@
     font-size: var(--text-lg);
     line-height: 1.2;
     color: var(--color-ink);
-    overflow-wrap: anywhere;
-    min-width: 0;
-  }
-
-  .collision-lead {
-    margin: 0;
-    font-size: var(--text-base);
-    line-height: 1.5;
-    color: var(--color-ink-2);
     overflow-wrap: anywhere;
     min-width: 0;
   }

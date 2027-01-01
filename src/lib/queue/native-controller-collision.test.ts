@@ -862,7 +862,9 @@ describe("collision dialog wiring", () => {
     assert.match(dialog, /disabled=\{!pending\}/);
     assert.match(dialog, /role="alert"/);
     assert.match(dialog, /role="status"/);
-    assert.match(dialog, /moved aside to a backup beside it/);
+    assert.match(dialog, /After download, rechecks the file\./);
+    assert.match(dialog, /Stops if a change is detected/);
+    assert.match(dialog, /keeps a backup beside it/);
     assert.doesNotMatch(
       dialog,
       /\.surge-backup-1/,
