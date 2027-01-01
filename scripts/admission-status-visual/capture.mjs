@@ -197,6 +197,26 @@ const AMBIGUOUS_PATH = (() => {
 const REVEAL_PRIVACY_WARNING =
   "Warning: revealing shows the full original link for this attempt as plain text. Links can contain secrets and can be visible to anyone viewing this screen.";
 
+// Collision prompt privacy tracer. The canary filename is synthetic test data
+// only and must never reach manifest/diagnostics; the ordinary filename is
+// used solely for the visible hidden/revealed/hidden-again screenshots.
+const COLLISION_ENTERED_URL =
+  "https://example.com/admission/collision-request.iso";
+const COLLISION_CANARY_HOST = "canary.invalid";
+const COLLISION_CANARY_TOKEN = "synthetic-collision-token-7f3a2b";
+const COLLISION_CANARY_FILENAME = `https://${COLLISION_CANARY_HOST}/admission/collision-canary.zip?token=${COLLISION_CANARY_TOKEN}`;
+function collisionNumberedName(filename) {
+  const dot = filename.lastIndexOf(".");
+  if (dot > 0) return `${filename.slice(0, dot)} (1)${filename.slice(dot)}`;
+  return `${filename} (1)`;
+}
+const COLLISION_CANARY_NUMBERED_NAME = collisionNumberedName(COLLISION_CANARY_FILENAME);
+const COLLISION_ORDINARY_ENTERED_URL =
+  "https://example.com/admission/sample-archive.zip";
+const COLLISION_ORDINARY_FILENAME = "sample-archive.zip";
+const COLLISION_ORDINARY_NUMBERED_NAME =
+  collisionNumberedName(COLLISION_ORDINARY_FILENAME);
+
 // Queue scenario rows live in the same fixture sample the IPC mock serves
 // (single source; capture only ever reads names + ids for locators and
 // absence assertions — ids never enter the manifest, see writeManifest).
@@ -290,6 +310,11 @@ const REPORT_FORBIDDEN_VALUES = [
   "signature=",
   "Bearer",
   "01234567-89ab",
+  COLLISION_ENTERED_URL,
+  COLLISION_CANARY_HOST,
+  COLLISION_CANARY_TOKEN,
+  COLLISION_CANARY_FILENAME,
+  COLLISION_CANARY_NUMBERED_NAME,
   RETIRE_MALFORMED_INCARNATION,
   RETIRE_REJECTED_RAW_ERROR,
   RETIRE_REJECTED_CODE,
@@ -615,6 +640,199 @@ async function assertGenericBatchLink(page, checkId) {
       (AMBIGUOUS_PATH === "" || !rows[0].url.includes(AMBIGUOUS_PATH)) &&
       (AMBIGUOUS_PATH === "" || !text.includes(AMBIGUOUS_PATH)),
   );
+}
+
+// Boolean-only check for arbitrary synthetic values across rendered text,
+// attributes, serialized DOM, text nodes, form controls, and the draft. Used
+// to assert the collision filename and its derived numbered name stay out of
+// the DOM until explicit disclosure and after Hide.
+async function valuesAbsentFromDom(page, values) {
+  return page.evaluate((forbidden) => {
+    const wanted = forbidden.filter(
+      (value) => typeof value === "string" && value.length > 0,
+    );
+    if (wanted.length === 0) return true;
+    const root = document.documentElement;
+    const html = root?.outerHTML ?? "";
+    const text = document.body?.textContent ?? "";
+    const inner = document.body?.innerText ?? "";
+    const draftEl = document.querySelector("#add-url");
+    const draft = draftEl instanceof HTMLTextAreaElement ? draftEl.value : "";
+    const textNodes = [];
+    if (root) {
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      let node = walker.nextNode();
+      while (node) {
+        textNodes.push(node.nodeValue ?? "");
+        node = walker.nextNode();
+      }
+    }
+    const attrValues = [];
+    for (const el of Array.from(document.querySelectorAll("*"))) {
+      for (const attr of Array.from(el.attributes)) attrValues.push(attr.value);
+    }
+    const controlValues = [];
+    for (const el of Array.from(
+      document.querySelectorAll("input, textarea, select, option"),
+    )) {
+      if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+        controlValues.push(el.value);
+      } else if (el instanceof HTMLOptionElement) {
+        controlValues.push(el.value, el.text);
+      } else if (el instanceof HTMLSelectElement) {
+        controlValues.push(el.value);
+      }
+    }
+    const haystacks = [html, text, inner, draft, ...textNodes, ...attrValues, ...controlValues];
+    return wanted.every((value) => haystacks.every((haystack) => !haystack.includes(value)));
+  }, values);
+}
+
+function collisionActionCounts(calls) {
+  const counts = { replace: 0, download_anyway: 0, cancel: 0, unknown: 0 };
+  for (const call of calls) {
+    if (call.command !== "resolve_download_collision") continue;
+    if (call.label in counts) counts[call.label] += 1;
+    else counts.unknown += 1;
+  }
+  return counts;
+}
+
+function collisionDecisionCount(calls) {
+  return calls.filter((call) => call.command === "resolve_download_collision").length;
+}
+
+function recordCollisionStep(state, viewportId, before, after, expected = {}) {
+  const beforeLabels = collisionActionCounts(before.calls);
+  const afterLabels = collisionActionCounts(after.calls);
+  recordCheck(
+    `${state}.${viewportId}.no-auto-decision`,
+    afterLabels.replace === beforeLabels.replace &&
+      afterLabels.download_anyway === beforeLabels.download_anyway &&
+      afterLabels.unknown === beforeLabels.unknown &&
+      afterLabels.cancel === beforeLabels.cancel + (expected.cancel ?? 0),
+  );
+  recordCheck(
+    `${state}.${viewportId}.no-retry-or-add`,
+    addCount(after.calls) === addCount(before.calls) + (expected.adds ?? 0) &&
+      commandDeltaCount(
+        before.calls,
+        after.calls,
+        (command) => /retry|recover/.test(command),
+      ) === 0,
+  );
+  recordCheck(
+    `${state}.${viewportId}.no-other-mutation`,
+    commandDeltaCount(
+      before.calls,
+      after.calls,
+      (command) =>
+        /delete|remove/.test(command) ||
+        command === "discard_download_collision" ||
+        command === "control_download" ||
+        command === "bulk_control",
+    ) === 0,
+  );
+  if (expected.noIpc === true) {
+    recordCheck(
+      `${state}.${viewportId}.local-only-no-ipc`,
+      after.calls.length === before.calls.length,
+    );
+  }
+}
+
+async function waitForCollisionDialogOpen(page, label) {
+  return waitFor(
+    () =>
+      page.evaluate(() => {
+        const dialog = document.querySelector("dialog.collision-dialog");
+        if (!(dialog instanceof HTMLDialogElement)) return null;
+        const open = dialog.open || dialog.hasAttribute("open");
+        const rect = dialog.getBoundingClientRect();
+        const style = getComputedStyle(dialog);
+        return open &&
+          rect.width > 0 &&
+          rect.height > 0 &&
+          style.display !== "none" &&
+          style.visibility !== "hidden"
+          ? true
+          : null;
+      }),
+    label,
+  );
+}
+
+async function waitForCollisionDialogClosed(page, label) {
+  return waitFor(async () => {
+    const open = await page.evaluate(() => {
+      const dialog = document.querySelector("dialog.collision-dialog");
+      if (!(dialog instanceof HTMLDialogElement)) return false;
+      return dialog.open || dialog.hasAttribute("open");
+    });
+    return open ? null : true;
+  }, label);
+}
+
+async function waitForExactVisibleDialogText(page, expected, label) {
+  return waitFor(async () => {
+    const found = await page.evaluate((value) => {
+      const dialog = document.querySelector("dialog.collision-dialog");
+      if (!(dialog instanceof HTMLElement)) return false;
+      const visible = (el) => {
+        if (!(el instanceof HTMLElement)) return false;
+        const rect = el.getBoundingClientRect();
+        const style = getComputedStyle(el);
+        return rect.width > 0 &&
+          rect.height > 0 &&
+          style.display !== "none" &&
+          style.visibility !== "hidden";
+      };
+      const candidates = [dialog, ...Array.from(dialog.querySelectorAll("*"))];
+      if (
+        candidates.some(
+          (el) =>
+            el instanceof HTMLElement &&
+            (el.textContent ?? "").trim() === value &&
+            visible(el),
+        )
+      ) {
+        return true;
+      }
+      const walker = document.createTreeWalker(dialog, NodeFilter.SHOW_TEXT);
+      let node = walker.nextNode();
+      while (node) {
+        if ((node.nodeValue ?? "").trim() === value) {
+          const parent = node.parentElement;
+          if (parent !== null && visible(parent)) return true;
+        }
+        node = walker.nextNode();
+      }
+      return false;
+    }, expected);
+    return found ? true : null;
+  }, label);
+}
+
+async function collisionDialogWarningAndToggle(page) {
+  return page.evaluate(() => {
+    const dialog = document.querySelector("dialog.collision-dialog");
+    if (!(dialog instanceof HTMLElement)) {
+      return { warning: false, action: null };
+    }
+    const text = dialog.innerText ?? "";
+    const warning =
+      /\bwarning\b/i.test(text) &&
+      /(plain text|visible|sensitive|secrets?|anyone viewing)/i.test(text);
+    const buttons = Array.from(dialog.querySelectorAll("button")).filter(
+      (button) =>
+        !button.disabled &&
+        /^(reveal|hide)\b/i.test((button.getAttribute("aria-label") ?? button.textContent ?? "").trim()),
+    );
+    return {
+      warning,
+      action: buttons.length === 1 ? buttons[0].getAttribute("aria-label") ?? buttons[0].textContent ?? "" : null,
+    };
+  });
 }
 
 // Stricter than assertAmbiguousAbsent for the reveal scenario: the exact
@@ -1228,6 +1446,405 @@ async function runViewport(browser, viewport) {
     throw failure;
   } finally {
     // Best-effort: settle any held mock IPC so no promise outlives the page.
+    await page
+      .evaluate(() => {
+        window.__VISUAL_PROOF__?.control.settleAllHeld();
+      })
+      .catch(() => {});
+    await context.close();
+  }
+}
+
+// CI-only bounded real-App Playwright collision privacy tracer. Fresh page
+// per viewport; the only fake is the synthetic Tauri IPC seam. The real add
+// form and actual CollisionDialog are driven by real clicks, and the fixture
+// returns a valid collision challenge through the correlated-add path. The
+// first privacy assertion must fail on the pre-fix baseline at
+// collision-privacy.default-hidden (the dialog currently prints both the
+// filename and its derived numbered name). After the correction, the canary
+// flow verifies explicit Reveal/Hide, reset on a new prompt, Cancel behavior,
+// and zero automatic decisions/retries; a separate ordinary filename drives
+// the hidden/revealed/hidden-again screenshots.
+async function runCollisionPrivacyViewport(browser, viewport) {
+  currentViewport = viewport.id;
+  const context = await browser.newContext({
+    viewport: { width: viewport.width, height: viewport.height },
+    isMobile: viewport.isMobile,
+    hasTouch: viewport.hasTouch,
+  });
+  await context.route("**/*", (route) => {
+    const url = new URL(route.request().url());
+    if (url.hostname === HOST || url.hostname === "localhost") {
+      void route.continue();
+    } else {
+      externalBlocked += 1;
+      void route.abort();
+    }
+  });
+  const page = await context.newPage();
+  page.on("console", (msg) => {
+    if (msg.type() === "error") consoleErrorCount += 1;
+  });
+  page.on("pageerror", () => {
+    pageErrorCount += 1;
+  });
+
+  const addForm = page.locator('section[aria-label="Add downloads"]').locator("form").first();
+  const collisionDialog = page.locator("dialog.collision-dialog");
+  const replaceButton = collisionDialog.getByRole("button", { name: /^Replace$/i });
+  const anywaysButton = collisionDialog.getByRole("button", {
+    name: /^Download anyway(s)?$/i,
+  });
+  const cancelButton = collisionDialog.getByRole("button", { name: /^Cancel$/i });
+  const waitAddReady = (label) =>
+    waitFor(async () => {
+      const submit = addForm.locator('button[type="submit"]');
+      return (await submit.count()) === 1 &&
+        (await submit.isEnabled()) &&
+        (await page.locator("#add-url").isEnabled())
+        ? true
+        : null;
+    }, label);
+  const submitCollisionAdd = async (enteredUrl, label) => {
+    await waitAddReady(`${label}-add-ready`);
+    const beforeSubmit = await proofAdmission(page);
+    await page.locator("#add-url").fill(enteredUrl);
+    await addForm.locator('button[type="submit"]').click();
+    await waitForCollisionDialogOpen(page, `${label}-dialog-open`);
+    await waitFor(
+      async () => {
+        const proof = await proofAdmission(page);
+        return proof &&
+          proof.addMatched === beforeSubmit.addMatched + 1 &&
+          proof.releaseMatched === beforeSubmit.releaseMatched + 1 &&
+          proof.releaseUnmatched === 0
+          ? true
+          : null;
+      },
+      `${label}-collision-cleanup-settled`,
+    );
+  };
+  const clickToggle = async (action, label) => {
+    const button = collisionDialog.getByRole("button", {
+      name: new RegExp(`^${action}\\b`, "i"),
+    });
+    await waitFor(async () => ((await button.count()) === 1 ? true : null), `${label}-toggle`);
+    recordCheck(
+      `${label}.toggle-enabled`,
+      (await button.isVisible()) && (await button.isEnabled()),
+    );
+    await button.click();
+  };
+  const waitCancelledOutcome = (label) =>
+    waitFor(async () => {
+      const rows = await batchRowTexts(page);
+      return rows.length === 1 &&
+        rows[0].status === "Cancelled" &&
+        rows[0].url === "Link 1"
+        ? rows
+        : null;
+    }, label);
+
+  try {
+    currentStep = "collision-privacy";
+    await page.goto(PROOF_URL, { waitUntil: "domcontentloaded" });
+    await waitFor(async () => {
+      const badge = await page.locator(".conn-badge").textContent().catch(() => "");
+      return badge?.includes("Connected") ? badge : null;
+    }, "collision-connected-badge");
+    await waitFor(async () => {
+      const help = await page.locator("#hash-batch-help").textContent().catch(() => "");
+      return help?.includes("Default for future batches: off.") ? help : null;
+    }, "collision-hash-default-loaded");
+    recordCheck(
+      `collision-privacy.${viewport.id}.connected`,
+      ((await page.locator(".conn-badge").textContent().catch(() => "")) ?? "").includes(
+        "Connected",
+      ),
+    );
+
+    await page.evaluate(
+      ({ enteredUrl, filename }) => {
+        window.__VISUAL_PROOF__.control.enableCollisionScenario({ enteredUrl, filename });
+      },
+      { enteredUrl: COLLISION_ENTERED_URL, filename: COLLISION_CANARY_FILENAME },
+    );
+    await submitCollisionAdd(COLLISION_ENTERED_URL, "collision-privacy.initial");
+    recordCheck(
+      `collision-privacy.${viewport.id}.dialog-open`,
+      await collisionDialog.evaluate((dialog) => {
+        const rect = dialog.getBoundingClientRect();
+        return (
+          (dialog.open || dialog.hasAttribute("open")) &&
+          rect.width > 0 &&
+          rect.height > 0
+        );
+      }),
+    );
+    recordCheck(
+      `collision-privacy.${viewport.id}.actions-present`,
+      (await replaceButton.isVisible()) &&
+        (await replaceButton.isEnabled()) &&
+        (await anywaysButton.isVisible()) &&
+        (await anywaysButton.isEnabled()) &&
+        (await cancelButton.isVisible()) &&
+        (await cancelButton.isEnabled()),
+    );
+    const initialSnap = await snapshotProof(page);
+    recordCheck(
+      `collision-privacy.${viewport.id}.no-decision-before-click`,
+      collisionDecisionCount(initialSnap.calls) === 0 &&
+        addCount(initialSnap.calls) === 1 &&
+        addLabelCounts(initialSnap.calls).collision === 1 &&
+        otherAddCount(initialSnap.calls) === 0 &&
+        deleteCount(initialSnap.calls) === 0 &&
+        commandDeltaCount(initialSnap.calls, initialSnap.calls, (command) =>
+          /retry|recover/.test(command),
+        ) === 0,
+    );
+    // Baseline failure point: both the canary filename and its derived
+    // numbered-name fragment must be absent before any disclosure.
+    const defaultHidden = await valuesAbsentFromDom(page, [
+      COLLISION_CANARY_FILENAME,
+      COLLISION_CANARY_NUMBERED_NAME,
+    ]);
+    recordCheck("collision-privacy.default-hidden", defaultHidden);
+
+    // The corrected UI: warning first, explicit Reveal/Hide around exact text.
+    const preRevealWarning = await collisionDialogWarningAndToggle(page);
+    recordCheck(
+      `collision-privacy.${viewport.id}.warning-before-reveal`,
+      preRevealWarning.warning,
+    );
+    recordCheck(
+      `collision-privacy.${viewport.id}.reveal-control`,
+      typeof preRevealWarning.action === "string" &&
+        /^Reveal\b/i.test(preRevealWarning.action.trim()),
+    );
+    const beforeReveal = await snapshotProof(page);
+    await clickToggle("Reveal", "collision-privacy.reveal");
+    await waitForExactVisibleDialogText(
+      page,
+      COLLISION_CANARY_FILENAME,
+      "collision-privacy-revealed-exact",
+    );
+    const shownWarning = await collisionDialogWarningAndToggle(page);
+    const shownDialogText = await collisionDialog.evaluate((dialog) => dialog.innerText ?? "");
+    recordCheck(
+      `collision-privacy.${viewport.id}.revealed-after-warning`,
+      shownWarning.warning &&
+        shownDialogText.includes(COLLISION_CANARY_FILENAME) &&
+        typeof shownWarning.action === "string" &&
+        /^Hide\b/i.test(shownWarning.action.trim()),
+    );
+    const afterReveal = await snapshotProof(page);
+    recordCollisionStep(
+      "collision-privacy-reveal",
+      viewport.id,
+      beforeReveal,
+      afterReveal,
+      { noIpc: true },
+    );
+
+    const beforeHide = afterReveal;
+    await clickToggle("Hide", "collision-privacy.hide");
+    await waitFor(
+      async () =>
+        (await valuesAbsentFromDom(page, [
+          COLLISION_CANARY_FILENAME,
+          COLLISION_CANARY_NUMBERED_NAME,
+        ]))
+          ? true
+          : null,
+      "collision-privacy-hidden-again",
+    );
+    recordCheck(
+      `collision-privacy.${viewport.id}.hide-removes-from-dom`,
+      await valuesAbsentFromDom(page, [
+        COLLISION_CANARY_FILENAME,
+        COLLISION_CANARY_NUMBERED_NAME,
+      ]),
+    );
+    const afterHide = await snapshotProof(page);
+    recordCollisionStep(
+      "collision-privacy-hide",
+      viewport.id,
+      beforeHide,
+      afterHide,
+      { noIpc: true },
+    );
+
+    // Reveal once more, then Cancel while disclosed: a new prompt must open
+    // hidden again and Cancel must still be the one explicit cancel decision.
+    await clickToggle("Reveal", "collision-privacy.reveal-before-cancel");
+    await waitForExactVisibleDialogText(
+      page,
+      COLLISION_CANARY_FILENAME,
+      "collision-privacy-revealed-before-cancel",
+    );
+    const beforeCancel = await snapshotProof(page);
+    await cancelButton.click();
+    await waitForCollisionDialogClosed(page, "collision-privacy-cancel-closed");
+    await waitCancelledOutcome("collision-privacy-cancel-outcome");
+    const afterCancel = await snapshotProof(page);
+    recordCollisionStep(
+      "collision-privacy-cancel",
+      viewport.id,
+      beforeCancel,
+      afterCancel,
+      { cancel: 1 },
+    );
+    const cancelledText = await pageText(page);
+    recordCheck(
+      `collision-privacy.${viewport.id}.cancel-preserves-behavior`,
+      cancelledText.includes(
+        "Cancelled at the destination collision prompt. Nothing was queued or replaced.",
+      ) &&
+        collisionActionCounts(afterCancel.calls).cancel === 1 &&
+        collisionActionCounts(afterCancel.calls).replace === 0 &&
+        collisionActionCounts(afterCancel.calls).download_anyway === 0,
+    );
+
+    const beforeReset = afterCancel;
+    await submitCollisionAdd(COLLISION_ENTERED_URL, "collision-privacy.reset");
+    const resetHidden = await valuesAbsentFromDom(page, [
+      COLLISION_CANARY_FILENAME,
+      COLLISION_CANARY_NUMBERED_NAME,
+    ]);
+    recordCheck(`collision-privacy.${viewport.id}.new-prompt-resets-hidden`, resetHidden);
+    const resetSnap = await snapshotProof(page);
+    recordCheck(
+      `collision-privacy.${viewport.id}.reset-no-auto-decision`,
+      collisionDecisionCount(resetSnap.calls) ===
+        collisionDecisionCount(beforeReset.calls) &&
+        addCount(resetSnap.calls) === addCount(beforeReset.calls) + 1,
+    );
+    const beforeResetCancel = resetSnap;
+    await cancelButton.click();
+    await waitForCollisionDialogClosed(page, "collision-privacy-reset-cancel-closed");
+    await waitCancelledOutcome("collision-privacy-reset-cancel-outcome");
+    const afterResetCancel = await snapshotProof(page);
+    recordCollisionStep(
+      "collision-privacy-reset-cancel",
+      viewport.id,
+      beforeResetCancel,
+      afterResetCancel,
+      { cancel: 1 },
+    );
+
+    // Separate ordinary filename sample-archive.zip for the three visible
+    // proof states; every screenshot is guarded by the existing no-secret
+    // check immediately before capture.
+    await page.evaluate(
+      ({ enteredUrl, filename }) => {
+        window.__VISUAL_PROOF__.control.enableCollisionScenario({ enteredUrl, filename });
+      },
+      { enteredUrl: COLLISION_ORDINARY_ENTERED_URL, filename: COLLISION_ORDINARY_FILENAME },
+    );
+    await submitCollisionAdd(COLLISION_ORDINARY_ENTERED_URL, "collision-ordinary");
+    const ordinaryHidden = await valuesAbsentFromDom(page, [
+      COLLISION_ORDINARY_FILENAME,
+      COLLISION_ORDINARY_NUMBERED_NAME,
+    ]);
+    recordCheck(
+      `collision-hidden.${viewport.id}.filename-absent`,
+      ordinaryHidden,
+    );
+    recordCheck(
+      `collision-hidden.${viewport.id}.actions-present`,
+      (await replaceButton.isVisible()) &&
+        (await anywaysButton.isVisible()) &&
+        (await cancelButton.isVisible()),
+    );
+    const ordinaryInitialSnap = await snapshotProof(page);
+    recordCheck(
+      `collision-hidden.${viewport.id}.no-decision-before-click`,
+      collisionDecisionCount(ordinaryInitialSnap.calls) ===
+        collisionDecisionCount(afterResetCancel.calls),
+    );
+    await assertRetireSecretsAbsent(
+      page,
+      `collision-hidden.${viewport.id}.no-synthetic-secrets`,
+    );
+    await captureState(page, viewport, "collision-hidden");
+
+    const beforeOrdinaryReveal = await snapshotProof(page);
+    await clickToggle("Reveal", "collision-hidden.reveal");
+    await waitForExactVisibleDialogText(
+      page,
+      COLLISION_ORDINARY_FILENAME,
+      "collision-revealed-exact",
+    );
+    const ordinaryShown = await collisionDialogWarningAndToggle(page);
+    recordCheck(
+      `collision-revealed.${viewport.id}.exact-filename-after-warning`,
+      ordinaryShown.warning &&
+        (await collisionDialog.evaluate((dialog) =>
+          (dialog.innerText ?? "").includes(COLLISION_ORDINARY_FILENAME),
+        )),
+    );
+    const afterOrdinaryReveal = await snapshotProof(page);
+    recordCollisionStep(
+      "collision-revealed",
+      viewport.id,
+      beforeOrdinaryReveal,
+      afterOrdinaryReveal,
+      { noIpc: true },
+    );
+    await assertRetireSecretsAbsent(
+      page,
+      `collision-revealed.${viewport.id}.no-synthetic-secrets`,
+    );
+    await captureState(page, viewport, "collision-revealed");
+
+    const beforeOrdinaryHide = afterOrdinaryReveal;
+    await clickToggle("Hide", "collision-hidden-again.hide");
+    await waitFor(
+      async () =>
+        (await valuesAbsentFromDom(page, [
+          COLLISION_ORDINARY_FILENAME,
+          COLLISION_ORDINARY_NUMBERED_NAME,
+        ]))
+          ? true
+          : null,
+      "collision-hidden-again-absent",
+    );
+    const afterOrdinaryHide = await snapshotProof(page);
+    recordCollisionStep(
+      "collision-hidden-again",
+      viewport.id,
+      beforeOrdinaryHide,
+      afterOrdinaryHide,
+      { noIpc: true },
+    );
+    recordCheck(
+      `collision-hidden-again.${viewport.id}.hidden-again-dom-clean`,
+      await valuesAbsentFromDom(page, [
+        COLLISION_ORDINARY_FILENAME,
+        COLLISION_ORDINARY_NUMBERED_NAME,
+      ]),
+    );
+    await assertRetireSecretsAbsent(
+      page,
+      `collision-hidden-again.${viewport.id}.no-synthetic-secrets`,
+    );
+    await captureState(page, viewport, "collision-hidden-again");
+
+    const beforeFinalCancel = afterOrdinaryHide;
+    await cancelButton.click();
+    await waitForCollisionDialogClosed(page, "collision-final-cancel-closed");
+    await waitCancelledOutcome("collision-final-cancel-outcome");
+    const afterFinalCancel = await snapshotProof(page);
+    recordCollisionStep(
+      "collision-final-cancel",
+      viewport.id,
+      beforeFinalCancel,
+      afterFinalCancel,
+      { cancel: 1 },
+    );
+  } catch (failure) {
+    throw failure;
+  } finally {
     await page
       .evaluate(() => {
         window.__VISUAL_PROOF__?.control.settleAllHeld();
@@ -3443,7 +4060,8 @@ async function main() {
     browser = await chromium.launch({ args: ["--no-sandbox"] });
     for (const viewport of VIEWPORTS) {
       currentViewport = viewport.id;
-      currentStep = "initial";
+      currentStep = "collision-privacy";
+      await runCollisionPrivacyViewport(browser, viewport);
       currentStep = "selected-removal";
       await runSelectedRemovalTracer(browser, viewport);
       currentStep = "selected-remove-requesting";

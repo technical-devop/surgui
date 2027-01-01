@@ -39,7 +39,7 @@
 // malformed snapshot is DOM-distinguishable from the preceding missing one.
 import sample from "./sample.json";
 
-type Label = "ambiguous" | "unknown";
+type Label = "ambiguous" | "collision" | "unknown";
 type RetireVariant = "supported" | "replaced" | "missing" | "malformed";
 type RetireOutcome = "ack" | "reject" | "ambiguous";
 type RetireLabel =
@@ -53,6 +53,14 @@ type RetireLabel =
   | "unknown";
 
 const LABEL_BY_URL = new Map<string, Label>([[sample.ambiguous, "ambiguous"]]);
+
+// Independent collision prompt scenario. The capture script supplies the
+// synthetic entered URL and filename through control.enableCollisionScenario;
+// this fixture only returns a valid one-use challenge through the real
+// correlated-add IPC path and records bounded decision labels.
+let collisionEnteredUrl: string | null = null;
+let collisionFilename: string | null = null;
+let collisionHandleSeq = 0;
 
 // Independent queue scenario rows (sample.json, single source shared with
 // the capture script). Row 0 is the chosen row; the other row must never
@@ -126,6 +134,7 @@ const admission: AdmissionCounts = {
 };
 const reservedIds = new Set<string>();
 const ambiguousIds = new Set<string>();
+const collisionIds = new Set<string>();
 const labelById = new Map<string, Label>();
 let admissionSeq = 0;
 
@@ -268,7 +277,9 @@ function recordUnknown(command: string): void {
 }
 
 function labelForUrl(url: unknown): Label {
-  return typeof url === "string" ? (LABEL_BY_URL.get(url) ?? "unknown") : "unknown";
+  if (typeof url !== "string") return "unknown";
+  if (collisionEnteredUrl !== null && url === collisionEnteredUrl) return "collision";
+  return LABEL_BY_URL.get(url) ?? "unknown";
 }
 
 function fakeAdmissionId(): string {
@@ -288,6 +299,16 @@ function addOutcome(label: string): unknown {
     // retain a notice and keep the full line out of the draft.
     throw "timeout";
   }
+  if (label === "collision" && collisionFilename !== null) {
+    collisionHandleSeq += 1;
+    return {
+      status: "collision",
+      collision: {
+        handle: `visual-collision-handle-${collisionHandleSeq}`,
+        filename: collisionFilename,
+      },
+    };
+  }
   return { status: "queued", id: "dl-visual-proof", hashRecorded: true };
 }
 
@@ -296,6 +317,14 @@ function addOutcome(label: string): unknown {
 // or diagnostics. `control` arms the mock for the NEXT real button click;
 // it never renders or mutates App state directly.
 const control = {
+  enableCollisionScenario(config: { enteredUrl?: unknown; filename?: unknown }): void {
+    const enteredUrl = config?.enteredUrl;
+    const filename = config?.filename;
+    collisionEnteredUrl =
+      typeof enteredUrl === "string" && enteredUrl.length > 0 ? enteredUrl : null;
+    collisionFilename =
+      typeof filename === "string" && filename.length > 0 ? filename : null;
+  },
   holdNextCheck(): void {
     holdCheckArmed = true;
     nextCheckStatus = null;
@@ -513,6 +542,7 @@ export async function invoke(command: string, args?: Record<string, unknown>): P
         reservedIds.delete(id);
         labelById.set(id, label);
         if (label === "ambiguous") ambiguousIds.add(id);
+        if (label === "collision") collisionIds.add(id);
         admission.addMatched += 1;
       } else {
         admission.addUnmatched += 1;
@@ -538,7 +568,8 @@ export async function invoke(command: string, args?: Record<string, unknown>): P
     }
     case "release_correlated_admission": {
       const id = stringArg(args, "id");
-      const matched = id !== null && ambiguousIds.has(id);
+      const matched =
+        id !== null && (ambiguousIds.has(id) || collisionIds.has(id));
       if (matched) admission.releaseMatched += 1;
       else admission.releaseUnmatched += 1;
       record(command, matched && id !== null ? (labelById.get(id) ?? "unknown") : "unknown");
@@ -553,8 +584,22 @@ export async function invoke(command: string, args?: Record<string, unknown>): P
           heldReleases.push({ id: releaseId, resolve });
         });
       }
-      if (id !== null) ambiguousIds.delete(id);
+      if (id !== null) {
+        ambiguousIds.delete(id);
+        collisionIds.delete(id);
+      }
       return undefined;
+    }
+    case "resolve_download_collision": {
+      const action = stringArg(args, "action");
+      const label =
+        action === "replace" || action === "download_anyway" || action === "cancel"
+          ? action
+          : "unknown";
+      record(command, label);
+      if (label === "unknown") throw "synthetic collision decision unmatched";
+      if (label === "cancel") return { status: "cancelled" };
+      return { status: "queued", hashRecorded: args?.hash === true };
     }
     case "add_download_with_options": {
       const label = labelForUrl(args?.url);
