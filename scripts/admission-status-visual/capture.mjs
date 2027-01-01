@@ -1506,9 +1506,9 @@ async function runCollisionPrivacyViewport(browser, viewport) {
         : null;
     }, label);
   const submitCollisionAdd = async (enteredUrl, label) => {
+    await page.locator("#add-url").fill(enteredUrl);
     await waitAddReady(`${label}-add-ready`);
     const beforeSubmit = await proofAdmission(page);
-    await page.locator("#add-url").fill(enteredUrl);
     await addForm.locator('button[type="submit"]').click();
     await waitForCollisionDialogOpen(page, `${label}-dialog-open`);
     await waitFor(
