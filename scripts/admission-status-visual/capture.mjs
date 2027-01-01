@@ -1893,12 +1893,15 @@ async function runCollisionPrivacyViewport(browser, viewport) {
 
     const beforeOrdinaryReveal = await snapshotProof(page);
     await clickToggle("Reveal", "collision-hidden.reveal");
+    currentStep = "collision-revealed-exact-visible-wait";
     await waitForExactVisibleDialogText(
       page,
       COLLISION_ORDINARY_FILENAME,
       "collision-revealed-exact",
     );
+    currentStep = "collision-revealed-warning-lookup";
     const ordinaryShown = await collisionDialogWarningAndToggle(page);
+    currentStep = "collision-revealed-dialog-text-evaluate";
     recordCheck(
       `collision-revealed.${viewport.id}.exact-filename-after-warning`,
       ordinaryShown.warning &&
@@ -1906,7 +1909,9 @@ async function runCollisionPrivacyViewport(browser, viewport) {
           (dialog.innerText ?? "").includes(COLLISION_ORDINARY_FILENAME),
         )),
     );
+    currentStep = "collision-revealed-snapshot";
     const afterOrdinaryReveal = await snapshotProof(page);
+    currentStep = "collision-revealed-no-ipc-check";
     recordCollisionStep(
       "collision-revealed",
       viewport.id,
@@ -1914,10 +1919,12 @@ async function runCollisionPrivacyViewport(browser, viewport) {
       afterOrdinaryReveal,
       { noIpc: true },
     );
+    currentStep = "collision-revealed-secret-scan";
     await assertRetireSecretsAbsent(
       page,
       `collision-revealed.${viewport.id}.no-synthetic-secrets`,
     );
+    currentStep = "collision-revealed-capture";
     await captureState(page, viewport, "collision-revealed");
 
     const beforeOrdinaryHide = afterOrdinaryReveal;
